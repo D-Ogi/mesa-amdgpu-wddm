@@ -1559,7 +1559,7 @@ radv_wddm2_deferred_finish(struct radv_wddm2_winsys *ws)
                                " CPU waits and %" PRIu64 " sweeps; %" PRIu64 " cap reports; %" PRIu64
                                " trackers reaped; %" PRIu64 " progress repairs (%" PRIu64
                                " failed); %" PRIu64 " queued BOs held, %" PRIu64
-                               " not held, %u AssumeNotInUse refused; teardown: %" PRIu64 " CPU waits, %" PRIu64 " ms",
+                               " not held, %u destroyed with AssumeNotInUse, %u AssumeNotInUse refused (destroyed with flags 0); teardown: %" PRIu64 " CPU waits, %" PRIu64 " ms",
                                ws->deferred.total, ws->deferred.total_bytes >> 20, ws->deferred.immediate,
                                ws->deferred.peak_count, ws->deferred.peak_bytes >> 20,
                                radv_wddm2_ms(ws->deferred.max_hold_ns), ws->deferred.leaked_ranges,
@@ -1567,7 +1567,8 @@ radv_wddm2_deferred_finish(struct radv_wddm2_winsys *ws)
                                ws->deferred.sweeps, ws->deferred.cap_reports, ws->deferred.reaped,
                                p_atomic_read(&ws->deferred.progress_repairs),
                                p_atomic_read(&ws->deferred.progress_repairs_failed), ws->deferred.queued_held,
-                               ws->deferred.queued_unheld, p_atomic_read(&ws->deferred.assume_refused), waits,
+                               ws->deferred.queued_unheld, p_atomic_read(&ws->deferred.assume_used),
+                               p_atomic_read(&ws->deferred.assume_refused), waits,
                                radv_wddm2_ms(waited));
    simple_mtx_unlock(&ws->deferred.lock);
    radv_wddm2_deferred_destroy_list(ws, &rest);
@@ -2113,6 +2114,9 @@ radv_wddm2_bo_destroy_now(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo
          destroy.Flags.Value = 0;
          status = BC250_WDDM_CALL(&ws->host, DestroyAllocation2, &destroy);
       }
+      /* The other half of the count: the host took the destroy with AssumeNotInUse (BD-200). */
+      if (NT_SUCCESS(status) && destroy.Flags.AssumeNotInUse)
+         p_atomic_inc(&ws->deferred.assume_used);
       if (NT_SUCCESS(status)) {
          radv_wddm2_bo_account(ws, bo, false);
       } else {
