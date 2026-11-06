@@ -48,6 +48,8 @@ VkResult radv_bo_virtual_bind(struct radv_queue *queue, struct vk_object_base *o
 
 void radv_bo_destroy(struct radv_device *device, struct vk_object_base *object, struct radeon_winsys_bo *bo);
 
+void radv_bo_destroy_queued(struct radv_device *device, struct vk_object_base *object, struct radeon_winsys_bo *bo);
+
 VkResult radv_bo_from_fd(struct radv_device *device, int fd, unsigned priority, struct radv_device_memory *mem,
                          uint64_t *alloc_size);
 

@@ -75,6 +75,11 @@ struct radv_wddm2_bo {
     * high PRT view at sparse_high_va. */
    bool va_freed;
    bool sparse_high_freed;
+   /* BD-200: buffer_destroy_queued destroyed this BO, so it is held like an R2 BO until the progress
+    * values captured at the destroy retire. assume_not_in_use: those values retired, so its
+    * DestroyAllocation2 sets AssumeNotInUse and does not wait for work queued later. */
+   bool hold_queued;
+   bool assume_not_in_use;
    struct list_head refused_link;  /* ws->deferred.refused, while a refused DestroyAllocation2 waits for
                                     * a retry (R7); ws->deferred.va_refused, while a refused
                                     * FreeGpuVirtualAddress does */

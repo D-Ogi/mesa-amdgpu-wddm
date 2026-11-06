@@ -130,6 +130,9 @@ struct radv_wddm2_winsys {
       uint64_t total_bytes;
       uint64_t released;         /* held BOs destroyed since the winsys was created */
       uint64_t immediate;        /* destroys that found nothing in flight */
+      uint64_t queued_held;      /* BD-200: buffer_destroy_queued BOs held for work in flight */
+      uint64_t queued_unheld;    /* BD-200: of those, the ones with no entry, destroyed with flags 0 */
+      uint32_t assume_refused;   /* BD-200: AssumeNotInUse destroys the host refused (then flags 0) */
       uint32_t peak_count;
       uint64_t peak_bytes;
       uint64_t max_hold_ns;      /* longest time a BO was held */

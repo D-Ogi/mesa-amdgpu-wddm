@@ -61,7 +61,14 @@
  *    AssumeNotInUse = 0, which is what makes VidMm defer the destruction until
  *    the commands queued before the request finish (d3dukmdt.md:3398-3402).
  *    The test asserts the flag, and that no Evict and no VA free of that
- *    handle follows it.
+ *    handle follows it. BD-200: a BO destroyed through buffer_destroy_queued
+ *    may carry AssumeNotInUse = 1, but only once its destroy-time values are
+ *    reached.
+ * 4. BD-200: the mock models what the lab measured (BD-254, 2026-10-29).
+ *    While a GPU wait that the winsys queued (WaitForSynchronizationObjectFromGpu)
+ *    is not met, a DestroyAllocation2 with AssumeNotInUse = 0, an Unlock2 and a
+ *    CPU wait for a queue's progress do not return on the real OS. The mock
+ *    records each of them as BLOCKED and returns, so that the test ends.
  * 3. A virtual BO's own reservation (ReserveGpuVirtualAddress, sparse_high_va)
  *    is freed only after proof, or never. Nobody frees it for us, so leaking
  *    it is the safe end state.
@@ -323,6 +330,9 @@ struct watch {
    bool evicted, va_freed;
    bool released; /* DestroyAllocation2 seen */
    bool assume_not_in_use; /* its Flags.AssumeNotInUse, which must be 0 */
+   /* BD-200: destroyed through buffer_destroy_queued, so AssumeNotInUse = 1 is
+    * legal once the target values are reached (rule 2). */
+   bool queued;
    /* A borrowed host import names an allocation and an address that belong to
     * the host, and a plain BO of the test may name the same ones. Release
     * calls are the owner's, so they are matched against the owner's watch. */
@@ -401,6 +411,20 @@ static struct {
    uint32_t park_op;
    unsigned park_left;
    HANDLE parked_in, park_release;
+
+   /* BD-200 (rule 4): the GPU waits the winsys queued, and the calls that would
+    * not return on the real OS while one of them is not met. */
+   uint32_t gpu_wait_fence[16];
+   uint64_t gpu_wait_value[16];
+   unsigned n_gpu_waits;
+   unsigned blocked;
+   const char *blocked_op[8];
+   unsigned n_blocked_ops;
+   unsigned assume_proven; /* AssumeNotInUse = 1 on a queued BO after its values */
+   /* A host that takes DestroyAllocation2 with flags 0 only, as the dispatch of
+    * the D3D12 and D3D11 shells does: any flag is refused. */
+   bool refuse_flags;
+   unsigned flag_refusals;
 
    DWORD thread;
 } h;
@@ -661,6 +685,48 @@ watch_unproven(uint32_t alloc)
    return false;
 }
 
+/* BD-200 (rule 4): a GPU wait the winsys queued that the fence has not met. */
+static bool
+gpu_wait_unmet(void)
+{
+   for (unsigned i = 0; i < h.n_gpu_waits; i++) {
+      const struct obj *o = find(h.fences, h.n_fences, h.gpu_wait_fence[i]);
+      if (o && o->value < h.gpu_wait_value[i])
+         return true;
+   }
+   return false;
+}
+
+/* A call that would not return on the real OS while a GPU wait is not met. */
+static void
+blocked_call(const char *op)
+{
+   h.blocked++;
+   if (h.n_blocked_ops < ARRAY_SIZE(h.blocked_op))
+      h.blocked_op[h.n_blocked_ops++] = op;
+}
+
+/* Rule 2 for one allocation of a DestroyAllocation2: flags 0 always, and
+ * AssumeNotInUse = 1 only for a queued BO whose values are reached. */
+static void
+destroy_flags(const D3DKMT_DESTROYALLOCATION2 *d, uint32_t alloc)
+{
+   if (!d->Flags.Value) {
+      if (gpu_wait_unmet())
+         blocked_call("DestroyAllocation2 with AssumeNotInUse 0");
+      return;
+   }
+   bool queued = false;
+   for (unsigned w = 0; w < h.n_watch; w++) {
+      if (h.watch[w].alloc == alloc && !h.watch[w].foreign)
+         queued |= h.watch[w].queued;
+   }
+   if (d->Flags.Value == 1 && queued && !watch_unproven(alloc))
+      h.assume_proven++;
+   else
+      h.assume_flag++;
+}
+
 /* Every release call of a watched BO is checked here, whoever made it. */
 static void
 release_call(const char *op, uint32_t alloc, uint64_t address)
@@ -810,8 +876,17 @@ dispatch_locked(void *userdata, uint32_t op, void *arg)
       }
       return 0;
    }
-   case BC250_HOST_WaitForSynchronizationObjectFromGpu:
+   case BC250_HOST_WaitForSynchronizationObjectFromGpu: {
+      /* BD-200: the queue's later work waits for these values (rule 4). */
+      const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *w = arg;
+      for (unsigned i = 0; i < w->ObjectCount && h.n_gpu_waits < ARRAY_SIZE(h.gpu_wait_fence); i++) {
+         fence_use(w->ObjectHandleArray[i]);
+         h.gpu_wait_fence[h.n_gpu_waits] = w->ObjectHandleArray[i];
+         h.gpu_wait_value[h.n_gpu_waits] = w->MonitoredFenceValueArray[i];
+         h.n_gpu_waits++;
+      }
       return 0;
+   }
    case BC250_HOST_SignalSynchronizationObjectFromCpu:
       return 0;
    case BC250_HOST_WaitForSynchronizationObjectFromCpu: {
@@ -823,6 +898,16 @@ dispatch_locked(void *userdata, uint32_t op, void *arg)
       }
       if (h.stuck_cpu_wait)
          return 0; /* accepted, never completed: the GPU made no progress */
+      /* Rule 4: a queue's progress cannot pass a GPU wait that is not met. */
+      if (gpu_wait_unmet()) {
+         for (unsigned i = 0; i < w->ObjectCount; i++) {
+            const struct obj *o = find(h.fences, h.n_fences, w->ObjectHandleArray[i]);
+            if (queue_of_fence(w->ObjectHandleArray[i]) && o && o->value < w->FenceValueArray[i]) {
+               blocked_call("WaitForSynchronizationObjectFromCpu on a queue's progress");
+               return 0; /* accepted, never completed */
+            }
+         }
+      }
       for (unsigned i = 0; i < w->ObjectCount; i++) {
          struct obj *o = fence_use(w->ObjectHandleArray[i]);
          if (!o)
@@ -848,11 +933,15 @@ dispatch_locked(void *userdata, uint32_t op, void *arg)
    case BC250_HOST_DestroyAllocation2: {
       const D3DKMT_DESTROYALLOCATION2 *d = arg;
       h.destroys++;
+      if (h.refuse_flags && d->Flags.Value) {
+         h.flag_refusals++;
+         return HOST_FAIL;
+      }
       /* Rule 2: only Flags.Value 0 makes VidMm defer the destruction until the
        * commands queued before this request finish (d3dukmdt.md:3398-3402).
-       * The D3D12 shell's HostedDispatch refuses any other value. */
-      if (d->Flags.Value)
-         h.assume_flag++;
+       * The D3D12 shell's HostedDispatch refuses any other value. BD-200: a
+       * queued BO whose values are reached may set AssumeNotInUse; each named
+       * allocation is judged below (destroy_flags). */
       /* An opened import is destroyed by its resource handle, with no
        * allocation list at all (radv_wddm2_bo.c:1418-1422). */
       if (!d->AllocationCount && d->hResource) {
@@ -866,6 +955,7 @@ dispatch_locked(void *userdata, uint32_t op, void *arg)
             h.dead_alloc_use++;
             return 0;
          }
+         destroy_flags(d, o->handle);
          for (unsigned w = 0; w < h.n_watch; w++) {
             if (h.watch[w].alloc == o->handle)
                h.watch[w].assume_not_in_use = !!d->Flags.AssumeNotInUse;
@@ -886,6 +976,7 @@ dispatch_locked(void *userdata, uint32_t op, void *arg)
             h.dead_alloc_use++;
             continue;
          }
+         destroy_flags(d, o->handle);
          if (o->locked) {
             /* A host refuses to destroy a CPU-locked allocation, as the D3D12
              * shell's HostedDispatch does. Rule 3: the BO goes on a kept list
@@ -988,6 +1079,8 @@ dispatch_locked(void *userdata, uint32_t op, void *arg)
    }
    case BC250_HOST_Unlock2: {
       const D3DKMT_UNLOCK2 *u = arg;
+      if (gpu_wait_unmet())
+         blocked_call("Unlock2");
       struct obj *o = find(h.allocs, h.n_allocs, u->hAllocation);
       if (!o || !o->live || !o->locked)
          h.unexpected++;
@@ -1324,10 +1417,10 @@ published_of(struct radv_wddm2_queue *q)
    return value;
 }
 
-/* Destroys a BO and fixes the target set of the guarantee at that moment:
- * every queue's published value, as the winsys itself declared it. */
+/* Fixes the target set of the guarantee for a BO that is destroyed next: every
+ * queue's published value, as the winsys itself declared it. */
 static struct watch *
-destroy_bo(struct radv_wddm2_winsys *ws, struct radeon_winsys_bo *bo, const char *where)
+watch_bo(struct radeon_winsys_bo *bo, const char *where)
 {
    mock_enter();
    if (h.n_watch >= MAX_WATCH)
@@ -1348,6 +1441,14 @@ destroy_bo(struct radv_wddm2_winsys *ws, struct radeon_winsys_bo *bo, const char
    for (unsigned i = 0; i < h.n_queues; i++)
       s->target[i] = queue_value(i);
    mock_leave();
+   return s;
+}
+
+/* Destroys a BO with the target set fixed at that moment. */
+static struct watch *
+destroy_bo(struct radv_wddm2_winsys *ws, struct radeon_winsys_bo *bo, const char *where)
+{
+   struct watch *s = watch_bo(bo, where);
    ws->base.buffer_destroy(&ws->base, bo);
    return s;
 }
@@ -1368,8 +1469,11 @@ contract(void)
                 n->completed, n->target);
    }
    check(!h.assume_flag && !h.after_destroy,
-         "rule 2: every DestroyAllocation2 had flags 0, and no Evict or VA free followed one (%u flagged, %u after)",
-         h.assume_flag, h.after_destroy);
+         "rule 2: every DestroyAllocation2 had flags 0 or, for a queued BO after its values, AssumeNotInUse alone, "
+         "and no Evict or VA free followed one (%u flagged, %u after; %u queued with AssumeNotInUse)",
+         h.assume_flag, h.after_destroy, h.assume_proven);
+   check(!h.blocked, "rule 4: no call that waits behind a GPU wait that is not met (%u BLOCKED%s%s)", h.blocked,
+         h.n_blocked_ops ? ", first: " : "", h.n_blocked_ops ? h.blocked_op[0] : "");
    check(!h.r2_evict, "rule 2 (R2): no Evict of a virtual reservation or a replay address, ever (%u)", h.r2_evict);
    check(!h.va_reuse, "no address was handed out again while the work that may use it had not completed (%u)",
          h.va_reuse);
@@ -2863,6 +2967,164 @@ test_opened_import(void)
    free(ws);
 }
 
+/* The command stream of an old queue preamble, laid out as radv_wddm2_cs: the
+ * stream, its BO set, and zeroed room for the fields that some lines add after
+ * the set. cs_destroy frees it. */
+struct preamble_cs {
+   struct radv_winsys_cs cs;
+   struct set *buffers;
+   void *tail[64];
+};
+
+/* BD-200: radv_update_preamble_cs replaces a queue's preambles and their BOs
+ * inside vkQueueSubmit, for example when the first tessellation draw needs the
+ * tess rings. Submission A of the same queue waits on the GPU for a value of
+ * fence F that the application signals on the CPU only after vkQueueSubmit
+ * returns (a wait before signal). On the real OS a DestroyAllocation2 with
+ * AssumeNotInUse 0 there waits for A, and A waits for the signal: vkQueueSubmit
+ * never returns (rule 4). The replaced objects must go through the queued hooks:
+ * held until A's work retires, then destroyed at a drain point with
+ * AssumeNotInUse 1. A tree without the hooks destroys them the way RADV did
+ * before (cs_destroy, buffer_destroy), which is the negative control.
+ *
+ * refuse_flags: the host refuses any DestroyAllocation2 flag, as the dispatch
+ * of the D3D12 and D3D11 shells does. The held BOs must still go, with flags 0
+ * after the proof. */
+static void
+preamble_case(bool refuse_flags)
+{
+   const uint64_t slice = radv_wddm2_fence_wait_slice_ns, total = radv_wddm2_fence_wait_total_ns;
+   radv_wddm2_fence_wait_slice_ns = 20000000ull;  /* 20 ms */
+   radv_wddm2_fence_wait_total_ns = 200000000ull; /* 200 ms */
+
+   struct radv_wddm2_winsys *ws = make_ws();
+   h.refuse_flags = refuse_flags;
+   struct radeon_winsys_ctx *a = new_ctx(ws);
+   struct radv_wddm2_queue *qa = gfx(a);
+#if defined(RADV_WINSYS_HAS_DESTROY_QUEUED)
+   const bool hooks = ws->base.buffer_destroy_queued && ws->base.cs_destroy_queued;
+#else
+   const bool hooks = false;
+#endif
+   note("the tree %s the queued destroy hooks", hooks ? "has" : "does not have");
+
+   /* The old preamble objects: a command stream with two IB BOs and the
+    * descriptor BO, mapped as RADV keeps them. */
+   struct radeon_winsys_bo *bos[3] = {new_bo(ws, 65536), new_bo(ws, 65536), new_bo(ws, 65536)};
+   uint32_t handles[3];
+   bool mapped = true;
+   for (unsigned i = 0; i < 3; i++) {
+      handles[i] = bos[i]->handle;
+      mapped &= ws->base.buffer_map(&ws->base, bos[i], false, NULL) != NULL;
+   }
+   check(mapped, "the old preamble IB BOs and the descriptor BO are mapped");
+   struct preamble_cs *old = calloc(1, sizeof(*old));
+   struct radv_winsys_ib *ibs = calloc(2, sizeof(*ibs));
+   if (!old || !ibs)
+      abort();
+   for (unsigned i = 0; i < 2; i++) {
+      ibs[i].bo = bos[i];
+      ibs[i].va = bos[i]->va;
+      ibs[i].cdw = 8;
+   }
+   old->cs.ws = &ws->base;
+   old->cs.hw_ip = AMD_IP_GFX;
+   old->cs.ib_buffers = ibs;
+   old->cs.num_ib_buffers = 2;
+
+   /* Submission A waits on the GPU for F >= 1. Nothing signals F yet. */
+   mock_enter();
+   const uint32_t fence = new_obj(h.fences, &h.n_fences, 0x2000)->handle;
+   mock_leave();
+   struct vk_wddm2_monitored_fence app_fence;
+   memset(&app_fence, 0, sizeof(app_fence));
+   app_fence.base.type = &vk_wddm2_monitored_fence_type;
+   app_fence.handle = fence;
+   const struct vk_sync_wait wait = {.sync = &app_fence.base, .wait_value = 1};
+   struct fake_cs f;
+   struct ac_cmdbuf *cs = fake_cs(&f, 0x100000, 8);
+   const struct radv_winsys_submit_info info = {.ip_type = AMD_IP_GFX, .cs_count = 1, .cs_array = &cs};
+   const VkResult submitted = ws->base.cs_submit(a, &info, 1, &wait, 0, NULL);
+   check(submitted == VK_SUCCESS && published_of(qa) == 1 && h.n_gpu_waits == 1,
+         "submission A queued a GPU wait for F >= 1 and published progress 1 (%d, %u GPU waits)", (int)submitted,
+         h.n_gpu_waits);
+
+   const char *where[3] = {"preamble/ib0", "preamble/ib1", "preamble/descriptor"};
+   struct watch *w[3];
+   for (unsigned i = 0; i < 3; i++) {
+      w[i] = watch_bo(bos[i], where[i]);
+      w[i]->queued = hooks;
+   }
+
+   /* vkQueueSubmit of B: the preamble update replaces the objects. */
+   const unsigned blocked = h.blocked, waits = h.cpu_waits;
+   HANDLE dog = watchdog_start("the destroy of the replaced preamble objects", 30000);
+#if defined(RADV_WINSYS_HAS_DESTROY_QUEUED)
+   if (hooks) {
+      ws->base.cs_destroy_queued(&old->cs.base);
+      ws->base.buffer_destroy_queued(&ws->base, bos[2]);
+   } else
+#endif
+   {
+      ws->base.cs_destroy(&old->cs.base);
+      ws->base.buffer_destroy(&ws->base, bos[2]);
+   }
+   watchdog_stop(dog);
+   for (unsigned i = 0; i < h.n_blocked_ops; i++)
+      printf("     blocked: %s\n", h.blocked_op[i]);
+   check(h.blocked == blocked,
+         "BD-200: the destroy of the replaced preamble objects made no call that waits behind A's GPU wait (%u "
+         "BLOCKED)",
+         h.blocked - blocked);
+   check(h.cpu_waits == waits, "and no CPU wait (%u)", h.cpu_waits - waits);
+   bool none = true;
+   for (unsigned i = 0; i < 3; i++)
+      none &= !w[i]->released && alloc_live(handles[i]);
+   check(none, "none of them reached DestroyAllocation2 while A's work had not retired");
+
+   /* The rest of the same vkQueueSubmit: submission B, whose drain finds A
+    * unretired. */
+   const VkResult b = submit_one(ws, a);
+   none = true;
+   for (unsigned i = 0; i < 3; i++)
+      none &= !w[i]->released;
+   check(b == VK_SUCCESS && h.blocked == blocked && none,
+         "submission B returns, waits behind nothing and still holds them (%d, %u BLOCKED)", (int)b,
+         h.blocked - blocked);
+
+   /* vkQueueSubmit has returned: the application signals F on the CPU, and A
+    * and B complete. */
+   retire_fence(fence, 1);
+   retire(qa, 2);
+   const VkResult c = submit_one(ws, a);
+   check(c == VK_SUCCESS, "submission C, a drain point after the proof (%d)", (int)c);
+   for (unsigned i = 0; i < 3; i++)
+      check(w[i]->released && w[i]->assume_not_in_use == !refuse_flags && !alloc_live(handles[i]),
+            "%s: destroyed at that drain, with AssumeNotInUse %d (released %d, flag %d, live %d)", where[i],
+            !refuse_flags, w[i]->released, w[i]->assume_not_in_use, alloc_live(handles[i]));
+   if (refuse_flags)
+      check(h.flag_refusals == 3, "the host refused AssumeNotInUse once for each of them (%u)", h.flag_refusals);
+
+   retire(qa, 3);
+   ws->base.ctx_destroy(a);
+   contract();
+   radv_wddm2_fence_wait_slice_ns = slice;
+   radv_wddm2_fence_wait_total_ns = total;
+   free(ws);
+}
+
+static void
+test_preamble_wait_before_signal(void)
+{
+   preamble_case(false);
+}
+
+static void
+test_preamble_flags_refused(void)
+{
+   preamble_case(true);
+}
+
 static const struct {
    const char *name;
    void (*fn)(void);
@@ -2887,6 +3149,8 @@ static const struct {
    {"kept_bytes", test_kept_bytes},
    {"replayable", test_replayable},
    {"opened_import", test_opened_import},
+   {"preamble_wait_before_signal", test_preamble_wait_before_signal},
+   {"preamble_flags_refused", test_preamble_flags_refused},
 };
 
 int

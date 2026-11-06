@@ -1156,14 +1156,18 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
          goto fail;
    }
 
+   /* BD-200: submissions queued before this one can still read the replaced preambles and BOs, and one
+    * of them can wait for a signal that comes only after this submit returns (a wait before signal). A
+    * destroy that waits for that work here never returns. The winsys keeps these objects until the work
+    * retires (radv_destroy_cmd_stream_queued, radv_bo_destroy_queued). */
    if (queue->initial_full_flush_preamble_cs)
-      radv_destroy_cmd_stream(device, queue->initial_full_flush_preamble_cs);
+      radv_destroy_cmd_stream_queued(device, queue->initial_full_flush_preamble_cs);
 
    if (queue->initial_preamble_cs)
-      radv_destroy_cmd_stream(device, queue->initial_preamble_cs);
+      radv_destroy_cmd_stream_queued(device, queue->initial_preamble_cs);
 
    if (queue->continue_preamble_cs)
-      radv_destroy_cmd_stream(device, queue->continue_preamble_cs);
+      radv_destroy_cmd_stream_queued(device, queue->continue_preamble_cs);
 
    queue->initial_full_flush_preamble_cs = dest_cs[0];
    queue->initial_preamble_cs = dest_cs[1];
@@ -1172,7 +1176,7 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    if (scratch_bo != queue->scratch_bo) {
       if (queue->scratch_bo) {
          radv_rmv_log_command_buffer_bo_destroy(device, queue->scratch_bo);
-         radv_bo_destroy(device, NULL, queue->scratch_bo);
+         radv_bo_destroy_queued(device, NULL, queue->scratch_bo);
       }
       queue->scratch_bo = scratch_bo;
    }
@@ -1180,7 +1184,7 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    if (compute_scratch_bo != queue->compute_scratch_bo) {
       if (queue->compute_scratch_bo) {
          radv_rmv_log_command_buffer_bo_destroy(device, queue->compute_scratch_bo);
-         radv_bo_destroy(device, NULL, queue->compute_scratch_bo);
+         radv_bo_destroy_queued(device, NULL, queue->compute_scratch_bo);
       }
       queue->compute_scratch_bo = compute_scratch_bo;
    }
@@ -1188,7 +1192,7 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    if (esgs_ring_bo != queue->esgs_ring_bo) {
       if (queue->esgs_ring_bo) {
          radv_rmv_log_command_buffer_bo_destroy(device, queue->esgs_ring_bo);
-         radv_bo_destroy(device, NULL, queue->esgs_ring_bo);
+         radv_bo_destroy_queued(device, NULL, queue->esgs_ring_bo);
       }
       queue->esgs_ring_bo = esgs_ring_bo;
    }
@@ -1196,14 +1200,14 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    if (gsvs_ring_bo != queue->gsvs_ring_bo) {
       if (queue->gsvs_ring_bo) {
          radv_rmv_log_command_buffer_bo_destroy(device, queue->gsvs_ring_bo);
-         radv_bo_destroy(device, NULL, queue->gsvs_ring_bo);
+         radv_bo_destroy_queued(device, NULL, queue->gsvs_ring_bo);
       }
       queue->gsvs_ring_bo = gsvs_ring_bo;
    }
 
    if (descriptor_bo != queue->descriptor_bo) {
       if (queue->descriptor_bo)
-         radv_bo_destroy(device, NULL, queue->descriptor_bo);
+         radv_bo_destroy_queued(device, NULL, queue->descriptor_bo);
       queue->descriptor_bo = descriptor_bo;
    }
 
