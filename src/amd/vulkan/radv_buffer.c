@@ -319,6 +319,29 @@ radv_bo_destroy(struct radv_device *device, struct vk_object_base *object, struc
    ws->buffer_destroy(ws, bo);
 }
 
+/* BD-200: radv_bo_destroy for a BO that work queued before this call can still use. The winsys keeps the
+ * BO until that work retires and makes no wait in this call. A winsys without the hook destroys it at
+ * once, as radv_bo_destroy does. */
+void
+radv_bo_destroy_queued(struct radv_device *device, struct vk_object_base *object, struct radeon_winsys_bo *bo)
+{
+   struct radv_physical_device *pdev = radv_device_physical(device);
+   struct radv_instance *instance = radv_physical_device_instance(pdev);
+   struct radeon_winsys *ws = device->ws;
+
+   if (!ws->buffer_destroy_queued) {
+      radv_bo_destroy(device, object, bo);
+      return;
+   }
+
+   radv_rmv_log_bo_destroy(device, bo);
+
+   vk_address_binding_report(&instance->vk, object ? object : &device->vk.base, radv_buffer_get_va(bo), bo->size,
+                             VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
+
+   ws->buffer_destroy_queued(ws, bo);
+}
+
 VkResult
 radv_bo_virtual_bind(struct radv_queue *queue, struct vk_object_base *object, struct radeon_winsys_bo *parent,
                      uint64_t offset, uint64_t size, struct radeon_winsys_bo *bo, uint64_t bo_offset)

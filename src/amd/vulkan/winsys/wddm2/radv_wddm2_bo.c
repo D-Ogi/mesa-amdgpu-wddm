@@ -1182,12 +1182,19 @@ radv_wddm2_deferred_unhold_locked(struct radv_wddm2_winsys *ws, struct radv_wddm
    if (e->bo->flags & RADEON_FLAG_32BIT)
       ws->deferred.held_va_32bit--;
    if (leak) {
-      e->bo->va_leaked = true;
-      e->bo->va_gone = true;
-      ws->deferred.leaked_ranges++;
-      ws->deferred.leaked_va_bytes += va;
+      /* BD-200: a BO held only because buffer_destroy_queued destroyed it owns no range, so nothing of it
+       * leaks: its DestroyAllocation2 keeps AssumeNotInUse 0 and the OS waits for the work itself. */
+      if (radv_wddm2_bo_owns_va(e->bo)) {
+         e->bo->va_leaked = true;
+         e->bo->va_gone = true;
+         ws->deferred.leaked_ranges++;
+         ws->deferred.leaked_va_bytes += va;
+      }
    } else {
       ws->deferred.released++;
+      /* BD-200: the values captured at its destroy retired, so the OS need not wait for queued work. */
+      if (e->bo->hold_queued)
+         e->bo->assume_not_in_use = true;
    }
    list_del(&e->link);
    list_addtail(&e->link, ready);
@@ -1551,14 +1558,16 @@ radv_wddm2_deferred_finish(struct radv_wddm2_winsys *ws)
                                " ranges leaked (%" PRIu64 " KiB); %" PRIu64 " allocations retried after %" PRIu64
                                " CPU waits and %" PRIu64 " sweeps; %" PRIu64 " cap reports; %" PRIu64
                                " trackers reaped; %" PRIu64 " progress repairs (%" PRIu64
-                               " failed); teardown: %" PRIu64 " CPU waits, %" PRIu64 " ms",
+                               " failed); %" PRIu64 " queued BOs held, %" PRIu64
+                               " not held, %u AssumeNotInUse refused; teardown: %" PRIu64 " CPU waits, %" PRIu64 " ms",
                                ws->deferred.total, ws->deferred.total_bytes >> 20, ws->deferred.immediate,
                                ws->deferred.peak_count, ws->deferred.peak_bytes >> 20,
                                radv_wddm2_ms(ws->deferred.max_hold_ns), ws->deferred.leaked_ranges,
                                ws->deferred.leaked_va_bytes >> 10, ws->deferred.retries, ws->deferred.oom_waits,
                                ws->deferred.sweeps, ws->deferred.cap_reports, ws->deferred.reaped,
                                p_atomic_read(&ws->deferred.progress_repairs),
-                               p_atomic_read(&ws->deferred.progress_repairs_failed), waits,
+                               p_atomic_read(&ws->deferred.progress_repairs_failed), ws->deferred.queued_held,
+                               ws->deferred.queued_unheld, p_atomic_read(&ws->deferred.assume_refused), waits,
                                radv_wddm2_ms(waited));
    simple_mtx_unlock(&ws->deferred.lock);
    radv_wddm2_deferred_destroy_list(ws, &rest);
@@ -2079,14 +2088,31 @@ radv_wddm2_bo_destroy_now(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo
    }
 
    if (!bo->base.is_virtual) {
-      /* Flags stay 0: AssumeNotInUse clear is what makes the destruction a deferred one. */
-      const D3DKMT_DESTROYALLOCATION2 destroy = {
+      /* Flags stay 0: AssumeNotInUse clear is what makes the destruction a deferred one. That call waits
+       * until the work queued before it finishes (BD-254), so a BO held by buffer_destroy_queued, whose
+       * work is proved retired, sets AssumeNotInUse (d3dukmdt.md:3398-3403): the drain inside a submit
+       * must not wait for the work queued at that moment (BD-200). */
+      D3DKMT_DESTROYALLOCATION2 destroy = {
          .hDevice = ws->device_h,
          .hResource = bo->resource_handle,
          .phAllocationList = bo->resource_handle ? NULL : &bo->base.handle,
          .AllocationCount = bo->resource_handle ? 0 : 1,
+         .Flags.AssumeNotInUse = bo->assume_not_in_use,
       };
       status = BC250_WDDM_CALL(&ws->host, DestroyAllocation2, &destroy);
+      if (!NT_SUCCESS(status) && bo->assume_not_in_use) {
+         /* A host that takes flags 0 only (the dispatch of the D3D12 and D3D11 shells) refuses the flag.
+          * The destroy then goes with flags 0, which the OS defers behind the work queued now and which
+          * can wait for that work (BD-200); the hold has already kept it out of the submit that replaced
+          * the BO. */
+         bo->assume_not_in_use = false;
+         if (p_atomic_inc_return(&ws->deferred.assume_refused) == 1)
+            radv_wddm2_deferred_line("DestroyAllocation2 refused AssumeNotInUse (0x%08x): held queued BOs are "
+                                     "destroyed with flags 0 on this host",
+                                     (unsigned)status);
+         destroy.Flags.Value = 0;
+         status = BC250_WDDM_CALL(&ws->host, DestroyAllocation2, &destroy);
+      }
       if (NT_SUCCESS(status)) {
          radv_wddm2_bo_account(ws, bo, false);
       } else {
@@ -2109,15 +2135,20 @@ radv_wddm2_bo_destroy_now(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo
  * its allocation and its API-allocated range until the commands queued before the destroy finish
  * (radv_wddm2_bo_destroy_now, R1). A BO that owns a range of its own is held until every queue reaches
  * the progress value captured at this point (R2); if no entry can be allocated for those values, the
- * range is given up unfreed and counted, never freed under running work. */
+ * range is given up unfreed and counted, never freed under running work.
+ *
+ * queued (BD-200, buffer_destroy_queued): work queued before this call can still use the BO, and one
+ * submission of it can wait for a signal that comes only after the caller returns. A DestroyAllocation2
+ * with flags 0 waits for that work (BD-254), so the BO is held like an R2 BO even when it owns no range,
+ * and its DestroyAllocation2 goes with AssumeNotInUse once the captured values retire. */
 static void
-radv_wddm2_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+radv_wddm2_bo_destroy_common(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo, bool queued)
 {
-   struct radv_wddm2_winsys *ws = radv_wddm2_winsys(_ws);
-   struct radv_wddm2_bo *bo = radv_wddm2_bo(_bo);
    /* R1/R2: only a BO with a range of its own can need a hold. Every other BO is released here and now,
-    * and the OS defers what has to be deferred (radv_wddm2_bo_destroy_now). */
+    * and the OS defers what has to be deferred (radv_wddm2_bo_destroy_now). BD-200: a queued BO is held
+    * too. */
    const bool owns_va = radv_wddm2_bo_owns_va(bo);
+   const bool hold = owns_va || queued;
 
    if (bo->borrowed || !ws->deferred.enabled) {
       /* A host import is the host's to retire: never held. */
@@ -2135,7 +2166,7 @@ radv_wddm2_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
    /* R2: the entry is allocated only for a BO whose range this driver frees itself. Every other destroy
     * allocates nothing at all, which is where the BD-201 hole was: a destroy that could not get its
     * entry used to fall back on an Evict and a VA free under running work. */
-   struct radv_wddm2_deferred_bo *e = owns_va && trackers ? radv_wddm2_deferred_entry_alloc(trackers) : NULL;
+   struct radv_wddm2_deferred_bo *e = hold && trackers ? radv_wddm2_deferred_entry_alloc(trackers) : NULL;
    unsigned waits = 0;
    /* R2: the range is ours to free, work is in flight, and there is no entry to record the values in.
     * Nothing can ever prove this range idle then, so it is given up unfreed and counted. */
@@ -2148,7 +2179,7 @@ radv_wddm2_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
          continue;
       /* R1: an ordinary BO records nothing. Its allocation and its range are released by the OS, which
        * defers both until the commands queued before this destroy finish (C1, C3). */
-      if (!owns_va)
+      if (!hold)
          continue;
       if (!e) {
          unprovable = true;
@@ -2164,7 +2195,15 @@ radv_wddm2_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
    if (!waits) {
       if (!unprovable)
          ws->deferred.immediate++;
-      else {
+      else if (!owns_va) {
+         /* BD-200: a queued BO with no entry owns no range, so the only route left is the OS's own
+          * deferral (AssumeNotInUse 0), which can wait for the queued work in this call. */
+         ws->deferred.queued_unheld++;
+         radv_wddm2_deferred_line("no memory to hold a queued %" PRIu64 "-byte BO while work is in flight: it is "
+                                  "destroyed with AssumeNotInUse 0, which can wait for that work (%" PRIu64
+                                  " so far)",
+                                  bo->base.size, ws->deferred.queued_unheld);
+      } else {
          const uint64_t va = radv_wddm2_va_bytes(bo);
          bo->va_leaked = true;
          bo->va_gone = true;
@@ -2185,6 +2224,9 @@ radv_wddm2_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
    e->bo = bo;
    e->wait_count = waits;
    e->since_ns = os_time_get_nano();
+   bo->hold_queued = queued;
+   if (queued)
+      ws->deferred.queued_held++;
    list_addtail(&e->link, &ws->deferred.entries);
    const uint64_t bytes = radv_wddm2_held_bytes(bo);
    p_atomic_set(&ws->deferred.count, ws->deferred.count + 1);
@@ -2236,6 +2278,20 @@ radv_wddm2_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
          ws->deferred.report_cap_reports *= 2;
    }
    simple_mtx_unlock(&ws->deferred.lock);
+}
+
+static void
+radv_wddm2_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+{
+   radv_wddm2_bo_destroy_common(radv_wddm2_winsys(_ws), radv_wddm2_bo(_bo), false);
+}
+
+/* The winsys's buffer_destroy_queued (BD-200): the replaced preamble objects of a queue
+ * (radv_update_preamble_cs), destroyed inside a submit while earlier submissions can still use them. */
+static void
+radv_wddm2_bo_destroy_queued(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+{
+   radv_wddm2_bo_destroy_common(radv_wddm2_winsys(_ws), radv_wddm2_bo(_bo), true);
 }
 
 struct radv_wddm2_sparse_group {
@@ -2613,6 +2669,7 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
    ws->base.buffer_create = radv_wddm2_bo_create;
    ws->base.device_is_lost = radv_wddm2_device_is_lost;
    ws->base.buffer_destroy = radv_wddm2_bo_destroy;
+   ws->base.buffer_destroy_queued = radv_wddm2_bo_destroy_queued;
    /* R1: an ordinary BO goes to DestroyAllocation2 with flags 0 alone, with no Evict and no
     * FreeGpuVirtualAddress, so VidMm defers it behind the queued work (radv_wddm2_bo_destroy_now).
     * That holds with the deferred hold on or off: the hold is for the ranges this driver owns

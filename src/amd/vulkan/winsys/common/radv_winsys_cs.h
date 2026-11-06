@@ -60,18 +60,29 @@ radv_winsys_cs_free_annotation(struct hash_entry *entry)
    free(entry->data);
 }
 
+/* queued (BD-200): work queued before this call can still read the IB BOs, so they go through
+ * buffer_destroy_queued where the winsys has it. */
 static void
-radv_winsys_cs_destroy(struct radv_winsys_cs *cs)
+radv_winsys_cs_release(struct radv_winsys_cs *cs, bool queued)
 {
+   void (*destroy)(struct radeon_winsys *, struct radeon_winsys_bo *) =
+      queued && cs->ws->buffer_destroy_queued ? cs->ws->buffer_destroy_queued : cs->ws->buffer_destroy;
+
    _mesa_hash_table_destroy(cs->annotations, radv_winsys_cs_free_annotation);
 
    if (cs->ib_buffer)
-      cs->ws->buffer_destroy(cs->ws, cs->ib_buffer);
+      destroy(cs->ws, cs->ib_buffer);
 
    for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
-      cs->ws->buffer_destroy(cs->ws, cs->ib_buffers[i].bo);
+      destroy(cs->ws, cs->ib_buffers[i].bo);
 
    free(cs->ib_buffers);
+}
+
+static void
+radv_winsys_cs_destroy(struct radv_winsys_cs *cs)
+{
+   radv_winsys_cs_release(cs, false);
 }
 
 static enum radeon_bo_domain
