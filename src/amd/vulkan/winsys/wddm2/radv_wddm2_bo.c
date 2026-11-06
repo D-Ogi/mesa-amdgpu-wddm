@@ -1491,6 +1491,9 @@ radv_wddm2_bo_destroy_now(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo
          destroy.Flags.Value = 0;
          status = BC250_WDDM_CALL(&ws->host, DestroyAllocation2, &destroy);
       }
+      /* The other half of the count: the host took the destroy with AssumeNotInUse (BD-200). */
+      if (NT_SUCCESS(status) && destroy.Flags.AssumeNotInUse)
+         p_atomic_inc(&ws->deferred.assume_used);
       if (NT_SUCCESS(status)) {
          radv_wddm2_bo_account(ws, bo, false);
       } else {
@@ -2653,14 +2656,15 @@ radv_wddm2_deferred_finish(struct radv_wddm2_winsys *ws)
                                " ranges leaked (%" PRIu64 " KiB); %" PRIu64 " allocations retried after %" PRIu64
                                " CPU waits and %" PRIu64 " sweeps; %" PRIu64 " cap reports; teardown: %" PRIu64
                                " CPU waits, %" PRIu64 " ms; %" PRIu64 " host imports destroyed, never held; %" PRIu64
-                               " queued BOs held, %" PRIu64 " not held, %u AssumeNotInUse refused",
+                               " queued BOs held, %" PRIu64 " not held, %u destroyed with AssumeNotInUse, %u AssumeNotInUse refused (destroyed with flags 0)",
                                ws->deferred.total, ws->deferred.total_bytes >> 20, ws->deferred.immediate,
                                ws->deferred.peak_count, ws->deferred.peak_bytes >> 20,
                                radv_wddm2_ms(ws->deferred.max_hold_ns), ws->deferred.leaked_ranges,
                                ws->deferred.leaked_va_bytes >> 10, ws->deferred.retries, ws->deferred.oom_waits,
                                ws->deferred.sweeps, ws->deferred.cap_reports, waits, radv_wddm2_ms(waited),
                                p_atomic_read(&ws->deferred.borrowed), ws->deferred.queued_held,
-                               ws->deferred.queued_unheld, p_atomic_read(&ws->deferred.assume_refused));
+                               ws->deferred.queued_unheld, p_atomic_read(&ws->deferred.assume_used),
+                               p_atomic_read(&ws->deferred.assume_refused));
    if (ws->deferred.witness)
       radv_wddm2_witness_totals_locked(ws, &totals);
    simple_mtx_unlock(&ws->deferred.lock);
