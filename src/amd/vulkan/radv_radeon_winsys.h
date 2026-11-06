@@ -428,6 +428,14 @@ struct radeon_winsys {
                              struct radeon_winsys_bo **out_bo);
 
    void (*buffer_destroy)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo);
+
+   /* Optional (BD-200): destroys a BO that work queued before this call can still use, and makes no wait
+    * for that work. The winsys keeps the BO until the work retires. Where it is NULL, use buffer_destroy.
+    * RADV_WINSYS_HAS_DESTROY_QUEUED tells the winsys host tests that this hook and cs_destroy_queued
+    * exist. */
+#define RADV_WINSYS_HAS_DESTROY_QUEUED 1
+   void (*buffer_destroy_queued)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo);
+
    void *(*buffer_map)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, bool use_fixed_addr, void *fixed_addr);
 
    VkResult (*buffer_from_ptr)(struct radeon_winsys *ws, void *pointer, uint64_t size, unsigned priority,
@@ -499,6 +507,11 @@ struct radeon_winsys {
    struct ac_cmdbuf *(*cs_create)(struct radeon_winsys *ws, enum amd_ip_type amd_ip_type, bool is_secondary);
 
    void (*cs_destroy)(struct ac_cmdbuf *cs);
+
+   /* Optional (BD-200): cs_destroy for a command stream that work queued before this call can still
+    * read. The host memory goes now; the IB BOs go through buffer_destroy_queued. Where it is NULL, use
+    * cs_destroy. */
+   void (*cs_destroy_queued)(struct ac_cmdbuf *cs);
 
    void (*cs_reset)(struct ac_cmdbuf *cs);
 

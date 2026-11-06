@@ -250,4 +250,6 @@ VkResult radv_finalize_cmd_stream(const struct radv_device *device, struct radv_
 
 void radv_destroy_cmd_stream(const struct radv_device *device, struct radv_cmd_stream *cs);
 
+void radv_destroy_cmd_stream_queued(const struct radv_device *device, struct radv_cmd_stream *cs);
+
 #endif /* RADV_CS_H */
