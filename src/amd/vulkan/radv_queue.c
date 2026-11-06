@@ -1193,7 +1193,12 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
     * streams. A winsys that defers the release of a BO behind that work needs no wait here
     * (radv_preamble_idle_wait, BD-254). For any other winsys, wait for the queue before anything below is
     * destroyed, and if the wait fails, keep the old objects (a leak) rather than release pages under
-    * running waves. */
+    * running waves.
+    *
+    * BD-200: one of those submissions can wait for a signal that comes only after this submit returns (a
+    * wait before signal), and a destroy that waits for its work here never returns. So the replaced objects
+    * go through the queued destroys (radv_destroy_cmd_stream_queued, radv_bo_destroy_queued): the winsys
+    * keeps them until the work retires and makes no wait in this call. */
    const enum radv_preamble_wait wait = radv_preamble_idle_wait(ws);
    const bool no_wait = wait != RADV_PREAMBLE_WAIT;
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
@@ -1245,13 +1250,13 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
 #endif
 
    if (queue->initial_full_flush_preamble_cs && old_idle)
-      RADV_PREAMBLE_DESTROY(radv_destroy_cmd_stream(device, queue->initial_full_flush_preamble_cs));
+      RADV_PREAMBLE_DESTROY(radv_destroy_cmd_stream_queued(device, queue->initial_full_flush_preamble_cs));
 
    if (queue->initial_preamble_cs && old_idle)
-      RADV_PREAMBLE_DESTROY(radv_destroy_cmd_stream(device, queue->initial_preamble_cs));
+      RADV_PREAMBLE_DESTROY(radv_destroy_cmd_stream_queued(device, queue->initial_preamble_cs));
 
    if (queue->continue_preamble_cs && old_idle)
-      RADV_PREAMBLE_DESTROY(radv_destroy_cmd_stream(device, queue->continue_preamble_cs));
+      RADV_PREAMBLE_DESTROY(radv_destroy_cmd_stream_queued(device, queue->continue_preamble_cs));
 
    queue->initial_full_flush_preamble_cs = dest_cs[0];
    queue->initial_preamble_cs = dest_cs[1];
@@ -1260,7 +1265,7 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    if (scratch_bo != queue->scratch_bo) {
       if (queue->scratch_bo && old_idle) {
          radv_rmv_log_command_buffer_bo_destroy(device, queue->scratch_bo);
-         RADV_PREAMBLE_DESTROY(radv_bo_destroy(device, NULL, queue->scratch_bo));
+         RADV_PREAMBLE_DESTROY(radv_bo_destroy_queued(device, NULL, queue->scratch_bo));
       }
       queue->scratch_bo = scratch_bo;
    }
@@ -1268,7 +1273,7 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    if (compute_scratch_bo != queue->compute_scratch_bo) {
       if (queue->compute_scratch_bo && old_idle) {
          radv_rmv_log_command_buffer_bo_destroy(device, queue->compute_scratch_bo);
-         RADV_PREAMBLE_DESTROY(radv_bo_destroy(device, NULL, queue->compute_scratch_bo));
+         RADV_PREAMBLE_DESTROY(radv_bo_destroy_queued(device, NULL, queue->compute_scratch_bo));
       }
       queue->compute_scratch_bo = compute_scratch_bo;
    }
@@ -1276,7 +1281,7 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    if (esgs_ring_bo != queue->esgs_ring_bo) {
       if (queue->esgs_ring_bo && old_idle) {
          radv_rmv_log_command_buffer_bo_destroy(device, queue->esgs_ring_bo);
-         RADV_PREAMBLE_DESTROY(radv_bo_destroy(device, NULL, queue->esgs_ring_bo));
+         RADV_PREAMBLE_DESTROY(radv_bo_destroy_queued(device, NULL, queue->esgs_ring_bo));
       }
       queue->esgs_ring_bo = esgs_ring_bo;
    }
@@ -1284,14 +1289,14 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    if (gsvs_ring_bo != queue->gsvs_ring_bo) {
       if (queue->gsvs_ring_bo && old_idle) {
          radv_rmv_log_command_buffer_bo_destroy(device, queue->gsvs_ring_bo);
-         RADV_PREAMBLE_DESTROY(radv_bo_destroy(device, NULL, queue->gsvs_ring_bo));
+         RADV_PREAMBLE_DESTROY(radv_bo_destroy_queued(device, NULL, queue->gsvs_ring_bo));
       }
       queue->gsvs_ring_bo = gsvs_ring_bo;
    }
 
    if (descriptor_bo != queue->descriptor_bo) {
       if (queue->descriptor_bo && old_idle)
-         RADV_PREAMBLE_DESTROY(radv_bo_destroy(device, NULL, queue->descriptor_bo));
+         RADV_PREAMBLE_DESTROY(radv_bo_destroy_queued(device, NULL, queue->descriptor_bo));
       queue->descriptor_bo = descriptor_bo;
    }
 #undef RADV_PREAMBLE_DESTROY

@@ -114,3 +114,18 @@ radv_destroy_cmd_stream(const struct radv_device *device, struct radv_cmd_stream
    ws->cs_destroy(cs->b);
    free(cs);
 }
+
+/* BD-200: radv_destroy_cmd_stream for a command stream that work queued before this call can still read.
+ * The winsys keeps its IB BOs until that work retires and makes no wait in this call. A winsys without
+ * the hook destroys it at once, as radv_destroy_cmd_stream does. */
+void
+radv_destroy_cmd_stream_queued(const struct radv_device *device, struct radv_cmd_stream *cs)
+{
+   struct radeon_winsys *ws = device->ws;
+
+   if (ws->cs_destroy_queued)
+      ws->cs_destroy_queued(cs->b);
+   else
+      ws->cs_destroy(cs->b);
+   free(cs);
+}

@@ -1052,6 +1052,20 @@ radv_wddm2_cs_destroy(struct ac_cmdbuf *_cs)
    FREE(cs);
 }
 
+/* BD-200: the command stream of a replaced queue preamble, which submissions queued before this call can
+ * still read. Its IB BOs are held until that work retires (radv_wddm2_bo_destroy_queued); nothing here
+ * waits. */
+static void
+radv_wddm2_cs_destroy_queued(struct ac_cmdbuf *_cs)
+{
+   struct radv_wddm2_cs *cs = radv_wddm2_cs(_cs);
+
+   radv_winsys_cs_release(&cs->base, true);
+   _mesa_set_destroy(cs->buffers, NULL);
+
+   FREE(cs);
+}
+
 static void
 radv_wddm2_cs_reset(struct ac_cmdbuf *_cs)
 {
@@ -2154,6 +2168,7 @@ radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
    ws->base.cs_chain = radv_winsys_cs_chain;
    ws->base.cs_unchain = radv_winsys_cs_unchain;
    ws->base.cs_destroy = radv_wddm2_cs_destroy;
+   ws->base.cs_destroy_queued = radv_wddm2_cs_destroy_queued;
    ws->base.cs_grow = radv_winsys_cs_grow;
    ws->base.cs_set_last_cp_dma_header = radv_winsys_cs_set_last_cp_dma_header;
    ws->base.cs_get_last_cp_dma_header = radv_winsys_cs_get_last_cp_dma_header;
