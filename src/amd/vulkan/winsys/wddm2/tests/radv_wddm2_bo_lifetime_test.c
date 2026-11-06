@@ -3203,6 +3203,15 @@ preamble_case(bool refuse_flags)
             !refuse_flags, w[i]->released, w[i]->assume_not_in_use, alloc_live(handles[i]));
    if (refuse_flags)
       check(h.flag_refusals == 3, "the host refused AssumeNotInUse once for each of them (%u)", h.flag_refusals);
+#if defined(RADV_WDDM2_HAS_ASSUME_COUNTS)
+   /* The summary line names the path that ran: held, then AssumeNotInUse taken, or refused and retried. */
+   check(ws->deferred.queued_held == 3 && ws->deferred.queued_unheld == 0 &&
+            ws->deferred.assume_used == (refuse_flags ? 0u : 3u) &&
+            ws->deferred.assume_refused == (refuse_flags ? 3u : 0u),
+         "the summary counters: %" PRIu64 " queued held, %" PRIu64 " not held, %u with AssumeNotInUse, %u refused",
+         ws->deferred.queued_held, ws->deferred.queued_unheld, ws->deferred.assume_used,
+         ws->deferred.assume_refused);
+#endif
 
    retire(qa, 3);
    ws->base.ctx_destroy(a);
