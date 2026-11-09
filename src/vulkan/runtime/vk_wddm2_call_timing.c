@@ -7,6 +7,7 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "c11/threads.h"
 #include "util/amdgpu_wddm_stdio.h"
@@ -16,6 +17,16 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
+
+bool
+vk_wddm2_call_timing_wanted(const char *env_value, bool lab_flavour)
+{
+   if (env_value && !strcmp(env_value, "0"))
+      return false;
+   if (env_value && !strcmp(env_value, "1"))
+      return true;
+   return lab_flavour;
+}
 
 bool
 vk_wddm2_call_is_slow(int64_t ticks, int64_t frequency)
@@ -63,6 +74,26 @@ static struct vk_wddm2_slow_call_limiter limiter;
 static int64_t qpc_frequency;
 static util_once_flag timing_once = UTIL_ONCE_FLAG_INIT;
 
+bool
+vk_wddm2_call_timing_enabled(void)
+{
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   const bool lab_flavour = true;
+#else
+   const bool lab_flavour = false;
+#endif
+   /* GetEnvironmentVariableA, not getenv: the CRT marks getenv deprecated. */
+   char buffer[8];
+   const DWORD length = GetEnvironmentVariableA(VK_WDDM2_CALL_TIMING_ENV, buffer, sizeof(buffer));
+   const char *value = length > 0 && length < sizeof(buffer) ? buffer : NULL;
+   const bool on = vk_wddm2_call_timing_wanted(value, lab_flavour);
+   if (on)
+      amdgpu_wddm_log("amdgpu_wddm_radv wddm-call: timing on (%s), lines for calls of %d ms or more\n",
+                      value && !strcmp(value, "1") ? VK_WDDM2_CALL_TIMING_ENV "=1" : "lab flavour",
+                      VK_WDDM2_SLOW_CALL_MS);
+   return on;
+}
+
 static void
 timing_init(void)
 {
@@ -102,6 +133,12 @@ vk_wddm2_call_timing_end(const char *call, const char *call_class, int64_t start
       amdgpu_wddm_log("%s", line);
 }
 #else
+bool
+vk_wddm2_call_timing_enabled(void)
+{
+   return false;
+}
+
 void
 vk_wddm2_call_timing_end(const char *call, const char *call_class, int64_t start_qpc, int64_t end_qpc,
                          int32_t status)

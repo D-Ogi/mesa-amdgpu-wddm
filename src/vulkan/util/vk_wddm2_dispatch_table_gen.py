@@ -152,8 +152,9 @@ ${e[0]}_not_supported(${arg(e)})
 % endfor
 
  #ifdef _WIN32
-/* BD-226: each table entry is a thunk that times the kernel call; vk_wddm2_call_timing.h describes the line
- * that a call of VK_WDDM2_SLOW_CALL_MS or more writes. */
+/* BD-226: when the timing is on, each table entry is a thunk that times the kernel call; vk_wddm2_call_timing.h
+ * describes the switch and the line that a call of VK_WDDM2_SLOW_CALL_MS or more writes. When it is off, the table
+ * holds the kernel functions and the thunks are not used. */
 % for e in entrypoints:
 static PFND3DKMT_${e[0].upper()} real_${e[0]};
 
@@ -177,14 +178,19 @@ initialize_dispatch_table(void)
    struct util_dl_library *dxcore = util_dl_open(UTIL_DL_PREFIX DXCORE_LIBNAME UTIL_DL_EXT);
    if (!dxcore)
       amdgpu_wddm_log("Failed to load DXCore\\n");
+ #ifdef _WIN32
+   const bool timed = vk_wddm2_call_timing_enabled();
+ #endif
 
    % for e in entrypoints:
    table.${e[0]} = dxcore ? (PFND3DKMT_${e[0].upper()})util_dl_get_proc_address(dxcore, "D3DKMT${e[0]}") : NULL;
    if (table.${e[0]} == NULL)
       table.${e[0]} = ${e[0]}_not_supported;
  #ifdef _WIN32
-   real_${e[0]} = table.${e[0]};
-   table.${e[0]} = timed_${e[0]};
+   if (timed) {
+      real_${e[0]} = table.${e[0]};
+      table.${e[0]} = timed_${e[0]};
+   }
  #endif
    % endfor
 }

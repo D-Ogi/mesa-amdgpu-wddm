@@ -57,6 +57,24 @@ line(void)
 }
 
 static void
+switch_(void)
+{
+   /* No variable: the flavour decides. */
+   CHECK(vk_wddm2_call_timing_wanted(NULL, true));
+   CHECK(!vk_wddm2_call_timing_wanted(NULL, false));
+   /* "0" and "1" decide in both flavours. */
+   CHECK(!vk_wddm2_call_timing_wanted("0", true));
+   CHECK(vk_wddm2_call_timing_wanted("1", false));
+   CHECK(vk_wddm2_call_timing_wanted("1", true));
+   CHECK(!vk_wddm2_call_timing_wanted("0", false));
+   /* Another value does not turn the release flavour on or the lab flavour off. */
+   CHECK(!vk_wddm2_call_timing_wanted("", false));
+   CHECK(!vk_wddm2_call_timing_wanted("yes", false));
+   CHECK(vk_wddm2_call_timing_wanted("10", true));
+   CHECK(vk_wddm2_call_timing_wanted("off", true));
+}
+
+static void
 limit(void)
 {
    struct vk_wddm2_slow_call_limiter limiter = {0};
@@ -89,6 +107,7 @@ main(void)
       {"threshold", threshold},
       {"line", line},
       {"limit", limit},
+      {"switch", switch_},
    };
    int failed = 0;
    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

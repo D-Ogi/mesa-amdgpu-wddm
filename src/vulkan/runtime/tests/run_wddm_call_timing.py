@@ -5,7 +5,8 @@
 1. wddm_call_timing_test.c with vk_wddm2_call_timing.c: the 10 ms threshold, the line (qpc, tid, class, call,
    ms, status, suppressed) and the limit of lines per second.
 2. The dispatch table generator is rendered with mako; every entry of the generated table must have a class and
-   a timed thunk that forwards all of its arguments, and the generated C must compile (-fsyntax-only) against the
+   a timed thunk that forwards all of its arguments, the thunk goes into the table only under the switch read once
+   (off: the table holds the kernel function), and the generated C must compile (-fsyntax-only) against the
    Windows SDK. No kernel call is made.
 Exit 0 when both pass.
 """
@@ -80,8 +81,11 @@ def main():
         if not cls or cls.group(1) not in ('query', 'adapter', 'allocation', 'va', 'residency', 'map', 'submit',
                                            'sync', 'wait'):
             problems.append(name + ': no known class')
-        if 'table.%s = timed_%s;' % (name, name) not in source:
-            problems.append(name + ': table entry is not the thunk')
+        if not re.search(r'if \(timed\) \{\s*real_%s = table\.%s;\s*table\.%s = timed_%s;\s*\}'
+                         % (name, name, name, name), source):
+            problems.append(name + ': the thunk is not installed under the switch')
+    if len(re.findall(r'const bool timed = vk_wddm2_call_timing_enabled\(\);', source)) != 1:
+        problems.append('the switch is not read exactly once in initialize_dispatch_table')
     syntax = subprocess.run([args.compiler, '-fsyntax-only', '-std=c11', '-Wall', '-Werror',
                              '-Wno-microsoft-include', '-Wno-macro-redefined', '-DHAVE_STRUCT_TIMESPEC', *includes,
                              str(c)],
@@ -90,7 +94,7 @@ def main():
         problems.append('generated C does not compile:\n' + syntax.stdout + syntax.stderr)
     for p in problems:
         print('  FAIL ' + p)
-    print('%s generator (%d entries, every one timed)' % ('FAIL' if problems else 'PASS', len(names)))
+    print('%s generator (%d entries, every one timed under the switch)' % ('FAIL' if problems else 'PASS', len(names)))
     report.append(not problems and len(names) > 30)
     return 0 if all(report) else 1
 

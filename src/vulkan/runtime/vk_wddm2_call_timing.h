@@ -2,8 +2,10 @@
  *
  * Timing of the D3DKMT calls of the WDDM2 dispatch table (BD-226).
  *
- * Every entry of vk_wddm2_dispatch_table is a thunk that reads the
- * performance counter before and after the kernel call. A call of
+ * When the timing is on, every entry of vk_wddm2_dispatch_table is a thunk
+ * that reads the performance counter before and after the kernel call. When
+ * it is off, the table holds the kernel functions themselves: no thunk and no
+ * counter read. The switch is read once, when the table is built. A call of
  * VK_WDDM2_SLOW_CALL_MS or more writes one line to the amdgpu-wddm log with
  * the counter value at the start of the call, the thread, the class and the
  * name of the call, its duration and its status. A stall of a thread inside
@@ -20,6 +22,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* The switch: "0" turns the timing off, "1" turns it on. Without the
+ * variable, or with another value, the lab flavour times the calls and the
+ * release flavour does not. */
+#define VK_WDDM2_CALL_TIMING_ENV "AMDGPU_WDDM_CALL_TIMING"
 
 #define VK_WDDM2_SLOW_CALL_MS 10
 /* At most this many lines in one second of the performance counter. */
@@ -40,6 +47,14 @@ struct vk_wddm2_slow_call_limiter {
    uint32_t lines;
    uint32_t suppressed;
 };
+
+/* The decision of the switch for the value of VK_WDDM2_CALL_TIMING_ENV
+ * (NULL when it is not set) in a build of the given flavour. */
+bool vk_wddm2_call_timing_wanted(const char *env_value, bool lab_flavour);
+
+/* Reads the switch for this process and, when the timing is on, writes one
+ * line that says so and why. The dispatch table calls it once. */
+bool vk_wddm2_call_timing_enabled(void);
 
 /* True when a call of ticks at frequency is slow enough to report. */
 bool vk_wddm2_call_is_slow(int64_t ticks, int64_t frequency);
