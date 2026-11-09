@@ -181,6 +181,18 @@ struct vk_instance {
                                     void *adapter,
                                     struct vk_physical_device **out);
 
+      /** Restrict DirectX enumeration to one adapter
+       *
+       * When dx_adapter_bound is true, try_create_for_dx is called once, for
+       * the adapter whose LUID is dx_adapter_luid (LowPart in the low 32
+       * bits). The adapter is described through D3DKMT and DXGI is not used,
+       * so the enumeration does not depend on the DXGI state of the process.
+       * The adapter argument of try_create_for_dx is then NULL. A driver sets
+       * this when its embedder has already chosen the adapter.
+       */
+      bool dx_adapter_bound;
+      uint64_t dx_adapter_luid;
+
       /** Handle the destruction of a physical device
        *
        * This callback has to be implemented when using common physical device

@@ -82,7 +82,7 @@ vk_wddm2_dispatch_table = custom_target(
 
 if with_vulkan_dx
   if with_platform_windows
-    vulkan_lite_runtime_files += files('vk_dxgi.cpp')
+    vulkan_lite_runtime_files += files('vk_dxgi.cpp', 'vk_dx_adapters.c')
   endif
   vulkan_lite_runtime_files += files(
     'vk_dxcore.cpp',

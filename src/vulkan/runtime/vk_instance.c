@@ -31,6 +31,7 @@
 #include "vk_dispatch_trampolines.h"
 #include "vk_dxcore.h"
 #include "vk_dxgi.h"
+#include "vk_dx_adapters.h"
 #include "vk_log.h"
 #include "vk_util.h"
 #include "vk_debug_utils.h"
@@ -495,8 +496,17 @@ enumerate_dx_physical_devices_locked(struct vk_instance *instance)
 {
    /* DXCore's D3D12 filter does not contain a display adapter that has no
     * D3D12 user-mode driver. DXGI does, and that is the adapter bc250kmd is.
+    * A bound instance does not enumerate: vk_dx_adapter_foreach describes
+    * its one adapter through D3DKMT.
     */
-   return vk_dxgi_adapter_foreach(try_add_dxgi_physical_device, instance);
+   LUID luid;
+   const LUID *bound = NULL;
+   if (instance->physical_devices.dx_adapter_bound) {
+      luid.LowPart = (DWORD)instance->physical_devices.dx_adapter_luid;
+      luid.HighPart = (LONG)(instance->physical_devices.dx_adapter_luid >> 32);
+      bound = &luid;
+   }
+   return vk_dx_adapter_foreach(bound, try_add_dxgi_physical_device, instance);
 }
 #else
 static VkResult

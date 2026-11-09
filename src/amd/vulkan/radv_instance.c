@@ -458,6 +458,14 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
 
    instance->vk.physical_devices.try_create_for_drm = create_drm_physical_device;
    instance->vk.physical_devices.try_create_for_dx = create_dx_physical_device;
+   /* A host (our D3D12 or D3D11 driver) passes the LUID of the adapter it opened, and the winsys accepts no
+    * other adapter. The instance then opens that adapter through D3DKMT and lists nothing through DXGI, whose
+    * state in the application's process can hide the adapter (BD-331). The vendor check of
+    * create_dx_physical_device and radv_is_gpu_supported still decide whether a device is made. */
+   if (instance->bc250_host.dispatch) {
+      instance->vk.physical_devices.dx_adapter_bound = true;
+      instance->vk.physical_devices.dx_adapter_luid = instance->bc250_host.adapter_luid;
+   }
    instance->vk.physical_devices.destroy = radv_physical_device_destroy;
 
    if (RADV_DEBUG(instance, STARTUP))
