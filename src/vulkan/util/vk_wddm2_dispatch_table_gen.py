@@ -112,6 +112,7 @@ TEMPLATE_C = Template(COPYRIGHT + """\
 /* This file generated from ${filename}, don't edit directly. */
 
 #include "vk_wddm2_dispatch_table.h"
+#include "vk_wddm2_call_timing.h"
 
 #include "util/amdgpu_wddm_stdio.h"
 #include "util/log.h"
@@ -136,6 +137,8 @@ ${e[1]}
 % endif
 </%def>
 
+<%def name="call_args(e)">${', '.join(p.strip().split()[-1].lstrip('*') for p in (e[1] or 'arg').split(','))}</%def>
+
 % for e in entrypoints:
 /* APIENTRY like the PFND3DKMT_* types the table holds: on x86 (the WoW64 build) that is __stdcall, not the
  * compiler's default __cdecl; on x64 there is one calling convention and the keyword changes nothing. */
@@ -148,6 +151,26 @@ ${e[0]}_not_supported(${arg(e)})
 
 % endfor
 
+ #ifdef _WIN32
+/* BD-226: each table entry is a thunk that times the kernel call; vk_wddm2_call_timing.h describes the line
+ * that a call of VK_WDDM2_SLOW_CALL_MS or more writes. */
+% for e in entrypoints:
+static PFND3DKMT_${e[0].upper()} real_${e[0]};
+
+static NTSTATUS APIENTRY
+timed_${e[0]}(${arg(e)})
+{
+   LARGE_INTEGER start, end;
+   QueryPerformanceCounter(&start);
+   NTSTATUS status = real_${e[0]}(${call_args(e)});
+   QueryPerformanceCounter(&end);
+   vk_wddm2_call_timing_end("${e[0]}", "${e[2]}", start.QuadPart, end.QuadPart, status);
+   return status;
+}
+
+% endfor
+ #endif
+
 static void
 initialize_dispatch_table(void)
 {
@@ -159,6 +182,10 @@ initialize_dispatch_table(void)
    table.${e[0]} = dxcore ? (PFND3DKMT_${e[0].upper()})util_dl_get_proc_address(dxcore, "D3DKMT${e[0]}") : NULL;
    if (table.${e[0]} == NULL)
       table.${e[0]} = ${e[0]}_not_supported;
+ #ifdef _WIN32
+   real_${e[0]} = table.${e[0]};
+   table.${e[0]} = timed_${e[0]};
+ #endif
    % endfor
 }
 
@@ -196,46 +223,46 @@ def main():
     args = parser.parse_args()
 
     entrypoints = [
-      ('QueryAdapterInfo', None),
-      ('QueryStatistics', None),
-      ('QueryVideoMemoryInfo', 'D3DKMT_QUERYVIDEOMEMORYINFO *arg'),
-      ('OpenAdapterFromLuid', 'D3DKMT_OPENADAPTERFROMLUID *arg'),
-      ('EnumAdapters2', None),
-      ('CloseAdapter', None),
-      ('CreateDevice', 'D3DKMT_CREATEDEVICE *arg'),
-      ('DestroyDevice', None),
-      ('GetDeviceState', 'D3DKMT_GETDEVICESTATE *arg'),
-      ('CreatePagingQueue', 'D3DKMT_CREATEPAGINGQUEUE *arg'),
-      ('DestroyPagingQueue', 'D3DDDI_DESTROYPAGINGQUEUE *arg'),
-      ('CreateContextVirtual', 'D3DKMT_CREATECONTEXTVIRTUAL *arg'),
-      ('DestroyContext', None),
-      ('CreateHwQueue', 'D3DKMT_CREATEHWQUEUE *arg'),
-      ('DestroyHwQueue', None),
-      ('SubmitCommand', None),
-      ('SubmitCommandToHwQueue', None),
-      ('CreateAllocation2', 'D3DKMT_CREATEALLOCATION *arg'),
-      ('DestroyAllocation2', None),
-      ('ReserveGpuVirtualAddress', 'D3DDDI_RESERVEGPUVIRTUALADDRESS *arg'),
-      ('UpdateGpuVirtualAddress', None),
-      ('MapGpuVirtualAddress', 'D3DDDI_MAPGPUVIRTUALADDRESS *arg'),
-      ('FreeGpuVirtualAddress', None),
-      ('MakeResident', 'D3DDDI_MAKERESIDENT *arg'),
-      ('ShareObjects', 'UINT arg1, CONST D3DKMT_HANDLE *arg2, POBJECT_ATTRIBUTES arg3, DWORD arg4, HANDLE *arg5'),
-      ('QueryResourceInfoFromNtHandle', 'D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE *arg'),
-      ('OpenResourceFromNtHandle', 'D3DKMT_OPENRESOURCEFROMNTHANDLE *arg'),
-      ('Evict', 'D3DKMT_EVICT *arg'),
-      ('Lock2', 'D3DKMT_LOCK2 *arg'),
-      ('Unlock2', None),
-      ('CreateSynchronizationObject2', 'D3DKMT_CREATESYNCHRONIZATIONOBJECT2 *arg'),
-      ('DestroySynchronizationObject', None),
-      ('OpenSyncObjectFromNtHandle2', 'D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 *arg'),
-      ('WaitForSynchronizationObjectFromCpu', None),
-      ('WaitForSynchronizationObjectFromGpu', None),
-      ('SubmitWaitForSyncObjectsToHwQueue', None),
-      ('SubmitSignalSyncObjectsToHwQueue', None),
-      ('SignalSynchronizationObjectFromCpu', None),
-      ('SignalSynchronizationObjectFromGpu', None),
-      ('SignalSynchronizationObjectFromGpu2', None),
+      ('QueryAdapterInfo', None, 'query'),
+      ('QueryStatistics', None, 'query'),
+      ('QueryVideoMemoryInfo', 'D3DKMT_QUERYVIDEOMEMORYINFO *arg', 'query'),
+      ('OpenAdapterFromLuid', 'D3DKMT_OPENADAPTERFROMLUID *arg', 'adapter'),
+      ('EnumAdapters2', None, 'adapter'),
+      ('CloseAdapter', None, 'adapter'),
+      ('CreateDevice', 'D3DKMT_CREATEDEVICE *arg', 'adapter'),
+      ('DestroyDevice', None, 'adapter'),
+      ('GetDeviceState', 'D3DKMT_GETDEVICESTATE *arg', 'query'),
+      ('CreatePagingQueue', 'D3DKMT_CREATEPAGINGQUEUE *arg', 'adapter'),
+      ('DestroyPagingQueue', 'D3DDDI_DESTROYPAGINGQUEUE *arg', 'adapter'),
+      ('CreateContextVirtual', 'D3DKMT_CREATECONTEXTVIRTUAL *arg', 'adapter'),
+      ('DestroyContext', None, 'adapter'),
+      ('CreateHwQueue', 'D3DKMT_CREATEHWQUEUE *arg', 'adapter'),
+      ('DestroyHwQueue', None, 'adapter'),
+      ('SubmitCommand', None, 'submit'),
+      ('SubmitCommandToHwQueue', None, 'submit'),
+      ('CreateAllocation2', 'D3DKMT_CREATEALLOCATION *arg', 'allocation'),
+      ('DestroyAllocation2', None, 'allocation'),
+      ('ReserveGpuVirtualAddress', 'D3DDDI_RESERVEGPUVIRTUALADDRESS *arg', 'va'),
+      ('UpdateGpuVirtualAddress', None, 'va'),
+      ('MapGpuVirtualAddress', 'D3DDDI_MAPGPUVIRTUALADDRESS *arg', 'va'),
+      ('FreeGpuVirtualAddress', None, 'va'),
+      ('MakeResident', 'D3DDDI_MAKERESIDENT *arg', 'residency'),
+      ('ShareObjects', 'UINT arg1, CONST D3DKMT_HANDLE *arg2, POBJECT_ATTRIBUTES arg3, DWORD arg4, HANDLE *arg5', 'allocation'),
+      ('QueryResourceInfoFromNtHandle', 'D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE *arg', 'query'),
+      ('OpenResourceFromNtHandle', 'D3DKMT_OPENRESOURCEFROMNTHANDLE *arg', 'allocation'),
+      ('Evict', 'D3DKMT_EVICT *arg', 'residency'),
+      ('Lock2', 'D3DKMT_LOCK2 *arg', 'map'),
+      ('Unlock2', None, 'map'),
+      ('CreateSynchronizationObject2', 'D3DKMT_CREATESYNCHRONIZATIONOBJECT2 *arg', 'sync'),
+      ('DestroySynchronizationObject', None, 'sync'),
+      ('OpenSyncObjectFromNtHandle2', 'D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 *arg', 'sync'),
+      ('WaitForSynchronizationObjectFromCpu', None, 'wait'),
+      ('WaitForSynchronizationObjectFromGpu', None, 'sync'),
+      ('SubmitWaitForSyncObjectsToHwQueue', None, 'sync'),
+      ('SubmitSignalSyncObjectsToHwQueue', None, 'sync'),
+      ('SignalSynchronizationObjectFromCpu', None, 'sync'),
+      ('SignalSynchronizationObjectFromGpu', None, 'sync'),
+      ('SignalSynchronizationObjectFromGpu2', None, 'sync'),
     ]
 
     # For outputting entrypoints.h we generate a anv_EntryPoint() prototype

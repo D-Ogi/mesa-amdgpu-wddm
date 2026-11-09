@@ -86,6 +86,8 @@ if with_vulkan_dx
   endif
   vulkan_lite_runtime_files += files(
     'vk_dxcore.cpp',
+    'vk_wddm2_call_timing.c',
+    'vk_wddm2_call_timing.h',
     'vk_wddm2_monitored_fence.c',
     'vk_wddm2_monitored_fence.h',
   )
