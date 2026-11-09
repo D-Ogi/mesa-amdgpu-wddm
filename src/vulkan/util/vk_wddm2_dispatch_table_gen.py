@@ -200,6 +200,7 @@ def main():
       ('QueryStatistics', None),
       ('QueryVideoMemoryInfo', 'D3DKMT_QUERYVIDEOMEMORYINFO *arg'),
       ('OpenAdapterFromLuid', 'D3DKMT_OPENADAPTERFROMLUID *arg'),
+      ('EnumAdapters2', None),
       ('CloseAdapter', None),
       ('CreateDevice', 'D3DKMT_CREATEDEVICE *arg'),
       ('DestroyDevice', None),

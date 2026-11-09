@@ -5,7 +5,9 @@
  *
  * Mocked: D3DKMT (dx_adapters_mock/vk_wddm2_dispatch_table.h), the DXGI
  * enumeration vk_dxgi_adapter_foreach (fails, lists nothing, or lists one
- * adapter) and the amdgpu-wddm log. Real: vk_dx_adapters.c, the SDK's
+ * adapter) and the amdgpu-wddm log. The kmt_enum_* cases test
+ * vk_d3dkmt_adapter_foreach, the board probe of an unbound RADV instance
+ * (radv_bc250_present): D3DKMTEnumAdapters2, never DXGI. Real: vk_dx_adapters.c, the SDK's
  * d3dkmthk.h. The callback stands for vk_instance.c's try_add_dxgi_physical_device:
  * it records what it was given.
  *
@@ -63,13 +65,64 @@ amdgpu_wddm_log_stream(void)
 
 #define KNOWN_ADAPTER ((D3DKMT_HANDLE)0x40000040)
 
+/* The adapters D3DKMTEnumAdapters2 lists: handles of their own, each opened by the enumeration. */
+#define LISTED_MAX 3
+#define LISTED_HANDLE(i) ((D3DKMT_HANDLE)(0x40000100 + 0x40 * (i)))
+
+enum enum_mode { ENUM_FAILS, ENUM_LISTS, ENUM_GROWS_ONCE };
+
 static struct {
-   LUID luid;           /* the one adapter the kernel knows */
+   LUID luid;           /* the one adapter OpenAdapterFromLuid knows */
    D3DKMT_DEVICE_IDS ids;
    bool ids_fail;
    bool software;
    int opens, closes, queries, bad_index, bad_handle;
+   /* EnumAdapters2 */
+   enum enum_mode enum_mode;
+   unsigned listed;
+   LUID listed_luid[LISTED_MAX];
+   D3DKMT_DEVICE_IDS listed_ids[LISTED_MAX];
+   bool listed_ids_fail[LISTED_MAX];
+   int enum_calls, listed_open[LISTED_MAX];
 } kmt;
+
+static int
+listed_index(D3DKMT_HANDLE handle)
+{
+   for (unsigned i = 0; i < kmt.listed; i++) {
+      if (handle == LISTED_HANDLE(i))
+         return (int)i;
+   }
+   return -1;
+}
+
+NTSTATUS APIENTRY
+mock_EnumAdapters2(D3DKMT_ENUMADAPTERS2 *arg)
+{
+   kmt.enum_calls++;
+   if (kmt.enum_mode == ENUM_FAILS)
+      return STATUS_INVALID_PARAMETER;
+   unsigned count = kmt.listed;
+   /* ENUM_GROWS_ONCE: an adapter arrives after the count and before the list, once. */
+   if (kmt.enum_mode == ENUM_GROWS_ONCE && kmt.enum_calls == 2)
+      count++;
+   if (!arg->pAdapters) {
+      arg->NumAdapters = count;
+      return STATUS_SUCCESS;
+   }
+   if (arg->NumAdapters < count) {
+      arg->NumAdapters = count;
+      return STATUS_BUFFER_TOO_SMALL;
+   }
+   for (unsigned i = 0; i < kmt.listed; i++) {
+      arg->pAdapters[i].hAdapter = LISTED_HANDLE(i);
+      arg->pAdapters[i].AdapterLuid = kmt.listed_luid[i];
+      arg->pAdapters[i].NumOfSources = 1;
+      kmt.listed_open[i]++;
+   }
+   arg->NumAdapters = kmt.listed;
+   return STATUS_SUCCESS;
+}
 
 NTSTATUS APIENTRY
 mock_OpenAdapterFromLuid(D3DKMT_OPENADAPTERFROMLUID *arg)
@@ -85,7 +138,8 @@ NTSTATUS APIENTRY
 mock_QueryAdapterInfo(const D3DKMT_QUERYADAPTERINFO *arg)
 {
    kmt.queries++;
-   if (arg->hAdapter != KNOWN_ADAPTER) {
+   const int listed = listed_index(arg->hAdapter);
+   if (arg->hAdapter != KNOWN_ADAPTER && (listed < 0 || kmt.listed_open[listed] <= 0)) {
       kmt.bad_handle++;
       return STATUS_INVALID_PARAMETER;
    }
@@ -98,9 +152,9 @@ mock_QueryAdapterInfo(const D3DKMT_QUERYADAPTERINFO *arg)
          kmt.bad_index++;
          return STATUS_INVALID_PARAMETER;
       }
-      if (kmt.ids_fail)
+      if (listed >= 0 ? kmt.listed_ids_fail[listed] : kmt.ids_fail)
          return STATUS_NOT_SUPPORTED;
-      q->DeviceIds = kmt.ids;
+      q->DeviceIds = listed >= 0 ? kmt.listed_ids[listed] : kmt.ids;
       return STATUS_SUCCESS;
    }
    case KMTQAITYPE_GETSEGMENTSIZE: {
@@ -125,7 +179,10 @@ mock_QueryAdapterInfo(const D3DKMT_QUERYADAPTERINFO *arg)
 NTSTATUS APIENTRY
 mock_CloseAdapter(const D3DKMT_CLOSEADAPTER *arg)
 {
-   if (arg->hAdapter != KNOWN_ADAPTER)
+   const int listed = listed_index(arg->hAdapter);
+   if (listed >= 0 && kmt.listed_open[listed] > 0)
+      kmt.listed_open[listed]--;
+   else if (arg->hAdapter != KNOWN_ADAPTER)
       kmt.bad_handle++;
    kmt.closes++;
    return STATUS_SUCCESS;
@@ -165,6 +222,13 @@ VkResult
 vk_dx_adapter_foreach(const LUID *bound_luid, vk_dxgi_adapter_cb func, void *user_data)
 {
    (void)bound_luid;
+   return vk_dxgi_adapter_foreach(func, user_data);
+}
+
+/* Before the radv_bc250_present fix: the board probe of an unbound instance listed the adapters through DXGI. */
+VkResult
+vk_d3dkmt_adapter_foreach(vk_dxgi_adapter_cb func, void *user_data)
+{
    return vk_dxgi_adapter_foreach(func, user_data);
 }
 #endif
@@ -341,6 +405,122 @@ unbound_dxgi_lists(void)
    CHECK(kmt.opens == 0);
 }
 
+/* ---- the D3DKMT enumeration (radv_bc250_present of an unbound instance) -- */
+
+static unsigned bc250_seen;
+
+static VkResult
+probe_bc250(const struct vk_dx_adapter_info *info, void *adapter, void *user_data)
+{
+   (void)user_data;
+   record(info, adapter, NULL);
+   if (info->vendor_id == 0x1002 && (info->device_id == 0x13fe || info->device_id == 0x143f))
+      bc250_seen++;
+   return cb.answer;
+}
+
+static void
+list_two(void)
+{
+   kmt.enum_mode = ENUM_LISTS;
+   kmt.listed = 2;
+   kmt.listed_luid[0] = (LUID){.LowPart = 0x51, .HighPart = 0};
+   kmt.listed_ids[0] = (D3DKMT_DEVICE_IDS){.VendorID = 0x8086, .DeviceID = 0x4680};
+   kmt.listed_luid[1] = host_luid;
+   kmt.listed_ids[1] = (D3DKMT_DEVICE_IDS){.VendorID = 0x1002, .DeviceID = 0x13fe, .RevisionID = 0xc1};
+   bc250_seen = 0;
+}
+
+static bool
+all_listed_closed(void)
+{
+   for (unsigned i = 0; i < LISTED_MAX; i++) {
+      if (kmt.listed_open[i])
+         return false;
+   }
+   return kmt.bad_handle == 0;
+}
+
+static void
+kmt_enum_finds_board_dxgi_fails(void)
+{
+   /* DXGI fails in this process: the probe still finds the board, and never asks DXGI. */
+   reset(DXGI_FAILS);
+   list_two();
+   VkResult r = vk_d3dkmt_adapter_foreach(probe_bc250, NULL);
+   CHECK(r == VK_SUCCESS);
+   CHECK(bc250_seen == 1 && cb.calls == 2);
+   CHECK(cb.last.adapter_luid.LowPart == host_luid.LowPart && cb.last.physical_adapter_index == 0);
+   CHECK(cb.last_adapter == NULL);
+   CHECK(dxgi_calls == 0 && all_listed_closed() && kmt.closes == 2);
+}
+
+static void
+kmt_enum_finds_board_dxgi_lists_other(void)
+{
+   reset(DXGI_ONE_ADAPTER);
+   list_two();
+   VkResult r = vk_d3dkmt_adapter_foreach(probe_bc250, NULL);
+   CHECK(r == VK_SUCCESS && bc250_seen == 1 && dxgi_calls == 0 && all_listed_closed());
+}
+
+static void
+kmt_enum_fails(void)
+{
+   reset(DXGI_ONE_ADAPTER);
+   list_two();
+   kmt.enum_mode = ENUM_FAILS;
+   VkResult r = vk_d3dkmt_adapter_foreach(probe_bc250, NULL);
+   CHECK(r == VK_ERROR_INITIALIZATION_FAILED);
+   CHECK(cb.calls == 0 && dxgi_calls == 0 && kmt.closes == 0);
+   CHECK(strstr(log_text, "EnumAdapters2 0xc000000d") != NULL);
+}
+
+static void
+kmt_enum_empty(void)
+{
+   reset(DXGI_ONE_ADAPTER);
+   kmt.enum_mode = ENUM_LISTS;
+   VkResult r = vk_d3dkmt_adapter_foreach(probe_bc250, NULL);
+   CHECK(r == VK_SUCCESS && cb.calls == 0 && dxgi_calls == 0 && kmt.closes == 0);
+}
+
+static void
+kmt_enum_skips_adapter_without_ids(void)
+{
+   /* An adapter without PCI ids is not offered, and its handle is closed. */
+   reset(DXGI_FAILS);
+   list_two();
+   kmt.listed_ids_fail[0] = true;
+   VkResult r = vk_d3dkmt_adapter_foreach(probe_bc250, NULL);
+   CHECK(r == VK_SUCCESS && cb.calls == 1 && bc250_seen == 1);
+   CHECK(all_listed_closed() && kmt.closes == 2 && dxgi_calls == 0);
+}
+
+static void
+kmt_enum_stop_closes_rest(void)
+{
+   /* The callback stops the walk at the first adapter: every listed handle is still closed. */
+   reset(DXGI_FAILS);
+   list_two();
+   cb.answer = VK_ERROR_OUT_OF_HOST_MEMORY;
+   VkResult r = vk_d3dkmt_adapter_foreach(probe_bc250, NULL);
+   CHECK(r == VK_ERROR_OUT_OF_HOST_MEMORY && cb.calls == 1);
+   CHECK(all_listed_closed() && kmt.closes == 2);
+}
+
+static void
+kmt_enum_grows_once(void)
+{
+   /* An adapter arrives between the count and the list: one retry, then the list. */
+   reset(DXGI_FAILS);
+   list_two();
+   kmt.enum_mode = ENUM_GROWS_ONCE;
+   VkResult r = vk_d3dkmt_adapter_foreach(probe_bc250, NULL);
+   CHECK(r == VK_SUCCESS && bc250_seen == 1 && kmt.enum_calls == 4);
+   CHECK(all_listed_closed() && dxgi_calls == 0);
+}
+
 int
 main(void)
 {
@@ -358,6 +538,13 @@ main(void)
       {"bound_callback_error_is_returned", bound_callback_error_is_returned},
       {"unbound_dxgi_fails", unbound_dxgi_fails},
       {"unbound_dxgi_lists", unbound_dxgi_lists},
+      {"kmt_enum_finds_board_dxgi_fails", kmt_enum_finds_board_dxgi_fails},
+      {"kmt_enum_finds_board_dxgi_lists_other", kmt_enum_finds_board_dxgi_lists_other},
+      {"kmt_enum_fails", kmt_enum_fails},
+      {"kmt_enum_empty", kmt_enum_empty},
+      {"kmt_enum_skips_adapter_without_ids", kmt_enum_skips_adapter_without_ids},
+      {"kmt_enum_stop_closes_rest", kmt_enum_stop_closes_rest},
+      {"kmt_enum_grows_once", kmt_enum_grows_once},
    };
    int failed_cases = 0;
    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

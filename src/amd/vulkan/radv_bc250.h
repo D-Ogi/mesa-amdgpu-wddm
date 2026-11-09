@@ -216,7 +216,9 @@ extern RADV_BC250_THREAD bool radv_bc250_split_piece_primid;
 extern RADV_BC250_THREAD bool radv_bc250_owned_lds_direct;
 /* RADV_BC250_TASK_GRID_FOLD: set only around the Task-route split. */
 extern RADV_BC250_THREAD bool radv_bc250_split_task_grid_fold;
-void radv_bc250_directmesh_env(void);
+/* bound_luid: the adapter LUID of a hosted instance (bc250_host.adapter_luid), whose board alone decides; NULL
+ * for any other instance. */
+void radv_bc250_directmesh_env(const uint64_t *bound_luid);
 bool radv_bc250_bary_cid_slot(const struct nir_shader *producer, const struct nir_shader *fs, int *slot);
 bool radv_bc250_split_mesh(struct nir_shader *mesh, struct nir_shader *task, struct nir_shader *fs, bool direct_split,
                            bool piece_select, bool balanced_slices, bool parallel_cull, bool output_regions,

@@ -258,6 +258,14 @@ radv_parse_pstate(const char *str)
    }
 }
 
+/* A bc250_host of this contract: its version and size, and the identity, dispatch and adapter it names. */
+static bool
+radv_bc250_host_valid(const struct bc250_host *host)
+{
+   return host->version == BC250_HOST_VERSION && host->size == sizeof(*host) && host->identity && host->dispatch &&
+          host->adapter_luid;
+}
+
 /* Private BC250 structures of the instance chain. Both are validated
  * strictly: a mismatched size or version means the embedder was built
  * against another contract.
@@ -270,8 +278,7 @@ radv_instance_parse_bc250(struct radv_instance *instance, const VkInstanceCreate
    for (const VkBaseInStructure *ext = pCreateInfo->pNext; ext; ext = ext->pNext) {
       if ((uint32_t)ext->sType == BC250_HOST_STYPE) {
          const struct bc250_host *host = (const void *)ext;
-         if (host->version != BC250_HOST_VERSION || host->size != sizeof(*host) ||
-             !host->identity || !host->dispatch || !host->adapter_luid)
+         if (!radv_bc250_host_valid(host))
             return VK_ERROR_INITIALIZATION_FAILED;
          instance->bc250_host = *host;
          instance->bc250_host.pNext = NULL;
@@ -341,6 +348,23 @@ radv_instance_parse_bc250(struct radv_instance *instance, const VkInstanceCreate
    return VK_SUCCESS;
 }
 
+/* The adapter LUID of the bc250_host in the chain, before the instance exists. Only a structure that
+ * radv_instance_parse_bc250 would accept names one. */
+static bool
+radv_instance_host_luid(const VkInstanceCreateInfo *pCreateInfo, uint64_t *luid)
+{
+   for (const VkBaseInStructure *ext = pCreateInfo->pNext; ext; ext = ext->pNext) {
+      if ((uint32_t)ext->sType != BC250_HOST_STYPE)
+         continue;
+      const struct bc250_host *host = (const void *)ext;
+      if (!radv_bc250_host_valid(host))
+         return false;
+      *luid = host->adapter_luid;
+      return true;
+   }
+   return false;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator,
                     VkInstance *pInstance)
@@ -351,8 +375,10 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
    if (!pAllocator)
       pAllocator = vk_default_allocator();
 
-   /* DirectMesh defaults: BC-250 Mesh settings, before any option is read. */
-   radv_bc250_directmesh_env();
+   /* DirectMesh defaults: BC-250 Mesh settings, before any option is read. A hosted instance names its adapter
+    * here already; the chain is validated later by radv_instance_parse_bc250, which fails an invalid host. */
+   uint64_t host_luid;
+   radv_bc250_directmesh_env(radv_instance_host_luid(pCreateInfo, &host_luid) ? &host_luid : NULL);
 
    instance = vk_zalloc(pAllocator, sizeof(*instance), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
    if (!instance)

@@ -24,6 +24,17 @@ line; each opened adapter is closed once; the callback's error is returned.
 The cases of an unbound instance (a plain Vulkan application): the DXGI
 enumeration and its failure are kept.
 
+The kmt_enum_* cases cover `vk_d3dkmt_adapter_foreach`, the board probe of
+RADV (radv_bc250_present) for an instance without a host: the board is found
+through D3DKMTEnumAdapters2 when DXGI fails and when DXGI lists another
+adapter, and DXGI is not called; a failed enumeration returns
+VK_ERROR_INITIALIZATION_FAILED with one log line; an empty list calls nothing;
+an adapter without PCI ids is not offered; every listed adapter is closed, also
+when the callback stops the walk; an adapter that arrives between the count and
+the list costs one retry. In the baseline these cases use DXGI, as the probe
+did before, and fail. A hosted instance probes only its bound LUID through
+`vk_dx_adapter_foreach`, which the bound cases above cover.
+
 Limits: the mock does not model a linked adapter with more than one physical
 adapter, and the checks do not cover RADV's own vendor and support checks
 (create_dx_physical_device, radv_is_gpu_supported).

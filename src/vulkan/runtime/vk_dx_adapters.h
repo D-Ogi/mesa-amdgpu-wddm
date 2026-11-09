@@ -31,6 +31,16 @@ VkResult vk_dx_adapter_foreach(const LUID *bound_luid, vk_dxgi_adapter_cb func,
  */
 VkResult vk_d3dkmt_describe_adapter(LUID luid, struct vk_dx_adapter_info *info);
 
+/* Calls func for each adapter that D3DKMTEnumAdapters2 lists and that has
+ * PCI ids, described as vk_d3dkmt_describe_adapter does, with a NULL adapter
+ * object. Stops at the first result that is not VK_SUCCESS. No COM and no
+ * DXGI: a caller that runs inside a D3D or DXGI call of the application (a
+ * Vulkan instance that a translation layer creates) cannot re-enter DXGI
+ * through it. Returns VK_ERROR_INITIALIZATION_FAILED, with one line in the
+ * amdgpu-wddm log, when the enumeration fails.
+ */
+VkResult vk_d3dkmt_adapter_foreach(vk_dxgi_adapter_cb func, void *user_data);
+
 #ifdef __cplusplus
 }
 #endif

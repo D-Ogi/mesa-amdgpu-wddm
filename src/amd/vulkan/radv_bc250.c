@@ -36,7 +36,7 @@
 #if DETECT_OS_WINDOWS
 #include <io.h>
 #include <stdlib.h>
-#include "vk_dxgi.h"
+#include "vk_dx_adapters.h"
 #else
 #include <unistd.h>
 #endif
@@ -7885,19 +7885,25 @@ radv_bc250_adapter_probe(const struct vk_dx_adapter_info *info, void *adapter, v
    return VK_SUCCESS;
 }
 
-/* True when this machine has a BC-250 board. Runs before any device is opened, so it reads the PCI
- * ids of every WDDM adapter. vk_dxgi_adapter_foreach() is the D3DKMT enumeration radv already uses
- * for its physical devices (D3DKMTEnumAdapters2 plus KMTQAITYPE_PHYSICALADAPTERDEVICEIDS): no COM,
- * no dxgi.dll, so it cannot re-enter a translation layer that is creating a Vulkan instance.
+/* True when the instance's adapter is a BC-250 board. Runs before any device is opened, so it reads PCI ids
+ * through D3DKMT (vk_dx_adapters.h), never through DXGI: a hosted instance is created inside the D3D12 adapter
+ * open of the application, where a DXGI factory can fail, list no AMD adapter or re-enter a translation layer
+ * (BD-331). A hosted instance (bound_luid set: the adapter its host opened) reads only that adapter, as the
+ * instance's own enumeration does. Any other instance reads every adapter of D3DKMTEnumAdapters2.
  * The winsys confirms the board a second time at device creation, from the bc250kmd caps blob
  * (radv_wddm2_winsys.c, ws->bc250), and radv_physical_device.c keys every switch on
  * info.family == CHIP_GFX1013. */
 static bool
-radv_bc250_present(void)
+radv_bc250_present(const uint64_t *bound_luid)
 {
    bool found = false;
 
-   vk_dxgi_adapter_foreach(radv_bc250_adapter_probe, &found);
+   if (bound_luid) {
+      const LUID luid = {.LowPart = (DWORD)*bound_luid, .HighPart = (LONG)(*bound_luid >> 32)};
+      vk_dx_adapter_foreach(&luid, radv_bc250_adapter_probe, &found);
+   } else {
+      vk_d3dkmt_adapter_foreach(radv_bc250_adapter_probe, &found);
+   }
 
    return found;
 }
@@ -7905,8 +7911,9 @@ radv_bc250_present(void)
 /* True when the system has a BC-250 (Cyan Skillfish, GFX1013) GPU. Runs before any device is opened, so it
  * reads the PCI ids from sysfs. */
 static bool
-radv_bc250_present(void)
+radv_bc250_present(const uint64_t *bound_luid)
 {
+   (void)bound_luid;
    for (unsigned i = 0; i < 16; i++) {
       char path[64];
       unsigned vendor = 0, device = 0;
@@ -7931,21 +7938,21 @@ radv_bc250_present(void)
 #endif
 
 void
-radv_bc250_directmesh_env(void)
+radv_bc250_directmesh_env(const uint64_t *bound_luid)
 {
 #ifdef AMDGPU_WDDM_LAB_FLAVOUR
    /* On by default when a BC-250 is present; RADV_DIRECTMESH=0 (any value but 1) turns it off. Without a
     * BC-250 and without RADV_DIRECTMESH=1 nothing is set, so other GPUs keep the stock driver. The settings
     * are the table of util/bc250_env.h; explicitly set variables always win. */
    const char *on = getenv("RADV_DIRECTMESH");
-   if (on ? strcmp(on, "1") != 0 : !radv_bc250_present())
+   if (on ? strcmp(on, "1") != 0 : !radv_bc250_present(bound_luid))
       return;
    bc250_env_apply_directmesh_preset();
 #else
    /* The release flavour reads no environment and has no RADV_DIRECTMESH: DirectMesh is on exactly when a
     * BC-250 is present. The reads of the preset's names (the _P forms of util/bc250_env.h) then take the
     * values of its table, which is what the lab flavour reads with an empty user environment. */
-   if (radv_bc250_present())
+   if (radv_bc250_present(bound_luid))
       bc250_env_set_preset();
 #endif
    /* DirectMesh also sets RADV_PERFTEST=mesh,nircache here, because its Mesa line gates mesh shaders
