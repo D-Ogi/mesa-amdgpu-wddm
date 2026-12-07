@@ -16,9 +16,15 @@
  *   - the reported metadata bits of an image with DCC and CMASK offsets;
  *   - for every image of the set (element sizes 1 to 16 bytes, BC1 and BC3, 1D, 2D, 2D arrays, cubes and 3D,
  *     full mip chains, LINEAR, the mode ac_compute_surface prefers, and every forced 4 KiB and 64 KiB mode that
- *     addrlib accepts): the address of each element of each level and each layer, computed from the answer by
- *     the rule of the header (surface_address below), is the address of Addr2ComputeSurfaceAddrFromCoord, and
- *     the element is there after ac_surface_copy_mem_to_surface (the host image copy of RADV) wrote it.
+ *     addrlib accepts, each forced mode also as an aliased surface): the address of each element of each level
+ *     and each layer, computed from the answer by the rule of the header (surface_address below), is the address
+ *     of Addr2ComputeSurfaceAddrFromCoord, and, for a surface without a tile swizzle, the element is there after
+ *     ac_surface_copy_mem_to_surface (the host image copy of RADV) wrote it, and the copy wrote nothing outside
+ *     the surface. RADV gives no tile swizzle to an image that it copies on the host or to an aliased image, and
+ *     ac_surface gives addrlib's copy the tile swizzle in 256-byte units, which the copy XORs into the byte offset
+ *     (addrswizzler.cpp), so the copy is no oracle for a surface with one;
+ *   - a refusal of a surface that ac_compute_surface laid out is correct only where addrlib gives the surface no
+ *     equation (the 1D surfaces of some *_X modes); it is counted, not failed.
  *
  * Built and run by tools/build/radv-surface-query-test.py of the driver repository: the test, radv_instance.c,
  * radv_image.c, ac_surface.c and radv_bc250_surface.c (when it exists) are compiled from this tree with the
@@ -202,7 +208,17 @@ tag_byte(uint32_t id, unsigned b)
    return (uint8_t)(((id * 2654435761u) >> ((b & 3) * 8)) ^ b);
 }
 
-static long long surfaces, elements, address_mismatches, copy_mismatches;
+static long long surfaces, elements, address_mismatches, copy_mismatches, copy_outside, copies_not_compared;
+
+/* Where the copy put the bytes of an element: the first offset of the buffer that holds them, or -1. */
+static long long
+find_element(const uint8_t *memory, size_t size, const uint8_t *e, unsigned bpe)
+{
+   for (size_t i = 0; i + bpe <= size; i++)
+      if (!memcmp(&memory[i], e, bpe))
+         return (long long)i;
+   return -1;
+}
 
 /* Checks every element of every level and layer. Returns false at the first mismatch of the surface. */
 static bool
@@ -212,7 +228,10 @@ check_addresses(struct radv_image *image, const struct bc250_image_surface *q, c
    const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
    const unsigned blk = surf->blk_w;
    struct ac_surf_info info = radv_get_ac_surf_info(device, image);
-   uint8_t *memory = calloc(1, (size_t)surf->surf_size + 64);
+   /* A guard of one more surface after the surface: a copy that writes outside the surface is seen there and
+    * counted, not a heap corruption. */
+   const size_t guarded = (size_t)surf->surf_size * 2 + 65536;
+   uint8_t *memory = calloc(1, guarded);
    ADDR_HANDLE addrlib = ac_addrlib_get_handle(pdev->addrlib);
    bool ok = true;
 
@@ -249,6 +268,15 @@ check_addresses(struct radv_image *image, const struct bc250_image_surface *q, c
             ok = false;
             break;
          }
+         for (size_t i = (size_t)surf->surf_size; !surf->tile_swizzle && i < guarded; i++) {
+            if (memory[i]) {
+               copy_outside++;
+               printf("FAIL %s: level %u layer %u: the copy wrote at %llu, outside the surface of %llu bytes\n", name,
+                      level, layer, (unsigned long long)i, (unsigned long long)surf->surf_size);
+               ok = false;
+               break;
+            }
+         }
          for (unsigned z = 0; ok && z < ed; z++)
             for (unsigned y = 0; ok && y < eh; y++)
                for (unsigned x = 0; ok && x < ew; x++) {
@@ -274,7 +302,14 @@ check_addresses(struct radv_image *image, const struct bc250_image_surface *q, c
                   const bool a_ok = Addr2ComputeSurfaceAddrFromCoord(addrlib, &in, &out) == ADDR_OK;
                   const uint64_t address = surface_address(q, level, x, y, is_3d ? z : layer);
                   const uint8_t *e = &host[(((size_t)z * eh + y) * ew + x) * q->bpe];
-                  const bool copy_ok = address + q->bpe <= surf->surf_size && !memcmp(&memory[address], e, q->bpe);
+                  /* The copy oracle holds for a surface without a tile swizzle only: RADV never gives one to an
+                   * image that it copies on the host (use_tile_swizzle of ac_surface.c leaves out
+                   * RADEON_SURF_HOST_TRANSFER), and ac_surface gives addrlib's copy the tile swizzle in 256-byte
+                   * units, which the copy XORs into the byte offset (addrswizzler.cpp). */
+                  const bool copy_ok = surf->tile_swizzle ||
+                                       (address + q->bpe <= surf->surf_size && !memcmp(&memory[address], e, q->bpe));
+                  if (surf->tile_swizzle)
+                     copies_not_compared++;
                   elements++;
                   if (!a_ok || out.addr != address) {
                      address_mismatches++;
@@ -284,10 +319,19 @@ check_addresses(struct radv_image *image, const struct bc250_image_surface *q, c
                      copy_mismatches++;
                      ok = false;
                   }
-                  if (!ok)
-                     printf("FAIL %s: level %u layer %u element (%u,%u,%u): addrlib %llu%s, answer %llu, copy %s\n",
+                  if (!ok) {
+                     const struct bc250_surface_level *l = &q->levels[level];
+                     printf("FAIL %s: level %u layer %u element (%u,%u,%u): addrlib %llu%s, answer %llu, copy %s "
+                            "(the element's bytes first at %lld); level: macro block %llu, tail (%u,%u,%u), pitch %u; "
+                            "surface: equation %u of %u bits, block %ux%ux%u, first in tail %u, size %llu\n",
                             name, level, layer, x, y, z, (unsigned long long)out.addr, a_ok ? "" : " (error)",
-                            (unsigned long long)address, copy_ok ? "there" : "not there");
+                            (unsigned long long)address, copy_ok ? "there" : "not there",
+                            copy_ok ? (long long)address : find_element(memory, guarded, e, q->bpe),
+                            (unsigned long long)l->macro_block_offset, l->mip_tail_x, l->mip_tail_y, l->mip_tail_z,
+                            l->pitch, q->equation_index, equations[q->equation_index].num_bits, q->block_width,
+                            q->block_height, q->block_slices, q->first_mip_in_tail,
+                            (unsigned long long)q->surface_size);
+                  }
                }
          free(host);
       }
@@ -329,7 +373,37 @@ answer_matches_surface(const struct radv_image *image, const struct bc250_image_
                                              : q->equation_index < equation_count);
 }
 
-static long long images_checked, images_failed, modes_refused_by_addrlib;
+static long long images_checked, images_failed, modes_refused_by_addrlib, refused_without_equation;
+
+/* True when addrlib gives no equation for the surface of the image (equationIndex ADDR_INVALID_EQUATION_INDEX with
+ * needEquation): the one reason, apart from those of check_arguments, for which a query of a surface that
+ * ac_compute_surface laid out may answer VK_ERROR_FEATURE_NOT_PRESENT. */
+static bool
+addrlib_has_no_equation(const struct radv_image *image, const struct shape *s)
+{
+   const struct radeon_surf *surf = &image->planes[0].surface;
+   ADDR2_COMPUTE_SURFACE_INFO_INPUT in = {0};
+   ADDR2_COMPUTE_SURFACE_INFO_OUTPUT out = {0};
+   in.size = sizeof(in);
+   out.size = sizeof(out);
+   in.flags.value = surf->u.gfx9.flags;
+   in.flags.needEquation = 1;
+   in.flags.allowExtEquation = 1;
+   in.swizzleMode = surf->u.gfx9.swizzle_mode;
+   in.resourceType = (AddrResourceType)surf->u.gfx9.resource_type;
+   in.format = surf->u.gfx9.format;
+   if (surf->blk_w == 1)
+      in.bpp = surf->bpe * 8;
+   in.width = s->w;
+   in.height = s->h;
+   in.numSlices = s->type == VK_IMAGE_TYPE_3D ? s->d : s->cube ? 6 : s->layers;
+   in.numMipLevels = s->levels;
+   in.numSamples = 1;
+   in.numFrags = 1;
+   return in.swizzleMode != ADDR_SW_LINEAR &&
+          Addr2ComputeSurfaceInfo(ac_addrlib_get_handle(pdev->addrlib), &in, &out) == ADDR_OK &&
+          out.equationIndex == ADDR_INVALID_EQUATION_INDEX;
+}
 
 static void
 check_image(const struct format_case *f, const struct shape *s, enum radeon_surf_mode mode, uint64_t flags,
@@ -347,6 +421,11 @@ check_image(const struct format_case *f, const struct shape *s, enum radeon_surf
    struct bc250_image_surface q;
    const VkResult r = query(image, &q);
    images_checked++;
+   if (r == VK_ERROR_FEATURE_NOT_PRESENT && zeroed_outputs(&q) && addrlib_has_no_equation(image, s)) {
+      refused_without_equation++;
+      free(image);
+      return;
+   }
    bool ok = r == VK_SUCCESS && answer_matches_surface(image, &q);
    if (!ok)
       printf("FAIL %s: result %d, mode %u, equation %u\n", name, r, q.swizzle_mode, q.equation_index);
@@ -535,15 +614,26 @@ main(void)
             ADDR_SW_64KB_D_T,  ADDR_SW_64KB_R_T,  ADDR_SW_4KB_Z_X,   ADDR_SW_4KB_S_X,  ADDR_SW_4KB_D_X,
             ADDR_SW_4KB_R_X,   ADDR_SW_64KB_Z_X,  ADDR_SW_64KB_S_X,  ADDR_SW_64KB_D_X, ADDR_SW_64KB_R_X,
          };
-         for (unsigned mi = 0; mi < ARRAY_SIZE(modes); mi++)
+         /* Each mode twice: as a surface of its own, which ac_compute_surface may give a tile swizzle (the *_X and
+          * *_T modes), and as an aliased surface, which it never does (use_tile_swizzle): the case of the D3D12
+          * engine, whose textures on CPU-visible heaps have VK_IMAGE_CREATE_ALIAS_BIT. */
+         for (unsigned mi = 0; mi < ARRAY_SIZE(modes); mi++) {
             check_image(&formats[fi], s, RADEON_SURF_MODE_2D, RADEON_SURF_DISABLE_DCC, modes[mi]);
+            check_image(&formats[fi], s, RADEON_SURF_MODE_2D, RADEON_SURF_DISABLE_DCC | RADEON_SURF_ALIASED,
+                        modes[mi]);
+         }
       }
    }
-   printf("images: %lld checked, %lld failed, %lld forced modes that addrlib refused; %lld elements, "
-          "%lld address mismatches, %lld copy mismatches\n",
-          images_checked, images_failed, modes_refused_by_addrlib, elements, address_mismatches, copy_mismatches);
-   check(images_checked > 0 && images_failed == 0 && address_mismatches == 0 && copy_mismatches == 0,
+   printf("images: %lld checked, %lld failed, %lld forced modes that addrlib refused, %lld refused for no equation; "
+          "%lld elements, %lld address mismatches, %lld copy mismatches, %lld copies outside the surface, "
+          "%lld elements with a tile swizzle not compared with the copy\n",
+          images_checked, images_failed, modes_refused_by_addrlib, refused_without_equation, elements,
+          address_mismatches, copy_mismatches, copy_outside, copies_not_compared);
+   check(images_checked > 0 && images_failed == 0 && address_mismatches == 0 && copy_mismatches == 0 &&
+            copy_outside == 0,
          "images: every element at the address of the answer");
+   check(copies_not_compared > 0 && copies_not_compared < elements,
+         "images: surfaces with and without a tile swizzle among them");
 
    printf("radv_bc250_surface_query_test: checks=%d, failures=%d\n", checks, failures);
    return failures ? 1 : 0;
