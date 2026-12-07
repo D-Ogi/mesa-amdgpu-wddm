@@ -105,7 +105,9 @@ make_image(const struct format_case *f, const struct shape *s, enum radeon_surf_
    image->vk.samples = VK_SAMPLE_COUNT_1_BIT;
    image->vk.tiling = mode == RADEON_SURF_MODE_LINEAR_ALIGNED ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
    image->vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+#if DETECT_OS_LINUX || DETECT_OS_BSD
    image->vk.drm_format_mod = DRM_FORMAT_MOD_INVALID;
+#endif
    image->plane_count = 1;
    image->planes[0].format = f->format;
 
