@@ -137,4 +137,11 @@ typedef VkResult (VKAPI_PTR *PFN_bc250_get_surface_equations)(VkPhysicalDevice p
 typedef VkResult (VKAPI_PTR *PFN_bc250_get_image_surface)(VkDevice device, VkImage image,
                                                           struct bc250_image_surface *out);
 
+/* RADV's entries (radv_bc250_surface.c), which radv_GetInstanceProcAddr gives for the two names. */
+VKAPI_ATTR VkResult VKAPI_CALL radv_bc250_get_surface_equations(VkPhysicalDevice physical_device,
+                                                                struct bc250_surface_equations *info,
+                                                                struct bc250_surface_equation *equations);
+VKAPI_ATTR VkResult VKAPI_CALL radv_bc250_get_image_surface(VkDevice device, VkImage image,
+                                                            struct bc250_image_surface *out);
+
 #endif

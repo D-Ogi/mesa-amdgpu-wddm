@@ -98,6 +98,9 @@ drmGetFormatModifierName(uint64_t modifier)
 struct ac_addrlib {
    ADDR_HANDLE handle;
    simple_mtx_t lock;
+   /* amdgpu-wddm fork (BD-430): the equation table of AddrCreate, owned by addrlib. */
+   const ADDR_EQUATION *equations;
+   unsigned num_equations;
 
    /* Monotonic counters to randomize radeon_surf::tile_swizzle for each allocated image layout.
     * radeon_surf::tile_swizzle shuffles image tiles to get random tile order.
@@ -1072,6 +1075,8 @@ struct ac_addrlib *ac_addrlib_create(const struct radeon_info *info,
    }
 
    addrlib->handle = addrCreateOutput.hLib;
+   addrlib->equations = addrCreateOutput.pEquationTable;
+   addrlib->num_equations = addrCreateOutput.pEquationTable ? addrCreateOutput.numEquations : 0;
    simple_mtx_init(&addrlib->lock, mtx_plain);
    return addrlib;
 }
@@ -5496,4 +5501,113 @@ void ac_surface_print_info(FILE *out, const struct radeon_info *info,
          fprintf(out, "    StencilLayout: tilesplit=%u\n",
                  surf->u.legacy.stencil_tile_split);
    }
+}
+
+/* amdgpu-wddm fork (BD-430). */
+unsigned
+ac_addrlib_num_equations(const struct ac_addrlib *addrlib)
+{
+   return addrlib->num_equations;
+}
+
+bool
+ac_addrlib_get_equation(const struct ac_addrlib *addrlib, unsigned index, struct ac_surface_equation *out)
+{
+   memset(out, 0, sizeof(*out));
+   if (index >= addrlib->num_equations)
+      return false;
+
+   const ADDR_EQUATION *e = &addrlib->equations[index];
+   out->num_bits = MIN2(e->numBits, AC_SURFACE_EQUATION_BITS);
+   out->stacked_depth_slices = e->stackedDepthSlices != 0;
+   for (unsigned c = 0; c < AC_SURFACE_EQUATION_TERMS; c++) {
+      for (unsigned b = 0; b < out->num_bits; b++) {
+         out->terms[c][b].valid = e->comps[c][b].valid;
+         out->terms[c][b].channel = e->comps[c][b].channel;
+         out->terms[c][b].index = e->comps[c][b].index;
+      }
+   }
+   return true;
+}
+
+/* amdgpu-wddm fork (BD-430). The input is the one that gfx9_compute_surface gave Addr2ComputeSurfaceInfo for the
+ * main surface: the flags, the mode, the resource type and the format that it kept in surf->u.gfx9, the element
+ * size and the extent and slices of config (as gfx9_compute_surface takes them), plus needEquation and
+ * allowExtEquation for the equation index. In Gfx10Lib the two flags change no layout value: needEquation is read
+ * only for the equation index and in the filter of the preferred mode, which a given mode skips. The surface and
+ * slice sizes must still be the ones that surf has, and a mode other than LINEAR must have an equation. */
+bool
+ac_surface_get_gfx10_layout(struct ac_addrlib *addrlib, const struct radeon_info *info,
+                            const struct radeon_surf *surf, const struct ac_surf_config *config,
+                            struct ac_surface_gfx10_layout *out)
+{
+   const struct ac_surf_info *surf_info = &config->info;
+
+   memset(out, 0, sizeof(*out));
+   if ((info->gfx_level != GFX10 && info->gfx_level != GFX10_3) || !surf_info->levels ||
+       surf_info->levels > RADEON_SURF_MAX_LEVELS || (surf->flags & RADEON_SURF_Z_OR_SBUFFER))
+      return false;
+
+   const bool compressed = surf->blk_w == 4 && surf->blk_h == 4;
+   ADDR2_MIP_INFO mip_info[RADEON_SURF_MAX_LEVELS] = {0};
+   ADDR2_COMPUTE_SURFACE_INFO_INPUT in = {0};
+   ADDR2_COMPUTE_SURFACE_INFO_OUTPUT result = {0};
+
+   in.size = sizeof(in);
+   in.flags.value = surf->u.gfx9.flags;
+   in.flags.needEquation = 1;
+   in.flags.allowExtEquation = 1;
+   in.swizzleMode = surf->u.gfx9.swizzle_mode;
+   in.resourceType = (AddrResourceType)surf->u.gfx9.resource_type;
+   in.format = surf->u.gfx9.format;
+   if (!compressed)
+      in.bpp = surf->bpe * 8;
+   in.width = surf_info->width;
+   in.height = surf_info->height;
+   if (config->is_3d)
+      in.numSlices = surf_info->depth;
+   else if (config->is_cube)
+      in.numSlices = 6;
+   else
+      in.numSlices = surf_info->array_size;
+   in.numMipLevels = surf_info->levels;
+   in.numSamples = MAX2(1, surf_info->samples);
+   in.numFrags = MAX2(1, surf_info->storage_samples);
+
+   result.size = sizeof(result);
+   result.pMipInfo = mip_info;
+   if (Addr2ComputeSurfaceInfo(addrlib->handle, &in, &result) != ADDR_OK)
+      return false;
+   if (result.surfSize != surf->surf_size || result.sliceSize != surf->u.gfx9.surf_slice_size)
+      return false;
+   if (in.swizzleMode != ADDR_SW_LINEAR &&
+       (result.equationIndex == ADDR_INVALID_EQUATION_INDEX || result.equationIndex >= addrlib->num_equations))
+      return false;
+
+   out->swizzle_mode = in.swizzleMode;
+   out->resource_type = in.resourceType;
+   out->bpe = surf->bpe;
+   out->blk_w = surf->blk_w;
+   out->blk_h = surf->blk_h;
+   out->equation_index = in.swizzleMode == ADDR_SW_LINEAR ? AC_SURFACE_NO_EQUATION : result.equationIndex;
+   out->block_width = result.blockWidth;
+   out->block_height = result.blockHeight;
+   out->block_slices = result.blockSlices;
+   out->first_mip_in_tail = MIN2(result.firstMipIdInTail, surf_info->levels);
+   out->levels = surf_info->levels;
+   out->slices = in.numSlices;
+   out->surf_size = result.surfSize;
+   out->slice_size = result.sliceSize;
+   for (unsigned i = 0; i < surf_info->levels; i++) {
+      out->level[i].offset = mip_info[i].offset;
+      out->level[i].macro_block_offset = mip_info[i].macroBlockOffset;
+      out->level[i].pitch = mip_info[i].pitch;
+      out->level[i].height = mip_info[i].height;
+      out->level[i].depth = mip_info[i].depth;
+      out->level[i].mip_tail_offset = mip_info[i].mipTailOffset;
+      out->level[i].mip_tail_x = mip_info[i].mipTailCoordX;
+      out->level[i].mip_tail_y = mip_info[i].mipTailCoordY;
+      out->level[i].mip_tail_z = mip_info[i].mipTailCoordZ;
+   }
+   return true;
 }

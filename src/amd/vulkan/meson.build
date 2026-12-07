@@ -152,6 +152,8 @@ libradv_files = files(
   'radv_bc250_idx.c',
   'radv_bc250_idx_cost.c',
   'radv_bc250_mesh_contract.c',
+  'radv_bc250_surface.c',
+  'radv_bc250_surface.h',
   'radv_buffer.h',
   'radv_buffer_view.c',
   'radv_buffer_view.h',

@@ -28,6 +28,7 @@
 #include "radv_pgp_view.h"
 #include "radv_pgp_so.h"
 #include "radv_bc250_memory.h"
+#include "radv_bc250_surface.h"
 #include "radv_device.h"
 #include "radv_device_memory.h"
 
@@ -634,6 +635,10 @@ radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_tir_query;
    if (!_instance && pName && !strcmp(pName, BC250_HOST_CONTRACT_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_host_contract;
+   if (!_instance && pName && !strcmp(pName, BC250_SURFACE_EQUATIONS_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_get_surface_equations;
+   if (!_instance && pName && !strcmp(pName, BC250_IMAGE_SURFACE_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_get_image_surface;
    VK_FROM_HANDLE(vk_instance, instance, _instance);
    return vk_instance_get_proc_addr(instance, &radv_instance_entrypoints, pName);
 }
