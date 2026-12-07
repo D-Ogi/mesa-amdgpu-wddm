@@ -343,6 +343,15 @@ radv_vgt_outprim_is_triangle(unsigned vgt_outprim_type)
    return vgt_outprim_type == V_028A6C_TRISTRIP;
 }
 
+/* The vertices per primitive of a VGT_GS_OUT_PRIM_TYPE value: the class of the primitive that the last
+ * pre-rasterization stage emits, before the polygon mode changes it.
+ */
+static inline unsigned
+radv_vgt_outprim_num_vertices(unsigned vgt_outprim_type)
+{
+   return radv_vgt_outprim_is_point(vgt_outprim_type) ? 1 : radv_vgt_outprim_is_line(vgt_outprim_type) ? 2 : 3;
+}
+
 static inline bool
 radv_polygon_mode_is_point(unsigned polygon_mode)
 {

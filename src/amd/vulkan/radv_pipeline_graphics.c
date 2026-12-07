@@ -2326,9 +2326,12 @@ radv_pipeline_load_retained_shaders(const struct radv_device *device, const VkGr
    }
 }
 
+/* The vertices per primitive that the last pre-rasterization stage emits, before the polygon mode: 1, 2 or 3,
+ * 0 when unknown.
+ */
 static unsigned
-radv_get_num_raster_vertices_per_prim(enum amd_gfx_level gfx_level, const struct radv_shader_stage *stages,
-                                      const struct radv_graphics_state_key *gfx_state)
+radv_get_num_pre_raster_vertices_per_prim(enum amd_gfx_level gfx_level, const struct radv_shader_stage *stages,
+                                          const struct radv_graphics_state_key *gfx_state)
 {
    unsigned vgt_outprim_type;
 
@@ -2356,32 +2359,40 @@ radv_get_num_raster_vertices_per_prim(enum amd_gfx_level gfx_level, const struct
       vgt_outprim_type = radv_conv_prim_to_gs_out(gfx_level, gfx_state->ia.topology, false);
    }
 
-   /* The rasterized primitive type is determined from the pre-raster primitive type and the polygon mode. */
    switch (vgt_outprim_type) {
    case V_028A6C_POINTLIST:
       return 1;
-
    case V_028A6C_LINESTRIP:
       return 2;
-
    case V_028A6C_TRISTRIP:
-      if (!gfx_state->rs.polygon_mode_unknown) {
-         switch (gfx_state->rs.polygon_mode) {
-         case VK_POLYGON_MODE_POINT:
-            return 1;
-         case VK_POLYGON_MODE_LINE:
-            return 2;
-         default:
-            return 3;
-         }
-      }
-      break;
-
+      return 3;
    default:
       UNREACHABLE("invalid vgt_outprim_type");
    }
+}
 
-   return 0;
+static unsigned
+radv_get_num_raster_vertices_per_prim(enum amd_gfx_level gfx_level, const struct radv_shader_stage *stages,
+                                      const struct radv_graphics_state_key *gfx_state)
+{
+   const unsigned num_pre_raster_vertices_per_prim =
+      radv_get_num_pre_raster_vertices_per_prim(gfx_level, stages, gfx_state);
+
+   /* The rasterized primitive type is determined from the pre-raster primitive type and the polygon mode. */
+   if (num_pre_raster_vertices_per_prim != 3)
+      return num_pre_raster_vertices_per_prim;
+
+   if (gfx_state->rs.polygon_mode_unknown)
+      return 0;
+
+   switch (gfx_state->rs.polygon_mode) {
+   case VK_POLYGON_MODE_POINT:
+      return 1;
+   case VK_POLYGON_MODE_LINE:
+      return 2;
+   default:
+      return 3;
+   }
 }
 
 static bool
@@ -2583,7 +2594,8 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
           !gfx_state->dynamic_rasterization_samples && gfx_state->ms.rasterization_samples == 0)
          NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_fragdepth);
 
-      NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_opt_fs_builtins, gfx_state, num_raster_vertices_per_prim);
+      NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_opt_fs_builtins, gfx_state,
+               radv_get_num_pre_raster_vertices_per_prim(compiler_info->ac->gfx_level, stages, gfx_state));
    }
 
    if (stages[MESA_SHADER_VERTEX].nir && !gfx_state->vs.has_prolog)
