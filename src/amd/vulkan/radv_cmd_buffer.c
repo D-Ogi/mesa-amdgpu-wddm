@@ -24,6 +24,7 @@
 #include "radv_event.h"
 #include "radv_pipeline_layout.h"
 #include "radv_pipeline_rt.h"
+#include "radv_ps_front_face.h"
 #include "radv_radeon_winsys.h"
 #include "radv_sdma.h"
 #include "radv_shader.h"
@@ -12804,15 +12805,13 @@ radv_emit_ps_state(struct radv_cmd_buffer *cmd_buffer)
          spi_ps_input_ena &= C_0286CC_SAMPLE_COVERAGE_ENA;
    }
 
-   if (ps->info.ps.load_rasterization_prim || ps->info.ps.selects_front_face_dynamically ||
-       ps->info.ps.needs_poly_line_smooth)
+   if (ps->info.ps.load_rasterization_prim || ps->info.ps.needs_poly_line_smooth)
       raster_prim = radv_get_raster_prim(cmd_buffer);
 
    if (ps->info.ps.selects_front_face_dynamically) {
-      if (raster_prim != V_030998_TRISTRIP || cmd_buffer->state.dynamic.vk.rs.cull_mode == VK_CULL_MODE_BACK_BIT)
-         front_face_select = 1;
-      else if (cmd_buffer->state.dynamic.vk.rs.cull_mode == VK_CULL_MODE_FRONT_BIT)
-         front_face_select = -1;
+      /* The primitive class before the polygon mode: a triangle drawn as lines or points keeps its face. */
+      front_face_select = radv_ps_front_face_select(radv_vgt_outprim_num_vertices(cmd_buffer->state.vgt_outprim_type),
+                                                    cmd_buffer->state.dynamic.vk.rs.cull_mode);
 
       if (front_face_select)
          spi_ps_input_ena &= C_0286CC_FRONT_FACE_ENA;
@@ -14046,7 +14045,7 @@ radv_validate_dynamic_states(struct radv_cmd_buffer *cmd_buffer, uint64_t dynami
    if (dynamic_states & RADV_DYNAMIC_POLYGON_MODE) {
       const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
 
-      if (ps && (ps->info.ps.load_rasterization_prim || ps->info.ps.selects_front_face_dynamically))
+      if (ps && ps->info.ps.load_rasterization_prim)
          cmd_buffer->state.dirty |= RADV_CMD_DIRTY_PS_STATE;
    }
 
