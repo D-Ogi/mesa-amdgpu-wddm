@@ -207,6 +207,7 @@ libradv_files = files(
   'radv_pipeline_layout.h',
   'radv_pipeline_rt.c',
   'radv_pipeline_rt.h',
+  'radv_ps_front_face.h',
   'radv_queue.c',
   'radv_queue.h',
   'radv_radeon_winsys.h',
@@ -531,6 +532,17 @@ if with_tests
       include_directories : [include_directories('.')],
     ),
     suite : ['amd', 'bc250'],
+    timeout : 3,
+  )
+  test(
+    'radv_ps_front_face_test',
+    executable(
+      'radv_ps_front_face_test',
+      files('tests/radv_ps_front_face_test.c'),
+      c_args : [c_msvc_compat_args],
+      include_directories : [inc_include],
+    ),
+    suite : ['amd'],
     timeout : 3,
   )
   test(
