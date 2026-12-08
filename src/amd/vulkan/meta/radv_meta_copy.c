@@ -370,6 +370,21 @@ gfx_or_compute_copy_memory_to_image(struct radv_cmd_buffer *cmd_buffer, VkAddres
    }
 }
 
+/* Graphics-path depth copies write through FRAG_RESULT_DEPTH and the hardware DB, which
+ * clamps or canonicalizes arbitrary IEEE-754 bit patterns (out-of-[0,1], denorms, NaN payloads)
+ * and can alter D16_UNORM rounding on raw byte transfers. Vulkan copy commands and D3D12
+ * CopyTextureRegion require bit-exact transfers, so route depth-aspect copies through the raw
+ * integer compute path (which also fixes up HTILE/HiZ metadata).
+ */
+static bool
+radv_copy_needs_bit_exact_depth_compute(const struct radv_image *dst_image, VkImageAspectFlags aspect_mask)
+{
+   return (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+          (dst_image->vk.format == VK_FORMAT_D32_SFLOAT ||
+           dst_image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+           dst_image->vk.format == VK_FORMAT_D16_UNORM);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 radv_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
 {
@@ -416,6 +431,7 @@ radv_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIm
          transfer_copy_memory_image(cmd_buffer, src_copy_flags, dst_image, &copy, true);
       } else {
          const bool use_compute = cmd_buffer->qf == RADV_QUEUE_COMPUTE || !radv_image_is_renderable(pdev, dst_image) ||
+                                  radv_copy_needs_bit_exact_depth_compute(dst_image, aspect_mask) ||
                                   (pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_COMPUTE &&
                                    !vk_format_is_depth_or_stencil(dst_image->vk.format));
          gfx_or_compute_copy_memory_to_image(cmd_buffer, src_copy_flags, dst_image, &copy, use_compute);
@@ -485,6 +501,7 @@ radv_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMe
          transfer_copy_memory_image(cmd_buffer, copy_flags, dst_image, region, true);
       } else {
          const bool use_compute = cmd_buffer->qf == RADV_QUEUE_COMPUTE || !radv_image_is_renderable(pdev, dst_image) ||
+                                  radv_copy_needs_bit_exact_depth_compute(dst_image, aspect_mask) ||
                                   pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_COMPUTE;
          gfx_or_compute_copy_memory_to_image(cmd_buffer, copy_flags, dst_image, region, use_compute);
       }
@@ -972,6 +989,7 @@ radv_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyI
       } else {
          const bool use_compute =
             cmd_buffer->qf == RADV_QUEUE_COMPUTE || !radv_image_is_renderable(pdev, dst_image) ||
+            (dst_image->vk.samples == 1 && radv_copy_needs_bit_exact_depth_compute(dst_image, dst_aspect_mask)) ||
             (pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_COMPUTE &&
              !(dst_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) &&
              radv_layout_fmask_compression(device, dst_image, pCopyImageInfo->dstImageLayout,
