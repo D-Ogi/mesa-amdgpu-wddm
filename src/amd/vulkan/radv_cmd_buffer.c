@@ -13753,7 +13753,6 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
          }
 
          /* Adjust MSAA state if conservative rasterization is enabled. */
-         db_eqaa |= S_028804_OVERRASTERIZATION_AMOUNT(4);
          pa_sc_aa_config |= S_028BE0_AA_MASK_CENTROID_DTMN(1);
 
          /* GFX12 programs it in SPI_PS_INPUT_ENA.COVERAGE_TO_SHADER_SELECT */
@@ -13808,9 +13807,24 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
                     S_028804_MASK_EXPORT_NUM_SAMPLES(s16f8_probe ? 3 : log_samples) |
                     S_028804_ALPHA_TO_MASK_NUM_SAMPLES(log_samples);
       }
+   }
 
-      if (line_rast_mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH)
-         db_eqaa |= S_028804_OVERRASTERIZATION_AMOUNT(log_samples);
+   /* Program DB_EQAA.OVERRASTERIZATION_AMOUNT once without ORing fields together:
+    * conservative rasterization uses 4; otherwise smooth lines use log_samples.
+    * PROVENANCE: GPUOpen-Drivers/pal, MIT, gfx9MsaaState.cpp.
+    */
+   {
+      const bool conservative =
+         pdev->info.gfx_level >= GFX9 &&
+         d->vk.rs.conservative_mode != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+      const bool smooth_line = msaa_enable && line_rast_mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH;
+      const unsigned overrast = conservative ? 4u : (smooth_line ? log_samples : 0u);
+      if (overrast) {
+         if (pdev->info.gfx_level >= GFX12)
+            db_eqaa |= S_028078_OVERRASTERIZATION_AMOUNT(overrast);
+         else
+            db_eqaa |= S_028804_OVERRASTERIZATION_AMOUNT(overrast);
+      }
    }
 
    if (radv_s16f8_probe_mode())
