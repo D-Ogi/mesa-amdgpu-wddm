@@ -42,4 +42,19 @@ bc250_tir_raster_samples(unsigned forced, unsigned output)
    return forced == 1 ? output : forced;
 }
 
+#define BC250_TIR_HAS_OVERRAST_HELPER 1
+
+/* Select DB_EQAA.OVERRASTERIZATION_AMOUNT without ORing fields together.
+ * Conservative rasterization always programs 4 (PAL gfx9MsaaState.cpp),
+ * overriding the TIR or smooth-line log2(samples) amount. */
+static inline unsigned
+bc250_tir_overrasterization_amount(bool conservative, bool tir_overrast, bool smooth_line, unsigned log_samples)
+{
+   if (conservative)
+      return 4u;
+   if (tir_overrast || smooth_line)
+      return log_samples;
+   return 0u;
+}
+
 #endif

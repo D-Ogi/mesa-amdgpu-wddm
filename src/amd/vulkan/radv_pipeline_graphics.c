@@ -1597,7 +1597,9 @@ radv_pipeline_generate_ps_epilog_key(const struct radv_compiler_info *compiler_i
       }
    }
 
-   if (state->rp) {
+   const bool has_attachment_info = state->rp && vk_render_pass_state_has_attachment_info(state->rp);
+
+   if (has_attachment_info) {
       ps_epilog.color_attachment_count = state->rp->color_attachment_count;
 
       for (uint32_t i = 0; i < ps_epilog.color_attachment_count; i++) {
@@ -1608,8 +1610,10 @@ radv_pipeline_generate_ps_epilog_key(const struct radv_compiler_info *compiler_i
    if (state->ms)
       ps_epilog.alpha_to_one = state->ms->alpha_to_one_enable;
 
-   const bool may_have_depth_attachment = !state->rp || state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED;
-   const bool may_have_stencil_attachment = !state->rp || state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED;
+   const bool may_have_depth_attachment =
+      !has_attachment_info || state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED;
+   const bool may_have_stencil_attachment =
+      !has_attachment_info || state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED;
 
    ps_epilog.ignore_depth_output =
       !may_have_depth_attachment || (state->ds && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) &&
@@ -1792,14 +1796,17 @@ radv_generate_graphics_state_key(const struct radv_compiler_info *compiler_info,
    key.ps.epilog = radv_pipeline_generate_ps_epilog_key(compiler_info, state);
 
    /* Use the PS epilog if a FS depth/stencil/samplemask output is present and could be eliminated based on dynamic
-    * state.
+    * state or unknown render pass attachment info (GPL fragment shader libraries).
     */
-   key.ps.depth_output_needs_epilog = !key.ps.epilog.ignore_depth_output &&
-                                      (!state->rp || BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE));
+   const bool has_attachment_info = state->rp && vk_render_pass_state_has_attachment_info(state->rp);
+
+   key.ps.depth_output_needs_epilog =
+      !key.ps.epilog.ignore_depth_output &&
+      (!has_attachment_info || BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE));
 
    key.ps.stencil_output_needs_epilog =
       !key.ps.epilog.ignore_stencil_output &&
-      (!state->rp || BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE));
+      (!has_attachment_info || BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE));
 
    key.ps.sample_mask_output_needs_epilog =
       !key.ps.epilog.lower_1bit_sample_mask_to_discard &&
@@ -3780,9 +3787,10 @@ radv_no16_pipeline_candidate(const struct radv_device *device, VkPipelineCreateF
    if (samples != 16)
       return false;
    const struct radv_physical_device *pdev = radv_device_physical(device);
-   bool attachments = !state->rp || state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED ||
+   const bool has_attachment_info = state->rp && vk_render_pass_state_has_attachment_info(state->rp);
+   bool attachments = !has_attachment_info || state->rp->depth_attachment_format != VK_FORMAT_UNDEFINED ||
                       state->rp->stencil_attachment_format != VK_FORMAT_UNDEFINED;
-   for (unsigned i = 0; state->rp && i < state->rp->color_attachment_count; i++)
+   for (unsigned i = 0; has_attachment_info && i < state->rp->color_attachment_count; i++)
       attachments |= state->rp->color_attachment_formats[i] != VK_FORMAT_UNDEFINED;
    (void)create_flags;
    (void)libs_info;
@@ -3936,7 +3944,7 @@ radv_generate_graphics_pipeline_state(struct radv_device *device, const VkGraphi
          result = VK_ERROR_FEATURE_NOT_PRESENT;
          goto fail;
       }
-      if (!bc250_tir_valid(tir) || pdev->info.gfx_level != GFX10 || (!partial && (libs_info || library)) || !vk->ms ||
+      if (!bc250_tir_valid(tir) || pdev->info.gfx_level < GFX10 || (!partial && (libs_info || library)) || !vk->ms ||
           ((!partial || !library) && (!vk->rp || !vk->rp->color_attachment_count)) || vk->ms->rasterization_samples != tir->output_samples ||
           vk->ms->sample_shading_enable || (vk->rp &&
           (vk->rp->depth_attachment_format != VK_FORMAT_UNDEFINED ||

@@ -15658,7 +15658,6 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
          }
 
          /* Adjust MSAA state if conservative rasterization is enabled. */
-         db_eqaa |= S_028804_OVERRASTERIZATION_AMOUNT(4);
          pa_sc_aa_config |= S_028BE0_AA_MASK_CENTROID_DTMN(1);
 
          /* GFX12 programs it in SPI_PS_INPUT_ENA.COVERAGE_TO_SHADER_SELECT */
@@ -15707,7 +15706,8 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
       if (pdev->info.gfx_level >= GFX12) {
          pa_sc_aa_config |= S_028BE0_PS_ITER_SAMPLES(log_ps_iter_samples);
 
-         db_eqaa |= S_028078_MASK_EXPORT_NUM_SAMPLES(log_samples) | S_028078_ALPHA_TO_MASK_NUM_SAMPLES(log_samples);
+         db_eqaa |= S_028078_MASK_EXPORT_NUM_SAMPLES(log_samples) |
+                    S_028078_ALPHA_TO_MASK_NUM_SAMPLES(tir ? util_logbase2(tir_outputs) : log_samples);
       } else {
          pa_sc_aa_config |= S_028BE0_MAX_SAMPLE_DIST(max_sample_dist) |
                             S_028BE0_COVERED_CENTROID_IS_CENTER(pdev->info.gfx_level >= GFX10_3);
@@ -15716,20 +15716,30 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
                     S_028804_MASK_EXPORT_NUM_SAMPLES(tir ? log_samples :
                                                          s16f8_probe ? 3 : log_samples) |
                     S_028804_ALPHA_TO_MASK_NUM_SAMPLES(tir ? util_logbase2(tir_outputs) : log_samples);
-         /* TIR maps one output sample to a cluster containing every input sample.
-          * PAL's relation is log2(shaderExportMaskSamples) - log2(sampleClusters).
-          * Keep input coverage intact in SC; DB expands the cluster after shading.
-          * PROVENANCE: GPUOpen-Drivers/pal, MIT, gfx9MsaaState.cpp.
-          */
-         if (tir && ps->info.ps.tir_forced_samples > 1)
-            db_eqaa |= S_028804_OVERRASTERIZATION_AMOUNT(log_samples);
       }
-
-      if (line_rast_mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH)
-         db_eqaa |= S_028804_OVERRASTERIZATION_AMOUNT(log_samples);
    } else if (overestimate_inner_coverage) {
       /* Single sample: the underestimate result still needs its own sample. */
       pa_sc_aa_config |= S_028BE0_MSAA_NUM_SAMPLES(1);
+   }
+
+   /* Program DB_EQAA.OVERRASTERIZATION_AMOUNT once without ORing fields together:
+    * conservative rasterization uses 4; otherwise TIR (forced > 1) and smooth lines use log_samples.
+    * PROVENANCE: GPUOpen-Drivers/pal, MIT, gfx9MsaaState.cpp.
+    */
+   {
+      const bool conservative =
+         pdev->info.gfx_level >= GFX9 &&
+         d->vk.rs.conservative_mode != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+      const bool tir_overrast = msaa_enable && tir && ps->info.ps.tir_forced_samples > 1;
+      const bool smooth_line = msaa_enable && line_rast_mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH;
+      const unsigned overrast =
+         bc250_tir_overrasterization_amount(conservative, tir_overrast, smooth_line, log_samples);
+      if (overrast) {
+         if (pdev->info.gfx_level >= GFX12)
+            db_eqaa |= S_028078_OVERRASTERIZATION_AMOUNT(overrast);
+         else
+            db_eqaa |= S_028804_OVERRASTERIZATION_AMOUNT(overrast);
+      }
    }
 
    if (radv_s16f8_probe_mode())
