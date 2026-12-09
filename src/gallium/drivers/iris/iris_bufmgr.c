@@ -226,6 +226,8 @@ struct iris_bufmgr {
    struct iris_bo *mem_fence_bo;
 
    bool enable_efficient_64bit;
+
+   struct iris_bo *urb_memory_bo;
 };
 
 static simple_mtx_t global_bufmgr_list_mutex = SIMPLE_MTX_INITIALIZER;
@@ -373,7 +375,7 @@ vma_alloc(struct iris_bufmgr *bufmgr,
    assert((addr >> 48ull) == 0);
    assert((addr % alignment) == 0);
 
-   return intel_canonical_address(addr);
+   return intel_canonical_address(&bufmgr->devinfo, addr);
 }
 
 bool
@@ -397,7 +399,7 @@ bool
 iris_bufmgr_assign_vma(struct iris_bufmgr *bufmgr, struct iris_bo *bo, uint64_t address)
 {
    assert(bo->address == 0 || address == 0);
-   bo->address = intel_canonical_address(address);
+   bo->address = intel_canonical_address(&bo->bufmgr->devinfo, address);
 
    /* we disallow addresses to be assigned which need to be made canonical */
    assert(bo->address == address);
@@ -418,7 +420,7 @@ vma_free(struct iris_bufmgr *bufmgr,
       return;
 
    /* Un-canonicalize the address. */
-   address = intel_48b_address(address);
+   address = intel_uncanonical_address(&bufmgr->devinfo, address);
 
    if (address == 0ull)
       return;
@@ -835,7 +837,7 @@ iris_slab_alloc(void *priv,
       bo->bufmgr = bufmgr;
       bo->hash = _mesa_hash_pointer(bo);
       bo->gem_handle = 0;
-      bo->address = intel_canonical_address(slab->bo->address + i * entry_size);
+      bo->address = intel_canonical_address(&bufmgr->devinfo, slab->bo->address + i * entry_size);
       bo->aux_map_address = 0;
       bo->index = -1;
       bo->refcount = 0;
@@ -1548,6 +1550,8 @@ out:
 
 err_vm_alloc:
    vma_free(bufmgr, bo->address, bo->size);
+   /* clear bo->address to prevent double free in bo_close() */
+   bo->address = 0;
 err_free:
    bo_free(bo);
    simple_mtx_unlock(&bufmgr->lock);
@@ -1923,6 +1927,7 @@ iris_bufmgr_destroy(struct iris_bufmgr *bufmgr)
 {
    iris_bo_unreference(bufmgr->dummy_aux_bo);
    iris_bo_unreference(bufmgr->mem_fence_bo);
+   iris_bo_unreference(bufmgr->urb_memory_bo);
 
    iris_destroy_border_color_pool(&bufmgr->border_color_pool);
 
@@ -2618,11 +2623,22 @@ iris_bufmgr_create(struct intel_device_info *devinfo, int fd, bool bo_reuse, str
          goto error_alloc_bo;
    }
 
+   if (intel_device_info_memory_urb_size_per_slice(devinfo) &&
+       !intel_device_info_memory_urb_is_allocated_in_stolen(devinfo)) {
+      const uint64_t buffer_size = intel_device_info_memory_urb_size_per_slice(devinfo) *
+                                   devinfo->subslice_total;
+      bufmgr->urb_memory_bo = iris_bo_alloc(bufmgr, "urb_memory", buffer_size, 4096,
+                                            IRIS_MEMZONE_OTHER, BO_ALLOC_SMEM);
+      if (!bufmgr->urb_memory_bo)
+         goto error_alloc_bo;
+   }
+
    return bufmgr;
 
 error_alloc_bo:
    iris_bo_unreference(bufmgr->dummy_aux_bo);
    iris_bo_unreference(bufmgr->mem_fence_bo);
+   iris_bo_unreference(bufmgr->urb_memory_bo);
    iris_destroy_border_color_pool(&bufmgr->border_color_pool);
    intel_aux_map_finish(bufmgr->aux_map_ctx);
    _mesa_hash_table_destroy(bufmgr->handle_table, NULL);
@@ -2844,4 +2860,10 @@ bool
 iris_bufmgr_is_eff_64bit_enabled(const struct iris_bufmgr *bufmgr)
 {
    return bufmgr->enable_efficient_64bit;
+}
+
+struct iris_bo *
+iris_bufmgr_get_urb_memory_bo(struct iris_bufmgr *bufmgr)
+{
+   return bufmgr->urb_memory_bo;
 }

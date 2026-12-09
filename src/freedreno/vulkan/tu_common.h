@@ -11,7 +11,6 @@
 #define TU_COMMON_H
 
 #include <assert.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,6 +36,7 @@
 
 #include "c11/threads.h"
 #include "util/bitscan.h"
+#include "util/cnd_monotonic.h"
 #include "util/detect_os.h"
 #include "util/list.h"
 #include "util/log.h"
@@ -175,8 +175,8 @@ enum tu_onchip_addr {
    TU_ONCHIP_BARRIER,
    TU_ONCHIP_CB_RESLIST_OVERFLOW,
 
-   TU_ONCHIP_BR_U_TRACE_BARRIER,
-   TU_ONCHIP_BV_U_TRACE_BARRIER,
+   TU_ONCHIP_BR_RB_DONE_BARRIER,
+   TU_ONCHIP_BV_RB_DONE_BARRIER,
 
    /* Registers 8-15 are defined by firmware to be split between BR and BV.
     * Each has their own copy.

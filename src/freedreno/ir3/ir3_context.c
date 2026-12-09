@@ -93,9 +93,15 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
       needs_late_alg = true;
    }
 
-   /* nir_opt_algebraic() above would have unfused our ffmas, re-fuse them. */
+   /* nir_opt_algebraic() above would have unfused our fmads, re-fuse them.
+    * Loop, since it may also have re-formed fmulz that late fuses into fmadz.
+    */
    if (needs_late_alg) {
-      NIR_PASS(progress, ctx->s, nir_opt_algebraic_late);
+      bool late_progress;
+      do {
+         late_progress = false;
+         NIR_PASS(late_progress, ctx->s, nir_opt_algebraic_late);
+      } while (late_progress);
       NIR_PASS(progress, ctx->s, nir_opt_dce);
    }
 
@@ -348,7 +354,11 @@ ir3_context_error(struct ir3_context *ctx, const char *format, ...)
    nir_log_shader_annotated(ctx->s, errors);
    ralloc_free(errors);
    ctx->error = true;
-   UNREACHABLE("");
+
+   /* Make sure this is really NORETURN, even on release builds where
+    * UNREACHABLE might fall-through.
+    */
+   abort();
 }
 
 static struct ir3_instruction *

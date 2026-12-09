@@ -39,6 +39,7 @@
 #include "pvr_physical_device.h"
 #include "pvr_tex_state.h"
 #include "pvr_transfer_frag_store.h"
+#include "pvr_transfer_submit_info.h"
 #include "pvr_types.h"
 #include "pvr_usc.h"
 #include "pvr_util.h"
@@ -53,9 +54,12 @@
 #include "vk_log.h"
 #include "vk_sync.h"
 
-#define PVR_TRANSFER_MAX_PASSES 10U
-#define PVR_TRANSFER_MAX_CLIP_RECTS 4U
-#define PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT 16U
+#include "pdsc/pdsc.h"
+#include "pdsc/pdsc_isa_pack.h"
+#include "pdsc/programs/pdsc_coeff.h"
+#include "pdsc/programs/pdsc_pixel_event.h"
+#include "pdsc/programs/pdsc_texture_uniform.h"
+
 #define PVR_TRANSFER_MAX_CUSTOM_RECTS 3U
 
 /* Number of triangles sent to the TSP per raster. */
@@ -66,115 +70,6 @@
 
 #define PVR_MAX_CLIP_SIZE(dev_info) \
    (PVR_HAS_FEATURE(dev_info, screen_size8K) ? 8192U : 16384U)
-
-enum pvr_paired_tiles {
-   PVR_PAIRED_TILES_NONE,
-   PVR_PAIRED_TILES_X,
-   PVR_PAIRED_TILES_Y
-};
-
-struct pvr_transfer_wa_source {
-   uint32_t src_offset;
-   uint32_t mapping_count;
-   struct pvr_rect_mapping mappings[PVR_TRANSFER_MAX_CUSTOM_MAPPINGS];
-   bool extend_height;
-};
-
-struct pvr_transfer_pass {
-   uint32_t dst_offset;
-
-   uint32_t source_count;
-   struct pvr_transfer_wa_source sources[PVR_TRANSFER_MAX_SOURCES];
-
-   uint32_t clip_rects_count;
-   VkRect2D clip_rects[PVR_TRANSFER_MAX_CLIP_RECTS];
-};
-
-/* Structure representing a layer iteration. */
-struct pvr_transfer_custom_mapping {
-   bool double_stride;
-   uint32_t texel_unwind_src;
-   uint32_t texel_unwind_dst;
-   uint32_t texel_extend_src;
-   uint32_t texel_extend_dst;
-   uint32_t pass_count;
-   struct pvr_transfer_pass passes[PVR_TRANSFER_MAX_PASSES];
-   uint32_t max_clip_rects;
-   int32_t max_clip_size;
-};
-
-struct pvr_transfer_3d_iteration {
-   uint32_t texture_coords[12];
-};
-
-struct pvr_transfer_3d_state {
-   struct pvr_winsys_transfer_regs regs;
-
-   bool empty_dst;
-   bool down_scale;
-   /* Write all channels present in the dst from the USC even if those are
-    * constants.
-    */
-   bool dont_force_pbe;
-
-   /* The rate of the shader. */
-   uint32_t msaa_multiplier;
-   /* Top left corner of the render in ISP tiles. */
-   uint32_t origin_x_in_tiles;
-   /* Top left corner of the render in ISP tiles. */
-   uint32_t origin_y_in_tiles;
-   /* Width of the render in ISP tiles. */
-   uint32_t width_in_tiles;
-   /* Height of the render in ISP tiles. */
-   uint32_t height_in_tiles;
-
-   /* Width of a sample in registers (pixel partition width). */
-   uint32_t usc_pixel_width;
-
-   /* Properties of the USC shader. */
-   struct pvr_tq_shader_properties shader_props;
-
-   /* TODO: Use pvr_dev_addr_t of an offset type for these. */
-   uint32_t pds_shader_task_offset;
-   uint32_t tex_state_data_offset;
-   uint32_t uni_tex_code_offset;
-
-   uint32_t uniform_data_size;
-   uint32_t tex_state_data_size;
-   uint32_t usc_coeff_regs;
-
-   /* Pointer into the common store. */
-   uint32_t common_ptr;
-   /* Pointer into the dynamic constant reg buffer. */
-   uint32_t dynamic_const_reg_ptr;
-   /* Pointer into the USC constant reg buffer. */
-   uint32_t usc_const_reg_ptr;
-
-   uint32_t pds_coeff_task_offset;
-   uint32_t coeff_data_size;
-
-   /* Number of temporary 32bit registers used by PDS. */
-   uint32_t pds_temps;
-
-   struct pvr_transfer_custom_mapping custom_mapping;
-   uint32_t pass_idx;
-
-   enum pvr_filter filter[PVR_TRANSFER_MAX_SOURCES];
-   bool custom_filter;
-
-   enum pvr_paired_tiles pair_tiles;
-};
-
-struct pvr_transfer_prep_data {
-   struct pvr_winsys_transfer_cmd_flags flags;
-   struct pvr_transfer_3d_state state;
-};
-
-struct pvr_transfer_submit {
-   uint32_t prep_count;
-   struct pvr_transfer_prep_data
-      prep_array[PVR_TRANSFER_MAX_PREPARES_PER_SUBMIT];
-};
 
 static enum pvr_transfer_pbe_pixel_src pvr_pbe_src_format_raw(VkFormat format)
 {
@@ -692,7 +587,7 @@ static inline void pvr_setup_hwbg_object(const struct pvr_device_info *dev_info,
          ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEXTURESTATESIZE_UNIT_SIZE;
 
       reg.pds_tempsize =
-         DIV_ROUND_UP(state->pds_temps,
+         DIV_ROUND_UP(MAX2(state->pds_temps, 1),
                       ROGUE_CR_PDS_BGRND3_SIZEINFO_PDS_TEMPSIZE_UNIT_SIZE);
    }
 }
@@ -1156,74 +1051,51 @@ static VkResult pvr_pbe_setup_emit(const struct pvr_transfer_cmd *transfer_cmd,
                                    uint32_t *pbe_setup_words)
 {
    struct pvr_device *const device = ctx->device;
-   const struct pvr_device_info *const dev_info = &device->pdevice->dev_info;
+   VkResult result;
 
    struct pvr_winsys_transfer_regs *regs = &state->regs;
-   struct pvr_pds_event_program program = {
-      .emit_words = pbe_setup_words,
-      .num_emit_word_pairs = rt_count,
-   };
+   pdsc_program *pixel_event = device->pdsc_precomp_programs.pixel_event;
    struct pvr_pds_upload pds_upload;
-   uint32_t staging_buffer_size;
-   uint32_t *staging_buffer;
    pvr_dev_addr_t addr;
-   VkResult result;
+   addr.addr = ctx->usc_eot_bos[rt_count - 1U]->dev_addr.addr -
+               device->heaps.usc_heap->base_addr.addr;
 
    /* Precondition, make sure to use a valid index for ctx->usc_eot_bos. */
    assert(rt_count <= ARRAY_SIZE(ctx->usc_eot_bos));
    assert(rt_count > 0U);
 
-   addr.addr = ctx->usc_eot_bos[rt_count - 1U]->dev_addr.addr -
-               device->heaps.usc_heap->base_addr.addr;
-
-   pvr_pds_setup_doutu(&program.task_control,
-                       addr.addr,
-                       ctx->usc_eot_usc_temps[rt_count - 1U],
-                       ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE,
-                       false);
-
-   pvr_pds_set_sizes_pixel_event(&program, dev_info);
-
-   staging_buffer_size = PVR_DW_TO_BYTES(program.code_size + program.data_size);
-
-   staging_buffer = vk_alloc(&device->vk.alloc,
-                             staging_buffer_size,
-                             8U,
-                             VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-   if (!staging_buffer)
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   pvr_pds_generate_pixel_event_data_segment(&program,
-                                             staging_buffer,
-                                             dev_info);
-
-   /* TODO: We can save some memory by generating a code segment for each
-    * rt_count, which at the time of writing is a maximum of 3, in
-    * pvr_setup_transfer_eot_shaders() when we setup the corresponding EOT
-    * USC programs.
-    */
-   pvr_pds_generate_pixel_event_code_segment(&program,
-                                             staging_buffer + program.data_size,
-                                             dev_info);
-
-   result = pvr_arch_cmd_buffer_upload_pds(
-      transfer_cmd->cmd_buffer,
-      staging_buffer,
-      program.data_size,
-      ROGUE_CR_EVENT_PIXEL_PDS_DATA_ADDR_ALIGNMENT,
-      staging_buffer + program.data_size,
-      program.code_size,
-      ROGUE_CR_EVENT_PIXEL_PDS_CODE_ADDR_ALIGNMENT,
-      ROGUE_CR_EVENT_PIXEL_PDS_DATA_ADDR_ALIGNMENT,
-      &pds_upload);
-   vk_free(&device->vk.alloc, staging_buffer);
+   result = pvr_arch_cmd_buffer_upload_pds(transfer_cmd->cmd_buffer,
+                                           pdsc_program_data(pixel_event),
+                                           pdsc_program_data_size(pixel_event) /
+                                              sizeof(uint32_t),
+                                           16,
+                                           NULL,
+                                           0,
+                                           0,
+                                           16,
+                                           &pds_upload);
    if (result != VK_SUCCESS)
       return result;
+
+   uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pds_upload.pvr_bo);
+
+   uint64_t emit_words[3];
+   for (uint32_t rt = 0; rt < rt_count; rt++) {
+      emit_words[rt] = ((uint64_t)pbe_setup_words[rt * 2 + 1]) << 32 |
+                       pbe_setup_words[rt * 2];
+   }
+
+   pdsc_patch_pixel_event(pixel_event,
+                          ctx->usc_eot_usc_temps[rt_count - 1U],
+                          addr.addr,
+                          rt_count,
+                          emit_words,
+                          pds_data);
 
    pvr_csb_pack (&regs->event_pixel_pds_info, CR_EVENT_PIXEL_PDS_INFO, reg) {
       reg.temp_stride = 0U;
       reg.const_size =
-         DIV_ROUND_UP(program.data_size,
+         DIV_ROUND_UP(pdsc_program_data_size(pixel_event) / sizeof(uint32_t),
                       ROGUE_CR_EVENT_PIXEL_PDS_INFO_CONST_SIZE_UNIT_SIZE);
       reg.usc_sr_size =
          DIV_ROUND_UP(rt_count * PVR_STATE_PBE_DWORDS,
@@ -1235,7 +1107,8 @@ static VkResult pvr_pbe_setup_emit(const struct pvr_transfer_cmd *transfer_cmd,
    }
 
    pvr_csb_pack (&regs->event_pixel_pds_code, CR_EVENT_PIXEL_PDS_CODE, reg) {
-      reg.addr = PVR_DEV_ADDR(pds_upload.code_offset);
+      reg.addr = PVR_DEV_ADDR(
+         device->pdsc_precomp_programs.pixel_event_code.code_offset);
    }
 
    return VK_SUCCESS;
@@ -2208,36 +2081,18 @@ static inline VkResult
 pvr_pds_unitex(const struct pvr_device_info *dev_info,
                struct pvr_transfer_ctx *ctx,
                const struct pvr_transfer_cmd *transfer_cmd,
-               struct pvr_pds_pixel_shader_sa_program *program,
+               struct pdsc_texture_uniform_arguments *args,
                struct pvr_transfer_prep_data *prep_data)
 {
-   struct pvr_pds_upload *unitex_code =
-      &ctx->pds_unitex_code[program->num_texture_dma_kicks]
-                           [program->num_uniform_dma_kicks];
+   pdsc_program *texture_uniform =
+      ctx->device->pdsc_precomp_programs.texture_uniform;
    struct pvr_transfer_3d_state *state = &prep_data->state;
    struct pvr_suballoc_bo *pvr_bo;
    VkResult result;
    void *map;
 
-   /* Uniform program is not used. */
-   assert(program->num_uniform_dma_kicks == 0U);
-
-   if (program->num_texture_dma_kicks == 0U) {
-      state->uniform_data_size = 0U;
-      state->tex_state_data_size = 0U;
-      state->tex_state_data_offset = 0U;
-      state->uni_tex_code_offset = 0U;
-
-      return VK_SUCCESS;
-   }
-
-   pvr_pds_set_sizes_pixel_shader_sa_uniform_data(program, dev_info);
-   assert(program->data_size == 0U);
-   state->uniform_data_size = 0U;
-
-   pvr_pds_set_sizes_pixel_shader_sa_texture_data(program, dev_info);
    state->tex_state_data_size =
-      ALIGN_POT(program->data_size,
+      ALIGN_POT(pdsc_program_data_size(texture_uniform),
                 ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_TEXTURESTATESIZE_UNIT_SIZE);
 
    result =
@@ -2252,11 +2107,15 @@ pvr_pds_unitex(const struct pvr_device_info *dev_info,
       pvr_bo->dev_addr.addr - ctx->device->heaps.pds_heap->base_addr.addr;
 
    map = pvr_bo_suballoc_get_map_addr(pvr_bo);
-   pvr_pds_generate_pixel_shader_sa_texture_state_data(program, map, dev_info);
+   memcpy(map,
+          pdsc_program_data(texture_uniform),
+          pdsc_program_data_size(texture_uniform));
+   pdsc_patch_texture_uniform(texture_uniform, args, map);
 
    /* Save the dev_addr and size in the 3D state. */
-   state->uni_tex_code_offset = unitex_code->code_offset;
-   state->pds_temps = program->temps_used;
+   state->uni_tex_code_offset =
+      ctx->device->pdsc_precomp_programs.texture_uniform_code.code_offset;
+   state->pds_temps = pdsc_program_temps_used(texture_uniform);
 
    return VK_SUCCESS;
 }
@@ -2884,7 +2743,6 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
          .driver_total = 1,
       };
       const struct pvr_tq_frag_sh_reg_layout *sh_reg_layout;
-      struct pvr_pds_pixel_shader_sa_program unitex_prog = { 0U };
       uint32_t tex_state_dma_size_dw;
       struct pvr_suballoc_bo *pvr_bo;
       uint32_t *dma_space;
@@ -2941,14 +2799,8 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
          state->pds_shader_task_offset = (uint32_t)kick_usc_pds_dev_addr.addr;
       }
 
-      unitex_prog.kick_usc = false;
-      unitex_prog.clear = false;
-
       tex_state_dma_size_dw =
          sh_reg_layout->driver_total + sh_reg_layout->compiler_out_total;
-
-      unitex_prog.num_texture_dma_kicks = 1U;
-      unitex_prog.num_uniform_dma_kicks = 0U;
 
       result =
          pvr_arch_cmd_buffer_alloc_mem(transfer_cmd->cmd_buffer,
@@ -2981,18 +2833,15 @@ static VkResult pvr_3d_copy_blit_core(struct pvr_transfer_ctx *ctx,
       if (pvr_pick_component_needed(&state->custom_mapping))
          pvr_dma_texel_unwind(state, sh_reg_layout, dma_space);
 
-      pvr_pds_encode_dma_burst(unitex_prog.texture_dma_control,
-                               unitex_prog.texture_dma_address,
-                               state->common_ptr,
-                               tex_state_dma_size_dw,
-                               pvr_bo->dev_addr.addr,
-                               true,
-                               dev_info);
+      struct pdsc_texture_uniform_arguments args = {
+         .buffer_addr = pvr_bo->dev_addr.addr,
+         .buffer_start = state->common_ptr,
+         .buffer_count = tex_state_dma_size_dw,
+      };
 
       state->common_ptr += tex_state_dma_size_dw;
 
-      result =
-         pvr_pds_unitex(dev_info, ctx, transfer_cmd, &unitex_prog, prep_data);
+      result = pvr_pds_unitex(dev_info, ctx, transfer_cmd, &args, prep_data);
       if (result != VK_SUCCESS)
          return result;
 
@@ -3095,21 +2944,12 @@ pvr_pds_coeff_task(struct pvr_transfer_ctx *ctx,
                    struct pvr_transfer_prep_data *prep_data)
 {
    struct pvr_transfer_3d_state *state = &prep_data->state;
-   struct pvr_pds_coeff_loading_program program = { 0U };
-   struct pvr_suballoc_bo *pvr_bo;
    VkResult result;
 
-   program.num_fpu_iterators = 1U;
+   pdsc_program *p = pdsc_coeff_loading(NULL, 0, 1);
 
-   pvr_csb_pack (&program.FPU_iterators[0U],
-                 PDSINST_DOUT_FIELDS_DOUTI_SRC,
-                 reg) {
-      if (sample_3d)
-         reg.size = ROGUE_PDSINST_DOUTI_SIZE_3D;
-      else
-         reg.size = ROGUE_PDSINST_DOUTI_SIZE_2D;
-
-      reg.perspective = false;
+   struct pdsc_douti_src0 val = {
+      .size = sample_3d ? PDSC_DOUTI_SIZE_3D : PDSC_DOUTI_SIZE_2D,
 
       /* Varying wrap on the TSP means that the TSP chooses the shorter path
        * out of the normal and the wrapping path i.e. chooses between u0->u1
@@ -3122,33 +2962,42 @@ pvr_pds_coeff_task(struct pvr_transfer_ctx *ctx,
        * l1 U    <= offs 4
        * ...
        */
-      reg.shademodel = ROGUE_PDSINST_DOUTI_SHADEMODEL_GOURUAD;
-      reg.f32_offset = 0U;
-   }
+      .shademodel = PDSC_DOUTI_SHADEMODEL_GOURAUD,
+      .f32_offset = 0,
+      .last_issue = true,
+   };
 
    if (sample_3d)
       state->usc_coeff_regs = 12U;
    else
       state->usc_coeff_regs = 8U;
 
-   pvr_pds_set_sizes_coeff_loading(&program);
+   struct pvr_pds_upload upload;
 
-   result = pvr_arch_cmd_buffer_alloc_mem(
+   result = pvr_arch_cmd_buffer_upload_pds(
       transfer_cmd->cmd_buffer,
-      ctx->device->heaps.pds_heap,
-      PVR_DW_TO_BYTES(program.data_size + program.code_size),
-      &pvr_bo);
+      pdsc_program_data(p),
+      pdsc_program_data_size(p) / sizeof(uint32_t),
+      16,
+      pdsc_program_code(p),
+      pdsc_program_code_size(p) / sizeof(uint32_t),
+      16,
+      16,
+      &upload);
    if (result != VK_SUCCESS)
       return result;
 
-   state->pds_coeff_task_offset =
-      pvr_bo->dev_addr.addr - ctx->device->heaps.pds_heap->base_addr.addr;
+   pdsc_patch_coeff_loading(p,
+                            pvr_bo_suballoc_get_map_addr(upload.pvr_bo),
+                            1,
+                            &val);
 
-   pvr_pds_generate_coeff_loading_program(&program,
-                                          pvr_bo_suballoc_get_map_addr(pvr_bo));
+   state->pds_coeff_task_offset = upload.pvr_bo->dev_addr.addr -
+                                  ctx->device->heaps.pds_heap->base_addr.addr;
 
-   state->coeff_data_size = program.data_size;
-   state->pds_temps = program.temps_used;
+   state->coeff_data_size = pdsc_program_data_size(p) / sizeof(uint32_t);
+
+   state->pds_temps = pdsc_program_temps_used(p);
 
    return VK_SUCCESS;
 }
@@ -4154,11 +4003,12 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
          rem_mappings = transfer_cmd->sources[source].mapping_count;
 
       if ((transfer_cmd->source_count > 0 || fill_blit) && rem_mappings != 0U) {
-         struct pvr_pds_pixel_shader_sa_program unitex_pds_prog = { 0U };
          struct pvr_transfer_cmd_source *src = &transfer_cmd->sources[source];
          struct pvr_rect_mapping fill_mapping;
          uint32_t mapping_offset = 0U;
          bool read_bgnd = false;
+
+         struct pdsc_texture_uniform_arguments args = {};
 
          if (fill_blit) {
             uint32_t packed_color[4U] = { 0U };
@@ -4207,9 +4057,6 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
 
             state->pds_shader_task_offset =
                transfer_cmd->cmd_buffer->device->nop_program.pds.data_offset;
-
-            unitex_pds_prog.kick_usc = false;
-            unitex_pds_prog.clear = false;
          } else {
             const bool down_scale = transfer_cmd->sources[source].resolve_op ==
                                        PVR_RESOLVE_BLEND &&
@@ -4286,14 +4133,8 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
             if (result != VK_SUCCESS)
                return result;
 
-            unitex_pds_prog.kick_usc = false;
-            unitex_pds_prog.clear = false;
-
             tex_state_dma_size =
                sh_reg_layout->driver_total + sh_reg_layout->compiler_out_total;
-
-            unitex_pds_prog.num_texture_dma_kicks = 1U;
-            unitex_pds_prog.num_uniform_dma_kicks = 0U;
 
             /* Allocate memory for DMA. */
             result =
@@ -4328,13 +4169,9 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
             if (result != VK_SUCCESS)
                return result;
 
-            pvr_pds_encode_dma_burst(unitex_pds_prog.texture_dma_control,
-                                     unitex_pds_prog.texture_dma_address,
-                                     state->common_ptr,
-                                     tex_state_dma_size,
-                                     pvr_bo->dev_addr.addr,
-                                     true,
-                                     dev_info);
+            args.buffer_addr = pvr_bo->dev_addr.addr;
+            args.buffer_start = state->common_ptr;
+            args.buffer_count = tex_state_dma_size;
 
             state->common_ptr += tex_state_dma_size;
 
@@ -4348,11 +4185,7 @@ static VkResult pvr_isp_ctrl_stream(const struct pvr_device_info *dev_info,
             }
          }
 
-         result = pvr_pds_unitex(dev_info,
-                                 ctx,
-                                 transfer_cmd,
-                                 &unitex_pds_prog,
-                                 prep_data);
+         result = pvr_pds_unitex(dev_info, ctx, transfer_cmd, &args, prep_data);
          if (result != VK_SUCCESS)
             return result;
 
@@ -5952,7 +5785,7 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
 {
    struct pvr_transfer_prep_data *prep_data = NULL;
    struct pvr_transfer_prep_data *prev_prep_data;
-   struct pvr_transfer_submit submit = { 0U };
+   struct pvr_transfer_submit *submit = &ctx->submit;
    bool finished = false;
    uint32_t pass = 0U;
    VkResult result;
@@ -5977,9 +5810,11 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
     * S/U   : update / server sync update point
     */
 
+   submit->prep_count = 0U;
+
    while (!finished) {
       prev_prep_data = prep_data;
-      prep_data = &submit.prep_array[submit.prep_count++];
+      prep_data = &submit->prep_array[submit->prep_count++];
 
       /* Clear down the memory before we write to this prep. */
       memset(prep_data, 0U, sizeof(*prep_data));
@@ -6005,17 +5840,17 @@ static VkResult pvr_queue_transfer(struct pvr_transfer_ctx *ctx,
          return result;
 
       /* Submit if we have finished the blit or if we are out of prepares. */
-      if (finished || submit.prep_count == ARRAY_SIZE(submit.prep_array)) {
+      if (finished || submit->prep_count == ARRAY_SIZE(submit->prep_array)) {
          result = pvr_submit_transfer(ctx,
-                                      &submit,
+                                      submit,
                                       wait,
                                       finished ? signal_sync : NULL);
          if (result != VK_SUCCESS)
             return result;
 
          /* Check if we need to reset prep_count. */
-         if (submit.prep_count == ARRAY_SIZE(submit.prep_array))
-            submit.prep_count = 0U;
+         if (submit->prep_count == ARRAY_SIZE(submit->prep_array))
+            submit->prep_count = 0U;
       }
 
       pass++;

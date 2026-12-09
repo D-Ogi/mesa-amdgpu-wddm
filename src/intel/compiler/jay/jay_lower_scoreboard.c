@@ -21,20 +21,13 @@
 static inline struct jay_footprint
 def_to_sbid_key(jay_function *func, jay_inst *I, jay_def x)
 {
-   if (x.file == GPR) {
+   /* SEND instructions can only use GRF-aligned multiples of whole
+    * registers. However, unordered ALU should be tracked finely.
+    *
+    * TODO: Optimize this for Xe2 perhaps.
+    */
+   if (x.file == GPR || x.file == UGPR || x.file == GATHER) {
       return jay_def_to_footprint(func, I, x, JAY_TYPE_U32);
-   } else if (x.file == UGPR) {
-      /* SEND instructions can only use GRF-aligned multiples of whole
-       * registers, so there's no point tracking UGPRs at a finer granularity.
-       */
-      return (struct jay_footprint){
-         .base = jay_footprint_base(func->shader, UGPR) +
-                 x.reg / jay_ugpr_per_grf(func->shader),
-         .count =
-            DIV_ROUND_UP(jay_num_values(x), jay_ugpr_per_grf(func->shader)),
-         .width = 1,
-         .stride = 1,
-      };
    } else {
       return (struct jay_footprint){ 0 };
    }
@@ -264,17 +257,6 @@ merge_sbid_edges(struct swsb_sbid_edge *dst, const struct swsb_sbid_edge *src)
    return changed;
 }
 
-static inline unsigned
-hash_block_index(unsigned index)
-{
-   index ^= index >> 16;
-   index *= 0x85ebca6b;
-   index ^= index >> 13;
-   index *= 0xc2b2ae35;
-   index ^= index >> 16;
-   return index;
-}
-
 static inline void
 sync_sbids(jay_builder *b, uint32_t mask, gen_sbid_mode mode)
 {
@@ -328,7 +310,7 @@ lower_sbid_local(jay_function *func,
    /* Try to reduce conflicts across control flow edges by selecting a random
     * number to XOR with the roundrobin counter.
     */
-   unsigned hash = hash_block_index(block->index);
+   unsigned hash = hash_block_index(block);
 
    /* We assign SBIDs as soon as we first reach the block, this avoids any
     * unnecessary SBID conflicts between edges of a block and it's dominators,
@@ -633,6 +615,7 @@ lower_regdist(jay_function *func, jay_inst *I, struct swsb_regdist_state *ctx)
     * inferred pipe, so if it depends on something else, add an extra SYNC.nop.
     */
    if (I->op != JAY_OPCODE_SEND &&
+       jay_inst_is_unordered(func->shader->devinfo, I) &&
        wait_pipes &&
        (!single_wait ||
         last_pipe != jay_inferred_sync_pipe(func->shader->devinfo, I))) {
@@ -742,21 +725,17 @@ jay_lower_scoreboard_trivial(jay_shader *shader)
 void
 jay_lower_scoreboard(jay_shader *shader)
 {
-   u32_per_pipe *regdists =
-      malloc(sizeof(*regdists) * jay_footprint_base(shader, ~0));
+   uint32_t nr_keys = jay_footprint_base(shader, ~0);
+   u32_per_pipe *regdists = malloc(sizeof(*regdists) * nr_keys);
 
    unsigned max_blocks = 0;
    jay_foreach_function(shader, f)
       max_blocks = MAX2(max_blocks, f->num_blocks);
 
-   uint32_t nr_sbid_keys =
-      (shader->num_regs[GPR] * jay_grf_per_gpr(shader)) +
-      DIV_ROUND_UP(shader->num_regs[UGPR], jay_ugpr_per_grf(shader));
-
    unsigned max_sbids = intel_device_info_max_sbids(shader->devinfo);
 
    struct swsb_sbid_state sbid_state;
-   init_sbid_state(&sbid_state, max_blocks, nr_sbid_keys, max_sbids);
+   init_sbid_state(&sbid_state, max_blocks, nr_keys, max_sbids);
 
    u_worklist sbid_worklist;
    u_worklist_init(&sbid_worklist, max_blocks, sbid_state.mem_ctx);

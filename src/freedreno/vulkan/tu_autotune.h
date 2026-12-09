@@ -213,9 +213,12 @@ struct tu_autotune {
       }
    };
 
-   /* A map between the hash of an RP and the historical state of the RP. Synchronized by rp_mutex. */
+   /* A map between the hash of an RP and the historical state of the RP. Synchronized by rp_mutex.
+    *
+    * Stored via unique_ptr because rp_history is incomplete at this point in the header.
+    */
    using rp_histories_t = std::unordered_map<rp_key, rp_history, rp_hash>;
-   rp_histories_t rp_histories;
+   std::unique_ptr<rp_histories_t> rp_histories;
    std::shared_mutex rp_mutex;
    uint64_t last_reap_ts = 0;
 
@@ -235,6 +238,8 @@ struct tu_autotune {
    struct rp_latency_tracker {
       std::vector<uint64_t> recent_latency_timestamps_ns; /* Timestamps of recent latency events */
       rp_latency_info info;
+
+      void remove_old_timestamps(uint64_t now);
    };
 
    /* Global map tracking RPs that have caused preemption latency */
@@ -313,6 +318,11 @@ struct tu_autotune {
 
    /* Note: For preemption latency tracking to work, key_opt from emit_preempt_latency_tracking_rp_hash() must be used. */
    render_mode get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx, rp_key_opt key_opt);
+
+   /* Returns true if the autotuner picks SYSMEM for every render pass that it
+    * decides on, for example with TU_AUTOTUNE_ALGO=prefer_sysmem.
+    */
+   bool sysmem_by_default() const;
 
    /* Returns the optimal tile size divisor for the given CB state. */
    uint32_t get_tile_size_divisor(struct tu_cmd_buffer *cmd_buffer);

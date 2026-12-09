@@ -8,40 +8,28 @@
 #include "vk_log.h"
 
 #include "util/blob.h"
+#include "radv_descriptor_set.h"
 #include "radv_device.h"
 #include "radv_entrypoints.h"
 #include "radv_physical_device.h"
 #include "radv_pipeline_cache.h"
-#include "radv_pipeline_compute.h"
-#include "radv_pipeline_graphics.h"
+#include "radv_pipeline_layout.h"
+#include "radv_shader_compute.h"
+#include "radv_shader_graphics.h"
 #include "radv_shader_object.h"
-
-struct radv_shader_object_metadata {
-   uint32_t dynamic_offset_count;
-};
-
-static void
-radv_shader_object_destroy_variant(struct radv_device *device, VkShaderCodeTypeEXT code_type,
-                                   struct radv_shader *shader, struct radv_shader_binary *binary)
-{
-   if (shader)
-      radv_shader_unref(device, shader);
-
-   if (code_type == VK_SHADER_CODE_TYPE_SPIRV_EXT)
-      free(binary);
-}
 
 static void
 radv_shader_object_destroy(struct radv_device *device, struct radv_shader_object *shader_obj,
                            const VkAllocationCallbacks *pAllocator)
 {
-   radv_shader_object_destroy_variant(device, shader_obj->code_type, shader_obj->as_ls.shader,
-                                      shader_obj->as_ls.binary);
-   radv_shader_object_destroy_variant(device, shader_obj->code_type, shader_obj->as_es.shader,
-                                      shader_obj->as_es.binary);
-   radv_shader_object_destroy_variant(device, shader_obj->code_type, shader_obj->gs.copy_shader,
-                                      shader_obj->gs.copy_binary);
-   radv_shader_object_destroy_variant(device, shader_obj->code_type, shader_obj->shader, shader_obj->binary);
+   if (shader_obj->as_ls.shader)
+      radv_shader_unref(device, shader_obj->as_ls.shader);
+   if (shader_obj->as_es.shader)
+      radv_shader_unref(device, shader_obj->as_es.shader);
+   if (shader_obj->gs.copy_shader)
+      radv_shader_unref(device, shader_obj->gs.copy_shader);
+   if (shader_obj->shader)
+      radv_shader_unref(device, shader_obj->shader);
 
    vk_object_base_finish(&shader_obj->base);
    vk_free2(&device->vk.alloc, pAllocator, shader_obj);
@@ -60,148 +48,99 @@ radv_DestroyShaderEXT(VkDevice _device, VkShaderEXT shader, const VkAllocationCa
 }
 
 static void
-radv_shader_layout_add_set(struct radv_shader_layout *layout, uint32_t set_idx,
-                           struct radv_descriptor_set_layout *set_layout)
+radv_get_shader_layout(struct radv_device *device, const VkPipelineLayoutCreateInfo *layout_info,
+                       mesa_shader_stage stage, struct radv_shader_layout *layout)
 {
-   if (layout->set[set_idx].layout)
+   if (!layout_info)
       return;
 
-   layout->num_sets = MAX2(set_idx + 1, layout->num_sets);
+   struct radv_pipeline_layout pipeline_layout;
 
-   layout->set[set_idx].layout = set_layout;
-   layout->set[set_idx].dynamic_offset_start = layout->dynamic_offset_count;
+   radv_pipeline_layout_init_from_info(device, &pipeline_layout, layout_info);
 
-   layout->dynamic_offset_count += set_layout->dynamic_offset_count;
+   radv_shader_layout_init(&pipeline_layout, stage, layout);
+
+   radv_pipeline_layout_finish(device, &pipeline_layout);
 }
 
 static void
-radv_get_shader_layout(const VkShaderCreateInfoEXT *pCreateInfo, struct radv_shader_layout *layout)
+radv_merge_shader_layout(struct radv_device *device, const VkPipelineLayoutCreateInfo *src_info,
+                         const struct radv_shader_stage *src_stage, const VkPipelineLayoutCreateInfo *dst_info,
+                         struct radv_shader_stage *dst_stage)
 {
-   uint16_t dynamic_shader_stages = 0;
+   struct radv_pipeline_layout src_layout, dst_layout;
 
-   layout->dynamic_offset_count = 0;
+   radv_pipeline_layout_init_from_info(device, &dst_layout, dst_info);
+   radv_pipeline_layout_init_from_info(device, &src_layout, src_info);
 
-   for (uint32_t i = 0; i < pCreateInfo->setLayoutCount; i++) {
-      VK_FROM_HANDLE(radv_descriptor_set_layout, set_layout, pCreateInfo->pSetLayouts[i]);
+   radv_pipeline_layout_merge(&dst_layout, &src_layout);
 
-      if (set_layout == NULL)
-         continue;
+   radv_shader_layout_init(&dst_layout, dst_stage->stage, &dst_stage->layout);
+   dst_stage->layout.use_dynamic_descriptors |= src_stage->layout.use_dynamic_descriptors;
 
-      radv_shader_layout_add_set(layout, i, set_layout);
+   radv_pipeline_layout_finish(device, &src_layout);
+   radv_pipeline_layout_finish(device, &dst_layout);
+}
 
-      dynamic_shader_stages |= set_layout->dynamic_shader_stages;
-   }
+static struct radv_shader_stage_key
+radv_shader_object_get_shader_key(const struct radv_compiler_info *compiler_info, const VkShaderCreateInfoEXT *sinfo)
+{
+   const VkShaderRequiredSubgroupSizeCreateInfoEXT *const subgroup_size =
+      vk_find_struct_const(sinfo->pNext, SHADER_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT);
+   struct radv_shader_stage_key key;
 
-   if (layout->dynamic_offset_count && (dynamic_shader_stages & pCreateInfo->stage)) {
-      layout->use_dynamic_descriptors = true;
-   }
+   radv_shader_stage_key_init(compiler_info, subgroup_size ? subgroup_size->requiredSubgroupSize : 0, &key);
 
-   layout->independent_sets = !!(pCreateInfo->flags & VK_SHADER_CREATE_INDEPENDENT_SETS_BIT_KHR);
+   if (sinfo->flags & VK_SHADER_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT)
+      key.subgroup_require_full = 1;
+
+   if (sinfo->flags & VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT)
+      key.subgroup_allow_varying = 1;
+
+   if (sinfo->flags & VK_SHADER_CREATE_INDIRECT_BINDABLE_BIT_EXT)
+      key.indirect_bindable = 1;
+
+   if (sinfo->flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT)
+      key.descriptor_heap = 1;
+
+   if (sinfo->stage == VK_SHADER_STAGE_MESH_BIT_EXT)
+      key.has_task_shader = !(sinfo->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT);
+
+   return key;
 }
 
 static void
-radv_merge_shader_layout(const struct radv_shader_layout *src, struct radv_shader_layout *dst)
+radv_shader_object_stage_init(struct radv_device *device, const VkShaderCreateInfoEXT *sinfo,
+                              const VkPipelineLayoutCreateInfo *layout_info, struct radv_shader_stage *out_stage)
 {
-   for (uint32_t s = 0; s < src->num_sets; s++) {
-      if (!src->set[s].layout)
-         continue;
+   const struct radv_shader_stage_key key = radv_shader_object_get_shader_key(&device->compiler_info, sinfo);
 
-      radv_shader_layout_add_set(dst, s, src->set[s].layout);
-   }
+   radv_shader_stage_init(sinfo->stage, sinfo->pName, sinfo->pSpecializationInfo, sinfo->pNext, &key, out_stage);
 
-   dst->use_dynamic_descriptors |= src->use_dynamic_descriptors;
-}
-
-static void
-radv_shader_stage_init(const VkShaderCreateInfoEXT *sinfo, struct radv_shader_stage *out_stage)
-{
-   memset(out_stage, 0, sizeof(*out_stage));
-
-   out_stage->stage = vk_to_mesa_shader_stage(sinfo->stage);
-   out_stage->next_stage = MESA_SHADER_NONE;
-   out_stage->entrypoint = sinfo->pName;
-   out_stage->spec_info = sinfo->pSpecializationInfo;
-   out_stage->feedback.flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
    out_stage->spirv.data = (const char *)sinfo->pCode;
    out_stage->spirv.size = sinfo->codeSize;
 
-   radv_get_shader_layout(sinfo, &out_stage->layout);
-
-   const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping =
-      vk_find_struct_const(sinfo->pNext, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
-   out_stage->layout.mapping = mapping;
-
-   const VkShaderRequiredSubgroupSizeCreateInfoEXT *const subgroup_size =
-      vk_find_struct_const(sinfo->pNext, SHADER_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT);
-
-   if (subgroup_size) {
-      if (subgroup_size->requiredSubgroupSize == 32)
-         out_stage->key.subgroup_required_size = RADV_REQUIRED_WAVE32;
-      else if (subgroup_size->requiredSubgroupSize == 64)
-         out_stage->key.subgroup_required_size = RADV_REQUIRED_WAVE64;
-      else
-         UNREACHABLE("Unsupported required subgroup size.");
-   }
-
-   if (sinfo->flags & VK_SHADER_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT) {
-      out_stage->key.subgroup_require_full = 1;
-   }
-
-   if (sinfo->flags & VK_SHADER_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT_EXT) {
-      out_stage->key.subgroup_allow_varying = 1;
-   }
-
-   if (sinfo->flags & VK_SHADER_CREATE_INDIRECT_BINDABLE_BIT_EXT)
-      out_stage->key.indirect_bindable = 1;
-
-   if (sinfo->flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT)
-      out_stage->key.descriptor_heap = 1;
-
-   if (out_stage->stage == MESA_SHADER_MESH) {
-      out_stage->key.has_task_shader = !(sinfo->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT);
-   }
-
-   VkPipelineShaderStageCreateInfo pipeline_info = {0};
-   VkShaderModuleCreateInfo minfo = {0};
-   VkShaderDescriptorSetAndBindingMappingInfoEXT pipeline_mapping = {0};
-   pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-   pipeline_info.pNext = &minfo;
-   pipeline_info.stage = sinfo->stage;
-   pipeline_info.pName = sinfo->pName;
-   pipeline_info.pSpecializationInfo = sinfo->pSpecializationInfo;
-   minfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-   if (sinfo->codeType == VK_SHADER_CODE_TYPE_SPIRV_EXT) {
-      minfo.codeSize = sinfo->codeSize;
-      minfo.pCode = sinfo->pCode;
-   }
-   if (mapping) {
-      minfo.pNext = &pipeline_mapping;
-      pipeline_mapping = *mapping;
-      pipeline_mapping.pNext = NULL;
-   }
-   vk_pipeline_hash_shader_stage(0, &pipeline_info, NULL, out_stage->shader_blake3);
+   radv_get_shader_layout(device, layout_info, out_stage->stage, &out_stage->layout);
 }
 
 /* session 486: drop what one radv_graphics_shaders_compile() and radv_graphics_shaders_create() pair
  * produced before it failed. Nothing has taken ownership of those shaders and binaries yet.
  */
 static void
-radv_shader_object_discard_shaders(struct radv_device *device, struct radv_shader **shaders,
-                                   struct radv_shader_binary **binaries)
+radv_shader_object_discard_shaders(struct radv_device *device, struct radv_shader **shaders)
 {
    for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
       if (shaders[i]) {
          radv_shader_unref(device, shaders[i]);
          shaders[i] = NULL;
       }
-      free(binaries[i]);
-      binaries[i] = NULL;
    }
 }
 
 static VkResult
 radv_shader_object_init_graphics(struct radv_shader_object *shader_obj, struct radv_device *device,
-                                 const VkShaderCreateInfoEXT *pCreateInfo)
+                                 const VkShaderCreateInfoEXT *pCreateInfo,
+                                 const VkPipelineLayoutCreateInfo *layout_info)
 {
    mesa_shader_stage stage = vk_to_mesa_shader_stage(pCreateInfo->stage);
    struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
@@ -214,55 +153,35 @@ radv_shader_object_init_graphics(struct radv_shader_object *shader_obj, struct r
       stages[i].next_stage = MESA_SHADER_NONE;
    }
 
-   radv_shader_stage_init(pCreateInfo, &stages[stage]);
+   radv_shader_object_stage_init(device, pCreateInfo, layout_info, &stages[stage]);
 
-   struct radv_graphics_state_key gfx_state = {0};
+   struct radv_graphics_state_key gfx_state;
 
-   gfx_state.vs.has_prolog = true;
-   gfx_state.ps.color_outputs_need_epilog = true;
-   gfx_state.ps.depth_output_needs_epilog = true;
-   gfx_state.ps.stencil_output_needs_epilog = true;
-   gfx_state.ps.sample_mask_output_needs_epilog = true;
-   gfx_state.dynamic_rasterization_samples = true;
-   gfx_state.dynamic_provoking_vtx_mode = true;
-   gfx_state.smooth_lines_may_be_enabled = true;
-   gfx_state.rs.polygon_mode_unknown = true;
-
-   for (uint32_t i = 0; i < MAX_RTS; i++)
-      gfx_state.ps.epilog.color_map[i] = i;
+   radv_graphics_state_key_init(&device->compiler_info, &gfx_state);
 
    struct radv_shader *shader = NULL;
-   struct radv_shader_binary *binary = NULL;
 
    if (!pCreateInfo->nextStage) {
       struct radv_shader *shaders[MESA_VULKAN_SHADER_STAGES] = {NULL};
-      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
-      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
-      struct radv_shader_debug_info gs_copy_debug = {0};
 
-      VkResult compile_result =
-         radv_graphics_shaders_compile(&device->compiler_info, NULL, stages, &gfx_state, false, NULL, false, debug,
-                                       binaries, &gs_copy_debug, &shader_obj->gs.copy_binary);
+      VkResult compile_result = radv_graphics_shaders_spirv_to_nir(&device->compiler_info, stages, false);
       if (compile_result == VK_SUCCESS) {
-         compile_result = radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug,
-                                                       &shader_obj->gs.copy_shader, shader_obj->gs.copy_binary,
-                                                       &gs_copy_debug);
+         compile_result = radv_graphics_shaders_create(device, NULL, stages, &gfx_state, true, false, shaders,
+                                                       &shader_obj->gs.copy_shader);
       }
 
       shader = shaders[stage];
-      binary = binaries[stage];
 
       ralloc_free(stages[stage].nir);
       ralloc_free(stages[MESA_SHADER_GEOMETRY].gs_copy_shader);
 
       if (compile_result != VK_SUCCESS) {
          /* session 486: no shader object without its shader. */
-         radv_shader_object_discard_shaders(device, shaders, binaries);
+         radv_shader_object_discard_shaders(device, shaders);
          return compile_result;
       }
 
       shader_obj->shader = shader;
-      shader_obj->binary = binary;
    } else {
       VkShaderStageFlags next_stages = pCreateInfo->nextStage;
 
@@ -275,56 +194,43 @@ radv_shader_object_init_graphics(struct radv_shader_object *shader_obj, struct r
 
       radv_foreach_stage (next_stage, next_stages) {
          struct radv_shader *shaders[MESA_VULKAN_SHADER_STAGES] = {NULL};
-         struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
-         struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
-         struct radv_shader_debug_info gs_copy_debug = {0};
 
-         radv_shader_stage_init(pCreateInfo, &stages[stage]);
+         radv_shader_object_stage_init(device, pCreateInfo, layout_info, &stages[stage]);
          stages[stage].next_stage = next_stage;
 
-         VkResult compile_result =
-            radv_graphics_shaders_compile(&device->compiler_info, NULL, stages, &gfx_state, false, NULL, false, debug,
-                                          binaries, &gs_copy_debug, &shader_obj->gs.copy_binary);
+         VkResult compile_result = radv_graphics_shaders_spirv_to_nir(&device->compiler_info, stages, false);
          if (compile_result == VK_SUCCESS) {
-            compile_result = radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug,
-                                                          &shader_obj->gs.copy_shader, shader_obj->gs.copy_binary,
-                                                          &gs_copy_debug);
+            compile_result = radv_graphics_shaders_create(device, NULL, stages, &gfx_state, true, false, shaders,
+                                                          &shader_obj->gs.copy_shader);
          }
 
          shader = shaders[stage];
-         binary = binaries[stage];
 
          ralloc_free(stages[stage].nir);
          ralloc_free(stages[MESA_SHADER_GEOMETRY].gs_copy_shader);
 
          if (compile_result != VK_SUCCESS) {
             /* session 486: no shader object without its shader. */
-            radv_shader_object_discard_shaders(device, shaders, binaries);
+            radv_shader_object_discard_shaders(device, shaders);
             return compile_result;
          }
 
          if (stage == MESA_SHADER_VERTEX) {
             if (next_stage == MESA_SHADER_TESS_CTRL) {
                shader_obj->as_ls.shader = shader;
-               shader_obj->as_ls.binary = binary;
             } else if (next_stage == MESA_SHADER_GEOMETRY) {
                shader_obj->as_es.shader = shader;
-               shader_obj->as_es.binary = binary;
             } else {
                shader_obj->shader = shader;
-               shader_obj->binary = binary;
             }
          } else if (stage == MESA_SHADER_TESS_EVAL) {
             if (next_stage == MESA_SHADER_GEOMETRY) {
                shader_obj->as_es.shader = shader;
-               shader_obj->as_es.binary = binary;
             } else {
                shader_obj->shader = shader;
-               shader_obj->binary = binary;
             }
          } else {
             shader_obj->shader = shader;
-            shader_obj->binary = binary;
          }
       }
    }
@@ -334,27 +240,24 @@ radv_shader_object_init_graphics(struct radv_shader_object *shader_obj, struct r
 
 static VkResult
 radv_shader_object_init_compute(struct radv_shader_object *shader_obj, struct radv_device *device,
-                                const VkShaderCreateInfoEXT *pCreateInfo)
+                                const VkShaderCreateInfoEXT *pCreateInfo, const VkPipelineLayoutCreateInfo *layout_info)
 {
    struct radv_shader_stage stage = {0};
+   struct radv_shader *cs_shader;
 
-   radv_shader_stage_init(pCreateInfo, &stage);
+   radv_shader_object_stage_init(device, pCreateInfo, layout_info, &stage);
 
-   struct radv_shader_debug_info cs_dbg = {0};
-   struct radv_shader_binary *cs_binary = radv_compile_cs(&device->compiler_info, &stage, false, &cs_dbg);
-   struct radv_shader *cs_shader = radv_shader_create(device, NULL, cs_binary, true, &cs_dbg);
+   cs_shader = radv_compute_shader_create(device, NULL, &stage, true, false);
 
    ralloc_free(stage.nir);
 
    shader_obj->shader = cs_shader;
-   shader_obj->binary = cs_binary;
 
    return VK_SUCCESS;
 }
 
 static VkResult
-radv_shader_object_init_binary(struct radv_device *device, struct blob_reader *blob, struct radv_shader **shader_out,
-                               struct radv_shader_binary **binary_out)
+radv_shader_object_init_binary(struct radv_device *device, struct blob_reader *blob, struct radv_shader **shader_out)
 {
    const struct radv_shader_binary *binary;
    unsigned char blake3[BLAKE3_KEY_LEN];
@@ -363,32 +266,33 @@ radv_shader_object_init_binary(struct radv_device *device, struct blob_reader *b
 
    binary_blake3 = blob_read_bytes(blob, BLAKE3_KEY_LEN);
    if (!binary_blake3)
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      return VK_INCOMPATIBLE_SHADER_BINARY_EXT;
 
    binary_size = blob_read_uint32(blob);
    binary = blob_read_bytes(blob, binary_size);
    if (!binary || binary_size < sizeof(*binary) || binary->total_size != binary_size)
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      return VK_INCOMPATIBLE_SHADER_BINARY_EXT;
 
    _mesa_blake3_compute(binary, binary->total_size, blake3);
    if (memcmp(blake3, binary_blake3, BLAKE3_KEY_LEN))
-      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      return VK_INCOMPATIBLE_SHADER_BINARY_EXT;
 
    *shader_out = radv_shader_create(device, NULL, binary, true, NULL);
-   *binary_out = (struct radv_shader_binary *)binary;
 
    return VK_SUCCESS;
 }
 
 static VkResult
 radv_shader_object_init(struct radv_shader_object *shader_obj, struct radv_device *device,
-                        const VkShaderCreateInfoEXT *pCreateInfo)
+                        const VkShaderCreateInfoEXT *pCreateInfo, const VkPipelineLayoutCreateInfo *layout_info)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    VkResult result;
 
    shader_obj->stage = vk_to_mesa_shader_stage(pCreateInfo->stage);
    shader_obj->code_type = pCreateInfo->codeType;
+   shader_obj->uses_vrs_attachment = pCreateInfo->stage == VK_SHADER_STAGE_FRAGMENT_BIT &&
+                                     (pCreateInfo->flags & VK_SHADER_CREATE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_EXT);
 
    if (pCreateInfo->codeType == VK_SHADER_CODE_TYPE_BINARY_EXT) {
       struct blob_reader blob;
@@ -396,22 +300,15 @@ radv_shader_object_init(struct radv_shader_object *shader_obj, struct radv_devic
 
       const uint8_t *cache_uuid = blob_read_bytes(&blob, VK_UUID_SIZE);
       if (!cache_uuid)
-         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+         return VK_INCOMPATIBLE_SHADER_BINARY_EXT;
 
       if (memcmp(cache_uuid, pdev->cache_uuid, VK_UUID_SIZE))
-         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-
-      const struct radv_shader_object_metadata *md =
-         (struct radv_shader_object_metadata *)blob_read_bytes(&blob, sizeof(struct radv_shader_object_metadata));
-      if (!md)
-         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
-
-      shader_obj->dynamic_offset_count = md->dynamic_offset_count;
+         return VK_INCOMPATIBLE_SHADER_BINARY_EXT;
 
       const bool has_main_binary = blob_read_uint32(&blob);
 
       if (has_main_binary) {
-         result = radv_shader_object_init_binary(device, &blob, &shader_obj->shader, &shader_obj->binary);
+         result = radv_shader_object_init_binary(device, &blob, &shader_obj->shader);
          if (result != VK_SUCCESS)
             return result;
       }
@@ -419,49 +316,39 @@ radv_shader_object_init(struct radv_shader_object *shader_obj, struct radv_devic
       if (shader_obj->stage == MESA_SHADER_VERTEX) {
          const bool has_es_binary = blob_read_uint32(&blob);
          if (has_es_binary) {
-            result =
-               radv_shader_object_init_binary(device, &blob, &shader_obj->as_es.shader, &shader_obj->as_es.binary);
+            result = radv_shader_object_init_binary(device, &blob, &shader_obj->as_es.shader);
             if (result != VK_SUCCESS)
                return result;
          }
 
          const bool has_ls_binary = blob_read_uint32(&blob);
          if (has_ls_binary) {
-            result =
-               radv_shader_object_init_binary(device, &blob, &shader_obj->as_ls.shader, &shader_obj->as_ls.binary);
+            result = radv_shader_object_init_binary(device, &blob, &shader_obj->as_ls.shader);
             if (result != VK_SUCCESS)
                return result;
          }
       } else if (shader_obj->stage == MESA_SHADER_TESS_EVAL) {
          const bool has_es_binary = blob_read_uint32(&blob);
          if (has_es_binary) {
-            result =
-               radv_shader_object_init_binary(device, &blob, &shader_obj->as_es.shader, &shader_obj->as_es.binary);
+            result = radv_shader_object_init_binary(device, &blob, &shader_obj->as_es.shader);
             if (result != VK_SUCCESS)
                return result;
          }
       } else if (shader_obj->stage == MESA_SHADER_GEOMETRY) {
          const bool has_gs_copy_binary = blob_read_uint32(&blob);
          if (has_gs_copy_binary) {
-            result =
-               radv_shader_object_init_binary(device, &blob, &shader_obj->gs.copy_shader, &shader_obj->gs.copy_binary);
+            result = radv_shader_object_init_binary(device, &blob, &shader_obj->gs.copy_shader);
             if (result != VK_SUCCESS)
                return result;
          }
       }
    } else {
-      struct radv_shader_layout layout = {0};
-
       assert(pCreateInfo->codeType == VK_SHADER_CODE_TYPE_SPIRV_EXT);
 
-      radv_get_shader_layout(pCreateInfo, &layout);
-
-      shader_obj->dynamic_offset_count = layout.dynamic_offset_count;
-
       if (pCreateInfo->stage == VK_SHADER_STAGE_COMPUTE_BIT) {
-         result = radv_shader_object_init_compute(shader_obj, device, pCreateInfo);
+         result = radv_shader_object_init_compute(shader_obj, device, pCreateInfo, layout_info);
       } else {
-         result = radv_shader_object_init_graphics(shader_obj, device, pCreateInfo);
+         result = radv_shader_object_init_graphics(shader_obj, device, pCreateInfo, layout_info);
       }
 
       if (result != VK_SUCCESS)
@@ -473,7 +360,8 @@ radv_shader_object_init(struct radv_shader_object *shader_obj, struct radv_devic
 
 static VkResult
 radv_shader_object_create(VkDevice _device, const VkShaderCreateInfoEXT *pCreateInfo,
-                          const VkAllocationCallbacks *pAllocator, VkShaderEXT *pShader)
+                          const VkPipelineLayoutCreateInfo *layout_info, const VkAllocationCallbacks *pAllocator,
+                          VkShaderEXT *pShader)
 {
    VK_FROM_HANDLE(radv_device, device, _device);
    struct radv_shader_object *shader_obj;
@@ -485,7 +373,7 @@ radv_shader_object_create(VkDevice _device, const VkShaderCreateInfoEXT *pCreate
 
    vk_object_base_init(&device->vk, &shader_obj->base, VK_OBJECT_TYPE_SHADER_EXT);
 
-   result = radv_shader_object_init(shader_obj, device, pCreateInfo);
+   result = radv_shader_object_init(shader_obj, device, pCreateInfo, layout_info);
    if (result != VK_SUCCESS) {
       radv_shader_object_destroy(device, shader_obj, pAllocator);
       return result;
@@ -498,6 +386,7 @@ radv_shader_object_create(VkDevice _device, const VkShaderCreateInfoEXT *pCreate
 
 static VkResult
 radv_shader_object_create_linked(VkDevice _device, uint32_t createInfoCount, const VkShaderCreateInfoEXT *pCreateInfos,
+                                 const VkPipelineLayoutCreateInfo *layout_infos,
                                  const VkAllocationCallbacks *pAllocator, VkShaderEXT *pShaders)
 {
    VK_FROM_HANDLE(radv_device, device, _device);
@@ -511,23 +400,18 @@ radv_shader_object_create_linked(VkDevice _device, uint32_t createInfoCount, con
       stages[i].next_stage = MESA_SHADER_NONE;
    }
 
-   struct radv_graphics_state_key gfx_state = {0};
+   struct radv_graphics_state_key gfx_state;
 
-   gfx_state.vs.has_prolog = true;
-   gfx_state.ps.color_outputs_need_epilog = true;
-   gfx_state.dynamic_rasterization_samples = true;
-   gfx_state.dynamic_provoking_vtx_mode = true;
-   gfx_state.smooth_lines_may_be_enabled = true;
-   gfx_state.rs.polygon_mode_unknown = true;
+   radv_graphics_state_key_init(&device->compiler_info, &gfx_state);
 
-   for (uint32_t i = 0; i < MAX_RTS; i++)
-      gfx_state.ps.epilog.color_map[i] = i;
+   const VkPipelineLayoutCreateInfo *stage_layout_infos[MESA_VULKAN_SHADER_STAGES] = {0};
 
    for (unsigned i = 0; i < createInfoCount; i++) {
       const VkShaderCreateInfoEXT *pCreateInfo = &pCreateInfos[i];
       mesa_shader_stage s = vk_to_mesa_shader_stage(pCreateInfo->stage);
 
-      radv_shader_stage_init(pCreateInfo, &stages[s]);
+      radv_shader_object_stage_init(device, pCreateInfo, &layout_infos[i], &stages[s]);
+      stage_layout_infos[s] = &layout_infos[i];
    }
 
    /* Determine next stage. */
@@ -575,39 +459,35 @@ radv_shader_object_create_linked(VkDevice _device, uint32_t createInfoCount, con
          /* Merge layouts for merged stages with independent sets. */
          if (stages[i].stage == MESA_SHADER_VERTEX) {
             if (stages[i].next_stage == MESA_SHADER_TESS_CTRL) {
-               radv_merge_shader_layout(&stages[MESA_SHADER_VERTEX].layout, &stages[MESA_SHADER_TESS_CTRL].layout);
+               radv_merge_shader_layout(device, stage_layout_infos[MESA_SHADER_VERTEX], &stages[MESA_SHADER_VERTEX],
+                                        stage_layout_infos[MESA_SHADER_TESS_CTRL], &stages[MESA_SHADER_TESS_CTRL]);
             } else if (stages[i].next_stage == MESA_SHADER_GEOMETRY) {
-               radv_merge_shader_layout(&stages[MESA_SHADER_VERTEX].layout, &stages[MESA_SHADER_GEOMETRY].layout);
+               radv_merge_shader_layout(device, stage_layout_infos[MESA_SHADER_VERTEX], &stages[MESA_SHADER_VERTEX],
+                                        stage_layout_infos[MESA_SHADER_GEOMETRY], &stages[MESA_SHADER_GEOMETRY]);
             }
          }
 
          if (stages[i].stage == MESA_SHADER_TESS_EVAL && stages[i].next_stage == MESA_SHADER_GEOMETRY) {
-            radv_merge_shader_layout(&stages[MESA_SHADER_TESS_EVAL].layout, &stages[MESA_SHADER_GEOMETRY].layout);
+            radv_merge_shader_layout(device, stage_layout_infos[MESA_SHADER_TESS_EVAL], &stages[MESA_SHADER_TESS_EVAL],
+                                     stage_layout_infos[MESA_SHADER_GEOMETRY], &stages[MESA_SHADER_GEOMETRY]);
          }
       }
    }
 
    struct radv_shader *shaders[MESA_VULKAN_SHADER_STAGES] = {NULL};
-   struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
-   struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
    struct radv_shader *gs_copy_shader = NULL;
-   struct radv_shader_binary *gs_copy_binary = NULL;
-   struct radv_shader_debug_info gs_copy_debug = {0};
 
-   VkResult compile_result = radv_graphics_shaders_compile(&device->compiler_info, NULL, stages, &gfx_state, false,
-                                                           NULL, false, debug, binaries, &gs_copy_debug,
-                                                           &gs_copy_binary);
+   VkResult compile_result = radv_graphics_shaders_spirv_to_nir(&device->compiler_info, stages, false);
    if (compile_result == VK_SUCCESS) {
-      compile_result = radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug, &gs_copy_shader,
-                                                    gs_copy_binary, &gs_copy_debug);
+      compile_result = radv_graphics_shaders_create(device, NULL, stages, &gfx_state, true, false, shaders,
+                                                    &gs_copy_shader);
    }
    if (compile_result != VK_SUCCESS) {
       /* session 486: no shader object without its shader. Release what the successful path below
-       * releases: the shaders, their binaries, the NIR of every stage and the geometry copy NIR. */
-      radv_shader_object_discard_shaders(device, shaders, binaries);
+       * releases: the shaders, the NIR of every stage and the geometry copy NIR. */
+      radv_shader_object_discard_shaders(device, shaders);
       if (gs_copy_shader)
          radv_shader_unref(device, gs_copy_shader);
-      free(gs_copy_binary);
       for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++)
          ralloc_free(stages[i].nir);
       ralloc_free(stages[MESA_SHADER_GEOMETRY].gs_copy_shader);
@@ -627,35 +507,30 @@ radv_shader_object_create_linked(VkDevice _device, uint32_t createInfoCount, con
 
       shader_obj->stage = s;
       shader_obj->code_type = pCreateInfo->codeType;
-      shader_obj->dynamic_offset_count = stages[s].layout.dynamic_offset_count;
+      shader_obj->uses_vrs_attachment =
+         pCreateInfo->stage == VK_SHADER_STAGE_FRAGMENT_BIT &&
+         (pCreateInfo->flags & VK_SHADER_CREATE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_EXT);
 
       if (s == MESA_SHADER_VERTEX) {
          if (stages[s].next_stage == MESA_SHADER_TESS_CTRL) {
             shader_obj->as_ls.shader = shaders[s];
-            shader_obj->as_ls.binary = binaries[s];
          } else if (stages[s].next_stage == MESA_SHADER_GEOMETRY) {
             shader_obj->as_es.shader = shaders[s];
-            shader_obj->as_es.binary = binaries[s];
          } else {
             shader_obj->shader = shaders[s];
-            shader_obj->binary = binaries[s];
          }
       } else if (s == MESA_SHADER_TESS_EVAL) {
          if (stages[s].next_stage == MESA_SHADER_GEOMETRY) {
             shader_obj->as_es.shader = shaders[s];
-            shader_obj->as_es.binary = binaries[s];
          } else {
             shader_obj->shader = shaders[s];
-            shader_obj->binary = binaries[s];
          }
       } else {
          shader_obj->shader = shaders[s];
-         shader_obj->binary = binaries[s];
       }
 
       if (s == MESA_SHADER_GEOMETRY) {
          shader_obj->gs.copy_shader = gs_copy_shader;
-         shader_obj->gs.copy_binary = gs_copy_binary;
       }
 
       ralloc_free(stages[s].nir);
@@ -727,6 +602,7 @@ radv_CreateShadersEXT_on_stack(VkDevice _device, uint32_t createInfoCount, const
     */
    memset(pShaders, 0, createInfoCount * sizeof(*pShaders));
 
+   STACK_ARRAY(VkPipelineLayoutCreateInfo, layout_infos, createInfoCount);
    VkShaderStageFlagBits linked_stages = 0;
 
    for (uint32_t i = 0; i < createInfoCount; i++) {
@@ -736,6 +612,17 @@ radv_CreateShadersEXT_on_stack(VkDevice _device, uint32_t createInfoCount, const
           (pCreateInfo->flags & VK_SHADER_CREATE_LINK_STAGE_BIT_EXT)) {
          linked_stages |= pCreateInfo->stage;
       }
+
+      layout_infos[i] = (VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .flags = (pCreateInfo->flags & VK_SHADER_CREATE_INDEPENDENT_SETS_BIT_KHR)
+                     ? VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT
+                     : 0,
+         .setLayoutCount = pCreateInfo->setLayoutCount,
+         .pSetLayouts = pCreateInfo->pSetLayouts,
+         .pushConstantRangeCount = pCreateInfo->pushConstantRangeCount,
+         .pPushConstantRanges = pCreateInfo->pPushConstantRanges,
+      };
    }
 
    uint32_t linked_count = 0;
@@ -747,7 +634,7 @@ radv_CreateShadersEXT_on_stack(VkDevice _device, uint32_t createInfoCount, const
 
       switch (pCreateInfo->codeType) {
       case VK_SHADER_CODE_TYPE_BINARY_EXT: {
-         result = radv_shader_object_create(_device, &pCreateInfos[i], pAllocator, &pShaders[i]);
+         result = radv_shader_object_create(_device, &pCreateInfos[i], NULL, pAllocator, &pShaders[i]);
          break;
       }
       case VK_SHADER_CODE_TYPE_SPIRV_EXT: {
@@ -774,7 +661,7 @@ radv_CreateShadersEXT_on_stack(VkDevice _device, uint32_t createInfoCount, const
                .idx = i,
             };
          } else {
-            result = radv_shader_object_create(_device, &pCreateInfos[i], pAllocator, &pShaders[i]);
+            result = radv_shader_object_create(_device, &pCreateInfos[i], &layout_infos[i], pAllocator, &pShaders[i]);
          }
          break;
       }
@@ -788,13 +675,17 @@ radv_CreateShadersEXT_on_stack(VkDevice _device, uint32_t createInfoCount, const
 
    if (linked_count > 0) {
       VkShaderCreateInfoEXT linked_infos[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
+      VkPipelineLayoutCreateInfo linked_layout_infos[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
       VkShaderEXT linked_shaders[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
       VkResult result = VK_SUCCESS;
 
-      for (uint32_t l = 0; l < linked_count; l++)
+      for (uint32_t l = 0; l < linked_count; l++) {
          linked_infos[l] = pCreateInfos[linked[l].idx];
+         linked_layout_infos[l] = layout_infos[linked[l].idx];
+      }
 
-      result = radv_shader_object_create_linked(_device, linked_count, linked_infos, pAllocator, linked_shaders);
+      result = radv_shader_object_create_linked(_device, linked_count, linked_infos, linked_layout_infos, pAllocator,
+                                                linked_shaders);
       if (result == VK_SUCCESS) {
          for (uint32_t l = 0; l < linked_count; l++)
             pShaders[linked[l].idx] = linked_shaders[l];
@@ -804,16 +695,21 @@ radv_CreateShadersEXT_on_stack(VkDevice _device, uint32_t createInfoCount, const
          final_result = result;
    }
 
+   STACK_ARRAY_FINISH(layout_infos);
    return final_result;
 }
 
 static size_t
-radv_get_shader_binary_size(const struct radv_shader_binary *binary)
+radv_get_shader_binary_size(const struct radv_shader *shader)
 {
    size_t size = sizeof(uint32_t); /* has_binary */
 
-   if (binary)
+   if (shader) {
+      const struct radv_shader_binary *binary = shader->binary;
+      assert(binary);
+
       size += BLAKE3_KEY_LEN + 4 + align(binary->total_size, 4);
+   }
 
    return size;
 }
@@ -823,39 +719,31 @@ radv_get_shader_object_size(const struct radv_shader_object *shader_obj)
 {
    size_t size = VK_UUID_SIZE;
 
-   size += sizeof(struct radv_shader_object_metadata);
-   size += radv_get_shader_binary_size(shader_obj->binary);
+   size += radv_get_shader_binary_size(shader_obj->shader);
 
    if (shader_obj->stage == MESA_SHADER_VERTEX) {
-      size += radv_get_shader_binary_size(shader_obj->as_es.binary);
-      size += radv_get_shader_binary_size(shader_obj->as_ls.binary);
+      size += radv_get_shader_binary_size(shader_obj->as_es.shader);
+      size += radv_get_shader_binary_size(shader_obj->as_ls.shader);
    } else if (shader_obj->stage == MESA_SHADER_TESS_EVAL) {
-      size += radv_get_shader_binary_size(shader_obj->as_es.binary);
+      size += radv_get_shader_binary_size(shader_obj->as_es.shader);
    } else if (shader_obj->stage == MESA_SHADER_GEOMETRY) {
-      size += radv_get_shader_binary_size(shader_obj->gs.copy_binary);
+      size += radv_get_shader_binary_size(shader_obj->gs.copy_shader);
    }
 
    return size;
 }
 
 static void
-radv_write_shader_object_metadata(struct blob *blob, const struct radv_shader_object *shader_obj)
-{
-   struct radv_shader_object_metadata md = {
-      .dynamic_offset_count = shader_obj->dynamic_offset_count,
-   };
-
-   blob_write_bytes(blob, &md, sizeof(md));
-}
-
-static void
-radv_write_shader_binary(struct blob *blob, const struct radv_shader_binary *binary)
+radv_write_shader_binary(struct blob *blob, const struct radv_shader *shader)
 {
    unsigned char binary_blake3[BLAKE3_KEY_LEN];
 
-   blob_write_uint32(blob, !!binary);
+   blob_write_uint32(blob, !!shader);
 
-   if (binary) {
+   if (shader) {
+      const struct radv_shader_binary *binary = shader->binary;
+      assert(binary);
+
       _mesa_blake3_compute(binary, binary->total_size, binary_blake3);
 
       blob_write_bytes(blob, binary_blake3, sizeof(binary_blake3));
@@ -886,16 +774,15 @@ radv_GetShaderBinaryDataEXT(VkDevice _device, VkShaderEXT shader, size_t *pDataS
    blob_init_fixed(&blob, pData, *pDataSize);
    blob_write_bytes(&blob, pdev->cache_uuid, VK_UUID_SIZE);
 
-   radv_write_shader_object_metadata(&blob, shader_obj);
-   radv_write_shader_binary(&blob, shader_obj->binary);
+   radv_write_shader_binary(&blob, shader_obj->shader);
 
    if (shader_obj->stage == MESA_SHADER_VERTEX) {
-      radv_write_shader_binary(&blob, shader_obj->as_es.binary);
-      radv_write_shader_binary(&blob, shader_obj->as_ls.binary);
+      radv_write_shader_binary(&blob, shader_obj->as_es.shader);
+      radv_write_shader_binary(&blob, shader_obj->as_ls.shader);
    } else if (shader_obj->stage == MESA_SHADER_TESS_EVAL) {
-      radv_write_shader_binary(&blob, shader_obj->as_es.binary);
+      radv_write_shader_binary(&blob, shader_obj->as_es.shader);
    } else if (shader_obj->stage == MESA_SHADER_GEOMETRY) {
-      radv_write_shader_binary(&blob, shader_obj->gs.copy_binary);
+      radv_write_shader_binary(&blob, shader_obj->gs.copy_shader);
    }
 
    assert(!blob.out_of_memory);

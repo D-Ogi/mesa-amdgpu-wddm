@@ -664,6 +664,10 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
    if (flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE))
       return false;
 
+   /* We can't replace the bo of a fixed address allocation. */
+   if (rsrc->base.flags & PIPE_RESOURCE_FLAG_FIXED_ADDRESS)
+      return false;
+
    /* Do not shadow resources that are too large */
    if (size > MAX_SHADOW_BYTES && needs_copy)
       return false;
@@ -1136,6 +1140,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    struct agx_resource *new_res =
       agx_resource(pctx->screen->resource_create(pctx->screen, templ));
 
+   assert(!(rsrc->base.flags & PIPE_RESOURCE_FLAG_FIXED_ADDRESS));
    assert(new_res);
    assert(!(rsrc->base.bind & PIPE_BIND_SHARED) && "cannot swap BOs if shared");
 
@@ -1815,6 +1820,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    pctx->create_fence_fd = agx_create_fence_fd;
    pctx->fence_server_sync = agx_fence_server_sync;
+   pctx->fence_server_signal = agx_fence_server_signal;
 
    pctx->get_device_reset_status = asahi_get_device_reset_status;
 
@@ -2035,6 +2041,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->polygon_stipple = true;
    caps->anisotropic_filter = true;
    caps->native_fence_fd = true;
+   caps->fence_signal = true;
    caps->texture_barrier = true;
 
    /* Timer resolution is the length of a single tick in nanos */
@@ -2100,6 +2107,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
 
    caps->glsl_feature_level = caps->glsl_feature_level_compatibility = 460;
    caps->essl_feature_level = 320;
+   caps->fs_sample_variables = true;
 
    /* Settings from iris, may need tuning */
    caps->max_vertex_streams = 4;
@@ -2418,6 +2426,15 @@ agx_get_cl_cts_version(struct pipe_screen *pscreen)
    return NULL;
 }
 
+static uint64_t
+agx_resource_get_address(struct pipe_screen *screen,
+                         struct pipe_resource *resource)
+{
+   assert(resource->flags & PIPE_RESOURCE_FLAG_FIXED_ADDRESS);
+   struct agx_resource *res = agx_resource(resource);
+   return res->bo->va->addr;
+}
+
 struct pipe_screen *
 agx_screen_create(int fd, struct renderonly *ro,
                   const struct pipe_screen_config *config)
@@ -2482,8 +2499,10 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->fence_reference = agx_fence_reference;
    screen->fence_finish = agx_fence_finish;
    screen->fence_get_fd = agx_fence_get_fd;
+   screen->semaphore_create = agx_semaphore_create;
    screen->get_disk_shader_cache = agx_get_disk_shader_cache;
    screen->get_cl_cts_version = agx_get_cl_cts_version;
+   screen->resource_get_address = agx_resource_get_address;
 
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
       screen->nir_options[i] = &agx_nir_options;

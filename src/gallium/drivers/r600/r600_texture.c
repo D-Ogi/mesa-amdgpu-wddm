@@ -529,7 +529,7 @@ static bool r600_texture_get_handle(struct pipe_screen* screen,
 	bool update_metadata = false;
 	unsigned stride, offset, slice_size;
 
-	ctx = threaded_context_unwrap_sync(ctx);
+	ctx = pipe_get_driver_context(threaded_context_unwrap_sync(ctx));
 	rctx = (struct r600_common_context*)(ctx ? ctx : rscreen->aux_context);
 
 	if (resource->target != PIPE_BUFFER) {
@@ -965,7 +965,7 @@ r600_texture_create_object(struct pipe_screen *screen,
 	rtex->is_depth = util_format_has_depth(util_format_description(rtex->resource.b.b.format));
 
 	rtex->surface = *surface;
-	rtex->size = rtex->surface.surf_size;
+	rtex->size = rtex->surface.total_size;
 	rtex->db_render_format = base->format;
 
 	/* Tiled depth textures utilize the non-displayable tile order.

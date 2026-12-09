@@ -48,6 +48,7 @@ enum fd_param_id {
    FD_SYSPROF,       /* Settable (for CAP_SYS_ADMIN) param for system profiling */
    FD_VA_SIZE,       /* GPU virtual address size */
    FD_UCHE_TRAP_BASE,
+   FD_HIGHEST_BANK_BIT,
 };
 
 /**
@@ -269,7 +270,7 @@ fd_bo_new(struct fd_device *dev, uint32_t size, uint32_t flags, const char *fmt,
 {
    struct fd_bo *bo = _fd_bo_new(dev, size, flags);
 #ifndef NDEBUG
-   if (fmt) {
+   if (bo && fmt) {
       va_list ap;
       va_start(ap, fmt);
       _fd_bo_set_name(bo, fmt, ap);

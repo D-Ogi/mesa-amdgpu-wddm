@@ -101,6 +101,9 @@ enum d3d12_binding_type {
    D3D12_NUM_BINDING_TYPES
 };
 
+/* All binding types except D3D12_BINDING_STATE_VARS use a descriptor table. */
+#define D3D12_NUM_DESCRIPTOR_TABLES_PER_STAGE (D3D12_NUM_BINDING_TYPES - 1)
+
 struct d3d12_sampler_state {
    struct d3d12_descriptor_handle handle, handle_without_shadow;
    bool is_integer_texture;
@@ -207,6 +210,7 @@ struct d3d12_context {
    struct hash_table *gs_variant_cache;
    struct hash_table *tcs_variant_cache;
    struct hash_table *compute_transform_cache;
+   struct hash_table *bind_counts_table;
 
    struct pipe_constant_buffer cbufs[MESA_SHADER_STAGES][PIPE_MAX_CONSTANT_BUFFERS];
    struct d3d12_surface *fb_cbufs[PIPE_MAX_COLOR_BUFS];
@@ -255,7 +259,6 @@ struct d3d12_context {
    struct d3d12_shader_selector *gfx_stages[D3D12_GFX_SHADER_STAGES];
    struct d3d12_shader_selector *compute_state;
 
-   bool has_flat_varyings;
    bool missing_dual_src_outputs;
    bool manual_depth_range;
 
@@ -382,6 +385,15 @@ d3d12_draw_vbo(struct pipe_context *pctx,
                const struct pipe_draw_start_count_bias *draws,
                unsigned num_draws);
 
+bool
+d3d12_prepare_compute_transform(struct d3d12_context *ctx,
+                                struct d3d12_shader_selector *cs,
+                                bool indirect);
+
+bool
+d3d12_launch_grid_internal(struct d3d12_context *ctx,
+                           const struct pipe_grid_info *info);
+
 void
 d3d12_launch_grid(struct pipe_context *pctx,
                   const struct pipe_grid_info *info);
@@ -401,6 +413,11 @@ d3d12_init_sampler_view_descriptor(struct d3d12_sampler_view *sampler_view);
 
 void
 d3d12_invalidate_context_bindings(struct d3d12_context *ctx, struct d3d12_resource *res);
+
+#ifdef HAVE_GALLIUM_D3D12_GRAPHICS
+void
+d3d12_unbind_context_resources(struct d3d12_context *ctx);
+#endif
 
 void
 d3d12_rebind_buffer(struct d3d12_context *ctx, struct d3d12_resource *res);

@@ -712,6 +712,11 @@ typedef struct {
       };
 
       struct {
+         enum bi_sub_a sub_a; /* MMUL.v2f16 */
+         enum bi_sub_b sub_b; /* MMUL.v2f16 */
+      };
+
+      struct {
          enum bi_stack_mode stack_mode; /* JUMP_EX */
          bool test_mode;
       };
@@ -2013,8 +2018,6 @@ bi_record_use(bi_instr **uses, BITSET_WORD *multiple, bi_instr *I, unsigned s)
 }
 
 /* NIR passes */
-
-bool bi_lower_divergent_indirects(nir_shader *shader, unsigned lanes);
 
 void bi_find_loop_blocks(const bi_context *ctx, bi_block *header,
                          BITSET_WORD *out);

@@ -10,7 +10,7 @@
 
 #include "util/os_file.h"
 #include "util/os_file_notify.h"
-#include "util/timespec.h"
+#include "util/os_time.h"
 #include "util/u_math.h"
 #include "vk_enum_to_str.h"
 
@@ -304,6 +304,15 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
       if (!tile_size.height)
          continue;
 
+      tile_count.width = DIV_ROUND_UP(fb->width, tile_size.width);
+      tile_count.height = DIV_ROUND_UP(fb->height, tile_size.height);
+
+      /* Drop the height of the tile down to split tiles more evenly across the
+       * screen for a given tile count.
+       */
+      tile_size.height =
+         align(DIV_ROUND_UP(fb->height, tile_count.height), tile_align_h);
+
       /* When using FDM, we need approximately square tiles to maintain
        * proper density distribution across the framebuffer.
        * Way to wide or tall tiles would distort the density mapping, causing
@@ -316,15 +325,6 @@ tu_tiling_config_update_tile_layout(struct tu_framebuffer *fb,
            tile_size.height > tile_size.width * 2)) {
          fdm_penalty = 1000;
       }
-
-      tile_count.width = DIV_ROUND_UP(fb->width, tile_size.width);
-      tile_count.height = DIV_ROUND_UP(fb->height, tile_size.height);
-
-      /* Drop the height of the tile down to split tiles more evenly across the
-       * screen for a given tile count.
-       */
-      tile_size.height =
-         align(DIV_ROUND_UP(fb->height, tile_count.height), tile_align_h);
 
       /* Pick the layout with the minimum number of bins (lowest CP overhead
        * and amount of cache flushing), but the most square tiles in the case
@@ -596,17 +596,16 @@ tu_dbg_log_gmem_load_store_skips(struct tu_device *device)
    static uint32_t last_skipped_stores = 0;
    static uint32_t last_total_loads = 0;
    static uint32_t last_total_stores = 0;
-   static struct timespec last_time = {};
+   static int64_t last_time = 0;
 
-   pthread_mutex_lock(&device->submit_mutex);
+   mtx_lock(&device->submit_mutex);
 
-   struct timespec current_time;
-   clock_gettime(CLOCK_MONOTONIC, &current_time);
+   int64_t current_time = os_time_get_nano();
 
-   if (timespec_sub_to_nsec(&current_time, &last_time) > 1000 * 1000 * 1000) {
+   if (current_time - last_time > 1000 * 1000 * 1000) {
       last_time = current_time;
    } else {
-      pthread_mutex_unlock(&device->submit_mutex);
+      mtx_unlock(&device->submit_mutex);
       return;
    }
 
@@ -638,5 +637,5 @@ tu_dbg_log_gmem_load_store_skips(struct tu_device *device)
    last_total_loads = current_total_loads;
    last_total_stores = current_total_stores;
 
-   pthread_mutex_unlock(&device->submit_mutex);
+   mtx_unlock(&device->submit_mutex);
 }

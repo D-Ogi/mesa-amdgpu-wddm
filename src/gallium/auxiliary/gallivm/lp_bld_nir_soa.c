@@ -382,9 +382,6 @@ mask_vec_is_nz(struct lp_build_nir_soa_context *bld)
    if (bld->shader->info.stage == MESA_SHADER_FRAGMENT && bld->shader->info.fs.uses_discard)
       return false;
 
-   if (bld->is_callee)
-      return false;
-
    return !bld->exec_mask.has_mask && !bld->mask_may_be_zero;
 }
 
@@ -451,8 +448,15 @@ static LLVMValueRef first_active_invocation(struct lp_build_nir_soa_context *bld
 
    LLVMValueRef any_active = LLVMBuildICmp(builder, LLVMIntNE, bitmask, lp_build_const_int32(gallivm, 0), "any_active");
 
+#if UTIL_ARCH_LITTLE_ENDIAN
    LLVMValueRef first_active = lp_build_intrinsic_binary(builder, "llvm.cttz.i32", bld->int_bld.elem_type, bitmask,
                                                          LLVMConstInt(LLVMInt1TypeInContext(gallivm->context), false, false));
+#else
+   LLVMValueRef first_active = lp_build_intrinsic_binary(builder, "llvm.ctlz.i32", bld->int_bld.elem_type, bitmask,
+                                                         LLVMConstInt(LLVMInt1TypeInContext(gallivm->context), false, false));
+   first_active = LLVMBuildSub(builder, first_active,
+                               lp_build_const_int32(gallivm, 32 - uint_bld->type.length), "");
+#endif
 
    return LLVMBuildSelect(builder, any_active, first_active, lp_build_const_int32(gallivm, 0), "first_active_or_0");
 }
@@ -883,9 +887,13 @@ static void emit_load_var(struct lp_build_nir_soa_context *bld,
             LLVMValueRef attrib_index_val;
             LLVMValueRef swizzle_index_val = lp_build_const_int32(gallivm, idx);
 
-            if (indir_index)
-               attrib_index_val = lp_build_add(&bld->uint_bld, indir_index, lp_build_const_int_vec(gallivm, bld->uint_bld.type, var->data.driver_location));
-            else
+            if (indir_index) {
+               if (var->data.compact) {
+                  swizzle_index_val = lp_build_add(&bld->uint_bld, indir_index, lp_build_const_int_vec(gallivm, bld->uint_bld.type, idx));
+                  attrib_index_val = lp_build_const_int32(gallivm, comp_loc);
+               } else
+                  attrib_index_val = lp_build_add(&bld->uint_bld, indir_index, lp_build_const_int_vec(gallivm, bld->uint_bld.type, var->data.driver_location));
+            } else
                attrib_index_val = lp_build_const_int32(gallivm, comp_loc);
 
             result[i] = bld->tcs_iface->emit_fetch_output(bld->tcs_iface, &bld->base,
@@ -3097,7 +3105,7 @@ lp_build_pack(struct lp_build_context *bld, LLVMValueRef src0,
       src1 = LLVMBuildBitCast(builder, src1, vec_type, "");
    }
 
-   LLVMValueRef shuffle[LP_MAX_VECTOR_WIDTH / 32];
+   LLVMValueRef shuffle[2 * (LP_MAX_VECTOR_WIDTH / 32)];
    for (unsigned i = 0; i < length; i++) {
 #if UTIL_ARCH_LITTLE_ENDIAN
       shuffle[i * 2] = lp_build_const_int32(gallivm, i);

@@ -403,9 +403,6 @@ svga_tgsi_scan_shader(struct svga_shader *shader)
    info->const_buffers_declared = tgsi_info->const_buffers_declared;
    info->shader_buffers_declared = tgsi_info->shader_buffers_declared;
 
-   info->generic_inputs_mask = svga_get_generic_inputs_mask(tgsi_info);
-   info->generic_outputs_mask = svga_get_generic_outputs_mask(tgsi_info);
-
    /* Convert TGSI inputs semantic.
     * Vertex shader does not have varying inputs but vertex attributes.
     */
@@ -420,11 +417,20 @@ svga_tgsi_scan_shader(struct svga_shader *shader)
    }
    else {
       for (unsigned i = 0; i < info->num_inputs; i++) {
-         info->input_semantic_name[i] =
-            svga_tgsi_to_gl_varying_semantic(
-               tgsi_info->input_semantic_name[i],
-               tgsi_info->input_semantic_index[i]);
-         info->input_semantic_index[i] = tgsi_info->input_semantic_index[i];
+         if (tgsi_info->input_semantic_name[i] == TGSI_SEMANTIC_PCOORD) {
+             /* gl_PointCoord: rrepresent as TEXCOORD[0] in GL varying space
+              * so the rest of the driver routes it like a regular texcoord. */
+            info->uses_pcoord = true;
+            info->input_semantic_name[i] =
+               svga_tgsi_to_gl_varying_semantic(TGSI_SEMANTIC_TEXCOORD, 0);
+            info->input_semantic_index[i] = 0;
+         } else {
+            info->input_semantic_name[i] =
+               svga_tgsi_to_gl_varying_semantic(
+                  tgsi_info->input_semantic_name[i],
+                  tgsi_info->input_semantic_index[i]);
+            info->input_semantic_index[i] = tgsi_info->input_semantic_index[i];
+         }
       }
    }
 
@@ -449,6 +455,9 @@ svga_tgsi_scan_shader(struct svga_shader *shader)
          info->output_semantic_index[i] = tgsi_info->output_semantic_index[i];
       }
    }
+
+   info->generic_inputs_mask = svga_get_generic_inputs_mask(shader->stage, info);
+   info->generic_outputs_mask = svga_get_generic_outputs_mask(shader->stage, info);
 
    info->constbuf0_num_uniforms = tgsi_info->const_file_max[0] + 1;
 

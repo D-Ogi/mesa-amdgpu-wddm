@@ -25,34 +25,42 @@ supports_alias_srcs(struct ir3_instruction *instr)
 }
 
 static bool
+has_valid_alias_flags(struct ir3_register *src)
+{
+   /* We haven't seen any indication that aliasing supports the address
+    * register, nor does it seem important to do so based on how many fossils
+    * it took to find a case of it being attempted during alias setup.
+    */
+   return !(src->flags & (IR3_REG_SHARED | IR3_REG_RELATIV | IR3_REG_ARRAY));
+}
+
+static bool
 can_alias_src(struct ir3_register *src)
 {
-   return is_reg_gpr(src) && !(src->flags & IR3_REG_SHARED);
+   return is_reg_gpr(src) && has_valid_alias_flags(src);
 }
 
 static bool
 can_alias_srcs_of_def(struct ir3_register *src)
 {
-   if (!can_alias_src(src)) {
+   if (!(src->flags & IR3_REG_SSA)) {
       return false;
    }
 
-   assert(src->flags & IR3_REG_SSA);
    struct ir3_instruction *def_instr = src->def->instr;
 
-   if (def_instr->opc == OPC_META_COLLECT) {
-      return true;
-   }
-   if (def_instr->opc == OPC_MOV) {
-      /* We haven't seen any indication that aliasing supports the address
-       * register, nor does it seem important to do so based on how many fossils
-       * it took to find a case of it being attempted during alias setup.
-       */
-      return is_same_type_mov(def_instr) &&
-             !(def_instr->srcs[0]->flags & (IR3_REG_SHARED | IR3_REG_RELATIV));
+   if (def_instr->opc != OPC_MOV && def_instr->opc != OPC_META_COLLECT) {
+      return false;
    }
 
-   return false;
+   foreach_src (def_src, def_instr) {
+      if (!has_valid_alias_flags(def_src)) {
+         return false;
+      }
+   }
+
+   return def_instr->opc == OPC_META_COLLECT ||
+          is_same_type_mov(def_instr, false);
 }
 
 static bool
@@ -214,6 +222,9 @@ struct alias_table_state {
     */
    reg_bitset full_alloc;
    reg_bitset half_alloc;
+
+   /* QCTDD07824087: allocate half registers from full_alloc as well. */
+   bool share_half_full_alloc;
 };
 
 static void
@@ -232,6 +243,14 @@ clear_table(struct alias_table_state *state)
    BITSET_ZERO(state->full_alloc);
    BITSET_ZERO(state->half_alloc);
    state->num_entries = 0;
+}
+
+static reg_bitset *
+get_alloc_regs(struct alias_table_state *state, struct ir3_register *reg)
+{
+   if ((reg->flags & IR3_REG_HALF) && !state->share_half_full_alloc)
+      return &state->half_alloc;
+   return &state->full_alloc;
 }
 
 static unsigned
@@ -355,8 +374,7 @@ alloc_alias(struct alias_table_state *state, struct ir3_instruction *instr,
 
    assert(num_aliases > 0);
 
-   reg_bitset *alloc_regs =
-      (src0->flags & IR3_REG_HALF) ? &state->half_alloc : &state->full_alloc;
+   reg_bitset *alloc_regs = get_alloc_regs(state, src0);
 
    /* All the GPRs used by this alias group that aren't already allocated by
     * previous alias groups.
@@ -532,9 +550,7 @@ alloc_aliases(struct alias_table_state *state, struct ir3_instruction *instr,
     */
    foreach_src (src, instr) {
       if (can_alias_src(src) && !(src->flags & IR3_REG_ALIAS)) {
-         reg_bitset *alloc_regs = (src->flags & IR3_REG_HALF)
-                                     ? &state->half_alloc
-                                     : &state->full_alloc;
+         reg_bitset *alloc_regs = get_alloc_regs(state, src);
          BITSET_SET(*alloc_regs, src->num);
       }
    }
@@ -565,7 +581,10 @@ insert_aliases(struct ir3_instruction *instr)
 {
    bool progress = false;
 
-   struct alias_table_state state = {0};
+   struct alias_table_state state = {
+      .share_half_full_alloc =
+         IR3_QUIRK(instr->block->shader->compiler, QCTDD07824087_alias_fp_hp),
+   };
    struct ir3_cursor cursor = ir3_before_instr(instr);
 
    unsigned regs[instr->srcs_count];
@@ -699,8 +718,9 @@ create_output_aliases(struct ir3_shader_variant *v, struct ir3_instruction *end)
       unsigned rt = output->slot - FRAG_RESULT_DATA0;
 
       foreach_src_n (comp_src, comp, src_instr) {
-         if (!(comp_src->flags & (IR3_REG_IMMED | IR3_REG_CONST))) {
-            /* Only const and immediate values can be aliased. */
+         if (!(comp_src->flags & (IR3_REG_IMMED | IR3_REG_CONST)) ||
+             (comp_src->flags & IR3_REG_RELATIV)) {
+            /* Only (non-relative) const and immediate values can be aliased. */
             continue;
          }
 

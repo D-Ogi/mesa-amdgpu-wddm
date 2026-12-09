@@ -878,7 +878,6 @@ linearize_write_cfg(struct exec_list *list, struct var_to_uniform_state *state)
 
          progress |= linearize_write_cfg(&loop->body, state);
 
-         nir_convert_loop_to_lcssa(loop);
          nir_lower_phis_to_regs_block(loop_exit, true);
          nir_lower_phis_to_regs_block(nir_loop_first_block(loop), true);
 
@@ -1007,6 +1006,11 @@ optimize_constant_access_to_uniform(nir_shader *shader,
     * array where the data is stored.
     */
    calculate_uniform_var_offsets(&state);
+
+   /* This is needed by linearize_write_cfg(), but has to be done before because
+    * to-lcssa needs block indices.
+    */
+   nir_convert_to_lcssa(shader, false, false);
 
    /* Gather where each value is written, both for control flow handling
     * and the phi builder.
@@ -1751,8 +1755,15 @@ lower_shared_access_shuffle(struct var_to_shuffle_state *state,
       }
 
       info->last_write_block = intrin->instr.block;
-      u_foreach_bit(i, write_mask)
-         BITSET_SET(vars_in_reg, info->index + i);
+      /* If the array was written with non invocation id indices before,
+       * we need a write in uniform control flow to know that all
+       * invocations have the correct data and following reads can
+       * be optimized again.
+       */
+      if (!intrin->instr.block->divergent) {
+         u_foreach_bit(i, write_mask)
+            BITSET_SET(vars_in_reg, info->index + i);
+      }
 
       return false;
    }

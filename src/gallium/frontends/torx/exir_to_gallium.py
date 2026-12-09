@@ -18,6 +18,7 @@ supported_ops = {
     exir_ops.edge.aten.add.Tensor: gallium.PIPE_ML_OPERATION_TYPE_ADD,
     exir_ops.edge.aten.cat.default: gallium.PIPE_ML_OPERATION_TYPE_CONCATENATION,
     exir_ops.edge.aten.sigmoid.default: gallium.PIPE_ML_OPERATION_TYPE_LOGISTIC,
+    exir_ops.edge.aten.linear.default: gallium.PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED,
     exir_ops.edge.aten.upsample_nearest2d.vec: gallium.PIPE_ML_OPERATION_TYPE_RESIZE,
     exir_ops.edge.aten.view_copy.default: gallium.PIPE_ML_OPERATION_TYPE_RESHAPE,
     exir_ops.edge.aten.permute_copy.default: gallium.PIPE_ML_OPERATION_TYPE_RESHAPE,
@@ -221,6 +222,39 @@ def _set_tensor_data(graph: GalliumGraph, ptensor: gallium.pipe_tensor, data: to
                                ctypes.POINTER(ctypes.c_uint8))
 
 
+def fill_weights(weights: torch.fx.Node, ptensor: gallium.pipe_tensor, graph: GalliumGraph,
+                 weight_qparams: QuantArgs, weight_order: tuple[int, ...]):
+    fill_tensor(weights.meta['val'], ptensor, graph, weight_qparams, is_constant=True, dim_order=weight_order)
+    if 'torx_data' in weights.meta:
+        contents = weights.meta['torx_data'].permute(*weight_order).contiguous()
+        _set_tensor_data(graph, ptensor, contents)
+
+
+def fill_bias(bias: torch.fx.Node, ptensor: gallium.pipe_tensor, graph: GalliumGraph,
+              input_qparams: QuantArgs, weight_qparams: QuantArgs, bias_qparams: QuantArgs):
+    # Gallium expects biases quantized with scale = input_scale * weight_scale.
+    # Use derived qparams (not the independently observed ones from PyTorch).
+    driver_bias_qp = _derive_bias_qparams(input_qparams, weight_qparams)
+    fill_tensor(bias.meta['val'], ptensor, graph, driver_bias_qp, is_constant=True, dim_order=tuple(range(bias.meta['val'].ndim)))
+    if 'torx_data' in bias.meta:
+        # Re-quantize bias from PyTorch's observed scale to the scale the NPU
+        # expects (input_scale * weight_scale).
+        bias_data = bias.meta['torx_data']
+        src_zp = torch.tensor(bias_qparams.zp, dtype=torch.float64)
+        src_scale = torch.tensor(bias_qparams.scale, dtype=torch.float64)
+        bias_float = (bias_data.to(torch.float64) - src_zp) * src_scale
+        if driver_bias_qp.per_channel:
+            scales = torch.tensor(driver_bias_qp.scale, dtype=torch.float64)
+            bias_requantized = torch.round(bias_float / scales).clamp(
+                torch.iinfo(torch.int32).min, torch.iinfo(torch.int32).max
+            ).to(torch.int32).contiguous()
+        else:
+            bias_requantized = torch.round(bias_float / driver_bias_qp.scale).clamp(
+                torch.iinfo(torch.int32).min, torch.iinfo(torch.int32).max
+            ).to(torch.int32).contiguous()
+        _set_tensor_data(graph, ptensor, bias_requantized)
+
+
 def fill_conv(node: torch.fx.Node, poperation: gallium.pipe_ml_operation, graph: GalliumGraph, input_qparams: QuantArgs, weight_qparams: QuantArgs, bias_qparams: QuantArgs):
     weights = node.args[1]
 
@@ -235,37 +269,14 @@ def fill_conv(node: torch.fx.Node, poperation: gallium.pipe_ml_operation, graph:
     weight_order = (1, 2, 3, 0) if is_depthwise else (0, 2, 3, 1)
 
     poperation.conv.weight_tensor = ctypes.pointer(gallium.pipe_tensor())
-    fill_tensor(weights.meta['val'], poperation.conv.weight_tensor.contents, graph, weight_qparams, is_constant=True, dim_order=weight_order)
-
-    if 'torx_data' in weights.meta:
-        contents = weights.meta['torx_data'].permute(*weight_order).contiguous()
-        _set_tensor_data(graph, poperation.conv.weight_tensor.contents, contents)
+    fill_weights(weights, poperation.conv.weight_tensor.contents, graph,
+                 weight_qparams, weight_order)
 
     biases = node.args[2] if len(node.args) > 2 else None
     if biases is not None:
         poperation.conv.bias_tensor = ctypes.pointer(gallium.pipe_tensor())
-        # The Ethos-U NPU expects biases quantized with scale = input_scale * weight_scale.
-        # Use derived qparams (not the independently observed ones from PyTorch).
-        driver_bias_qp = _derive_bias_qparams(input_qparams, weight_qparams)
-        fill_tensor(biases.meta['val'], poperation.conv.bias_tensor.contents, graph, driver_bias_qp, is_constant=True, dim_order=tuple(range(biases.meta['val'].ndim)))
-        if 'torx_data' in biases.meta:
-            # Re-quantize bias from PyTorch's observed scale to the scale the NPU
-            # expects (input_scale * weight_scale).
-            bias_data = biases.meta['torx_data']
-            src_zp = torch.tensor(bias_qparams.zp, dtype=torch.float64)
-            src_scale = torch.tensor(bias_qparams.scale, dtype=torch.float64)
-            bias_float = (bias_data.to(torch.float64) - src_zp) * src_scale
-            if driver_bias_qp.per_channel:
-                scales = torch.tensor(driver_bias_qp.scale, dtype=torch.float64)
-                bias_requantized = torch.round(bias_float / scales).clamp(
-                    torch.iinfo(torch.int32).min, torch.iinfo(torch.int32).max
-                ).to(torch.int32).contiguous()
-            else:
-                bias_requantized = torch.round(bias_float / driver_bias_qp.scale).clamp(
-                    torch.iinfo(torch.int32).min, torch.iinfo(torch.int32).max
-                ).to(torch.int32).contiguous()
-            _set_tensor_data(graph, poperation.conv.bias_tensor.contents,
-                             bias_requantized)
+        fill_bias(biases, poperation.conv.bias_tensor.contents, graph,
+                  input_qparams, weight_qparams, bias_qparams)
     else:
         poperation.conv.bias_tensor = None
 
@@ -339,6 +350,24 @@ def _fused_activation_bounds(node: torch.fx.Node) -> tuple[float | None, float |
     return low, high
 
 
+def fill_fcon(node: torch.fx.Node, poperation: gallium.pipe_ml_operation,
+              graph: GalliumGraph, input_qparams: QuantArgs,
+              weight_qparams: QuantArgs, bias_qparams: QuantArgs):
+    weights = node.args[1]
+
+    poperation.fcon.weight_tensor = ctypes.pointer(gallium.pipe_tensor())
+    fill_weights(weights, poperation.fcon.weight_tensor.contents, graph,
+                 weight_qparams, (0, 1))
+
+    biases = node.args[2] if len(node.args) > 2 else None
+    if biases is not None:
+        poperation.fcon.bias_tensor = ctypes.pointer(gallium.pipe_tensor())
+        fill_bias(biases, poperation.fcon.bias_tensor.contents, graph,
+                  input_qparams, weight_qparams, bias_qparams)
+    else:
+        poperation.fcon.bias_tensor = None
+
+
 def set_conv_activation_range(node: torch.fx.Node,
                               poperation: gallium.pipe_ml_operation,
                               output_qp: QuantArgs):
@@ -356,6 +385,22 @@ def set_conv_activation_range(node: torch.fx.Node,
     if high is not None:
         poperation.conv.activation_max = min(output_qp.qmax,
                                              zp + int(high / scale + 0.5))
+
+
+def keeps_last_axis_innermost(node: torch.fx.Node) -> bool:
+    output = node.meta.get('val')
+    return isinstance(output, torch.Tensor) and 0 < output.dim() < 4
+
+
+def admitted_input_ranks(node: torch.fx.Node, operation_type: int,
+                         rank: int) -> tuple[int, ...] | None:
+    if is_data_layout_op(node):
+        return (3, 4) if delegates_layout_op(node) else None
+    if operation_type == gallium.PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED:
+        return (rank,) if keeps_last_axis_innermost(node) else None
+    if rank != 4 or operation_type == gallium.PIPE_ML_OPERATION_TYPE_RESHAPE:
+        return None
+    return (4,)
 
 
 def is_2x_resize(node: torch.fx.Node) -> bool:
@@ -486,14 +531,8 @@ def exir_to_operation(node: torch.fx.Node, graph: GalliumGraph) -> gallium.pipe_
     operation = gallium.pipe_ml_operation()
     operation.type = supported_ops[node.target]
 
-    # Rank 3 is admitted only for the view, permute and concatenation
-    # the dim order pass admitted; every other operation reaches the
-    # driver as rank-4 NHWC, and a rank-4 view or permute is not lowered.
-    layout_op = is_data_layout_op(node)
-    if layout_op:
-        if not delegates_layout_op(node):
-            return None
-    elif rank != 4 or operation.type == gallium.PIPE_ML_OPERATION_TYPE_RESHAPE:
+    input_ranks = admitted_input_ranks(node, operation.type, rank)
+    if input_ranks is None:
         return None
 
     if (operation.type == gallium.PIPE_ML_OPERATION_TYPE_RESIZE and
@@ -524,7 +563,7 @@ def exir_to_operation(node: torch.fx.Node, graph: GalliumGraph) -> gallium.pipe_
         if not isinstance(input_node, torch.fx.Node):
             return None
         input_tensor = input_node.meta['val']
-        if input_tensor.dim() not in ((3, 4) if layout_op else (4,)):
+        if input_tensor.dim() not in input_ranks:
             return None
         input_qp = input_qps[inp_idx]
         _require_quant_args_dtype_in(input_qp, f"input{inp_idx}", (torch.qint8, torch.int8))
@@ -544,7 +583,8 @@ def exir_to_operation(node: torch.fx.Node, graph: GalliumGraph) -> gallium.pipe_
     fill_tensor(output_tensor, operation.output_tensors[0].contents, graph, output_qp, dim_order=dim_order(output_node))
     graph.node_to_tensor_idx[output_node] = operation.output_tensors[0].contents.index
 
-    if operation.type == gallium.PIPE_ML_OPERATION_TYPE_CONVOLUTION:
+    if operation.type in (gallium.PIPE_ML_OPERATION_TYPE_CONVOLUTION,
+                          gallium.PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED):
         weight_qp = input_qparams.get(1, IDENTITY_QPARAMS)
         _require_quant_args_dtype_in(weight_qp, "weights", (torch.qint8, torch.int8))
 
@@ -558,8 +598,11 @@ def exir_to_operation(node: torch.fx.Node, graph: GalliumGraph) -> gallium.pipe_
         else:
             bias_qp = None
 
-        fill_conv(node, operation, graph, input_qp, weight_qp, bias_qp)
-        set_conv_activation_range(node, operation, output_qp)
+        if operation.type == gallium.PIPE_ML_OPERATION_TYPE_CONVOLUTION:
+            fill_conv(node, operation, graph, input_qp, weight_qp, bias_qp)
+            set_conv_activation_range(node, operation, output_qp)
+        else:
+            fill_fcon(node, operation, graph, input_qp, weight_qp, bias_qp)
 
     elif operation.type == gallium.PIPE_ML_OPERATION_TYPE_ADD:
         operation.add.relu = fused_activation(node) is not None
@@ -622,6 +665,11 @@ def exir_to_gallium(nodes: list[torch.fx.Node]) -> GalliumGraph:
                     raise RuntimeError(f"Torx: convolution '{n.name}' has no weight data")
                 if operation.conv.bias_tensor and not operation.conv.bias_tensor.contents.data:
                     raise RuntimeError(f"Torx: convolution '{n.name}' has no bias data")
+            elif operation.type == gallium.PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED:
+                if not operation.fcon.weight_tensor.contents.data:
+                    raise RuntimeError(f"Torx: fully connected '{n.name}' has no weight data")
+                if operation.fcon.bias_tensor and not operation.fcon.bias_tensor.contents.data:
+                    raise RuntimeError(f"Torx: fully connected '{n.name}' has no bias data")
             else:
                 args = [a for arg in n.args
                         for a in (arg if isinstance(arg, (list, tuple)) else [arg])]

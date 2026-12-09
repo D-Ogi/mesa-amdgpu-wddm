@@ -129,12 +129,12 @@ SOFTWARE.
 <bitset name="#instruction-cat3-base" extends="#instruction">
 	<override expr="#cat2-cat3-nop-encoding">
 		<display>
-			{SY}{SS}{JP}(nop{NOP}) {UL}{NAME} {SAT}{DST_HALF}{DST}, {SRC1_NEG}{SRC1}, {SRC2_NEG}{HALF}{SRC2}, {SRC3_NEG}{SRC3}
+			{SY}{SS}{JP}(nop{NOP}) {UL}{NAME} {SAT}{DST_HALF}{DST}, {SRC1_MOD}{SRC1}, {SRC2_MOD}{SRC2_HALF}{SRC2}, {SRC3_MOD}{SRC3}
 		</display>
 		<derived name="NOP" expr="#cat2-cat3-nop-value" type="uint"/>
 	</override>
 	<display>
-		{SY}{SS}{JP}{REPEAT}{UL}{NAME} {SAT}{DST_HALF}{DST}, {SRC1_NEG}{SRC1_R}{SRC1}, {SRC2_NEG}{SRC2_R}{HALF}{SRC2}, {SRC3_NEG}{SRC3_R}{SRC3}
+		{SY}{SS}{JP}{REPEAT}{UL}{NAME} {SAT}{DST_HALF}{DST}, {SRC1_MOD}{SRC1_R}{SRC1}, {SRC2_MOD}{SRC2_R}{SRC2_HALF}{SRC2}, {SRC3_MOD}{SRC3_R}{SRC3}
 	</display>
 	<field name="SRC2_R" pos="15" type="bool" display="(r)"/>
 	<field name="SRC3_R" pos="29" type="bool" display="(r)"/>
@@ -148,36 +148,42 @@ SOFTWARE.
 	<field name="JP" pos="59" type="bool" display="(jp)"/>
 	<field name="SY" pos="60" type="bool" display="(sy)"/>
 	<pattern low="61" high="63">011</pattern>  <!-- cat3 -->
-	<derived name="HALF" expr="#multisrc-half" type="bool" display="h"/>
+	<derived name="SRC2_HALF" expr="#multisrc-half" type="bool" display="h"/>
 	<derived name="DST_HALF" expr="#dest-half" type="bool" display="h"/>
+	<derived name="SRC1_HALF" expr="#multisrc-half" type="bool" display="h"/>
+	<derived name="SRC2_HALF" expr="#multisrc-half" type="bool" display="h"/>
+	<derived name="SRC3_HALF" expr="#multisrc-half" type="bool" display="h"/>
 	<encode>
-		<map name="SRC1_NEG">!!(src->srcs[0]->flags &amp; (IR3_REG_FNEG | IR3_REG_SNEG | IR3_REG_BNOT))</map>
+		<map name="SRC1_MOD">!!(src->srcs[0]->flags &amp; (IR3_REG_FNEG | IR3_REG_SNEG | IR3_REG_BNOT | IR3_REG_HI))</map>
 		<map name="SRC1_R">extract_SRC1_R(src)</map>
 		<map name="SRC2_R">extract_SRC2_R(src)</map>
 		<map name="SRC3_R">!!(src->srcs[2]->flags &amp; IR3_REG_R)</map>
-		<map name="SRC2_NEG">!!(src->srcs[1]->flags &amp; (IR3_REG_FNEG | IR3_REG_SNEG | IR3_REG_BNOT))</map>
-		<map name="SRC3_NEG">!!(src->srcs[2]->flags &amp; (IR3_REG_FNEG | IR3_REG_SNEG | IR3_REG_BNOT))</map>
+		<map name="SRC2_MOD">!!(src->srcs[1]->flags &amp; (IR3_REG_FNEG | IR3_REG_SNEG | IR3_REG_BNOT | IR3_REG_HI))</map>
+		<map name="SRC3_MOD">!!(src->srcs[2]->flags &amp; (IR3_REG_FNEG | IR3_REG_SNEG | IR3_REG_BNOT | IR3_REG_HI))</map>
 		<map name="SRC1">src->srcs[0]</map>
 	</encode>
 </bitset>
 
-<bitset name="#instruction-cat3" extends="#instruction-cat3-base">
+<bitset name="#instruction-cat3-flex" extends="#instruction-cat3-base">
 	<derived name="IMMED_ENCODING" expr="#false" type="bool" display="h"/>
 
 	<field name="SRC1" low="0" high="12" type="#cat3-src">
-		<param name="HALF"/>
+		<param name="SRC1_HALF" as="HALF"/>
 		<param name="IMMED_ENCODING"/>
 	</field>
-	<field name="SRC1_NEG" pos="14" type="bool" display="(neg)"/>
 
 	<field name="SRC3" low="16" high="28" type="#cat3-src">
-		<param name="HALF"/>
+		<param name="SRC3_HALF" as="HALF"/>
 		<param name="IMMED_ENCODING"/>
 	</field>
 
-	<field name="SRC2_NEG" pos="30" type="bool" display="(neg)"/>
-	<field name="SRC3_NEG" pos="31" type="bool" display="(neg)"/>
 	<field name="SAT" pos="42" type="bool" display="(sat)"/>
+</bitset>
+
+<bitset name="#instruction-cat3" extends="#instruction-cat3-flex">
+	<field name="SRC1_MOD" pos="14" type="bool" display="(neg)"/>
+	<field name="SRC2_MOD" pos="30" type="bool" display="(neg)"/>
+	<field name="SRC3_MOD" pos="31" type="bool" display="(neg)"/>
 
 	<field name="DST_CONV" pos="46" type="bool">
 		<doc>
@@ -195,7 +201,7 @@ SOFTWARE.
 	</encode>
 </bitset>
 
-<!-- TODO check on pre a6xx gens -->
+<!-- TODO check on pre a5xx gens -->
 <bitset name="#instruction-cat3-alt" extends="#instruction-cat3-base">
 	<doc>
 		The difference is that this cat3 version does not support plain
@@ -203,26 +209,26 @@ SOFTWARE.
 		On the other hand it still supports relative gpr and consts.
 	</doc>
 
-	<gen min="600"/>
+	<gen min="500"/>
 
 	<derived name="IMMED_ENCODING" expr="#true" type="bool" display="h"/>
 	<derived name="SAT" expr="#false" type="bool" display=""/>
 
 	<field name="SRC1" low="0" high="12" type="#cat3-src">
-		<param name="HALF"/>
+		<param name="SRC1_HALF" as="HALF"/>
 		<param name="IMMED_ENCODING"/>
 	</field>
-	<field name="SRC1_NEG" pos="14" type="bool" display="(neg)"/>
+	<field name="SRC1_MOD" pos="14" type="bool" display="(neg)"/>
 
 	<pattern pos="13">1</pattern>  <!-- AL OP -->
 
 	<field name="SRC3" low="16" high="28" type="#cat3-src">
-		<param name="HALF"/>
+		<param name="SRC3_HALF" as="HALF"/>
 		<param name="IMMED_ENCODING"/>
 	</field>
 
-	<field name="SRC2_NEG" pos="30" type="bool" display="(neg)"/>
-	<field name="SRC3_NEG" pos="31" type="bool" display="(neg)"/>
+	<field name="SRC2_MOD" pos="30" type="bool" display="(neg)"/>
+	<field name="SRC3_MOD" pos="31" type="bool" display="(neg)"/>
 	<field name="FULL" pos="42" type="bool"/>
 	<field name="DST_CONV" pos="46" type="bool"/>
 
@@ -332,6 +338,37 @@ SOFTWARE.
 	<derived name="FULL" expr="#true" type="bool"/>
 </bitset>
 
+<bitset name="mad32.u16" extends="#instruction-cat3-flex">
+	<gen min="700"/>  <!-- unsure, might have existed earlier -->
+	<pattern pos="13">1</pattern>  <!-- AL OP -->
+	<pattern pos="46">0</pattern>  <!-- DEST_CONV -->
+	<pattern low="55" high="58">0000</pattern>   <!-- OPC -->
+	<derived name="FULL" expr="#true" type="bool"/>
+	<derived name="DST_CONV" expr="#false" type="bool"/>
+	<derived name="SRC1_HALF" expr="#false" type="bool" display="h"/>
+	<derived name="SRC2_HALF" expr="#false" type="bool" display="h"/>
+	<derived name="SRC3_HALF" expr="#false" type="bool" display="h"/>
+	<field name="SRC1_MOD" pos="14" type="#hilo"/>
+	<field name="SRC2_MOD" pos="30" type="#hilo"/>
+	<field name="SRC3_MOD" pos="31" type="#hilo"/>
+</bitset>
+
+<bitset name="mad32.bf16" extends="#instruction-cat3-flex">
+	<gen min="700"/>  <!-- a740 -->
+	<!-- NOTE no rptN if all three srcs are GPR -->
+	<pattern pos="13">1</pattern>  <!-- AL OP -->
+	<pattern pos="46">0</pattern>  <!-- DEST_CONV -->
+	<pattern low="55" high="58">0010</pattern>   <!-- OPC -->
+	<derived name="FULL" expr="#true" type="bool"/>
+	<derived name="DST_CONV" expr="#false" type="bool"/>
+	<derived name="SRC1_HALF" expr="#true" type="bool" display="h"/>
+	<derived name="SRC2_HALF" expr="#true" type="bool" display="h"/>
+	<derived name="SRC3_HALF" expr="#false" type="bool" display="h"/>
+	<field name="SRC1_MOD" pos="14" type="bool" display="(neg)"/>
+	<field name="SRC2_MOD" pos="30" type="bool" display="(neg)"/>
+	<field name="SRC3_MOD" pos="31" type="bool" display="(neg)"/>
+</bitset>
+
 <bitset name="mad.f16.mul2" extends="#instruction-cat3">
 	<gen min="700"/>
 	<pattern pos="13">1</pattern>  <!-- AL OP -->
@@ -415,28 +452,28 @@ SOFTWARE.
 
 	<override expr="#cat2-cat3-nop-encoding">
 		<display>
-			{SY}{SS}{JP}(nop{NOP}) {UL}{NAME}{SRC_SIGN}{SRC_PACK} {SAT}{DST}, {SRC1}, {SRC2}, {SRC3_NEG}{SRC3_R}{SRC3}
+			{SY}{SS}{JP}(nop{NOP}) {UL}{NAME}{SRC_SIGN}{SRC_PACK} {SAT}{DST}, {SRC1}, {SRC2}, {SRC3_MOD}{SRC3_R}{SRC3}
 		</display>
 		<derived name="NOP" expr="#cat2-cat3-nop-value" type="uint"/>
 	</override>
 	<display>
-		{SY}{SS}{JP}{UL}{NAME}{SRC_SIGN}{SRC_PACK} {SAT}{DST}, {SRC1_R}{SRC1}, {SRC2_R}{SRC2}, {SRC3_NEG}{SRC3_R}{SRC3}
+		{SY}{SS}{JP}{UL}{NAME}{SRC_SIGN}{SRC_PACK} {SAT}{DST}, {SRC1_R}{SRC1}, {SRC2_R}{SRC2}, {SRC3_MOD}{SRC3_R}{SRC3}
 	</display>
 
 	<derived name="FULL" expr="#true" type="bool"/>
 
 	<field name="SRC1" low="0" high="12" type="#cat3-src">
-		<param name="HALF"/>
+		<param name="SRC1_HALF" as="HALF"/>
 	</field>
 	<field name="SRC_SIGN" pos="14" type="#signedness"/>
 
 	<pattern pos="13">1</pattern>
 
 	<field name="SRC3" low="16" high="28" type="#cat3-src">
-		<param name="HALF"/>
+		<param name="SRC3_HALF" as="HALF"/>
 	</field>
 	<field name="SRC_PACK" pos="30" type="#8bitvec2pack"/>
-	<field name="SRC3_NEG" pos="31" type="bool" display="(neg)"/>
+	<field name="SRC3_MOD" pos="31" type="bool" display="(neg)"/>
 	<field name="SAT" pos="42" type="bool" display="(sat)"/>
 
 	<encode>
@@ -481,22 +518,22 @@ SOFTWARE.
 
 	<derived name="IMMED_ENCODING" expr="#true" type="bool" display="h"/>
 	<derived name="SAT" expr="#false" type="bool" display=""/>
-	<derived name="SRC3_NEG" expr="#false" type="bool" display=""/>
+	<derived name="SRC3_MOD" expr="#false" type="bool" display=""/>
 	<derived name="DST_HALF" expr="#wmm-dest-half" type="bool" display="h"/>
 
 	<field name="SRC1" low="0" high="12" type="#cat3-src">
-		<param name="HALF"/>
+		<param name="SRC1_HALF" as="HALF"/>
 	</field>
 
 	<pattern pos="13">1</pattern>
-	<field name="SRC1_NEG" pos="14" type="bool" display="(neg)"/>
+	<field name="SRC1_MOD" pos="14" type="bool" display="(neg)"/>
 
 	<field name="SRC3" low="16" high="28" type="#cat3-src">
-		<param name="HALF"/>
+		<param name="SRC3_HALF" as="HALF"/>
 		<param name="IMMED_ENCODING"/>
 	</field>
 
-	<field name="SRC2_NEG" pos="30" type="bool" display="(neg)"/>
+	<field name="SRC2_MOD" pos="30" type="bool" display="(neg)"/>
 	<field name="FULL" pos="31" type="bool" display=""/>
 	<field name="DST_FULL" pos="46" type="bool"/>
 

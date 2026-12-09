@@ -377,6 +377,8 @@ index("nir_cmat_signed", "cmat_signed_mask")
 index("nir_op", "alu_op")
 index("unsigned", "neg_lo_amd")
 index("unsigned", "neg_hi_amd")
+index("unsigned", "submat_a")
+index("unsigned", "submat_b")
 
 # For Intel DPAS instrinsic.
 index("unsigned", "systolic_depth")
@@ -1018,6 +1020,7 @@ intrinsic("global_atomic_2x32",  src_comp=[2, 0], dest_comp=0, indices=[ACCESS, 
 intrinsic("global_atomic_amd",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_agx",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS, ATOMIC_OP, SIGN_EXTEND])
 intrinsic("global_atomic_nv",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
+intrinsic("global_atomic_pan",  src_comp=[1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_pco",  src_comp=[3], dest_comp=0, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
 
 intrinsic("deref_atomic_swap",  src_comp=[-1, 0, 0], dest_comp=0, indices=[ACCESS, ATOMIC_OP])
@@ -1030,6 +1033,7 @@ intrinsic("global_atomic_swap_2x32",  src_comp=[2, 0, 0], dest_comp=0, indices=[
 intrinsic("global_atomic_swap_amd",  src_comp=[1, 1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_swap_agx",  src_comp=[1, 0, 0, 1], dest_comp=0, indices=[ACCESS, ATOMIC_OP, SIGN_EXTEND])
 intrinsic("global_atomic_swap_nv",  src_comp=[1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
+intrinsic("global_atomic_swap_pan",  src_comp=[1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_swap_pco",  src_comp=[4], dest_comp=0, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
 
 def system_value(name, dest_comp, indices=[], bit_sizes=[32], can_reorder=True):
@@ -1152,8 +1156,14 @@ system_value("rasterization_stream", 1)
 
 system_value("frag_size", 2)
 system_value("frag_invocation_count", 1)
+
 # Whether smooth lines or polygon smoothing is enabled
 system_value("poly_line_smooth_enabled", 1, bit_sizes=[1])
+
+# Used to lower smooth lines or polygon smoothing, as an alternative to
+# sample_mask_in.
+intrinsic("load_poly_line_smooth_coverage", dest_comp=1, bit_sizes=[32],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # System values for ray tracing.
 system_value("ray_launch_id", 3)
@@ -1488,6 +1498,8 @@ store("task_payload", [1], [BASE, ACCESS, WRITE_MASK, ALIGN_MUL, ALIGN_OFFSET])
 store("global", [1], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
 # src[] = { value, address }.
 store("global_2x32", [2], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
+# src[] = { value, base_address, offset, bound }.
+store("global_bounded", [1, 1, 1], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
 # src[] = { base_address, offset }.
 store("global_offset", [1, 1], [BASE, WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET, OFFSET_SHIFT])
 # src[] = { value, offset }.
@@ -1573,8 +1585,8 @@ system_value("provoking_last", 1)
 #
 # Length takes a type not a value, that's encoded as a MATRIX_DESC.
 intrinsic("cmat_construct", src_comp=[-1, 1])
-intrinsic("cmat_load", src_comp=[-1, -1, 1], indices=[MATRIX_LAYOUT])
-intrinsic("cmat_store", src_comp=[-1, -1, 1], indices=[MATRIX_LAYOUT])
+intrinsic("cmat_load", src_comp=[-1, -1, 1], indices=[MATRIX_LAYOUT, ACCESS])
+intrinsic("cmat_store", src_comp=[-1, -1, 1], indices=[MATRIX_LAYOUT, ACCESS])
 intrinsic("cmat_length", src_comp=[], dest_comp=1, indices=[CMAT_DESC], bit_sizes=[32])
 intrinsic("cmat_muladd", src_comp=[-1, -1, -1, -1], indices=[SATURATE, CMAT_SIGNED_MASK])
 intrinsic("cmat_convert", src_comp=[-1, -1], indices=[SATURATE, CMAT_SIGNED_MASK, FP_MATH_CTRL])
@@ -1589,7 +1601,7 @@ intrinsic("cmat_transpose", src_comp=[-1, -1], indices=[SATURATE, CMAT_SIGNED_MA
 intrinsic("cmat_get_coordinate", src_comp=[1], dest_comp=2, indices=[CMAT_DESC], bit_sizes=[32])
 
 # src[] = { deref }.
-load("buffer_ptr_deref", [-1], [ACCESS, RESOURCE_TYPE],
+load("heap_descriptor_deref", [-1], [ACCESS, RESOURCE_TYPE],
      flags=[CAN_ELIMINATE, CAN_REORDER])
 # src[] = { offset }.
 load("heap_descriptor", [1], [RESOURCE_TYPE], [CAN_ELIMINATE, CAN_REORDER])
@@ -1832,8 +1844,12 @@ system_value("raw_vertex_offset", 1)
 # source is one 32-bit register per lane: src0 = A, src1 = B, src2 = C,
 # result = A * B + C. src_type is the multiplicand (A/B) type and selects the
 # MMUL variant: float32 -> f32, float16 -> v2f16, int8 -> v4s8, uint8 -> v4u8.
+# An fp16 source register holds a 4x8 matrix with two adjacent columns per
+# lane, and submat_a/submat_b select which 4x4 column half of A and B the
+# multiply reads: 0 = columns 0-3, 1 = columns 4-7. Other variants read the
+# whole register and ignore the selectors.
 intrinsic("cmat_muladd_pan", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32],
-          indices=[SRC_TYPE], flags=SUBGROUP_FLAGS)
+          indices=[SRC_TYPE, SUBMAT_A, SUBMAT_B], flags=SUBGROUP_FLAGS)
 
 # Intrinsics used by the Midgard/Bifrost blend pipeline. These are defined
 # within a blend shader to read/write the raw value from the tile buffer,
@@ -1855,6 +1871,11 @@ intrinsic("cmat_muladd_pan", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32],
 store("raw_output_pan", [], [IO_SEMANTICS, BASE])
 store("combined_output_pan", [1, 1, 1, 4], [IO_SEMANTICS, COMPONENT, SRC_TYPE, DEST_TYPE])
 load("raw_output_pan", [1], [IO_SEMANTICS], [CAN_ELIMINATE, CAN_REORDER])
+
+# Very coarse tables for sin(x) and cos(x) (6-bits)
+# src[] = { x }
+intrinsic("fsin_table_pan", [1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("fcos_table_pan", [1], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Returns a vec2 which is the result of CUBEFACE1/2
 # src = { x, y, z }
@@ -1916,19 +1937,19 @@ store("tile_pan", [1, 1, 1], indices=[ACCESS, SRC_TYPE, IO_SEMANTICS])
 
 # Load converted memory given an address and a conversion descriptor
 # src[] = { address, conversion }
-load("global_cvt_pan", [1, 1], indices=[DEST_TYPE, ACCESS], flags=[CAN_ELIMINATE])
+load("global_cvt_pan", [1, 1], indices=[BASE, DEST_TYPE, ACCESS], flags=[CAN_ELIMINATE])
 
 # Store a value to memory with conversion given an address and a conversion
 # descriptor.  The hardware also supports AUTO32, meaning a global store without
 # any conversion for 32-bit values, this behaviour can be enabled by setting
 # SRC_TYPE = `32` (using nir_type_invalid instead of real types).
 # src[] = { value, address, conversion }
-store("global_cvt_pan", [1, 1], indices=[SRC_TYPE, ACCESS])
+store("global_cvt_pan", [1, 1], indices=[BASE, SRC_TYPE, ACCESS])
 
 # Same exact opcode as store_global, but used to tag a gl_PointSize write.
 # This is needed to later mask out the write in the backend.
 # src[] = { value, address }
-store("global_psiz_pan", [1], indices=[WRITE_MASK, ACCESS])
+store("global_psiz_pan", [1], indices=[BASE, WRITE_MASK, ACCESS])
 
 # Base index of the output buffer passed into the IDVS on Valhall.
 system_value("idvs_output_buf_index_pan", 1, bit_sizes=[32])
@@ -2003,6 +2024,29 @@ intrinsic("blend_pan", [1, 1, 4], indices=[IO_SEMANTICS, SRC_TYPE])
 intrinsic("blend2_pan", [1, 1, 4, 4],
           indices=[IO_SEMANTICS, SRC_TYPE, DEST_TYPE])
 barrier("blend_return_pan")
+
+# src[] = { address }.
+load("global_pan", [1], [BASE, ACCESS], [CAN_ELIMINATE])
+# src[] = { value, address }.
+store("global_pan", [1], [BASE, ACCESS])
+
+# Cross Lane PERmute intrinsics.
+# This is used to lower subgroup ops in a more efficient way on Mali.
+# src[] = { value, lane, inactive_default }
+#  lane must be invariant across the whole warp even if CLUSTER_SIZE is a subset of the subgroup
+#  inactive_default must be constant, and only certain values are accepted (see ClperInactiveResult
+#  for more details).
+# Each variant does something different to calculate the lane to retrieve the value from:
+#  clper (v6+): lane = lane_src
+#  clper_xor (v7+): lane = XOR(cur_lane, lane_src)
+#  clper_accum (v7+): lane = AND(XOR(cur_lane, lane_src), lane - 1)
+#  clper_shift (v7+): lane = ADD(cur_lane, lane_src)
+#  clper_rotate (v9+): lane = MOD(ADD(cur_lane, lane_src), CLUSTER_SIZE)
+intrinsic("clper_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_xor_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_accum_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_shift_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
+intrinsic("clper_rotate_pan", src_comp=[0, 1, 0], dest_comp=0, indices=[CLUSTER_SIZE], flags=SUBGROUP_FLAGS)
 
 # System values for SPV_ARM_core_builtins
 system_value("core_count_arm", 1, bit_sizes=[32])
@@ -2510,6 +2554,10 @@ intrinsic("load_const_buf_base_addr_lvp", src_comp=[1], bit_sizes=[64], dest_com
 # BASE = sample index
 load("tlb_color_brcm", [1], [BASE, COMPONENT], [])
 
+# V3D depth/stencil tile buffer read, with the sample in BASE and
+# the attachment aspect in IO_SEMANTICS. Reads must stay in order.
+intrinsic("load_tlb_depth_stencil_brcm", dest_comp=1, indices=[BASE, IO_SEMANTICS], bit_sizes=[32])
+
 # V3D-specific instrinc for per-sample tile buffer color writes.
 #
 # The driver backend needs to identify per-sample color writes and emit
@@ -2843,12 +2891,18 @@ system_value("msaa_rate_intel", 1)
 # Raw fragment shading rate provided to the FS payload.
 system_value("frag_shading_rate_intel", 2)
 
+# Scalar component of local invocation ID.
+intrinsic("load_local_invocation_id_intel", dest_comp=1, bit_sizes=[32], indices=[COMPONENT],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Load a relocatable 32-bit value
 intrinsic("load_reloc_const_intel", dest_comp=1, bit_sizes=[32],
           indices=[PARAM_IDX, BASE], flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Write a render target
 # src[] = { surface, color, dual_color, src0_alpha, omask, depth, stencil }
+# In efficient 64bit addressing mode, surface is a 64bit surface state address
+# whose low 3 bits select the blend-state entry.
 intrinsic("store_render_target_intel", [1, 4, 4, 1, 1, 1, 1], indices=[TARGET], bit_sizes=[64, 32, 32, 32, 32, 32, 32])
 
 # Shuffle with an offset in bytes instead of a lane index.
@@ -3008,11 +3062,7 @@ load("inline_data_intel", [1], [BASE, RANGE], [CAN_ELIMINATE, CAN_REORDER])
 
 # Load push data on Intel VS,TCS,TES,GS,FS stages
 # src[] = { offset }
-#
-# We use the ACCESS index mostly for ACCESS_NON_UNIFORM, this allows us to
-# preserve the semantic of load_push_constant which is always uniform
-# regardless of the offset source.
-load("push_data_intel", [1], [BASE, RANGE, ACCESS], [CAN_ELIMINATE, CAN_REORDER])
+load("push_data_intel", [1], [BASE, RANGE], [CAN_ELIMINATE, CAN_REORDER])
 
 # Dynamic tesselation parameters (see intel_tess_config).
 system_value("tess_config_intel", 1)
@@ -3202,6 +3252,31 @@ intrinsic("cmat_load_shared_nv", src_comp=[1, 1], dest_comp=0, indices=[NUM_MATR
 
 # Moves a 8x8 16bit matrix with transposition within a subgroup
 intrinsic("cmat_mov_transpose_nv", src_comp=[2], dest_comp=2, bit_sizes=[16], flags=[CAN_ELIMINATE, CAN_REORDER, SUBGROUP])
+
+# NVIDIA-specific ray traversal intrinsics.
+# Most of the ray traversal is handled by the TTU (Tree Traversal Unit) coprocessor.
+# A typical interaction with it involves the following:
+# - Opening a session with the TTU via ttuopen
+# - Writing TTU configuration via ttust
+# - Starting coprocessor work via ttugo
+# - Reading the result via ttuld and closing the session on the last read
+
+# Open a session with the TTU coprocessor
+# FLAGS is 1 if opening the session in dual mode, otherwise 0
+intrinsic("ttuopen_nv", indices=[FLAGS])
+
+# Store 128-bit in the TTU shared space
+# src[] = { data_low, data_high }.
+# BASE is the offset
+intrinsic("ttust_nv", src_comp=[2, 2], bit_sizes=[32], indices=[BASE, ACCESS], flags=[])
+
+# Load 128-bit from the TTU shared space
+# BASE is the offset
+# FLAGS is 1 if closing the session with this read, otherwise 0
+intrinsic("ttuld_nv", dest_comp=4, bit_sizes=[32], indices=[BASE, ACCESS, FLAGS], flags=[])
+
+# Instruct the TTU coprocessor to start its works
+intrinsic("ttugo_nv")
 
 # NVIDIA-specific system values
 system_value("warps_per_sm_nv", 1, bit_sizes=[32])

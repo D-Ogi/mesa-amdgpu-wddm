@@ -177,6 +177,11 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
 
    assert(info->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
 
+   const VkShaderCreateInfoMESA *sinfo =
+      vk_find_struct_const(info->pNext, SHADER_CREATE_INFO_MESA);
+   const bool internal =
+      sinfo && (sinfo->flags & VK_SHADER_CREATE_DRIVER_INTERNAL_BIT_MESA);
+
    nir_shader *builtin_nir = get_builtin_nir(info);
    if (builtin_nir != NULL) {
       nir_validate_shader(builtin_nir, "internal shader");
@@ -187,6 +192,8 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
 
       assert(clone->options == NULL || clone->options == nir_options);
       clone->options = nir_options;
+      if (internal)
+         clone->info.internal = true;
 
       *nir_out = clone;
       return VK_SUCCESS;
@@ -212,7 +219,7 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
                                      info->pName,
                                      info->pSpecializationInfo,
                                      spirv_options, nir_options,
-                                     false /* internal */,
+                                     internal,
                                      mem_ctx);
    if (nir == NULL)
       return vk_errorf(device, VK_ERROR_UNKNOWN, "spirv_to_nir failed");
@@ -240,6 +247,10 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
 {
    VK_FROM_HANDLE(vk_shader_module, module, info->module);
 
+   const VkShaderCreateInfoMESA *sinfo =
+      vk_find_struct_const(info->pNext, SHADER_CREATE_INFO_MESA);
+   const VkShaderCreateFlagsMESA internal_flags = sinfo ? sinfo->flags : 0;
+
    const nir_shader *builtin_nir = get_builtin_nir(info);
    if (builtin_nir != NULL) {
       /* Internal NIR module: serialize and hash the NIR shader.
@@ -247,11 +258,15 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
        * NIR data.
        */
       struct blob blob;
+      struct mesa_blake3 ctx;
 
       blob_init(&blob);
       nir_serialize(&blob, builtin_nir, false);
       assert(!blob.out_of_memory);
-      _mesa_blake3_compute(blob.data, blob.size, stage_blake3);
+      _mesa_blake3_init(&ctx);
+      _mesa_blake3_update(&ctx, blob.data, blob.size);
+      _mesa_blake3_update(&ctx, &internal_flags, sizeof(internal_flags));
+      _mesa_blake3_final(&ctx, stage_blake3);
       blob_finish(&blob);
       return;
    }
@@ -266,8 +281,7 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
    _mesa_blake3_init(&ctx);
 
    /* Hash pipeline flags that might affect compilation */
-   pipeline_flags &= (VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR |
-                      VK_PIPELINE_CREATE_2_UNALIGNED_DISPATCH_BIT_MESA);
+   pipeline_flags &= VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT_KHR;
    _mesa_blake3_update(&ctx, &pipeline_flags, sizeof(pipeline_flags));
 
    _mesa_blake3_update(&ctx, &info->flags, sizeof(info->flags));
@@ -291,6 +305,8 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
       assert(iinfo->identifierSize <= VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT);
       _mesa_blake3_update(&ctx, iinfo->pIdentifier, iinfo->identifierSize);
    }
+
+   _mesa_blake3_update(&ctx, &internal_flags, sizeof(internal_flags));
 
    if (rstate)
       _mesa_blake3_update(&ctx, rstate, sizeof(*rstate));
@@ -655,6 +671,8 @@ struct vk_pipeline_precomp_shader {
 
    mesa_shader_stage stage;
 
+   VkShaderCreateFlagsMESA internal_flags;
+
    struct vk_pipeline_robustness_state rs;
 
    /* Tessellation info if the shader is a tessellation shader */
@@ -693,6 +711,7 @@ static struct vk_pipeline_precomp_shader *
 vk_pipeline_precomp_shader_create(struct vk_device *device,
                                   const void *key_data, size_t key_size,
                                   const struct vk_pipeline_robustness_state *rs,
+                                  VkShaderCreateFlagsMESA internal_flags,
                                   nir_shader *nir,
                                   const uint32_t embedded_sampler_count,
                                   const struct vk_sampler_state *embedded_samplers)
@@ -722,6 +741,7 @@ vk_pipeline_precomp_shader_create(struct vk_device *device,
                                  sizeof(shader->cache_key));
 
    shader->stage = nir->info.stage;
+   shader->internal_flags = internal_flags;
    shader->rs = *rs;
 
    vk_pipeline_gather_nir_tess_info(nir, &shader->tess);
@@ -749,6 +769,7 @@ vk_pipeline_precomp_shader_serialize(struct vk_pipeline_cache_object *obj,
       vk_pipeline_precomp_shader_from_cache_obj(obj);
 
    blob_write_uint32(blob, shader->stage);
+   blob_write_uint64(blob, shader->internal_flags);
    blob_write_bytes(blob, &shader->rs, sizeof(shader->rs));
    blob_write_bytes(blob, &shader->tess, sizeof(shader->tess));
    blob_write_uint32(blob, shader->embedded_sampler_count);
@@ -767,6 +788,7 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
                                        struct blob_reader *blob)
 {
    const mesa_shader_stage stage = blob_read_uint32(blob);
+   const VkShaderCreateFlagsMESA internal_flags = blob_read_uint64(blob);
 
    struct vk_pipeline_robustness_state rs;
    blob_copy_bytes(blob, &rs, sizeof(rs));
@@ -803,6 +825,7 @@ vk_pipeline_precomp_shader_deserialize(struct vk_device *device,
                                  sizeof(shader->cache_key));
 
    shader->stage = stage;
+   shader->internal_flags = internal_flags;
    shader->rs = rs;
    shader->tess = tess;
 
@@ -952,20 +975,28 @@ vk_pipeline_precompile_shader(struct vk_device *device,
    const VkShaderDescriptorSetAndBindingMappingInfoEXT *desc_map =
       vk_find_struct_const(info->pNext,
                            SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
+
+   const vk_nir_lower_descriptor_heaps_options heap_options = {
+      .max_push_data_size = device->physical->properties.maxPushDataSize,
+   };
+
    struct vk_sampler_state_array embedded_samplers;
    bool heaps_progress = false;
    NIR_PASS(heaps_progress, nir, vk_nir_lower_descriptor_heaps,
-            desc_map, NULL, &embedded_samplers);
+            desc_map, &heap_options, &embedded_samplers);
    if (heaps_progress) {
       NIR_PASS(_, nir, nir_remove_dead_variables,
                nir_var_uniform | nir_var_image, NULL);
       NIR_PASS(_, nir, nir_opt_dce);
    }
 
+   const VkShaderCreateInfoMESA *sinfo =
+      vk_find_struct_const(info->pNext, SHADER_CREATE_INFO_MESA);
+
    stage->precomp =
       vk_pipeline_precomp_shader_create(device, stage->precomp_key,
                                         sizeof(stage->precomp_key),
-                                        &rs, nir,
+                                        &rs, sinfo != NULL ? sinfo->flags : 0, nir,
                                         embedded_samplers.sampler_count,
                                         embedded_samplers.samplers);
 
@@ -1241,9 +1272,6 @@ vk_pipeline_to_shader_flags(VkPipelineCreateFlags2KHR pipeline_flags,
 {
    VkShaderCreateFlagsEXT shader_flags = 0;
 
-   if (pipeline_flags & VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR)
-      shader_flags |= VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
-
    if (pipeline_flags & VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT)
       shader_flags |= VK_SHADER_CREATE_INDIRECT_BINDABLE_BIT_EXT;
 
@@ -1258,27 +1286,11 @@ vk_pipeline_to_shader_flags(VkPipelineCreateFlags2KHR pipeline_flags,
    if (stage == MESA_SHADER_COMPUTE) {
       if (pipeline_flags & VK_PIPELINE_CREATE_2_DISPATCH_BASE_BIT_KHR)
          shader_flags |= VK_SHADER_CREATE_DISPATCH_BASE_BIT_EXT;
-
-      if (pipeline_flags & VK_PIPELINE_CREATE_2_UNALIGNED_DISPATCH_BIT_MESA)
-         shader_flags |= VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA;
    }
 
    /* Binding model information */
    if (pipeline_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) {
       shader_flags |= VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
-   } else if (pipeline_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) {
-      shader_flags |= VK_SHADER_CREATE_DESCRIPTOR_BUFFER_BIT_MESA;
-   } else if (pipeline_layout != NULL) {
-      for (uint32_t i = 0; i < pipeline_layout->set_count; i++) {
-         if (pipeline_layout->set_layouts[i] != NULL) {
-            shader_flags |=
-               (pipeline_layout->set_layouts[i]->flags &
-                VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) ?
-               VK_SHADER_CREATE_DESCRIPTOR_BUFFER_BIT_MESA :
-               VK_SHADER_CREATE_DESCRIPTOR_LEGACY_BIT_MESA;
-            break;
-         }
-      }
    }
 
    /* Independent sets has no impact on compute shaders since there is only
@@ -1291,6 +1303,36 @@ vk_pipeline_to_shader_flags(VkPipelineCreateFlags2KHR pipeline_flags,
       shader_flags |= VK_SHADER_CREATE_INDEPENDENT_SETS_BIT_KHR;
 
    return shader_flags;
+}
+
+static VkShaderCreateFlagsMESA
+vk_pipeline_to_internal_flags(VkPipelineCreateFlags2KHR pipeline_flags,
+                              struct vk_pipeline_layout *pipeline_layout)
+{
+   VkShaderCreateFlagsMESA internal_flags = 0;
+
+   if (pipeline_flags & VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR)
+      internal_flags |= VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
+
+   /* Binding model information */
+   if (pipeline_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) {
+      /* Do nothing */
+   } else if (pipeline_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) {
+      internal_flags |= VK_SHADER_CREATE_DESCRIPTOR_BUFFER_BIT_MESA;
+   } else if (pipeline_layout != NULL) {
+      for (uint32_t i = 0; i < pipeline_layout->set_count; i++) {
+         if (pipeline_layout->set_layouts[i] != NULL) {
+            internal_flags |=
+               (pipeline_layout->set_layouts[i]->flags &
+                VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) ?
+               VK_SHADER_CREATE_DESCRIPTOR_BUFFER_BIT_MESA :
+               VK_SHADER_CREATE_DESCRIPTOR_LEGACY_BIT_MESA;
+            break;
+         }
+      }
+   }
+
+   return internal_flags;
 }
 
 struct vk_graphics_pipeline_compile_info {
@@ -1563,6 +1605,8 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
    blake3_hash layout_blake3;
    _mesa_blake3_final(&blake3_ctx, layout_blake3);
 
+   const VkShaderCreateFlagsMESA internal_flags =
+      vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout);
    const struct vk_device_shader_ops *ops = device->shader_ops;
    for (uint32_t p = 0; p < info->part_count; p++) {
       /* Don't try to re-compile any fast-link shaders */
@@ -1570,6 +1614,7 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
          continue;
 
       _mesa_blake3_init(&blake3_ctx);
+      _mesa_blake3_update(&blake3_ctx, &internal_flags, sizeof(internal_flags));
 
       for (uint32_t i = info->partition[p]; i < info->partition[p + 1]; i++) {
          const struct vk_pipeline_stage *stage = &info->stages[i];
@@ -1765,6 +1810,9 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
           VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)
          return VK_PIPELINE_COMPILE_REQUIRED;
 
+      const VkShaderCreateFlagsMESA internal_flags =
+         vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout);
+
       struct vk_shader_compile_info infos[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
       for (uint32_t i = compile_info->partition[p]; i < compile_info->partition[p + 1]; i++) {
          struct vk_pipeline_stage *stage = &compile_info->stages[i];
@@ -1816,6 +1864,7 @@ vk_graphics_pipeline_compile_shaders(struct vk_device *device,
          infos[i] = (struct vk_shader_compile_info) {
             .stage = stage->stage,
             .flags = shader_flags,
+            .internal_flags = stage->precomp->internal_flags | internal_flags,
             .next_stage_mask = next_stage,
             .nir = nir,
             .robustness = &stage->precomp->rs,
@@ -2369,6 +2418,8 @@ vk_get_compute_pipeline_compile_info(struct vk_pipeline_stage *stage,
       const VkShaderCreateFlagsEXT shader_flags =
          vk_pipeline_to_shader_flags(pipeline_flags, MESA_SHADER_COMPUTE,
                                      pipeline_layout);
+      const VkShaderCreateFlagsMESA internal_flags =
+         vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout);
 
       vk_pipeline_hash_precomp_shader_stage(device, pipeline_flags, pCreateInfo->pNext,
                                             &pCreateInfo->stage, stage);
@@ -2382,6 +2433,7 @@ vk_get_compute_pipeline_compile_info(struct vk_pipeline_stage *stage,
                           sizeof(stage->precomp_key));
 
       _mesa_blake3_update(&blake3_ctx, &shader_flags, sizeof(shader_flags));
+      _mesa_blake3_update(&blake3_ctx, &internal_flags, sizeof(internal_flags));
 
       blake3_hash features_blake3;
       ops->hash_state(device->physical, NULL /* state */,
@@ -2447,6 +2499,8 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
    VkShaderCreateFlagsEXT shader_flags =
       vk_pipeline_to_shader_flags(pipeline->base.flags, MESA_SHADER_COMPUTE,
                                   pipeline_layout);
+   const VkShaderCreateFlagsMESA internal_flags =
+      vk_pipeline_to_internal_flags(pipeline->base.flags, pipeline_layout);
 
    /* vk_device_shader_ops::compile() consumes the NIR regardless of whether
     * or not it succeeds and only generates shaders on success. Once compile()
@@ -2455,6 +2509,7 @@ vk_pipeline_compile_compute_stage(struct vk_device *device,
    struct vk_shader_compile_info compile_info = {
       .stage = stage->stage,
       .flags = shader_flags,
+      .internal_flags = stage->precomp->internal_flags | internal_flags,
       .next_stage_mask = 0,
       .nir = nir,
       .robustness = &stage->precomp->rs,
@@ -2834,6 +2889,7 @@ stages_mask(uint32_t stage_count, struct vk_pipeline_stage *stages)
 static void
 hash_rt_parameters(struct mesa_blake3 *blake3_ctx,
                    VkShaderCreateFlagsEXT shader_flags,
+                   VkShaderCreateFlagsMESA internal_flags,
                    VkPipelineCreateFlags2KHR _rt_flags,
                    const VkPushConstantRange *push_range,
                    struct vk_pipeline_layout *pipeline_layout)
@@ -2846,6 +2902,7 @@ hash_rt_parameters(struct mesa_blake3 *blake3_ctx,
       _rt_flags & MESA_VK_PIPELINE_RAY_TRACING_FLAGS;
 
    _mesa_blake3_update(blake3_ctx, &shader_flags, sizeof(shader_flags));
+   _mesa_blake3_update(blake3_ctx, &internal_flags, sizeof(internal_flags));
    _mesa_blake3_update(blake3_ctx, &rt_flags, sizeof(rt_flags));
 
    if (pipeline_layout != NULL) {
@@ -2879,8 +2936,10 @@ vk_pipeline_hash_rt_shader(struct vk_device *device,
    VkShaderCreateFlagsEXT shader_flags =
       vk_pipeline_to_shader_flags(pipeline_flags, stage->stage,
                                   pipeline_layout);
+   const VkShaderCreateFlagsMESA internal_flags =
+      vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout);
 
-   hash_rt_parameters(&blake3_ctx, shader_flags,
+   hash_rt_parameters(&blake3_ctx, shader_flags, internal_flags,
                       pipeline_flags,
                       push_range, pipeline_layout);
 
@@ -2927,8 +2986,11 @@ vk_pipeline_rehash_rt_linked_shaders(struct vk_device *device,
          VkShaderCreateFlagsEXT shader_flags =
             vk_pipeline_to_shader_flags(pipeline_flags, stages[i].stage,
                                         pipeline_layout);
+         const VkShaderCreateFlagsMESA internal_flags =
+            vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout);
 
-         hash_rt_parameters(&blake3_ctx, shader_flags, pipeline_flags,
+         hash_rt_parameters(&blake3_ctx, shader_flags, internal_flags,
+                            pipeline_flags,
                             push_range, pipeline_layout);
 
          /* Tie the shader to all the other shaders we're linking with */
@@ -3232,6 +3294,8 @@ vk_pipeline_compile_rt_shader(struct vk_device *device,
    VkShaderCreateFlagsEXT shader_flags =
       vk_pipeline_to_shader_flags(pipeline_flags, stage->stage,
                                   pipeline_layout);
+   const VkShaderCreateFlagsMESA internal_flags =
+      vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout);
 
    /* vk_device_shader_ops::compile() consumes the NIR regardless of
     * whether or not it succeeds and only generates shaders on success.
@@ -3241,6 +3305,7 @@ vk_pipeline_compile_rt_shader(struct vk_device *device,
    struct vk_shader_compile_info compile_info = {
       .stage = stage->stage,
       .flags = shader_flags,
+      .internal_flags = stage->precomp->internal_flags | internal_flags,
       .rt_flags = pipeline_flags & MESA_VK_PIPELINE_RAY_TRACING_FLAGS,
       .next_stage_mask = 0,
       .nir = nir,
@@ -3364,6 +3429,8 @@ vk_pipeline_compile_rt_shader_group(struct vk_device *device,
          .flags = vk_pipeline_to_shader_flags(pipeline_flags,
                                               stages[i].stage,
                                               pipeline_layout),
+         .internal_flags = precomp->internal_flags |
+                           vk_pipeline_to_internal_flags(pipeline_flags, pipeline_layout),
          .rt_flags = pipeline_flags & MESA_VK_PIPELINE_RAY_TRACING_FLAGS,
          .next_stage_mask = 0,
          .nir = vk_pipeline_precomp_shader_get_nir(precomp, nir_options),

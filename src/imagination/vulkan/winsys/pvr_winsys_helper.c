@@ -27,16 +27,21 @@
 #include <vulkan/vulkan.h>
 #include <xf86drm.h>
 
+#include "common/pvr_iface.h"
 #include "pco/pco_data.h"
 #include "pco_uscgen_programs.h"
 #include "pvr_pass.h"
-#include "pvr_pds.h"
 #include "pvr_types.h"
 #include "pvr_winsys.h"
 #include "pvr_winsys_helper.h"
 #include "pvr_ycbcr.h"
 #include "util/u_atomic.h"
 #include "vk_log.h"
+
+#include "pdsc/pdsc.h"
+#include "pdsc/pdsc_precomp_programs.h"
+#include "pdsc/pdsc_isa_pack.h"
+#include "pdsc/programs/pdsc_kick_usc.h"
 
 VkResult pvr_winsys_helper_display_buffer_create(struct pvr_winsys *const ws,
                                                  uint64_t size,
@@ -276,14 +281,18 @@ void pvr_winsys_helper_free_static_memory(
    pvr_buffer_destroy_and_unmap(general_vma);
 }
 
-static uint32_t get_doutu_sample_rate(void);
+static uint32_t get_doutu_sample_rate(void)
+{
+   return PDSC_DOUTU_SAMPLE_RATE_INSTANCE;
+}
 
 static void pvr_setup_static_vdm_sync(uint8_t *const pds_ptr,
                                       uint64_t pds_sync_offset_in_bytes,
                                       uint8_t *const usc_ptr,
                                       uint64_t usc_sync_offset_in_bytes)
 {
-   struct pvr_pds_kickusc_program ppp_state_update_program = { 0 };
+   /* we pass 0 to pdsc_features to avoid a circular dependency */
+   pdsc_program *p = pdsc_precomp_kick_usc_variant(NULL, 0);
    const pco_precomp_data *precomp_data =
       (pco_precomp_data *)pco_usclib_common[VS_NOP_COMMON];
 
@@ -291,29 +300,28 @@ static void pvr_setup_static_vdm_sync(uint8_t *const pds_ptr,
           precomp_data->binary,
           precomp_data->size_dwords * sizeof(uint32_t));
 
-   pvr_pds_setup_doutu(&ppp_state_update_program.usc_task_control,
-                       usc_sync_offset_in_bytes,
-                       precomp_data->temps,
-                       get_doutu_sample_rate(),
-                       false);
+   void *patch_addr =
+      pdsc_program_write_linked(p, pds_ptr + pds_sync_offset_in_bytes, 32);
 
-   pvr_pds_kick_usc(&ppp_state_update_program,
-                    (uint32_t *)&pds_ptr[pds_sync_offset_in_bytes],
-                    0,
-                    false,
-                    PDS_GENERATE_CODEDATA_SEGMENTS);
+   struct pdsc_doutu_src0 doutu = {
+      .exe_off = usc_sync_offset_in_bytes,
+      .temps = precomp_data->temps,
+      .sample_rate = get_doutu_sample_rate(),
+   };
+
+   pdsc_patch_kick_usc(p, &doutu, patch_addr);
 }
 
 static void
 pvr_setup_static_pixel_event_program(uint8_t *const pds_ptr,
                                      uint64_t pds_eot_offset_in_bytes)
 {
-   struct pvr_pds_event_program pixel_event_program = { 0 };
+   /* we pass 0 to pdsc_features to avoid a circular dependency */
+   pdsc_program *p = pdsc_precomp_pixel_event_eor_variant(NULL, 0);
 
-   pvr_pds_generate_pixel_event(&pixel_event_program,
-                                (uint32_t *)&pds_ptr[pds_eot_offset_in_bytes],
-                                PDS_GENERATE_CODE_SEGMENT,
-                                NULL);
+   memcpy(&pds_ptr[pds_eot_offset_in_bytes],
+          pdsc_program_code(p),
+          pdsc_program_code_size(p));
 }
 
 VkResult
@@ -362,13 +370,4 @@ err_pvr_srv_winsys_buffer_unmap_general:
 
 err_out:
    return result;
-}
-
-/* Leave this at the very end, to avoid leakage of HW-defs here */
-#define PVR_BUILD_ARCH_ROGUE
-#include "pvr_csb.h"
-
-static uint32_t get_doutu_sample_rate(void)
-{
-   return ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE;
 }

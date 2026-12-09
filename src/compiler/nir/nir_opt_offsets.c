@@ -274,10 +274,12 @@ try_fold_shared2(nir_builder *b,
    uint32_t excess_normal = 0, excess_st64 = 0;
    bool normal = decrease_shared2_offsets(offset0, offset1, comp_size, &excess_normal);
    bool st64 = decrease_shared2_offsets(offset0, offset1, 64 * comp_size, &excess_st64);
+   if (!normal && !st64)
+      return modified_shader;
+
    /* Use ST64 if the normal mode is impossible or using ST64 saves an addition. */
    st64 &= !normal || (excess_normal > 0 && excess_st64 == 0);
    uint32_t excess = st64 ? excess_st64 : excess_normal;
-   assert(st64 || normal);
 
    if (excess == const_offset && !modified_shader)
       return false;
@@ -401,6 +403,19 @@ process_instr(nir_builder *b, nir_instr *instr, void *s)
       return try_fold_load_store(b, intrin, state, 1, 0, get_max(state, intrin, state->options->global_max), need_nuw);
    case nir_intrinsic_store_global_offset:
       return try_fold_load_store(b, intrin, state, 2, 0, get_max(state, intrin, state->options->global_max), need_nuw);
+
+   case nir_intrinsic_load_global_pan:
+      return try_fold_load_store(b, intrin, state, 0, INT16_MIN, INT16_MAX, false);
+   case nir_intrinsic_store_global_pan:
+   case nir_intrinsic_store_global_psiz_pan:
+      return try_fold_load_store(b, intrin, state, 1, INT16_MIN, INT16_MAX, false);
+   case nir_intrinsic_load_global_cvt_pan:
+      return try_fold_load_store(b, intrin, state, 0, 0, UINT8_MAX, false);
+   case nir_intrinsic_store_global_cvt_pan:
+      return try_fold_load_store(b, intrin, state, 1, 0, UINT8_MAX, false);
+   case nir_intrinsic_global_atomic_pan:
+   case nir_intrinsic_global_atomic_swap_pan:
+      return try_fold_load_store(b, intrin, state, 0, 0, UINT8_MAX, false);
 
    default:
       return false;

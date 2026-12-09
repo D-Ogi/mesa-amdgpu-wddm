@@ -85,6 +85,24 @@ r300_should_vectorize_instr(const nir_instr *instr, const void *data)
    if (instr->type != nir_instr_type_alu)
       return 0;
 
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+
+   /* The hardware computes one component at a time. Packing the results
+    * can add moves when their users need different channels.
+    */
+   switch (alu->op) {
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_fexp2:
+   case nir_op_flog2:
+   case nir_op_fsin:
+   case nir_op_fcos:
+   case nir_op_fpow:
+      return 1;
+   default:
+      break;
+   }
+
    /* Vectorization can make the constant layout worse and increase
     * the constant register usage. The worst scenario is vectorization
     * of lowered indirect register access, where we access i-th element
@@ -105,7 +123,6 @@ r300_should_vectorize_instr(const nir_instr *instr, const void *data)
     * So for now just don't vectorize anything that loads constants.
     */
    if (*too_many_ubos) {
-      nir_alu_instr *alu = nir_instr_as_alu(instr);
       unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
       for (unsigned i = 0; i < num_srcs; i++) {
          if (nir_src_is_const(alu->src[i].src)) {
@@ -206,6 +223,34 @@ r300_alu_to_scalar_filter_cb(const nir_instr *instr, const void *data)
 
    nir_alu_instr *alu = nir_instr_as_alu(instr);
    switch (alu->op) {
+   case nir_op_fdot2:
+      /* Expose MADs in normal reconstruction from squared vec2 lengths. */
+      return *(const bool *)data && nir_alu_srcs_equal(alu, alu, 0, 1);
+   case nir_op_fmul:
+   case nir_op_fadd:
+   case nir_op_fneg: {
+      if (!*(const bool *)data)
+         return false;
+
+      /* Scalarize zeros mixed with computed components to allow per-channel
+       * constant folding, but leave constant vectors intact to avoid extra
+       * moves rebuilding their users.
+       */
+      unsigned zero_components = 0;
+      for (unsigned i = 0; i < alu->def.num_components; i++) {
+         for (unsigned j = 0; j < nir_op_infos[alu->op].num_inputs; j++) {
+            if (nir_src_is_const(alu->src[j].src))
+               continue;
+            nir_scalar src = nir_scalar_resolved(alu->src[j].src.ssa,
+                                                 alu->src[j].swizzle[i]);
+            if (nir_scalar_is_const(src) && nir_scalar_as_float(src) == 0.0) {
+               zero_components++;
+               break;
+            }
+         }
+      }
+      return zero_components && zero_components < alu->def.num_components;
+   }
    case nir_op_ball_fequal2:
    case nir_op_ball_fequal3:
    case nir_op_ball_fequal4:
@@ -232,6 +277,7 @@ void
 r300_optimize_nir(struct nir_shader *s, struct r300_screen *screen)
 {
    bool is_r500 = screen->caps.is_r500;
+   bool scalarize_fs_alu = s->info.stage == MESA_SHADER_FRAGMENT && !is_r500;
 
    if (s->info.stage == MESA_SHADER_VERTEX && screen->caps.has_tcl) {
       /* There is no HW support for gl_ClipVertex, so we just remove it early. */
@@ -263,19 +309,22 @@ r300_optimize_nir(struct nir_shader *s, struct r300_screen *screen)
    if (s->info.stage == MESA_SHADER_FRAGMENT && !is_r500)
       NIR_PASS(_, s, r300_nir_stub_deriv);
 
+   NIR_PASS(_, s, nir_opt_reassociate_matrix_mul);
+
    bool progress;
    do {
       progress = false;
       NIR_PASS(_, s, nir_lower_vars_to_ssa);
 
-      NIR_PASS(progress, s, nir_lower_alu_to_scalar, r300_alu_to_scalar_filter_cb, NULL);
+      NIR_PASS(progress, s, nir_lower_alu_to_scalar, r300_alu_to_scalar_filter_cb,
+               &scalarize_fs_alu);
       NIR_PASS(progress, s, nir_opt_copy_prop);
       NIR_PASS(progress, s, r300_nir_lower_flrp);
       NIR_PASS(progress, s, nir_opt_algebraic);
       if (s->info.stage == MESA_SHADER_VERTEX) {
          if (!is_r500)
             NIR_PASS(progress, s, r300_nir_lower_bool_to_float);
-         NIR_PASS(progress, s, r300_nir_fuse_fround_d3d9);
+         NIR_PASS(progress, s, r300_nir_opt_vs_rounding);
       }
       NIR_PASS(progress, s, nir_opt_constant_folding);
       NIR_PASS(progress, s, nir_opt_remove_phis);

@@ -5,13 +5,13 @@
  */
 #include "asahi/lib/agx_abi.h"
 #include "compiler/libcl/libcl.h"
+#include "compiler/shader_enums.h"
 #include "libagx_intrinsics.h"
 #include <agx_pack.h>
 
-uint3
+uint4
 libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
-           unsigned nr_comps, bool is_buffer, bool is_1d, bool is_2d,
-           bool is_cube, bool is_array)
+           unsigned nr_comps, enum glsl_sampler_dim dim, bool is_array)
 {
    agx_unpack(NULL, ptr, TEXTURE, d);
 
@@ -25,11 +25,12 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    /* Buffer textures are lowered to 2D so the original size is irrecoverable.
     * Instead, we stash it in the software-defined section.
     */
-   if (is_buffer)
-      return d.buffer_size_sw;
+   if (dim == GLSL_SAMPLER_DIM_BUF)
+      return (uint4)(d.buffer_size_sw, 0, 0, 1);
 
    /* Load standard dimensions */
-   uint3 size = (uint3)(d.width, d.height, d.depth);
+   uint nr_levels = d.last_level - d.first_level + 1;
+   uint4 size = (uint4)(d.width, d.height, d.depth, nr_levels);
    lod += d.first_level;
 
    /* Linear 2D arrays are special.
@@ -37,11 +38,11 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
     * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
     * this just gets used internally for blits.
     */
-   if (is_2d && is_array && d.layout == AGX_LAYOUT_LINEAR)
+   if (dim == GLSL_SAMPLER_DIM_2D && is_array && d.layout == AGX_LAYOUT_LINEAR)
       size.z = d.depth_linear;
 
    /* 1D Arrays have their second component as the layer count */
-   if (is_1d && is_array)
+   if (dim == GLSL_SAMPLER_DIM_1D && is_array)
       size.y = size.z;
 
    /* Adjust for LOD, do not adjust array size */
@@ -56,7 +57,7 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    /* Cube maps have equal width and height, we save some instructions by only
     * reading one. Dead code elimination will remove the redundant instructions.
     */
-   if (is_cube)
+   if (dim == GLSL_SAMPLER_DIM_CUBE)
       size.y = size.x;
 
    return size;
@@ -73,17 +74,6 @@ libagx_texture_samples(constant struct agx_texture_packed *ptr)
 
    /* We may assume the input is multisampled, so just check the samples */
    return (d.samples == AGX_SAMPLE_COUNT_2) ? 2 : 4;
-}
-
-uint
-libagx_texture_levels(constant struct agx_texture_packed *ptr)
-{
-   agx_unpack(NULL, ptr, TEXTURE, d);
-
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-   else
-      return (d.last_level - d.first_level) + 1;
 }
 
 /*
@@ -158,12 +148,18 @@ libagx_twiddle_coordinates(ushort2 coord, uint16_t tile_w_px,
 }
 
 uint64_t
-libagx_image_texel_address(constant const struct agx_pbe_packed *ptr,
-                           uint4 coord, uint sample_idx,
-                           uint bytes_per_sample_B, bool is_1d, bool is_msaa,
-                           bool is_layered, bool return_index)
+libagx_texel_address(constant const struct agx_pbe_packed *ptr, uint4 coord,
+                     uint sample_idx, uint bytes_per_sample_B,
+                     enum glsl_sampler_dim dim, bool is_array,
+                     bool return_index)
 {
    agx_unpack(NULL, ptr, PBE, d);
+
+   if (dim == GLSL_SAMPLER_DIM_BUF) {
+      uint32_t x_el = d.buffer_offset_sw + coord.x;
+      return return_index ? coord.x
+                          : d.buffer + (uint64_t)(x_el * bytes_per_sample_B);
+   }
 
    /* We do not allow atomics on linear 2D or linear 2D arrays, as there are no
     * known use cases. So we're twiddled in this path, unless we're handling a
@@ -172,11 +168,11 @@ libagx_image_texel_address(constant const struct agx_pbe_packed *ptr,
     * buffer path, for 1D arrays.)
     */
    uint total_px;
-   if (is_1d) {
+   if (dim == GLSL_SAMPLER_DIM_1D) {
       total_px = coord.x;
    } else {
       uint aligned_width_px;
-      if (is_msaa) {
+      if (dim == GLSL_SAMPLER_DIM_MS) {
          aligned_width_px = d.aligned_width_msaa_sw;
       } else {
          uint width_px = max(d.width >> d.level, 1u);
@@ -188,10 +184,10 @@ libagx_image_texel_address(constant const struct agx_pbe_packed *ptr,
                                     d.tile_height_sw, aligned_width_px);
    }
 
-   uint samples_log2 = is_msaa ? d.sample_count_log2_sw : 0;
+   uint samples_log2 = dim == GLSL_SAMPLER_DIM_MS ? d.sample_count_log2_sw : 0;
 
-   if (is_layered) {
-      total_px += coord[is_1d ? 1 : 2] *
+   if (is_array || dim == GLSL_SAMPLER_DIM_CUBE || dim == GLSL_SAMPLER_DIM_3D) {
+      total_px += coord[dim == GLSL_SAMPLER_DIM_1D ? 1 : 2] *
                   ((d.layer_stride_sw / bytes_per_sample_B) >> samples_log2);
    }
 
@@ -200,18 +196,8 @@ libagx_image_texel_address(constant const struct agx_pbe_packed *ptr,
    if (return_index)
       return total_sa;
    else
-      return (d.buffer + (is_msaa ? 0 : d.level_offset_sw)) +
+      return (d.buffer + (dim == GLSL_SAMPLER_DIM_MS ? 0 : d.level_offset_sw)) +
              (uint64_t)total_sa * bytes_per_sample_B;
-}
-
-uint64_t
-libagx_buffer_texel_address(constant const struct agx_pbe_packed *ptr,
-                            uint4 coord, uint bytes_per_pixel_B)
-{
-   agx_unpack(NULL, ptr, PBE, d);
-
-   uint32_t x_el = d.buffer_offset_sw + coord.x;
-   return d.buffer + (uint64_t)(x_el * bytes_per_pixel_B);
 }
 
 /* Buffer texture lowerings */

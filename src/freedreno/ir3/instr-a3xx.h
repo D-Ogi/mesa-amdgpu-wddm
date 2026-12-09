@@ -6,8 +6,6 @@
 #ifndef INSTR_A3XX_H_
 #define INSTR_A3XX_H_
 
-#define PACKED __attribute__((__packed__))
-
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -206,6 +204,8 @@ typedef enum {
    OPC_MAD_F32_MUL2    = _OPC(3, 26),
    OPC_MAD_F16_DIV2    = _OPC(3, 27),
    OPC_MAD_F32_DIV2    = _OPC(3, 28),
+   OPC_MAD32_U16       = _OPC(3, 29),
+   OPC_MAD32_BF16      = _OPC(3, 30),
 
    /* category 4: */
    OPC_RCP             = _OPC(4, 0),
@@ -528,6 +528,7 @@ regid(int num, int comp)
 /* special registers: */
 #define REG_A0 61 /* address register */
 #define REG_A0_X regid(REG_A0, 0)
+#define REG_A1_X regid(REG_A0, 1)
 #define REG_P0 62 /* predicate register */
 #define REG_P0_X regid(REG_P0, 0) /* p0.x */
 
@@ -610,27 +611,49 @@ typedef enum {
 } cat6_desc_mode_t;
 
 static inline bool
-is_sat_compatible(opc_t opc)
+is_cat2_float(opc_t opc)
 {
-   /* On a6xx saturation doesn't work on cat4 */
-   if (opc_cat(opc) != 2 && opc_cat(opc) != 3)
-      return false;
-
    switch (opc) {
-   /* On a3xx and a6xx saturation doesn't work on bary.f/flat.b */
-   case OPC_BARY_F:
-   case OPC_FLAT_B:
-   /* On a6xx saturation doesn't work on sel.* */
-   case OPC_SEL_B16:
-   case OPC_SEL_B32:
-   case OPC_SEL_S16:
-   case OPC_SEL_S32:
+   case OPC_ADD_F:
+   case OPC_MIN_F:
+   case OPC_MAX_F:
+   case OPC_MUL_F:
+   case OPC_SIGN_F:
+   case OPC_CMPS_F:
+   case OPC_ABSNEG_F:
+   case OPC_CMPV_F:
+   case OPC_FLOOR_F:
+   case OPC_CEIL_F:
+   case OPC_RNDNE_F:
+   case OPC_RNDAZ_F:
+   case OPC_TRUNC_F:
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+static inline bool
+is_cat3_float(opc_t opc)
+{
+   switch (opc) {
+   case OPC_MAD_F16:
+   case OPC_MAD_F32:
    case OPC_SEL_F16:
    case OPC_SEL_F32:
-      return false;
-   default:
       return true;
+   default:
+      return false;
    }
+}
+
+/* Is (sat) equivalent to fsat? */
+static inline bool
+sat_is_fsat(opc_t opc)
+{
+   /* On a6xx saturation doesn't work on cat4 */
+   return is_cat2_float(opc) || is_cat3_float(opc);
 }
 
 static inline bool
@@ -786,44 +809,6 @@ is_isam(opc_t opc)
    case OPC_ISAM:
    case OPC_ISAML:
    case OPC_ISAMM:
-      return true;
-   default:
-      return false;
-   }
-}
-
-static inline bool
-is_cat2_float(opc_t opc)
-{
-   switch (opc) {
-   case OPC_ADD_F:
-   case OPC_MIN_F:
-   case OPC_MAX_F:
-   case OPC_MUL_F:
-   case OPC_SIGN_F:
-   case OPC_CMPS_F:
-   case OPC_ABSNEG_F:
-   case OPC_CMPV_F:
-   case OPC_FLOOR_F:
-   case OPC_CEIL_F:
-   case OPC_RNDNE_F:
-   case OPC_RNDAZ_F:
-   case OPC_TRUNC_F:
-      return true;
-
-   default:
-      return false;
-   }
-}
-
-static inline bool
-is_cat3_float(opc_t opc)
-{
-   switch (opc) {
-   case OPC_MAD_F16:
-   case OPC_MAD_F32:
-   case OPC_SEL_F16:
-   case OPC_SEL_F32:
       return true;
    default:
       return false;

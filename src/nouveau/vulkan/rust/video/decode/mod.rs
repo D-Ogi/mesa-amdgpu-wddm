@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 use crate::ffi;
+use crate::video::catch_panic;
+use crate::Result;
 use nv_push_rs;
 use nvidia_headers::classes::cl906f::mthd as cl906f;
 use nvidia_headers::classes::clc5b0::NVC5B0_VIDEO_DECODER;
@@ -25,7 +27,7 @@ pub(crate) trait VideoDecoder {
         &mut self,
         cmd: &mut ffi::nvk_cmd_buffer,
         frame_info: &ffi::VkVideoDecodeInfoKHR,
-    ) -> Result<(), ffi::VkResult>;
+    ) -> Result;
 }
 
 #[unsafe(no_mangle)]
@@ -42,7 +44,7 @@ pub extern "C" fn nvk_video_create_video_session(
 pub extern "C" fn nvk_video_destroy_video_session(
     vid: &mut ffi::nvk_video_session,
 ) {
-    drop(unsafe { Box::from_raw(vid.rust as *mut SessionData) });
+    drop(unsafe { Box::from_raw(vid.rust.cast::<SessionData>()) });
 }
 
 /// Cast the opaque `nvk_video_session::rust` pointer to a mutable reference to
@@ -56,7 +58,7 @@ pub extern "C" fn nvk_video_destroy_video_session(
 fn to_session<'a>(cmd_buf: *mut ffi::nvk_cmd_buffer) -> &'a mut SessionData {
     unsafe {
         let video = (*cmd_buf).state.video;
-        let rust_ptr = (*video.vid).rust as *mut SessionData;
+        let rust_ptr = (*video.vid).rust.cast::<SessionData>();
 
         // SAFETY: Vulkan requires external synchronization for the command
         // buffer being recorded and for the video session bound to it
@@ -100,10 +102,14 @@ pub extern "C" fn nvk_cmd_buffer_begin_video_decode(
 pub extern "C" fn nvk_video_cmd_begin_video_coding_khr(
     cmd: &mut ffi::nvk_cmd_buffer,
     begin_info: &ffi::VkVideoBeginCodingInfoKHR,
-) {
-    let session = to_session(cmd);
+) -> ffi::VkResult {
+    catch_panic(|| {
+        let session = to_session(cmd);
 
-    session.decoder.begin(cmd, &begin_info);
+        session.decoder.begin(cmd, &begin_info);
+        ffi::VK_SUCCESS
+    })
+    .unwrap_or(ffi::VK_ERROR_UNKNOWN)
 }
 
 #[unsafe(no_mangle)]
@@ -111,11 +117,14 @@ pub extern "C" fn nvk_video_cmd_decode_video_khr(
     cmd: &mut ffi::nvk_cmd_buffer,
     frame_info: &ffi::VkVideoDecodeInfoKHR,
 ) -> ffi::VkResult {
-    let session = to_session(cmd);
+    catch_panic(|| {
+        let session = to_session(cmd);
 
-    session
-        .decoder
-        .decode(cmd, &frame_info)
-        .err()
-        .unwrap_or(ffi::VK_SUCCESS)
+        session
+            .decoder
+            .decode(cmd, &frame_info)
+            .err()
+            .unwrap_or(ffi::VK_SUCCESS)
+    })
+    .unwrap_or(ffi::VK_ERROR_UNKNOWN)
 }

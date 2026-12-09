@@ -232,7 +232,11 @@ lower_mem_load(nir_builder *b, nir_intrinsic_instr *intrin,
             nir_intrinsic_set_base(load, base_aligned);
          }
 
-         if (nir_intrinsic_has_range(load)) {
+         if (nir_intrinsic_has_range_base(load)) {
+            /* TODO: Calculate a smaller range if needed. */
+            nir_intrinsic_set_range_base(load, 0);
+            nir_intrinsic_set_range(load, ~0);
+         } else if (nir_intrinsic_has_range(load)) {
             assert(nir_intrinsic_has_base(load));
             const uint64_t orig_range = nir_intrinsic_range(load);
             const uint32_t requested_bytes_read =
@@ -535,6 +539,7 @@ intrin_to_variable_mode(nir_intrinsic_op intrin)
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_bounded:
    case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
    case nir_intrinsic_load_global_offset:
    case nir_intrinsic_store_global_offset:
       return nir_var_mem_global;
@@ -596,6 +601,7 @@ lower_mem_access_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
       return lower_mem_load(b, intrin, state->callback, state->cb_data);
 
    case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
    case nir_intrinsic_store_global_offset:
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_store_shared:

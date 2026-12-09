@@ -175,6 +175,28 @@ lower_bindless_instr(nir_builder *b, nir_instr *instr, void *data)
       return lower_bindless_image_intr(b, intr, options);
    case nir_intrinsic_vulkan_resource_index:
       return lower_vulkan_resource_index(b, intr, options);
+   case nir_intrinsic_load_vulkan_descriptor: {
+      /* SSBO resource indices lowered above are already (heap index, offset)
+       * pairs. Keep load_vulkan_descriptor for direct SSBO memory accesses so
+       * nir_to_dxil emits one hoisted createHandleFromHeap, and only rewrite
+       * non-direct uses (phi, select, comparisons, etc.) to the raw heap
+       * index so DXIL handles never enter them. Resource indices this pass
+       * doesn't lower (sets past num_descriptor_sets) keep their descriptor
+       * load.
+       */
+      if (nir_intrinsic_desc_type(intr) != nir_descriptor_type_storage_buffer)
+         return false;
+      nir_intrinsic_instr *idx = nir_src_as_intrinsic(intr->src[0]);
+      if (idx && idx->intrinsic == nir_intrinsic_vulkan_resource_index)
+         return false;
+      bool progress = dxil_nir_replace_non_direct_ssbo_desc_uses(
+         b, &intr->def, intr->src[0].ssa);
+      if (nir_def_is_unused(&intr->def)) {
+         nir_instr_remove(&intr->instr);
+         progress = true;
+      }
+      return progress;
+   }
    default:
       return false;
    }
@@ -284,7 +306,8 @@ lower_buffer_device_address(nir_builder *b, nir_intrinsic_instr *intr, void *dat
    b->cursor = nir_after_instr(&old_head->instr);
    nir_def *pointer = old_head->parent.ssa;
    nir_def *offset = nir_unpack_64_2x32_split_x(b, pointer);
-   nir_def *index = nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, pointer), 0xffffff);
+   /* Mask off the tag in bits 52-63. */
+   nir_def *index = nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, pointer), 0xfffff);
 
    nir_def *descriptor = nir_load_vulkan_descriptor(b, 2, 32, nir_vec2(b, index, offset),
                                                     .desc_type = nir_descriptor_type_storage_buffer);

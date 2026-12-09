@@ -60,6 +60,24 @@ genX(CmdBeginVideoCodingKHR)(VkCommandBuffer commandBuffer,
    }
 }
 
+static bool
+anv_video_rc_config_changed(const struct anv_video_rc_state *a,
+                            const struct anv_video_rc_state *b)
+{
+   return a->average_bitrate != b->average_bitrate ||
+          a->max_bitrate != b->max_bitrate ||
+          a->frame_rate_num != b->frame_rate_num ||
+          a->frame_rate_den != b->frame_rate_den ||
+          a->vbv_size_bits != b->vbv_size_bits ||
+          a->vbv_initial_fullness_bits != b->vbv_initial_fullness_bits ||
+          a->min_qp != b->min_qp ||
+          a->max_qp != b->max_qp ||
+          a->gop_frame_count != b->gop_frame_count ||
+          a->idr_period != b->idr_period ||
+          a->consecutive_b_frames != b->consecutive_b_frames ||
+          a->rc_flags != b->rc_flags;
+}
+
 void
 genX(CmdControlVideoCodingKHR)(VkCommandBuffer commandBuffer,
                                const VkVideoCodingControlInfoKHR *pCodingControlInfo)
@@ -71,8 +89,15 @@ genX(CmdControlVideoCodingKHR)(VkCommandBuffer commandBuffer,
          flush.VideoPipelineCacheInvalidate = 1;
       }
 
-      if (pCodingControlInfo->flags &  VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR)
-         cmd_buffer->video.vid->rc.frame_counter = 0;
+      /* From the Vulkan 1.4 spec, "Video Coding Control":
+       *
+       *    "For encode sessions, the reset operation returns rate control
+       *    configuration to implementation default settings and sets the
+       *    video encode quality level to zero."
+       */
+      struct anv_video_session *vid = cmd_buffer->video.vid;
+      vid->rc_mode = VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DEFAULT_KHR;
+      memset(&vid->rc, 0, sizeof(vid->rc));
    }
 
    if (pCodingControlInfo->flags &  VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR) {
@@ -80,6 +105,8 @@ genX(CmdControlVideoCodingKHR)(VkCommandBuffer commandBuffer,
          vk_find_struct_const(pCodingControlInfo->pNext, VIDEO_ENCODE_RATE_CONTROL_INFO_KHR);
       struct anv_video_session *vid = cmd_buffer->video.vid;
       struct anv_video_rc_state *rc = &vid->rc;
+      const struct anv_video_rc_state old_rc = *rc;
+      const VkVideoEncodeRateControlModeFlagBitsKHR old_rc_mode = vid->rc_mode;
 
       vid->rc_mode = rate_control_info->rateControlMode;
 
@@ -102,7 +129,18 @@ genX(CmdControlVideoCodingKHR)(VkCommandBuffer commandBuffer,
             vk_find_struct_const(layer->pNext, VIDEO_ENCODE_H265_RATE_CONTROL_LAYER_INFO_KHR);
          const VkVideoEncodeH264RateControlLayerInfoKHR *h264_layer =
             vk_find_struct_const(layer->pNext, VIDEO_ENCODE_H264_RATE_CONTROL_LAYER_INFO_KHR);
-         if (h265_layer) {
+         const VkVideoEncodeAV1RateControlLayerInfoKHR *av1_layer =
+            vk_find_struct_const(layer->pNext, VIDEO_ENCODE_AV1_RATE_CONTROL_LAYER_INFO_KHR);
+         if (av1_layer) {
+            if (av1_layer->useMinQIndex)
+               rc->min_qp = MIN3(av1_layer->minQIndex.intraQIndex,
+                                 av1_layer->minQIndex.predictiveQIndex,
+                                 av1_layer->minQIndex.bipredictiveQIndex);
+            if (av1_layer->useMaxQIndex)
+               rc->max_qp = MAX3(av1_layer->maxQIndex.intraQIndex,
+                                 av1_layer->maxQIndex.predictiveQIndex,
+                                 av1_layer->maxQIndex.bipredictiveQIndex);
+         } else if (h265_layer) {
             if (h265_layer->useMinQp)
                rc->min_qp = MIN3(h265_layer->minQp.qpI, h265_layer->minQp.qpP, h265_layer->minQp.qpB);
             if (h265_layer->useMaxQp)
@@ -119,7 +157,13 @@ genX(CmdControlVideoCodingKHR)(VkCommandBuffer commandBuffer,
          vk_find_struct_const(pCodingControlInfo->pNext, VIDEO_ENCODE_H265_RATE_CONTROL_INFO_KHR);
       const VkVideoEncodeH264RateControlInfoKHR *h264_rc =
          vk_find_struct_const(pCodingControlInfo->pNext, VIDEO_ENCODE_H264_RATE_CONTROL_INFO_KHR);
-      if (h265_rc) {
+      const VkVideoEncodeAV1RateControlInfoKHR *av1_rc =
+         vk_find_struct_const(pCodingControlInfo->pNext, VIDEO_ENCODE_AV1_RATE_CONTROL_INFO_KHR);
+      if (av1_rc) {
+         rc->gop_frame_count = av1_rc->gopFrameCount;
+         rc->idr_period = av1_rc->keyFramePeriod;
+         rc->consecutive_b_frames = av1_rc->consecutiveBipredictiveFrameCount;
+      } else if (h265_rc) {
          rc->gop_frame_count = h265_rc->gopFrameCount;
          rc->idr_period = h265_rc->idrPeriod;
          rc->consecutive_b_frames = h265_rc->consecutiveBFrameCount;
@@ -130,6 +174,9 @@ genX(CmdControlVideoCodingKHR)(VkCommandBuffer commandBuffer,
          rc->consecutive_b_frames = h264_rc->consecutiveBFrameCount;
          rc->rc_flags = h264_rc->flags;
       }
+
+      if (vid->rc_mode != old_rc_mode || anv_video_rc_config_changed(&old_rc, rc))
+         rc->brc_reset = true;
    }
 }
 
@@ -318,6 +365,10 @@ anv_h265_decode_video(struct anv_cmd_buffer *cmd_buffer,
    }
 
    anv_batch_emit(&cmd_buffer->batch, GENX(VD_CONTROL_STATE), cs) {
+#if INTEL_WA_16021867713_GFX_VER
+      cs.VDBOXPipelineArchitectureClockgateDisable =
+         intel_needs_workaround(cmd_buffer->device->info, 16021867713);
+#endif
       cs.PipelineInitialization = true;
    }
 
@@ -502,13 +553,15 @@ anv_h265_decode_video(struct anv_cmd_buffer *cmd_buffer,
       anv_address_add(src_buffer->address, frame_info->srcBufferOffset);
 
    anv_batch_emit(&cmd_buffer->batch, GENX(HCP_IND_OBJ_BASE_ADDR_STATE), indirect) {
-      indirect.HCPIndirectBitstreamObjectBaseAddress = anv_address_align_down(src_addr, 4096);
+      indirect.HCPIndirectBitstreamObjectBaseAddress =
+         anv_address_align_down(cmd_buffer->device->info, src_addr, 4096);
 
       indirect.HCPIndirectBitstreamObjectAddressAttributes =
          ANV_VID_ATTR(cmd_buffer->device, src_buffer->address.bo);
 
       indirect.HCPIndirectBitstreamObjectAccessUpperBound =
-         anv_address_align(anv_address_add(src_addr, frame_info->srcBufferRange), 4096);
+         anv_address_align(cmd_buffer->device->info,
+                           anv_address_add(src_addr, frame_info->srcBufferRange), 4096);
 
       indirect.HCPIndirectCUObjectAddressAttributes =
          ANV_VID_ATTR(cmd_buffer->device, NULL);
@@ -719,6 +772,10 @@ anv_h265_decode_video(struct anv_cmd_buffer *cmd_buffer,
 
 #if GFX_VER >= 12
    anv_batch_emit(&cmd_buffer->batch, GENX(VD_CONTROL_STATE), cs) {
+#if INTEL_WA_16021867713_GFX_VER
+      cs.VDBOXPipelineArchitectureClockgateDisable =
+         intel_needs_workaround(cmd_buffer->device->info, 16021867713);
+#endif
       cs.MemoryImplicitFlush = true;
    }
 #endif
@@ -859,7 +916,8 @@ anv_h264_decode_video(struct anv_cmd_buffer *cmd_buffer,
       anv_address_add(src_buffer->address, frame_info->srcBufferOffset);
 
    anv_batch_emit(&cmd_buffer->batch, GENX(MFX_IND_OBJ_BASE_ADDR_STATE), index_obj) {
-      index_obj.MFXIndirectBitstreamObjectAddress = anv_address_align_down(src_addr, 4096);
+      index_obj.MFXIndirectBitstreamObjectAddress =
+         anv_address_align_down(cmd_buffer->device->info, src_addr, 4096);
       index_obj.MFXIndirectBitstreamObjectAttributes =
          ANV_VID_ATTR(cmd_buffer->device, src_buffer->address.bo);
       index_obj.MFXIndirectMVObjectAttributes =
@@ -1028,7 +1086,7 @@ anv_h264_decode_video(struct anv_cmd_buffer *cmd_buffer,
       avc_directmode.POCList[33] = h264_pic_info->pStdPictureInfo->PicOrderCnt[1];
    }
 
-   uint32_t buffer_offset = anv_address_physical(src_addr) & 4095;
+   uint32_t buffer_offset = anv_address_physical(cmd_buffer->device->info, src_addr) & 4095;
 #define HEADER_OFFSET 3
    for (unsigned s = 0; s < h264_pic_info->sliceCount; s++) {
       bool last_slice = s == (h264_pic_info->sliceCount - 1);
@@ -1203,6 +1261,10 @@ anv_av1_decode_dummy(struct anv_cmd_buffer *cmd_buffer)
    };
 
    anv_batch_emit(&cmd_buffer->batch, GENX(AVP_VD_CONTROL_STATE), vd) {
+#if INTEL_WA_16021867713_GFX_VER
+      vd.VDControlState.VDBOXPipelineArchitectureClockgateDisable =
+         intel_needs_workaround(cmd_buffer->device->info, 16021867713);
+#endif
       vd.VDControlState.PipelineInitialization = 1;
    }
 
@@ -1498,6 +1560,10 @@ anv_av1_decode_dummy(struct anv_cmd_buffer *cmd_buffer)
    };
 
    anv_batch_emit(&cmd_buffer->batch, GENX(AVP_VD_CONTROL_STATE), vd) {
+#if INTEL_WA_16021867713_GFX_VER
+      vd.VDControlState.VDBOXPipelineArchitectureClockgateDisable =
+         intel_needs_workaround(cmd_buffer->device->info, 16021867713);
+#endif
       vd.VDControlState.MemoryImplicitFlush = 1;
    };
 
@@ -1548,6 +1614,10 @@ anv_av1_decode_video_tile(struct anv_cmd_buffer *cmd_buffer,
    };
 
    anv_batch_emit(&cmd_buffer->batch, GENX(AVP_VD_CONTROL_STATE), vd) {
+#if INTEL_WA_16021867713_GFX_VER
+      vd.VDControlState.VDBOXPipelineArchitectureClockgateDisable =
+         intel_needs_workaround(cmd_buffer->device->info, 16021867713);
+#endif
       vd.VDControlState.PipelineInitialization = 1;
    }
 
@@ -1981,7 +2051,8 @@ anv_av1_decode_video_tile(struct anv_cmd_buffer *cmd_buffer,
       anv_address_add(src_buffer->address, frame_info->srcBufferOffset);
 
    anv_batch_emit(&cmd_buffer->batch, GENX(AVP_IND_OBJ_BASE_ADDR_STATE), ind) {
-      ind.AVPIndirectBitstreamObjectBaseAddress = anv_address_align_down(src_addr, 4096);
+      ind.AVPIndirectBitstreamObjectBaseAddress =
+         anv_address_align_down(cmd_buffer->device->info, src_addr, 4096);
       ind.AVPIndirectBitstreamObjectAddressAttributes =
          ANV_VID_ATTR(cmd_buffer->device, src_buffer->address.bo);
 #if GFX_VERx10 >= 125
@@ -2523,12 +2594,17 @@ anv_av1_decode_video_tile(struct anv_cmd_buffer *cmd_buffer,
 
    anv_batch_emit(&cmd_buffer->batch, GENX(AVP_BSD_OBJECT), bsd) {
       bsd.TileIndirectBSDDataLength = av1_pic_info->pTileSizes[tile_idx];
-      bsd.TileIndirectDataStartAddress = (anv_address_physical(src_addr) & 4095) +
-                                         av1_pic_info->pTileOffsets[tile_idx];
+      bsd.TileIndirectDataStartAddress =
+         (anv_address_physical(cmd_buffer->device->info, src_addr) & 4095) +
+         av1_pic_info->pTileOffsets[tile_idx];
    };
 
    if (last_tile) {
       anv_batch_emit(&cmd_buffer->batch, GENX(AVP_VD_CONTROL_STATE), vd) {
+#if INTEL_WA_16021867713_GFX_VER
+         vd.VDControlState.VDBOXPipelineArchitectureClockgateDisable =
+            intel_needs_workaround(cmd_buffer->device->info, 16021867713);
+#endif
          vd.VDControlState.MemoryImplicitFlush = 1;
       }
 
@@ -3057,7 +3133,9 @@ anv_vp9_decode_video(struct anv_cmd_buffer *cmd_buffer,
                                 segmentation);
 
    struct anv_batch *pic_batch = &cmd_buffer->batch;
-   struct anv_batch pic_bb = { 0 };
+   struct anv_batch pic_bb = {
+      .devinfo = cmd_buffer->device->info,
+   };
    struct anv_state pic_bb_state = ANV_STATE_NULL;
    struct anv_address pic_bb_addr = ANV_NULL_ADDRESS;
    uint32_t *lft_atomic = NULL;
@@ -3088,6 +3166,10 @@ anv_vp9_decode_video(struct anv_cmd_buffer *cmd_buffer,
    }
 
    anv_batch_emit(&cmd_buffer->batch, GENX(VD_CONTROL_STATE), cs) {
+#if INTEL_WA_16021867713_GFX_VER
+      cs.VDBOXPipelineArchitectureClockgateDisable =
+         intel_needs_workaround(cmd_buffer->device->info, 16021867713);
+#endif
       cs.PipelineInitialization = true;
    }
 
@@ -3307,7 +3389,8 @@ anv_vp9_decode_video(struct anv_cmd_buffer *cmd_buffer,
       anv_address_add(src_buffer->address, frame_info->srcBufferOffset);
 
    anv_batch_emit(&cmd_buffer->batch, GENX(HCP_IND_OBJ_BASE_ADDR_STATE), indirect) {
-      indirect.HCPIndirectBitstreamObjectBaseAddress = anv_address_align_down(src_addr, 4096);
+      indirect.HCPIndirectBitstreamObjectBaseAddress =
+         anv_address_align_down(cmd_buffer->device->info, src_addr, 4096);
 
       indirect.HCPIndirectBitstreamObjectAddressAttributes =
          ANV_VID_ATTR(cmd_buffer->device, src_buffer->address.bo);
@@ -3536,11 +3619,17 @@ anv_vp9_decode_video(struct anv_cmd_buffer *cmd_buffer,
 
    anv_batch_emit(&cmd_buffer->batch, GENX(HCP_BSD_OBJECT), bsd) {
       bsd.IndirectBSDDataLength = frame_info->srcBufferRange - vp9_pic_info->compressedHeaderOffset;
-      bsd.IndirectBSDDataStartAddress = (anv_address_physical(src_addr) & 4095) + vp9_pic_info->compressedHeaderOffset;
+      bsd.IndirectBSDDataStartAddress =
+         (anv_address_physical(cmd_buffer->device->info, src_addr) & 4095) +
+         vp9_pic_info->compressedHeaderOffset;
    }
 
 #if GFX_VER >= 12
    anv_batch_emit(&cmd_buffer->batch, GENX(VD_CONTROL_STATE), cs) {
+#if INTEL_WA_16021867713_GFX_VER
+      cs.VDBOXPipelineArchitectureClockgateDisable =
+         intel_needs_workaround(cmd_buffer->device->info, 16021867713);
+#endif
       cs.MemoryImplicitFlush = true;
    }
 #endif

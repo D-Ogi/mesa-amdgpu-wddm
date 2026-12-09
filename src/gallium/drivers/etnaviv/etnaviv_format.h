@@ -27,7 +27,7 @@
 #ifndef ETNAVIV_FORMAT_H_
 #define ETNAVIV_FORMAT_H_
 
-#include "layout/eil_format.h"
+#include "layout/eil.h"
 #include "util/format/u_format.h"
 #include "pipe/p_state.h"
 #include <stdint.h>
@@ -53,7 +53,7 @@ get_texture_swiz(enum pipe_format fmt, unsigned swizzle_r,
 uint32_t
 translate_pe_format(enum pipe_format fmt, const struct etna_screen *screen);
 
-int
+bool
 translate_pe_format_rb_swap(enum pipe_format fmt, const struct etna_screen *screen);
 
 uint32_t

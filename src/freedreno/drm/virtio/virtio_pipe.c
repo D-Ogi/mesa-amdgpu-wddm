@@ -90,6 +90,9 @@ virtio_pipe_get_param(struct fd_pipe *pipe, enum fd_param_id param,
       return 0;
    case FD_UCHE_TRAP_BASE:
       return query_param(pipe, MSM_PARAM_UCHE_TRAP_BASE, value);
+   case FD_HIGHEST_BANK_BIT:
+      *value = virtio_dev->vdrm->caps.u.msm.highest_bank_bit;
+      return 0;
    default:
       ERROR_MSG("invalid param id: %d", param);
       return -1;
@@ -279,7 +282,10 @@ virtio_pipe_new(struct fd_device *dev, enum fd_pipe_id id, uint32_t prio)
 
    return pipe;
 fail:
-   if (pipe)
-      fd_pipe_del(pipe);
+   if (virtio_pipe) {
+      if (util_queue_is_initialized(&virtio_pipe->retire_queue))
+         util_queue_destroy(&virtio_pipe->retire_queue);
+      free(virtio_pipe);
+   }
    return NULL;
 }

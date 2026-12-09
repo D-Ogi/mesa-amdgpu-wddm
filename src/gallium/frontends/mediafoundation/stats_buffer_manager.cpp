@@ -74,6 +74,8 @@ PipeFormatToD3D12Format( enum pipe_format pipeFormat )
          return DXGI_FORMAT_R32_UINT;
       case PIPE_FORMAT_R8_SINT:
          return DXGI_FORMAT_R8_SINT;
+      case PIPE_FORMAT_R16_SINT:
+         return DXGI_FORMAT_R16_SINT;
       case PIPE_FORMAT_Y8_U8V8_420_UNORM:
          return DXGI_FORMAT_NV12;
       default:
@@ -245,7 +247,7 @@ stats_buffer_manager::stats_buffer_manager( void *logId,
                                             unsigned initial_pool_size,
                                             unsigned max_pool_size,
                                             HRESULT &hr )
-   : m_logId( logId ), m_spD3D12Device( pD3D12Device ), m_resourceGUID( resourceGUID ), m_pool( max_pool_size )
+   : m_logId( logId ), m_resourceGUID( resourceGUID ), m_spD3D12Device( pD3D12Device ), m_pool( max_pool_size )
 {
    hr = S_OK;
    m_template.target = PIPE_TEXTURE_2D;

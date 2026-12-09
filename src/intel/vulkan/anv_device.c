@@ -28,6 +28,7 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "drm-uapi/drm.h"
 #include <xf86drm.h>
+#include "c11/time.h"
 
 #include "anv_private.h"
 #include "anv_measure.h"
@@ -83,6 +84,7 @@ anv_device_init_trivial_batch(struct anv_device *device)
       return result;
 
    struct anv_batch batch = {
+      .devinfo = device->info,
       .start = device->trivial_batch_bo->map,
       .next = device->trivial_batch_bo->map,
       .end = device->trivial_batch_bo->map + 4096,
@@ -100,7 +102,8 @@ get_bo_from_pool(struct intel_batch_decode_bo *ret,
                  uint64_t address)
 {
    anv_block_pool_foreach_bo(bo, pool) {
-      uint64_t bo_address = intel_48b_address(bo->offset);
+      uint64_t bo_address = intel_uncanonical_address(pool->device->info,
+                                                      bo->offset);
       if (address >= bo_address && address < (bo_address + bo->size)) {
          *ret = (struct intel_batch_decode_bo) {
             .addr = bo_address,
@@ -123,8 +126,8 @@ get_bo_from_shader_heap(struct intel_batch_decode_bo *ret,
    BITSET_FOREACH_SET(i, device->shader_heap.allocated_bos, ANV_SHADER_HEAP_MAX_BOS) {
       struct anv_bo *bo = device->shader_heap.bos[i].bo;
 
-      /* Match the 48b-addressing convention used elsewhere */
-      uint64_t base = intel_48b_address(bo->offset);
+      /* Match the uncanonical-address convention used elsewhere */
+      uint64_t base = intel_uncanonical_address(device->info, bo->offset);
       uint64_t size = bo->size;
 
       if (address >= base && address < base + size) {
@@ -875,7 +878,7 @@ VkResult anv_CreateDevice(
                                                 true);
       override_initial_entrypoints = false;
    }
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    vk_device_dispatch_table_from_entrypoints(&dispatch_table,
                                              &anv_android_device_entrypoints,
                                              true);
@@ -1067,6 +1070,19 @@ VkResult anv_CreateDevice(
          goto fail_alloc_device_bo;
    }
 
+   if (intel_device_info_memory_urb_size_per_slice(device->info) &&
+       !intel_device_info_memory_urb_is_allocated_in_stolen(device->info)) {
+      const uint64_t buffer_size = intel_device_info_memory_urb_size_per_slice(device->info) *
+                                   device->info->subslice_total;
+
+      result = anv_device_alloc_bo(device, "urb_memory", buffer_size,
+                                   ANV_BO_ALLOC_INTERNAL, 0,
+                                   &device->urb_memory_bo);
+      ANV_DMR_BO_ALLOC(&device->vk.base, device->urb_memory_bo, result);
+      if (result != VK_SUCCESS)
+         goto fail_alloc_device_bo;
+   }
+
    struct anv_address wa_addr = (struct anv_address) {
       .bo = device->workaround_bo,
    };
@@ -1253,8 +1269,8 @@ VkResult anv_CreateDevice(
       device->vk.enabled_features.robustBufferAccess ||
       device->vk.enabled_features.nullDescriptor;
 
-   device->breakpoint = anv_state_pool_alloc(anv_device_get_dynamic_state_pool(device), 4,
-                                             4);
+   device->breakpoint = anv_state_pool_alloc(anv_device_get_dynamic_state_pool(device), 8,
+                                             8);
    p_atomic_set(&device->draw_call_count, 0);
    p_atomic_set(&device->dispatch_call_count, 0);
 
@@ -1311,6 +1327,10 @@ VkResult anv_CreateDevice(
    BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_SO_DECL_LIST);
    /* Only programmed when line stipple is enabled, avoids PIPE_CONTROL */
    BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_LINE_STIPPLE);
+   /* Only programmed when detecting a change to non standard locations,
+    * always reprogrammed to default at end of command buffer.
+    */
+   BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_SAMPLE_PATTERN);
 
    if (device->info->ver < 11)
       BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_VF_SGVS_2);
@@ -1318,8 +1338,6 @@ VkResult anv_CreateDevice(
       BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_PRIMITIVE_REPLICATION);
       BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_DEPTH_BOUNDS);
    }
-   if (!device->vk.enabled_extensions.EXT_sample_locations)
-      BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_SAMPLE_PATTERN);
    if (!device->vk.enabled_extensions.KHR_fragment_shading_rate) {
       BITSET_CLEAR(device->gfx_dirty_state, ANV_GFX_STATE_CPS);
    }
@@ -1382,6 +1400,8 @@ VkResult anv_CreateDevice(
  fail_meta_device:
    vk_meta_device_finish(&device->vk, &device->meta_device);
  fail_utrace:
+   for (uint32_t i = 0; i < device->queue_count; i++)
+      anv_queue_drain(&device->queues[i]);
    anv_device_utrace_finish(device);
  fail_queues:
    for (uint32_t i = 0; i < device->queue_count; i++)
@@ -1428,6 +1448,10 @@ VkResult anv_CreateDevice(
       }
    }
  fail_alloc_device_bo:
+   if (device->urb_memory_bo) {
+      ANV_DMR_BO_FREE(&device->vk.base, device->urb_memory_bo);
+      anv_device_release_bo(device, device->urb_memory_bo);
+   }
    if (device->mem_fence_bo) {
       ANV_DMR_BO_FREE(&device->vk.base, device->mem_fence_bo);
       anv_device_release_bo(device, device->mem_fence_bo);
@@ -1498,6 +1522,9 @@ void anv_DestroyDevice(
    anv_device_finish_trtt(device);
 
    vk_meta_device_finish(&device->vk, &device->meta_device);
+
+   for (uint32_t i = 0; i < device->queue_count; i++)
+      anv_queue_drain(&device->queues[i]);
 
    anv_device_utrace_finish(device);
 
@@ -1574,6 +1601,10 @@ void anv_DestroyDevice(
    }
    ANV_DMR_BO_FREE(&device->vk.base, device->workaround_bo);
    anv_device_release_bo(device, device->workaround_bo);
+   if (device->urb_memory_bo) {
+      ANV_DMR_BO_FREE(&device->vk.base, device->urb_memory_bo);
+      anv_device_release_bo(device, device->urb_memory_bo);
+   }
    if (device->dummy_aux_bo) {
       ANV_DMR_BO_FREE(&device->vk.base, device->dummy_aux_bo);
       anv_device_release_bo(device, device->dummy_aux_bo);
@@ -1673,7 +1704,7 @@ anv_vma_alloc(struct anv_device *device,
    uint64_t addr = 0;
    *out_vma_heap = anv_vma_heap_for_flags(device, alloc_flags);
 
-   if (alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS) {
+   if (alloc_flags & ANV_BO_ALLOC_CAPTURE_REPLAY) {
       assert(*out_vma_heap == &device->vma_hi ||
              *out_vma_heap == &device->vma_dynamic_visible ||
              *out_vma_heap == &device->vma_trtt ||
@@ -1706,8 +1737,8 @@ done:
                 "anv_enable_alloc_oversubscription=false");
    }
 
-   assert(addr == intel_48b_address(addr));
-   return intel_canonical_address(addr);
+   assert(addr == intel_uncanonical_address(device->info, addr));
+   return intel_canonical_address(device->info, addr);
 }
 
 void
@@ -1722,11 +1753,12 @@ anv_vma_free(struct anv_device *device,
           vma_heap == &device->vma_trtt ||
           vma_heap == &device->vma_null_initialized);
 
-   const uint64_t addr_48b = intel_48b_address(address);
+   const uint64_t uncanonical_address =
+      intel_uncanonical_address(device->info, address);
 
    simple_mtx_lock(&device->vma_mutex);
 
-   util_vma_heap_free(vma_heap, addr_48b, size);
+   util_vma_heap_free(vma_heap, uncanonical_address, size);
 
    simple_mtx_unlock(&device->vma_mutex);
 }
@@ -1757,8 +1789,8 @@ VkResult anv_AllocateMemory(
    if (aligned_alloc_size > mem_heap->size)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
-   uint64_t mem_heap_used = p_atomic_read(
-      &pdevice->memory.heaps_budget->used[mem_type->heapIndex]);
+   uint64_t mem_heap_used =
+      vk_memory_budget_used(pdevice->memory.heaps_budget, mem_type->heapIndex);
    if (mem_heap_used + aligned_alloc_size > mem_heap->size)
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
@@ -1830,8 +1862,8 @@ VkResult anv_AllocateMemory(
    if (!mem_heap->is_local_mem)
       alloc_flags |= ANV_BO_ALLOC_NO_LOCAL_MEM;
 
-   if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
-      alloc_flags |= ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS;
+   if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)
+      alloc_flags |= ANV_BO_ALLOC_CAPTURE_REPLAY;
 
    if (mem_type->propertyFlags & VK_MEMORY_PROPERTY_PROTECTED_BIT)
       alloc_flags |= ANV_BO_ALLOC_PROTECTED;
@@ -2050,11 +2082,9 @@ VkResult anv_AllocateMemory(
    }
 
  success:
-   mem_heap_used = p_atomic_add_return(
-      &pdevice->memory.heaps_budget->used[mem_type->heapIndex], mem->bo->size);
-   if (mem_heap_used > mem_heap->size) {
-      p_atomic_add(&pdevice->memory.heaps_budget->used[mem_type->heapIndex],
-                   -mem->bo->size);
+   if (!vk_memory_budget_try_add(pdevice->memory.heaps_budget,
+                                 mem_type->heapIndex,
+                                 mem->bo->size, mem_heap->size)) {
       anv_device_release_bo(device, mem->bo);
       result = vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                          "Out of heap memory");
@@ -2174,8 +2204,8 @@ void anv_FreeMemory(
       anv_UnmapMemory2(_device, &unmap);
    }
 
-   p_atomic_add(&pdevice->memory.heaps_budget->used[mem->type->heapIndex],
-                -mem->bo->size);
+   vk_memory_budget_sub(pdevice->memory.heaps_budget,
+                        mem->type->heapIndex, mem->bo->size);
 
    ANV_DMR_BO_FREE_IMPORT(&mem->vk.base, mem->bo,
                           mem->vk.import_handle_type);

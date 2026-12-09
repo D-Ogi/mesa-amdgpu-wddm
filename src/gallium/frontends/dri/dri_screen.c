@@ -262,6 +262,17 @@ driCreateConfigs(enum pipe_format format,
     return configs;
 }
 
+void
+driDestroyConfigs(const struct dri_config **configs)
+{
+   if (!configs)
+      return;
+
+   for (unsigned i = 0; configs[i]; i++)
+      free((struct dri_config *)configs[i]);
+   free(configs);
+}
+
 static struct dri_config **
 driConcatConfigs(struct dri_config **a, struct dri_config **b)
 {
@@ -543,6 +554,8 @@ dri_get_egl_image(struct pipe_frontend_screen *fscreen,
 
    stimg->yuv_color_space = img->yuv_color_space;
    stimg->yuv_range = img->sample_range;
+   stimg->yuv_chroma_siting_x = img->horizontal_siting;
+   stimg->yuv_chroma_siting_y = img->vertical_siting;
 
    return true;
 }

@@ -418,7 +418,14 @@ struct pipe_surface
     * should use the resource's nr_samples, or another value if the resource
     * is bound using FramebufferTexture2DMultisampleEXT.
     */
-   unsigned nr_samples:16;
+   unsigned nr_samples:15;
+
+   /**
+    * YUV sample range of the data in the surface: true for the full range
+    * (0-255), false for the limited range (16-235).  Used when the surface
+    * is a YUV render target (GL_EXT_YUV_target).
+    */
+   bool yuv_full_range:1;
 
    unsigned first_layer:16;
    unsigned last_layer:16;
@@ -513,6 +520,8 @@ struct pipe_sampler_view
    unsigned swizzle_g:3;         /**< PIPE_SWIZZLE_x for green component */
    unsigned swizzle_b:3;         /**< PIPE_SWIZZLE_x for blue component */
    unsigned swizzle_a:3;         /**< PIPE_SWIZZLE_x for alpha component */
+   unsigned chroma_siting_x:2;   /**< PIPE_CHROMA_SITING_x for subsampled YUV */
+   unsigned chroma_siting_y:2;   /**< PIPE_CHROMA_SITING_x for subsampled YUV */
    struct pipe_resource *texture; /**< texture into which this is a view  */
    struct pipe_context *context; /**< context this view belongs to */
    union {
@@ -1155,7 +1164,8 @@ struct pipe_ml_operation
          struct pipe_tensor *weight_tensor;
 
          /**
-          * For convolutions, tensor containing the biases.
+          * For convolutions, tensor containing the biases, or NULL if the
+          * convolution has no bias.
           */
          struct pipe_tensor *bias_tensor;
 
@@ -1284,7 +1294,8 @@ struct pipe_ml_operation
           */
          struct pipe_tensor *weight_tensor;
          /**
-          * Tensor containing the biases.
+          * Tensor containing the biases, or NULL if the operation has no
+          * bias.
           */
          struct pipe_tensor *bias_tensor;
 

@@ -26,7 +26,9 @@
 
 #include "pipe/p_screen.h"
 
+#include "c11/threads.h"
 #include "util/slab.h"
+#include "util/u_queue.h"
 #include "d3d12_descriptor_pool.h"
 
 #include "util/list.h"
@@ -34,6 +36,7 @@
 #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
 #include "compiler/glsl_types.h"
 #include "nir.h"
+#include "dxil_enums.h"
 #include "dxil_versions.h"
 #endif // HAVE_GALLIUM_D3D12_GRAPHICS
 
@@ -41,22 +44,6 @@
 
 struct pb_manager;
 struct util_dl_library;
-
-enum resource_dimension
-{
-   RESOURCE_DIMENSION_UNKNOWN = 0,
-   RESOURCE_DIMENSION_BUFFER = 1,
-   RESOURCE_DIMENSION_TEXTURE1D = 2,
-   RESOURCE_DIMENSION_TEXTURE2D = 3,
-   RESOURCE_DIMENSION_TEXTURE2DMS = 4,
-   RESOURCE_DIMENSION_TEXTURE3D = 5,
-   RESOURCE_DIMENSION_TEXTURECUBE = 6,
-   RESOURCE_DIMENSION_TEXTURE1DARRAY = 7,
-   RESOURCE_DIMENSION_TEXTURE2DARRAY = 8,
-   RESOURCE_DIMENSION_TEXTURE2DMSARRAY = 9,
-   RESOURCE_DIMENSION_TEXTURECUBEARRAY = 10,
-   RESOURCE_DIMENSION_COUNT
-};
 
 struct d3d12_memory_info {
    uint64_t usage_local;
@@ -108,6 +95,10 @@ struct d3d12_screen {
    mtx_t varying_info_mutex;
 
    struct slab_parent_pool transfer_pool;
+   once_flag frontbuffer_copy_once;
+   struct util_queue frontbuffer_copy_queue;
+   unsigned frontbuffer_copy_target_threads;
+   unsigned frontbuffer_copy_threads;
    struct pb_manager *bufmgr;
    struct pb_manager *cache_bufmgr;
    struct pb_manager *slab_cache_bufmgr;
@@ -120,9 +111,11 @@ struct d3d12_screen {
    struct d3d12_descriptor_pool *dsv_pool;
    struct d3d12_descriptor_pool *view_pool;
 
-   struct d3d12_descriptor_handle null_srvs[RESOURCE_DIMENSION_COUNT];
-   struct d3d12_descriptor_handle null_uavs[RESOURCE_DIMENSION_COUNT];
+#ifdef HAVE_GALLIUM_D3D12_GRAPHICS
+   struct d3d12_descriptor_handle null_srvs[DXIL_RESOURCE_KIND_TYPED_BUFFER + 1];
+   struct d3d12_descriptor_handle null_uavs[DXIL_RESOURCE_KIND_TYPED_BUFFER + 1];
    struct d3d12_descriptor_handle null_rtv;
+#endif // HAVE_GALLIUM_D3D12_GRAPHICS
 
    volatile uint32_t ctx_count;
    volatile uint64_t resource_id_generator;
@@ -142,6 +135,7 @@ struct d3d12_screen {
    D3D12_FEATURE_DATA_D3D12_OPTIONS3 opts3;
    D3D12_FEATURE_DATA_D3D12_OPTIONS4 opts4;
    D3D12_FEATURE_DATA_D3D12_OPTIONS12 opts12;
+   D3D12_FEATURE_DATA_D3D12_OPTIONS13 opts13;
    D3D12_FEATURE_DATA_D3D12_OPTIONS14 opts14;
 #ifndef _GAMING_XBOX
    D3D12_FEATURE_DATA_D3D12_OPTIONS19 opts19;

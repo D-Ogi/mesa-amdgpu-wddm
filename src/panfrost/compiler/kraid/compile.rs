@@ -11,6 +11,7 @@ use compiler::memstream::MemStream;
 use kraid_bindings::*;
 
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::sync::OnceLock;
 
 fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
@@ -83,7 +84,6 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         support_indirect_inputs: 0,
         lower_hadd: arch >= 11,
         lower_hadd64: true,
-        lower_mul_32x16: true,
         discard_is_demote: true,
         has_udot_4x8: true,
         has_udot_4x8_sat: true,
@@ -98,6 +98,7 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         },
         lower_mediump_io: Some(pan_nir_lower_mediump_io),
         io_options: nir_io_has_intrinsics | nir_io_non_interpolated_as_uint,
+        has_store_global_bounded: arch >= 12,
         ..Default::default()
     }
 }
@@ -136,6 +137,32 @@ fn dynarray_append_vec<T: Copy>(buf: &mut util_dynarray, vec: Vec<T>) {
         );
         assert!(!p.is_null(), "util_dynarray_grow_bytes() failed");
         std::ptr::copy_nonoverlapping(vec.as_ptr(), p as *mut T, vec.len());
+    }
+}
+
+pub fn stage_from_nir(
+    stage: mesa_shader_stage,
+    is_blend: bool,
+    idvs: u32,
+) -> ShaderStage {
+    match stage {
+        MESA_SHADER_COMPUTE => ShaderStage::Compute,
+        MESA_SHADER_KERNEL => ShaderStage::Compute,
+        MESA_SHADER_VERTEX => match idvs {
+            KRAID_IDVS_POSITION => ShaderStage::IdvsPosition,
+            KRAID_IDVS_VARYING => ShaderStage::IdvsVarying,
+            KRAID_IDVS_ALL | KRAID_IDVS_NONE => ShaderStage::Vertex,
+            _ => panic!("Unknown IDVS variant {idvs}"),
+        },
+        MESA_SHADER_FRAGMENT if is_blend => ShaderStage::Blend,
+        MESA_SHADER_FRAGMENT => ShaderStage::Fragment,
+        _ => {
+            let name = unsafe {
+                CStr::from_ptr(_mesa_shader_stage_to_string(stage as u32))
+            };
+            let name = name.to_str().unwrap_or("Invalid name");
+            panic!("Unknown shader stage {name}");
+        }
     }
 }
 
@@ -217,6 +244,7 @@ fn encode_no_psiz_variant(
     info.__bindgen_anon_1.vs.no_psiz_offset = binary.size;
     // Find the store with is_psiz set
     let store = s
+        .entrypoint_mut()
         .blocks
         .iter_mut()
         .rev()
@@ -231,7 +259,6 @@ fn encode_no_psiz_variant(
     dynarray_append_vec(binary, bin);
 }
 
-#[cfg(kraid_disasm)]
 fn print_disassembly(bin: &[u32], arch: u8) {
     use crate::decode::{Args, disassemble};
 
@@ -252,13 +279,6 @@ fn print_disassembly(bin: &[u32], arch: u8) {
     let _ = disassemble(&mut lock, &args, &instrs);
 }
 
-#[cfg(not(kraid_disasm))]
-fn print_disassembly(_bin: &[u32], _arch: u8) {
-    eprintln!(
-        "Disassembler disabled, enable it with -Dpanfrost-disassemble=true\n"
-    );
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn kraid_compile_nir(
     nir: &mut nir_shader,
@@ -274,7 +294,8 @@ pub extern "C" fn kraid_compile_nir(
         eprint!("{}", nir.to_string().unwrap());
     }
 
-    let mut s = Shader::from_nir(model.as_ref(), nir, inputs);
+    let stage = stage_from_nir(nir.info.stage(), inputs.is_blend, idvs);
+    let mut s = Shader::from_nir(model.as_ref(), nir, stage);
     s.run_pass("after translation from NIR", |_| {});
 
     pass!(s.remat_constants());
@@ -297,8 +318,9 @@ pub extern "C" fn kraid_compile_nir(
         pass!(s.opt_promote_consts(&mut info.fau));
     }
     pass!(s.opt_exec_units());
+    pass!(s.legalize_early());
     pass!(s.schedule_for_pressure());
-    pass!(s.legalize());
+    pass!(s.legalize_late());
     // Shader::assign_registers() uses pass!() internally
     s.assign_registers();
     pass!(s.lower_copy());
@@ -311,7 +333,9 @@ pub extern "C" fn kraid_compile_nir(
     // These have to happen last since we can't remove any instructions after
     // they've completed.
     pass!(s.assign_message_slots());
-    pass!(s.insert_required_waits());
+    if stage == ShaderStage::Fragment {
+        pass!(s.insert_required_waits());
+    }
     pass!(s.mark_reconvergence());
     pass!(s.opt_flow());
 

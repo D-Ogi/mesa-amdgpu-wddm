@@ -133,13 +133,21 @@ v3d_start_draw(struct v3d_context *v3d)
 
 static void
 v3d_predraw_check_stage_inputs(struct pipe_context *pctx,
-                               mesa_shader_stage s)
+                               struct v3d_uncompiled_shader *shader)
 {
+        if (!shader)
+                return;
+
         struct v3d_context *v3d = v3d_context(pctx);
+        const struct shader_info *info = &shader->base.ir.nir->info;
+        mesa_shader_stage s = info->stage;
         unsigned i;
 
-        /* Flush writes to textures we're sampling. */
-        for (i = 0; i < v3d->tex[s].num_textures; i++) {
+        /* Only check textures used by the current shader. In particular, the
+         * blitter replaces the vertex shader but leaves its sampler views
+         * bound. Updating their shadows here could re-enter the blitter.
+         */
+        BITSET_FOREACH_SET(i, info->textures_used, v3d->tex[s].num_textures) {
                 struct pipe_sampler_view *pview = v3d->tex[s].textures[i];
                 if (!pview)
                         continue;
@@ -1148,8 +1156,9 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
         /* Before setting up the draw, flush anything writing to the resources
          * that we read from or reading from resources we write to.
          */
-        for (int s = 0; s < MESA_SHADER_COMPUTE; s++)
-                v3d_predraw_check_stage_inputs(pctx, s);
+        v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_vs);
+        v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_gs);
+        v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_fs);
 
         if (indirect && indirect->buffer) {
                 v3d_flush_jobs_writing_resource(v3d, indirect->buffer,
@@ -1266,7 +1275,8 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 v3d_emit_gl_shader_state(v3d, info);
         }
 
-        v3d->dirty = 0;
+        /* Keep the compute state dirty until the next dispatch. */
+        v3d->dirty &= V3D_DIRTY_UNCOMPILED_COMPUTE | V3D_DIRTY_COMPTEX;
 
         /* The Base Vertex/Base Instance packet sets those values to nonzero
          * for the next draw call only.
@@ -1431,9 +1441,9 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
 
         MESA_TRACE_FUNC();
 
-        v3d_predraw_check_stage_inputs(pctx, MESA_SHADER_COMPUTE);
+        v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_compute);
 
-        v3d_update_compiled_cs(v3d);
+        v3d_update_compiled_compute(v3d);
 
         if (!v3d->prog.compute->resource) {
                 mesa_loge_once("Compute shader failed to compile.  "
@@ -1629,6 +1639,22 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
         v3d_bo_unreference(&v3d->compute_shared_memory);
 }
 
+/* The quads the blitter draws for a clear don't sample from any textures, but
+ * leaving the textures bound makes v3d_predraw_check_stage_inputs() refresh
+ * their shadow textures from inside the blitter. As u_blitter is not
+ * re-entrant, unbind the textures for the duration of the clear.
+ */
+static void
+v3d_blitter_clear_save(struct pipe_context *pctx, enum v3d_blitter_op op)
+{
+        struct v3d_context *v3d = v3d_context(pctx);
+
+        v3d_blitter_save(v3d, op | V3D_SAVE_TEXTURES);
+
+        pctx->set_sampler_views(pctx, MESA_SHADER_FRAGMENT, 0, 0, 0, NULL);
+        pctx->bind_sampler_states(pctx, MESA_SHADER_FRAGMENT, 0, 0, NULL);
+}
+
 /**
  * Implements gallium's clear() hook (glClear()) by drawing a pair of triangles.
  */
@@ -1646,13 +1672,14 @@ v3d_draw_clear(struct v3d_context *v3d,
          */
         job->clear_draw |= buffers;
 
-        v3d_blitter_save(v3d, V3D_CLEAR_COND);
+        v3d_blitter_clear_save(&v3d->base, V3D_CLEAR_COND);
         util_blitter_clear(v3d->blitter,
                            v3d->framebuffer.width,
                            v3d->framebuffer.height,
                            util_framebuffer_get_num_layers(&v3d->framebuffer),
                            buffers, color, depth, stencil,
                            util_framebuffer_get_num_samples(&v3d->framebuffer) > 1);
+        util_blitter_restore_textures(v3d->blitter);
 }
 
 /**
@@ -1833,9 +1860,10 @@ v3d_clear_render_target(struct pipe_context *pctx, struct pipe_surface *ps,
         if (render_condition_enabled && !v3d_render_condition_check(v3d))
                 return;
 
-        v3d_blitter_save(v3d, render_condition_enabled ?
-                         V3D_CLEAR_SURFACE_COND : V3D_CLEAR_SURFACE);
+        v3d_blitter_clear_save(pctx, render_condition_enabled ?
+                               V3D_CLEAR_SURFACE_COND : V3D_CLEAR_SURFACE);
         util_blitter_clear_render_target(v3d->blitter, ps, color, x, y, w, h);
+        util_blitter_restore_textures(v3d->blitter);
 }
 
 static void
@@ -1849,10 +1877,11 @@ v3d_clear_depth_stencil(struct pipe_context *pctx, struct pipe_surface *ps,
         if (render_condition_enabled && !v3d_render_condition_check(v3d))
                 return;
 
-        v3d_blitter_save(v3d, render_condition_enabled ?
-                         V3D_CLEAR_SURFACE_COND : V3D_CLEAR_SURFACE);
+        v3d_blitter_clear_save(pctx, render_condition_enabled ?
+                               V3D_CLEAR_ZS_SURFACE_COND : V3D_CLEAR_ZS_SURFACE);
         util_blitter_clear_depth_stencil(v3d->blitter, ps, buffers, depth,
                                          stencil, x, y, w, h);
+        util_blitter_restore_textures(v3d->blitter);
 }
 
 static void

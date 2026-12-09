@@ -28,6 +28,7 @@
 #include "util/u_memory.h"
 
 static void radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo);
+static void radv_amdgpu_winsys_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo, bool replace);
 
 static int
 radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t offset, uint64_t size, uint64_t addr,
@@ -55,7 +56,7 @@ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t
        * are actually done but this is deep UB territory. Also the BO VA will be only visible to the
        * application after VM updates are done, so it should be safe in most scenarios.
        */
-      assert(ops == AMDGPU_VA_OP_MAP);
+      assert(!ws->info.is_virtio && ops == AMDGPU_VA_OP_MAP);
 
       simple_mtx_lock(&ws->vm_ioctl_lock);
 
@@ -376,8 +377,7 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
       return;
    }
 
-   if (bo->cpu_map)
-      munmap(bo->cpu_map, bo->base.size);
+   radv_amdgpu_winsys_bo_unmap(_ws, _bo, false);
 
    if (ws->debug_all_bos)
       radv_amdgpu_global_bo_list_del(ws, bo);
@@ -732,6 +732,8 @@ radv_amdgpu_winsys_bo_map(struct radeon_winsys *_ws, struct radeon_winsys_bo *_b
 
       if (ac_drm_bo_cpu_map(ws->dev, bo->bo, &data))
          return NULL;
+
+      bo->cpu_map = data;
       return data;
    }
 #endif
@@ -935,6 +937,7 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
 
    if (info.preferred_heap & AMDGPU_GEM_DOMAIN_VRAM) {
       bo->base.vram_no_cpu_access = !!(info.alloc_flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS);
+      bo->base.gfx12_allow_dcc = !!(info.alloc_flags & AMDGPU_GEM_CREATE_GFX12_DCC);
       initial |= RADEON_DOMAIN_VRAM;
    }
    if (info.preferred_heap & AMDGPU_GEM_DOMAIN_GTT)
