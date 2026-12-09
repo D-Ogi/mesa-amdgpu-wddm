@@ -151,6 +151,8 @@ struct radv_wddm2_winsys {
 
    struct radv_winsys_bo_list global_bo_list;
    struct radv_winsys_bo_log bo_log;
+   /* Atomic count of live borrowed scan-out/primary BOs (BC250_HOST_IMPORT_PRIMARY). */
+   uint32_t host_primary_count;
 
    /* Deferred destruction (radv_wddm2_bo.c): a destroyed BO keeps its allocation, its VA and its
     * residency until every queue's work that was in flight at the destroy has retired, as the amdgpu

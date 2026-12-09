@@ -185,9 +185,11 @@ static struct {
    /* A DestroyAllocation2 of a locked allocation: refused, as the D3D12 shell's HostedDispatch refuses it. */
    unsigned locked_destroy;
 
-   /* The last SubmitCommand: its IB, its context and its BC2S blob. */
+   /* The last SubmitCommand: its IB, its context, its written primaries and its BC2S blob. */
    uint64_t submit_va;
    uint32_t submit_bytes, submit_context;
+   UINT submit_num_primaries;
+   D3DKMT_HANDLE submit_primaries[16];
    /* The device-level CreateContextVirtual calls (the compute cases): the node and the BC2C blob of
     * each context made. A node in refuse_nodes is refused; context_calls counts those calls too. */
    uint32_t ctx_node[8], ctx_blob_ip[8], ctx_blob_node[8];
@@ -612,6 +614,10 @@ fake_dispatch(void *userdata, uint32_t op, void *arg)
       h.submit_va = c->Commands;
       h.submit_bytes = c->CommandLength;
       h.submit_context = c->BroadcastContextCount ? c->BroadcastContext[0] : 0;
+      h.submit_num_primaries = c->NumPrimaries;
+      memset(h.submit_primaries, 0, sizeof(h.submit_primaries));
+      for (UINT pi = 0; pi < c->NumPrimaries && pi < ARRAY_SIZE(h.submit_primaries); pi++)
+         h.submit_primaries[pi] = c->WrittenPrimaries[pi];
       memset(&h.submit_blob, 0, sizeof(h.submit_blob));
       if (c->pPrivateDriverData)
          memcpy(&h.submit_blob, c->pPrivateDriverData, MIN2(c->PrivateDriverDataSize, sizeof(h.submit_blob)));
@@ -1610,6 +1616,35 @@ test_hosted_map(void)
             !bo && h.n_ev == mark,
          "an unknown flag bit is refused, no BO, no host call");
    check(ws->allocated_vram_vis == vram_vis, "the imports leave no byte charge behind");
+
+   /* BC250_HOST_IMPORT_PRIMARY marks a scan-out primary BO that SubmitCommand lists in WrittenPrimaries. */
+   struct obj *primary = host_alloc();
+   bo = NULL;
+   mark = h.n_ev;
+   check(ws->base.buffer_from_hosted(&ws->base, identity, primary->handle, BC250_HOST_IMPORT_PRIMARY, va, size,
+                                     &bo) == VK_SUCCESS && bo && h.n_ev == mark,
+         "an import with BC250_HOST_IMPORT_PRIMARY succeeds, no host call");
+   check(ws->base.buffer_map(&ws->base, bo, false, NULL) == NULL && h.n_ev == mark,
+         "BC250_HOST_IMPORT_PRIMARY alone does not allow CPU mapping");
+   {
+      struct radeon_winsys_ctx *ctx = new_ctx(ws);
+      void *const cookie = (void *)(uintptr_t)0xC0;
+      check(bind(ws, ctx, cookie) == VK_SUCCESS, "bind for WrittenPrimaries test");
+      struct fake_cs f;
+      struct ac_cmdbuf *cs = fake_cs(&f, NULL, 0x100000, 8);
+      f.buffers = _mesa_pointer_set_create(NULL);
+      _mesa_set_add(f.buffers, radv_wddm2_bo(bo));
+      check(submit(ws, ctx, 1, &cs, 0, NULL, 0, NULL) == VK_SUCCESS, "submit referencing primary BO succeeds");
+      check(h.submit_num_primaries == 1 && h.submit_primaries[0] == primary->handle,
+            "SubmitCommand reports primary handle in WrittenPrimaries (count=%u, handle=%u vs %u)",
+            h.submit_num_primaries, h.submit_primaries[0], primary->handle);
+      _mesa_set_destroy(f.buffers, NULL);
+      check(ws->base.ctx_wait_idle(ctx, AMD_IP_GFX, 0), "WrittenPrimaries queue goes idle");
+      check(unbind(ws, ctx, cookie) == VK_SUCCESS, "unbind for WrittenPrimaries test");
+      ws->base.ctx_destroy(ctx);
+   }
+   ws->base.buffer_destroy(&ws->base, bo);
+   check(p_atomic_read(&ws->host_primary_count) == 0, "destroying primary BO decrements host_primary_count to 0");
    contract();
 }
 

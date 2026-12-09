@@ -1143,13 +1143,23 @@ radv_wddm2_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_ch
    radv_winsys_cs_execute_secondary(&parent->base, &child->base, allow_ib2);
 
    /* For the deferred-destruction witness the primary's submission names the secondary's BOs, its
-    * command BOs too (an IB2 call reads them), as the amdgpu winsys's BO list does. */
-   if (radv_wddm2_winsys(parent->base.ws)->deferred.witness && parent->buffers && child->buffers) {
-      set_foreach (child->buffers, entry)
-         _mesa_set_add(parent->buffers, entry->key);
-      for (unsigned i = 0; i < child->base.num_ib_buffers; i++) {
-         if (child->base.ib_buffers[i].bo)
-            _mesa_set_add(parent->buffers, radv_wddm2_bo(child->base.ib_buffers[i].bo));
+    * command BOs too (an IB2 call reads them), as the amdgpu winsys's BO list does. Even without the
+    * witness, propagate any borrowed scan-out primary BOs so WrittenPrimaries sees secondary renders. */
+   if (parent->buffers && child->buffers) {
+      struct radv_wddm2_winsys *ws = radv_wddm2_winsys(parent->base.ws);
+      if (ws->deferred.witness) {
+         set_foreach (child->buffers, entry)
+            _mesa_set_add(parent->buffers, entry->key);
+         for (unsigned i = 0; i < child->base.num_ib_buffers; i++) {
+            if (child->base.ib_buffers[i].bo)
+               _mesa_set_add(parent->buffers, radv_wddm2_bo(child->base.ib_buffers[i].bo));
+         }
+      } else if (p_atomic_read(&ws->host_primary_count) > 0) {
+         set_foreach (child->buffers, entry) {
+            const struct radv_wddm2_bo *bo = entry->key;
+            if (bo->host_primary)
+               _mesa_set_add(parent->buffers, entry->key);
+         }
       }
    }
 }
@@ -1514,6 +1524,34 @@ bc250_emit_progress_write(uint8_t *dst, uint64_t va, uint64_t value)
  * when it calls one itself), then the padding, then the write as the IB1's last packet. 0 keeps the
  * IB1 as before.
  */
+static void
+bc250_collect_written_primaries(const struct radv_winsys_submit_info *submit, D3DKMT_SUBMITCOMMAND *cmd)
+{
+   const unsigned max_primaries = (unsigned)ARRAY_SIZE(cmd->WrittenPrimaries);
+   for (unsigned i = 0; i < submit->cs_count && cmd->NumPrimaries < max_primaries; i++) {
+      const struct radv_wddm2_cs *cs = radv_wddm2_cs(submit->cs_array[i]);
+      if (!cs || !cs->buffers)
+         continue;
+      set_foreach (cs->buffers, entry) {
+         const struct radv_wddm2_bo *bo = entry->key;
+         if (!bo->host_primary || !bo->base.handle)
+            continue;
+         bool seen = false;
+         for (unsigned j = 0; j < cmd->NumPrimaries; j++) {
+            if (cmd->WrittenPrimaries[j] == bo->base.handle) {
+               seen = true;
+               break;
+            }
+         }
+         if (!seen) {
+            cmd->WrittenPrimaries[cmd->NumPrimaries++] = bo->base.handle;
+            if (cmd->NumPrimaries >= max_primaries)
+               return;
+         }
+      }
+   }
+}
+
 static NTSTATUS
 radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
                         const struct radv_winsys_submit_info *submit, uint64_t progress_value)
@@ -1704,6 +1742,8 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
    cmd.PrivateDriverDataSize = blob.size;
    cmd.BroadcastContextCount = 1;
    cmd.BroadcastContext[0] = queue->context_h;
+   if (p_atomic_read(&ws->host_primary_count) > 0)
+      bc250_collect_written_primaries(submit, &cmd);
    /* Write-combined stores sit in the WC buffers until a fence. The syscall drains them
     * too; this one makes the order obvious.
     */

@@ -1567,6 +1567,8 @@ radv_wddm2_bo_destroy_now_status(struct radv_wddm2_winsys *ws, struct radv_wddm2
    }
 
    if (bo->borrowed) {
+      if (bo->host_primary)
+         p_atomic_dec(&ws->host_primary_count);
       radv_wddm2_bo_account(ws, bo, false);
       radv_wddm2_bo_struct_free(ws, bo);
       return true;
@@ -3389,6 +3391,9 @@ radv_wddm2_bo_from_hosted(struct radeon_winsys *rws, void *identity, uint32_t al
    struct radv_wddm2_bo *bo=radv_wddm2_bo_struct_alloc(ws);
    if (!bo) return VK_ERROR_OUT_OF_HOST_MEMORY;
    bo->ws=ws; bo->borrowed=true; bo->host_mappable=!!(flags & BC250_HOST_IMPORT_CPU_MAP);
+   bo->host_primary=!!(flags & BC250_HOST_IMPORT_PRIMARY);
+   if (bo->host_primary)
+      p_atomic_inc(&ws->host_primary_count);
    bo->base.va=va; bo->base.size=size; bo->base.handle=allocation; bo->base.obj_id=allocation;
    bo->base.initial_domain=RADEON_DOMAIN_VRAM;
    radv_wddm2_bo_account(ws, bo, true);

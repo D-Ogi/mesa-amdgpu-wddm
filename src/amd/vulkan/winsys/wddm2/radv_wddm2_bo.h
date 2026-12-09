@@ -55,6 +55,8 @@ struct radv_wddm2_bo {
    bool borrowed;
    /* A borrowed allocation whose host answers Lock2 and Unlock2 (BC250_HOST_IMPORT_CPU_MAP). */
    bool host_mappable;
+   /* A borrowed scan-out/primary allocation to report in D3DKMT_SUBMITCOMMAND.WrittenPrimaries. */
+   bool host_primary;
 
    void *map;
    uint32_t handle;
