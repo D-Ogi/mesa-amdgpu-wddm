@@ -3083,23 +3083,30 @@ radv_should_enable_binning(struct radv_cmd_buffer *cmd_buffer)
       return false;
 
    if (ps) {
-      uint32_t db_shader_control = ps->regs.ps.db_shader_control;
+      const struct radv_rendering_state *render = &cmd_buffer->state.render;
+      const bool db_can_write =
+         render->ds_att.iview &&
+         ((d->vk.ds.depth.test_enable && d->vk.ds.depth.write_enable) || d->vk.ds.stencil.test_enable);
 
-      if (ps->info.ps.has_epilog)
-         db_shader_control |= cmd_buffer->state.ps_epilog->db_shader_control;
+      if (pdev->info.max_render_backends > 4 && db_can_write) {
+         uint32_t db_shader_control = ps->regs.ps.db_shader_control;
 
-      /* ShaderCanKill = KILL_ENABLE || MASK_EXPORT_ENABLE || alpha-to-coverage */
-      const bool can_kill = G_02880C_KILL_ENABLE(db_shader_control) || G_02880C_MASK_EXPORT_ENABLE(db_shader_control) ||
-                            d->vk.ms.alpha_to_coverage_enable;
+         if (ps->info.ps.has_epilog && cmd_buffer->state.ps_epilog)
+            db_shader_control |= cmd_buffer->state.ps_epilog->db_shader_control;
 
-      /* CanTriviallyReject = !Z_EXPORT_ENABLE || CONSERVATIVE_Z_EXPORT || EarlyDepthStencil */
-      const bool can_reject =
-         !G_02880C_Z_EXPORT_ENABLE(db_shader_control) || G_02880C_DEPTH_BEFORE_SHADER(db_shader_control) ||
-         (pdev->info.gfx_level >= GFX12 ? G_028BBC_CONSERVATIVE_Z_EXPORT(ps->regs.ps.pa_sc_hisz_control)
-                                        : G_02880C_CONSERVATIVE_Z_EXPORT(db_shader_control));
+         /* ShaderCanKill = KILL_ENABLE || MASK_EXPORT_ENABLE || alpha-to-coverage */
+         const bool can_kill = G_02880C_KILL_ENABLE(db_shader_control) || G_02880C_MASK_EXPORT_ENABLE(db_shader_control) ||
+                               d->vk.ms.alpha_to_coverage_enable;
 
-      if (can_kill && can_reject)
-         return false;
+         /* CanTriviallyReject = !Z_EXPORT_ENABLE || CONSERVATIVE_Z_EXPORT || EarlyDepthStencil */
+         const bool can_reject =
+            !G_02880C_Z_EXPORT_ENABLE(db_shader_control) || G_02880C_DEPTH_BEFORE_SHADER(db_shader_control) ||
+            (pdev->info.gfx_level >= GFX12 ? G_028BBC_CONSERVATIVE_Z_EXPORT(ps->regs.ps.pa_sc_hisz_control)
+                                           : G_02880C_CONSERVATIVE_Z_EXPORT(db_shader_control));
+
+         if (can_kill && can_reject)
+            return false;
+      }
    }
 
    return true;
@@ -3123,7 +3130,9 @@ radv_get_disabled_binning_state(struct radv_cmd_buffer *cmd_buffer)
          S_028C44_BIN_SIZE_Y_EXTEND(V_028C44_BIN_SIZE_128_PIXELS) | S_028C44_DISABLE_START_OF_PRIM(1) |
          S_028C44_FPOVS_PER_BATCH(63) | S_028C44_OPTIMAL_BIN_SELECTION(1) | S_028C44_FLUSH_ON_BINNING_TRANSITION(1);
    } else if (pdev->info.gfx_level >= GFX10) {
-      pa_sc_binner_cntl_0 = S_028C44_BINNING_MODE(V_028C44_BINNING_DISABLED) | S_028C44_BIN_SIZE_X(0) |
+      const unsigned binning_disabled =
+         pdev->info.gfx_level >= GFX11 ? V_028C44_BINNING_DISABLED : V_028C44_DISABLE_BINNING_USE_NEW_SC;
+      pa_sc_binner_cntl_0 = S_028C44_BINNING_MODE(binning_disabled) | S_028C44_BIN_SIZE_X(0) |
                             S_028C44_BIN_SIZE_Y(0) | S_028C44_BIN_SIZE_X_EXTEND(V_028C44_BIN_SIZE_128_PIXELS) |
                             S_028C44_BIN_SIZE_Y_EXTEND(V_028C44_BIN_SIZE_128_PIXELS) | S_028C44_FPOVS_PER_BATCH(63) |
                             S_028C44_OPTIMAL_BIN_SELECTION(1) | S_028C44_DISABLE_START_OF_PRIM(1) |
@@ -15764,8 +15773,9 @@ radv_validate_dynamic_states(struct radv_cmd_buffer *cmd_buffer, uint64_t dynami
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY(VIEWPORT_STATE);
 
    if (dynamic_states &
-       (RADV_DYNAMIC(COLOR_WRITE_MASK) | RADV_DYNAMIC(DEPTH_TEST_ENABLE) | RADV_DYNAMIC(LINE_STIPPLE_ENABLE) |
-        RADV_DYNAMIC(ALPHA_TO_COVERAGE_ENABLE) | RADV_DYNAMIC(STENCIL_TEST_ENABLE)))
+       (RADV_DYNAMIC(COLOR_WRITE_MASK) | RADV_DYNAMIC(DEPTH_TEST_ENABLE) | RADV_DYNAMIC(DEPTH_WRITE_ENABLE) |
+        RADV_DYNAMIC(LINE_STIPPLE_ENABLE) | RADV_DYNAMIC(ALPHA_TO_COVERAGE_ENABLE) |
+        RADV_DYNAMIC(STENCIL_TEST_ENABLE)))
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY(BINNING_STATE);
 
    if (dynamic_states & (RADV_DYNAMIC(COLOR_WRITE_MASK) | RADV_DYNAMIC(COLOR_BLEND_ENABLE) |
