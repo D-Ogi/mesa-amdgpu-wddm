@@ -951,6 +951,11 @@ class VkEncoder {
                                          const VkImageSubresource2* pSubresource,
                                          VkSubresourceLayout2* pLayout, uint32_t doLock);
 #endif
+#ifdef VK_KHR_cooperative_matrix
+    VkResult vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
+        VkCooperativeMatrixPropertiesKHR* pProperties, uint32_t doLock);
+#endif
 #ifdef VK_KHR_line_rasterization
     void vkCmdSetLineStippleKHR(VkCommandBuffer commandBuffer, uint32_t lineStippleFactor,
                                 uint16_t lineStipplePattern, uint32_t doLock);
@@ -1189,6 +1194,13 @@ class VkEncoder {
     void vkTraceAsyncGOOGLE(uint64_t id, uint32_t doLock);
     void vkSetDebugMetadataAsyncGOOGLE(const VkDebugMetadataGOOGLE* pDebugMetadata,
                                        uint32_t doLock);
+    void vkResetFencesAsyncGOOGLE(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
+                                  uint32_t doLock);
+    void vkResetCommandPoolAsyncGOOGLE(VkDevice device, VkCommandPool commandPool,
+                                       VkCommandPoolResetFlags flags, uint32_t doLock);
+    void vkResetDescriptorPoolAsyncGOOGLE(VkDevice device, VkDescriptorPool descriptorPool,
+                                          VkDescriptorPoolResetFlags flags, uint32_t doLock);
+    void vkResetEventAsyncGOOGLE(VkDevice device, VkEvent event, uint32_t doLock);
 #endif
    private:
     class Impl;

@@ -1554,8 +1554,7 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
    } else if (nir->info.stage == MESA_SHADER_TESS_CTRL) {
       NIR_PASS(_, nir, poly_nir_lower_tcs, true);
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
-      NIR_PASS(_, nir, poly_nir_lower_gs, &gs_count, &gs_copy, &pre_gs,
-               &gs_info);
+      poly_nir_lower_gs(nir, &gs_count, &gs_copy, &pre_gs, &gs_info);
 
       agx_preprocess_nir(gs_count);
       agx_preprocess_nir(gs_copy);
@@ -5411,6 +5410,12 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
          grid.count[d] = ((info->grid[d] - 1) * info->block[d]) +
                          (info->last_block[d] ?: info->block[d]);
       }
+   }
+
+   for (uint32_t i = 0; i < info->num_globals; i++) {
+      struct agx_resource *buffer = agx_resource(info->globals[i]);
+      agx_batch_writes(batch, buffer, 0);
+      batch->incoherent_writes = true;
    }
 
    agx_launch(batch, grid, wg, cs, NULL, MESA_SHADER_COMPUTE,

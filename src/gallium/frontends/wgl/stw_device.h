@@ -91,6 +91,7 @@ struct stw_device
 
    bool initialized;
    bool zink;
+   bool has_srgb;
 };
 
 
@@ -135,6 +136,17 @@ stw_lookup_context( DHGLRC dhglrc )
    ret = stw_lookup_context_locked(dhglrc);
    stw_unlock_contexts(stw_dev);
    return ret;
+}
+
+/* opengl32 gives apps its own context handles in ICD mode */
+static inline DHGLRC
+stw_dhglrc(HGLRC hglrc)
+{
+   if (!hglrc)
+      return 0;
+   if (stw_dev && stw_dev->callbacks.pfnGetDhglrc)
+      return stw_dev->callbacks.pfnGetDhglrc(hglrc);
+   return (DHGLRC)(INT_PTR)hglrc;
 }
 
 

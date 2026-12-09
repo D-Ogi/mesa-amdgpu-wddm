@@ -114,6 +114,7 @@ struct fd_batch {
    bool needs_flush : 1;
    bool flushed : 1;
    bool tessellation : 1; /* tessellation used in batch */
+   bool apply_indirect_multi_binning_quirk : 1; /* see indirect_multi_binning_quirk */
 
    /* Keep track if WAIT_FOR_IDLE is needed for registers we need
     * to update via RMW:
@@ -272,6 +273,11 @@ struct fd_batch {
     * last one.
     */
    uint8_t pipeline_stats_queries_active[3];
+
+   /* a5xx: a primitives-generated query samples the primitive counters in
+    * this batch, so the counters run during its first pass only.
+    */
+   bool prim_counters_sampled;
 
    /* cached samples (in case multiple queries need to reference
     * the same sample snapshot)

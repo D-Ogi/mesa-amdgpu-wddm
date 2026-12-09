@@ -1457,14 +1457,79 @@ bi_emit_derivative(bi_builder *b, bi_index dst, nir_intrinsic_instr *instr,
 }
 
 static enum bi_subgroup
-bi_subgroup_from_cluster_size(unsigned cluster_size)
+bi_subgroup_from_cluster_size(unsigned arch, unsigned cluster_size)
 {
    switch (cluster_size) {
-   case 2: return BI_SUBGROUP_SUBGROUP2;
-   case 4: return BI_SUBGROUP_SUBGROUP4;
-   case 8: return BI_SUBGROUP_SUBGROUP8;
-   case 16: return BI_SUBGROUP_SUBGROUP16;
-   default: UNREACHABLE("Unsupported cluster size");
+   case 2:
+      assert(arch >= 7);
+      return BI_SUBGROUP_SUBGROUP2;
+   case 4:
+      return BI_SUBGROUP_SUBGROUP4;
+   case 8:
+      assert(arch >= 7);
+      return BI_SUBGROUP_SUBGROUP8;
+   case 16:
+      assert(arch >= 9);
+      return BI_SUBGROUP_SUBGROUP16;
+   default:
+      UNREACHABLE("Unsupported cluster size");
+   }
+}
+
+static enum bi_inactive_result
+bi_inactive_result_from_src(nir_src src)
+{
+   if (nir_src_is_undef(src))
+      return BI_INACTIVE_RESULT_ZERO;
+
+   assert(nir_src_is_const(src));
+   switch (nir_src_as_uint(src)) {
+   case 0x00000000: return BI_INACTIVE_RESULT_ZERO;
+   case 0x80808080: return BI_INACTIVE_RESULT_V4SMIN;
+   case 0x7F7F7F7F: return BI_INACTIVE_RESULT_V4SMAX;
+   case 0x00010001: return BI_INACTIVE_RESULT_V2I1;
+   case 0x80008000: return BI_INACTIVE_RESULT_V2SMIN;
+   case 0x7FFF7FFF: return BI_INACTIVE_RESULT_V2SMAX;
+   case 0x3C003C00: return BI_INACTIVE_RESULT_V2F1;
+   case 0xFC00FC00: return BI_INACTIVE_RESULT_V2INFN;
+   case 0x7C007C00: return BI_INACTIVE_RESULT_V2INF;
+   case 0x00000001: return BI_INACTIVE_RESULT_I1;
+   case 0x80000000: return BI_INACTIVE_RESULT_SMIN;
+   case 0x7FFFFFFF: return BI_INACTIVE_RESULT_SMAX;
+   case 0xFFFFFFFF: return BI_INACTIVE_RESULT_UMAX;
+   case 0x3F800000: return BI_INACTIVE_RESULT_F1;
+   case 0xFF800000: return BI_INACTIVE_RESULT_INFN;
+   case 0x7F800000: return BI_INACTIVE_RESULT_INF;
+   default:
+      UNREACHABLE("Invalid inactive value for CLPER");
+   }
+}
+
+/* Introduced in Valhall, and we don't have a proper enum
+ * auto-generated for it. This should go away once we've
+ * ripped off Valhall support from the bifrost code base. */
+#define BI_LANE_OP_ROTATE 4
+
+static enum bi_lane_op
+bi_lane_op_from_intrinsic(unsigned arch, nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_clper_pan:
+      return BI_LANE_OP_NONE;
+   case nir_intrinsic_clper_xor_pan:
+      assert(arch >= 7);
+      return BI_LANE_OP_XOR;
+   case nir_intrinsic_clper_accum_pan:
+      assert(arch >= 7);
+      return BI_LANE_OP_ACCUMULATE;
+   case nir_intrinsic_clper_shift_pan:
+      assert(arch >= 7);
+      return BI_LANE_OP_SHIFT;
+   case nir_intrinsic_clper_rotate_pan:
+      assert(arch >= 9);
+      return BI_LANE_OP_ROTATE;
+   default:
+      UNREACHABLE("Invalid lane op");
    }
 }
 
@@ -1497,7 +1562,8 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       break;
 
    case nir_intrinsic_load_attr_pan:
-      assert(stage == MESA_SHADER_VERTEX);
+      assert(stage == MESA_SHADER_VERTEX ||
+             stage == MESA_SHADER_COMPUTE);
       bi_emit_load_attr(b, instr);
       break;
 
@@ -1636,6 +1702,7 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_store_global:
    case nir_intrinsic_store_global_psiz_pan: {
+      assert(!nir_intrinsic_has_base(instr) || nir_intrinsic_base(instr) == 0);
       bi_instr *I = bi_emit_store(b, instr, BI_SEG_NONE,
                                   va_memory_access_from_nir(instr));
       I->is_psiz_write = instr->intrinsic == nir_intrinsic_store_global_psiz_pan;
@@ -1849,10 +1916,12 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       break;
 
    case nir_intrinsic_load_global_cvt_pan:
+      assert(nir_intrinsic_base(instr) == 0);
       bi_emit_load_cvt(b, dst, instr, va_memory_access_from_nir(instr));
       break;
 
    case nir_intrinsic_store_global_cvt_pan:
+      assert(nir_intrinsic_base(instr) == 0);
       bi_emit_store_cvt(b, instr, va_memory_access_from_nir(instr));
       break;
 
@@ -1968,7 +2037,11 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
          bi_mmul_f32_to(b, dst, a, b_mat, c);
          break;
       case nir_type_float16:
-         bi_mmul_v2f16_to(b, dst, a, b_mat, c);
+         bi_mmul_v2f16_to(b, dst, a, b_mat, c,
+                          nir_intrinsic_submat_a(instr) ? BI_SUB_A_A1
+                                                        : BI_SUB_A_A0,
+                          nir_intrinsic_submat_b(instr) ? BI_SUB_B_B1
+                                                        : BI_SUB_B_B0);
          break;
       case nir_type_int8:
          bi_mmul_v4s8_to(b, dst, a, b_mat, c);
@@ -1985,22 +2058,44 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_ballot:
    case nir_intrinsic_ballot_relaxed: {
       assert(instr->src[0].ssa->bit_size == 32);
-      enum bi_subgroup subgroup =
-         bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
+      enum bi_subgroup subgroup = bi_subgroup_from_cluster_size(
+         b->shader->arch, pan_subgroup_size(b->shader->arch));
       bi_wmask_to(b, dst, bi_src_index(&instr->src[0]), subgroup, 0);
       break;
    }
 
-   case nir_intrinsic_read_invocation: {
-      assert(instr->src[0].ssa->bit_size <= 32);
-      enum bi_inactive_result inactive_result = BI_INACTIVE_RESULT_ZERO;
-      enum bi_lane_op lane_op = BI_LANE_OP_NONE;
+   case nir_intrinsic_clper_pan:
+   case nir_intrinsic_clper_xor_pan:
+   case nir_intrinsic_clper_accum_pan:
+   case nir_intrinsic_clper_shift_pan:
+   case nir_intrinsic_clper_rotate_pan: {
+      assert(instr->def.bit_size == 32 && instr->def.num_components == 1);
+      assert(instr->src[0].ssa->bit_size == 32 &&
+             instr->src[0].ssa->num_components == 1);
+      assert(instr->src[1].ssa->bit_size == 8 &&
+             instr->src[1].ssa->num_components == 1);
+      assert(instr->src[2].ssa->bit_size == 32 &&
+             instr->src[2].ssa->num_components == 1);
+
+      enum bi_inactive_result inactive_result =
+         bi_inactive_result_from_src(instr->src[2]);
+      enum bi_lane_op lane_op =
+         bi_lane_op_from_intrinsic(b->shader->arch, instr->intrinsic);
+      unsigned cluster_size = nir_intrinsic_cluster_size(instr)
+                                 ?: pan_subgroup_size(b->shader->arch);
       enum bi_subgroup subgroup =
-         bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
-      bi_clper_i32_to(b, dst,
-                      bi_src_index(&instr->src[0]),
-                      bi_byte(bi_src_index(&instr->src[1]), 0),
-                      inactive_result, lane_op, subgroup);
+         bi_subgroup_from_cluster_size(b->shader->arch, cluster_size);
+      bi_index val = bi_src_index(&instr->src[0]);
+
+      if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
+         assert(subgroup == BI_SUBGROUP_SUBGROUP4);
+         assert(lane_op == BI_LANE_OP_NONE);
+         bi_clper_old_i32_to(b, dst, val,
+                             bi_byte(bi_src_index(&instr->src[1]), 0));
+      } else {
+         bi_clper_i32_to(b, dst, val, bi_byte(bi_src_index(&instr->src[1]), 0),
+                         inactive_result, lane_op, subgroup);
+      }
       break;
    }
 
@@ -2666,32 +2761,6 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       return;
    }
 
-   case nir_op_pack_uvec2_to_uint: {
-      bi_index src = bi_src_index(&instr->src[0].src);
-
-      assert(sz == 32 && src_sz == 32);
-      bi_mkvec_v2i16_to(
-         b, dst, bi_half(bi_extract(b, src, instr->src[0].swizzle[0]), false),
-         bi_half(bi_extract(b, src, instr->src[0].swizzle[1]), false));
-      return;
-   }
-
-   case nir_op_pack_uvec4_to_uint: {
-      bi_index src = bi_src_index(&instr->src[0].src);
-
-      assert(sz == 32 && src_sz == 32);
-
-      bi_index srcs[4] = {
-         bi_extract(b, src, instr->src[0].swizzle[0]),
-         bi_extract(b, src, instr->src[0].swizzle[1]),
-         bi_extract(b, src, instr->src[0].swizzle[2]),
-         bi_extract(b, src, instr->src[0].swizzle[3]),
-      };
-      unsigned channels[4] = {0};
-      bi_make_vec_to(b, dst, srcs, channels, 4, 8);
-      return;
-   }
-
    case nir_op_f2f16:
    case nir_op_f2f16_rtz:
    case nir_op_f2f16_rtne: {
@@ -2787,6 +2856,48 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       }
 
       bi_make_vec_to(b, dst, idxs, chan, comps, 8);
+      return;
+   }
+
+   case nir_op_extract_u8:
+   case nir_op_extract_i8: {
+      bi_index s0 = bi_alu_src_index(b, instr->src[0], comps);
+      if (sz == 32) {
+         assert(comps == 1 && "should be scalarized");
+         unsigned byte = nir_alu_src_as_uint(instr->src[1]);
+         if (instr->op == nir_op_extract_i8)
+            bi_s8_to_s32_to(b, dst, bi_byte(s0, byte));
+         else
+            bi_u8_to_u32_to(b, dst, bi_byte(s0, byte));
+      } else if (sz == 16) {
+         assert(comps <= 2);
+         const unsigned byte_x = nir_alu_src_comp_as_uint(instr->src[1], 0);
+         const unsigned byte_y = comps == 1 ? byte_x :
+                                 nir_alu_src_comp_as_uint(instr->src[1], 1);
+         assert(byte_x < 2 && byte_y < 2);
+
+         /* Construct the swizzle for the select.  We know it's valid because
+          * it's guaranteed to be a BXXYY swizzle, even when composed with
+          * s0.swizzle.
+          */
+         enum bi_swizzle swizzle = BI_SWIZZLE_H01;
+         const unsigned bytes[4] = { byte_x, byte_x, 2 + byte_y, 2 + byte_y };
+         bool valid = bi_swizzle_from_byte_channels(bytes, &swizzle);
+         assert(valid);
+
+         valid = bi_try_compose_swizzles(&swizzle, swizzle, s0.swizzle);
+         assert(valid);
+
+         bi_index src = s0;
+         src.swizzle = swizzle;
+
+         if (instr->op == nir_op_extract_i8)
+            bi_v2s8_to_v2s16_to(b, dst, src);
+         else
+            bi_v2u8_to_v2u16_to(b, dst, src);
+      } else {
+         UNREACHABLE("should be lowered");
+      }
       return;
    }
 
@@ -2904,47 +3015,6 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       assert(sz <= 32);
       bi_mux_to(b, sz, dst, s2, s1, s0, BI_MUX_INT_ZERO);
       break;
-
-   case nir_op_extract_u8:
-   case nir_op_extract_i8: {
-      if (sz == 32) {
-         assert(comps == 1 && "should be scalarized");
-         unsigned byte = nir_alu_src_as_uint(instr->src[1]);
-         if (instr->op == nir_op_extract_i8)
-            bi_s8_to_s32_to(b, dst, bi_byte(s0, byte));
-         else
-            bi_u8_to_u32_to(b, dst, bi_byte(s0, byte));
-      } else if (sz == 16) {
-         assert(comps <= 2);
-         const unsigned byte_x = nir_alu_src_comp_as_uint(instr->src[1], 0);
-         const unsigned byte_y = comps == 1 ? byte_x :
-                                 nir_alu_src_comp_as_uint(instr->src[1], 1);
-         assert(byte_x < 2 && byte_y < 2);
-
-         /* Construct the swizzle for the select.  We know it's valid because
-          * it's guaranteed to be a BXXYY swizzle, even when composed with
-          * s0.swizzle.
-          */
-         enum bi_swizzle swizzle = BI_SWIZZLE_H01;
-         const unsigned bytes[4] = { byte_x, byte_x, 2 + byte_y, 2 + byte_y };
-         bool valid = bi_swizzle_from_byte_channels(bytes, &swizzle);
-         assert(valid);
-
-         valid = bi_try_compose_swizzles(&swizzle, swizzle, s0.swizzle);
-         assert(valid);
-
-         bi_index src = s0;
-         src.swizzle = swizzle;
-
-         if (instr->op == nir_op_extract_i8)
-            bi_v2s8_to_v2s16_to(b, dst, src);
-         else
-            bi_v2u8_to_v2u16_to(b, dst, src);
-      } else {
-         UNREACHABLE("should be lowered");
-      }
-      break;
-   }
 
    case nir_op_extract_u16:
    case nir_op_extract_i16: {
@@ -3405,6 +3475,7 @@ valhall_tex_dimension(enum glsl_sampler_dim dim)
    case GLSL_SAMPLER_DIM_2D:
    case GLSL_SAMPLER_DIM_MS:
    case GLSL_SAMPLER_DIM_EXTERNAL:
+   case GLSL_SAMPLER_DIM_EXTERNAL_2D_Y2Y:
    case GLSL_SAMPLER_DIM_RECT:
    case GLSL_SAMPLER_DIM_SUBPASS:
    case GLSL_SAMPLER_DIM_SUBPASS_MS:
@@ -4215,10 +4286,8 @@ bi_pack_clauses(bi_context *ctx, struct util_dynarray *binary, unsigned offset)
     * so the size remains 0) */
    unsigned prefetch_size = BIFROST_SHADER_PREFETCH - final_clause;
 
-   if (binary->size - offset) {
-      memset(util_dynarray_grow(binary, uint8_t, prefetch_size), 0,
-             prefetch_size);
-   }
+   if (binary->size - offset)
+      util_dynarray_grow_zero(binary, uint8_t, prefetch_size);
 }
 
 static int
@@ -4501,7 +4570,6 @@ bi_compile_variant_nir(nir_shader *nir,
    }
 
    if (bifrost_debug & BIFROST_DBG_SHADERS && !skip_internal) {
-#ifdef WITH_PANFROST_DISASSEMBLE
       if (ctx->arch <= 8) {
          disassemble_bifrost(stderr, binary->data + offset,
                              binary->size - offset,
@@ -4511,7 +4579,6 @@ bi_compile_variant_nir(nir_shader *nir,
                              binary->size - offset,
                              bifrost_debug & BIFROST_DBG_VERBOSE);
       }
-#endif
 
       if (ctx->constant_pool_size_B) {
          fprintf(stderr, "constant pool (%u bytes at offset %u):\n",
@@ -4583,7 +4650,7 @@ bi_compile_variant(nir_shader *nir,
    uint64_t preload = first_block->reg_live_in;
 
    /* If multisampling is used with a blend shader, the blend shader needs
-    * to access the sample coverage mask in r60 and the sample ID in r61.
+    * to access the sample coverage mask and the sample ID.
     * Blend shaders run in the same context as fragment shaders, so if a
     * blend shader could run, we need to preload these registers
     * conservatively. There is believed to be little cost to doing so, so
@@ -4594,7 +4661,10 @@ bi_compile_variant(nir_shader *nir,
     * driver. We could unify the paths if the cost is acceptable.
     */
    if (nir->info.stage == MESA_SHADER_FRAGMENT && ctx->arch >= 9)
-      preload |= BITFIELD64_BIT(60) | BITFIELD64_BIT(61);
+      preload |=
+         BITFIELD64_BIT(
+            bi_preload_reg(BI_PRELOAD_CUMULATIVE_COVERAGE, ctx->arch)) |
+         BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_SAMPLE_ID, ctx->arch));
 
    info->ubo_mask |= ctx->ubo_mask;
    info->tls_size = MAX2(info->tls_size, ctx->info.tls_size);

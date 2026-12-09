@@ -216,10 +216,7 @@ cs_program_emit_regs(fd_cs &cs, struct kernel *kernel)
          .threadsize = thrsz,
       ));
    } else {
-      unsigned tile_height = (local_size[1] % 8 == 0)   ? 3
-                             : (local_size[1] % 4 == 0) ? 5
-                             : (local_size[1] % 2 == 0) ? 9
-                                                        : 17;
+      unsigned tile_height = ir3_cs_wg_tile_height(local_size[1], true);
 
       crb.add(SP_CS_WGE_CNTL(CHIP,
          .linearlocalidregid = INVALID_REG,
@@ -262,6 +259,9 @@ cs_program_emit_regs(fd_cs &cs, struct kernel *kernel)
       uint32_t per_fiber_size = v->pvtmem_size;
       uint32_t per_sp_size =
          align(per_fiber_size * a6xx_backend->info->fibers_per_sp, 1 << 12);
+      if (v->pvtmem_per_wave &&
+          FD_QUIRK(a6xx_backend->info, QCTDD10982019_double_pvtmem_size))
+         per_sp_size *= 2;
       uint32_t total_size = per_sp_size * a6xx_backend->info->num_sp_cores;
 
       struct fd_bo *pvtmem = fd_bo_new(a6xx_backend->dev, total_size, 0, "pvtmem");

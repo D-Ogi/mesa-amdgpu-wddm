@@ -130,7 +130,7 @@ copy_subregion_no_barriers(struct d3d12_context *ctx,
                 D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED ||
                 (!util_format_is_depth_or_stencil(dst->base.b.format) &&
                  !util_format_is_depth_or_stencil(src->base.b.format) &&
-                  dst->base.b.nr_samples == src->base.b.nr_samples));
+                  MAX2(dst->base.b.nr_samples, 1) == MAX2(src->base.b.nr_samples, 1)));
 
          ctx->cmdlist->CopyTextureRegion(&dst_loc, dstx, dsty, dstz,
                                          &src_loc, NULL);
@@ -149,7 +149,7 @@ copy_subregion_no_barriers(struct d3d12_context *ctx,
                  D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED ||
                  (!util_format_is_depth_or_stencil(dst->base.b.format) &&
                   !util_format_is_depth_or_stencil(src->base.b.format))) &&
-                dst->base.b.nr_samples == src->base.b.nr_samples);
+                MAX2(dst->base.b.nr_samples, 1) == MAX2(src->base.b.nr_samples, 1));
 
          ctx->cmdlist->CopyTextureRegion(&dst_loc, dstx, dsty, dstz,
                                          &src_loc, &src_box);
@@ -236,6 +236,10 @@ d3d12_direct_copy(struct d3d12_context *ctx,
    if (src->base.b.target == PIPE_BUFFER) {
       copy_buffer_region_no_barriers(ctx, dst, pdst_box->x,
                                      src, psrc_box->x, psrc_box->width);
+      if (d3d12_buffer_maps_directly(&dst->base.b))
+         util_range_add(&dst->base.b, &dst->valid_buffer_range,
+                        (unsigned)pdst_box->x,
+                        (unsigned)pdst_box->x + (unsigned)pdst_box->width);
    } else if (psrc_box->height == pdst_box->height) {
       /* No flipping, we can forward this directly to resource_copy_region */
       copy_subregion_no_barriers(ctx, dst, dst_level,

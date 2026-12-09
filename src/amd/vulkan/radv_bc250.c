@@ -628,7 +628,7 @@ radv_bc250_mesh_amd_route(bool enabled, bool fast, bool merged, nir_shader *mesh
  * NGG culling settings user SGPRs. */
 bool
 radv_bc250_mesh_autocull_candidate(const nir_shader *mesh, bool expanded, bool merged, bool amd_mesh,
-                                   const struct radv_graphics_state_key *gfx_state, const char **reason)
+                                   bool multiview, const struct radv_graphics_state_key *gfx_state, const char **reason)
 {
    const uint64_t unhandled = VARYING_BIT_VIEWPORT | VARYING_BIT_VIEWPORT_MASK;
    *reason = NULL;
@@ -638,7 +638,7 @@ radv_bc250_mesh_autocull_candidate(const nir_shader *mesh, bool expanded, bool m
       *reason = "not expanded (raw output)";
    else if (mesh->info.mesh.primitive_type != MESA_PRIM_TRIANGLES)
       *reason = "not triangles";
-   else if (gfx_state->has_multiview_view_index)
+   else if (multiview)
       *reason = "multiview";
    else if (gfx_state->rs.polygon_mode_unknown || gfx_state->rs.polygon_mode != VK_POLYGON_MODE_FILL)
       *reason = "polygon mode not static FILL";
@@ -4331,7 +4331,7 @@ bc250_prepare_clip_cull_const(struct radv_device *device, struct radv_graphics_p
    struct radv_shader_stage *fs = &stages[MESA_SHADER_FRAGMENT];
    if (fs->stage != MESA_SHADER_NONE && !fs->nir && !fs->layout.mapping) {
       struct radv_spirv_to_nir_options options = {
-         .lower_view_index_to_zero = !gfx_state->key.gfx_state.has_multiview_view_index,
+         .lower_view_index_to_zero = !fs->key.multiview,
          .lower_view_index_to_device_index = fs->key.view_index_from_device_index,
       };
       fs->nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, fs, &options, false);
@@ -5606,7 +5606,7 @@ radv_bc250_prepare_task(struct radv_device *device,
        stages[MESA_SHADER_FRAGMENT].stage == MESA_SHADER_FRAGMENT &&
        pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
        !(pipeline->base.create_flags & bc250_refused_create_flags(device)) &&
-       !gfx_state->key.gfx_state.has_multiview_view_index && !gfx_state->key.gfx_state.vrs_may_be_enabled) {
+       !stages[MESA_SHADER_MESH].key.multiview && !gfx_state->key.gfx_state.vrs_may_be_enabled) {
       for (unsigned st = MESA_SHADER_FRAGMENT; st <= MESA_SHADER_MESH; st++) {
          if (st != MESA_SHADER_FRAGMENT && st != MESA_SHADER_MESH)
             continue;
@@ -5625,7 +5625,7 @@ radv_bc250_prepare_task(struct radv_device *device,
        stages[MESA_SHADER_FRAGMENT].stage == MESA_SHADER_FRAGMENT &&
        pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
        !(pipeline->base.create_flags & bc250_refused_create_flags(device)) &&
-       !gfx_state->key.gfx_state.has_multiview_view_index && !gfx_state->key.gfx_state.vrs_may_be_enabled) {
+       !stages[MESA_SHADER_MESH].key.multiview && !gfx_state->key.gfx_state.vrs_may_be_enabled) {
       for (unsigned st = MESA_SHADER_FRAGMENT; st <= MESA_SHADER_MESH; st++) {
          if (st != MESA_SHADER_FRAGMENT && st != MESA_SHADER_MESH)
             continue;
@@ -5723,7 +5723,7 @@ radv_bc250_prepare_task(struct radv_device *device,
        stages[MESA_SHADER_FRAGMENT].stage == MESA_SHADER_FRAGMENT &&
        pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
        !(pipeline->base.create_flags & bc250_refused_create_flags(device)) &&
-       !gfx_state->key.gfx_state.has_multiview_view_index && !gfx_state->key.gfx_state.vrs_may_be_enabled) {
+       !stages[MESA_SHADER_MESH].key.multiview && !gfx_state->key.gfx_state.vrs_may_be_enabled) {
       for (unsigned stage = MESA_SHADER_FRAGMENT; stage <= MESA_SHADER_MESH; stage++) {
          if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_MESH)
             continue;
@@ -5746,7 +5746,7 @@ radv_bc250_prepare_task(struct radv_device *device,
          return VK_ERROR_FEATURE_NOT_PRESENT;
       if (!ms->nir) {
          struct radv_spirv_to_nir_options options = {
-            .lower_view_index_to_zero = !gfx_state->key.gfx_state.has_multiview_view_index,
+            .lower_view_index_to_zero = !ms->key.multiview,
             .lower_view_index_to_device_index = ms->key.view_index_from_device_index,
          };
          ms->nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, ms, &options, false);
@@ -5759,7 +5759,7 @@ radv_bc250_prepare_task(struct radv_device *device,
          ms->nir->info.mesh.max_vertices_out <= 256 &&
          !(ms->nir->info.outputs_written & VARYING_BIT_CULL_PRIMITIVE) &&
          !radv_bc250_mesh_needs_expansion(ms->nir) &&
-         !gfx_state->key.gfx_state.has_multiview_view_index;
+         !ms->key.multiview;
       if (BC250_GETENV(BC250_TRACE_NATIVE_TASK))
          fprintf(stderr, "BC250 task route: %s\n", native_eligible ? "native" : "hybrid-required");
       if (native_eligible)
@@ -5778,7 +5778,7 @@ radv_bc250_prepare_task(struct radv_device *device,
          /* Match the ordinary graphics loader even when this mesh is small
           * enough not to need an internal producer. */
          struct radv_spirv_to_nir_options options = {
-            .lower_view_index_to_zero = !gfx_state->key.gfx_state.has_multiview_view_index,
+            .lower_view_index_to_zero = !ms->key.multiview,
             .lower_view_index_to_device_index = ms->key.view_index_from_device_index,
          };
          ms->nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, ms, &options, false);
@@ -5792,11 +5792,11 @@ radv_bc250_prepare_task(struct radv_device *device,
       const bool reference_keep_cd = device->compiler_info.hw.bc250_mesh_reference_keep_cd;
       if (!reference_keep_cd ||
           !radv_bc250_mesh_amd_route(true, false, false, mesh_only, false,
-                                     gfx_state->key.gfx_state.has_multiview_view_index, true))
+                                     ms->key.multiview, true))
          bc250_prepare_clip_cull_const(device, pipeline, gfx_state, stages);
       if (radv_bc250_mesh_amd_route(device->compiler_info.key.bc250_mesh_amd,
                                     device->compiler_info.key.bc250_mesh_fast, false, mesh_only, false,
-                                    gfx_state->key.gfx_state.has_multiview_view_index,
+                                    ms->key.multiview,
                                     device->compiler_info.hw.bc250_mesh_allow_pos1 || reference_keep_cd)) {
          /* Native unsplit route: direct DRAW_INDEX_AUTO, indirect
           * DISPATCH_MESH_INDIRECT_MULTI, no setup helper, no producer. */
@@ -5826,7 +5826,7 @@ radv_bc250_prepare_task(struct radv_device *device,
       if (device->compiler_info.key.bc250_direct_split &&
           pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
           !(pipeline->base.create_flags & bc250_refused_create_flags(device)) &&
-          !gfx_state->key.gfx_state.has_multiview_view_index &&
+          !ms->key.multiview &&
           stages[MESA_SHADER_FRAGMENT].stage != MESA_SHADER_NONE) {
          struct radv_shader_stage *fs = &stages[MESA_SHADER_FRAGMENT];
          if (!fs->nir) {
@@ -5943,7 +5943,7 @@ radv_bc250_prepare_task(struct radv_device *device,
        (pipeline->base.type != RADV_PIPELINE_GRAPHICS && !task_library) ||
        (pipeline->base.create_flags & (bc250_refused_create_flags(device) &
           ~(task_library ? VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR : 0))) ||
-       (gfx_state->key.gfx_state.has_multiview_view_index && !device->compiler_info.bc250x.task_multiview))
+       (stages[MESA_SHADER_MESH].key.multiview && !device->compiler_info.bc250x.task_multiview))
       return VK_ERROR_FEATURE_NOT_PRESENT;
 
    /* Lower application constants before introducing any private constants. */
@@ -5958,7 +5958,7 @@ radv_bc250_prepare_task(struct radv_device *device,
       if (!stages[s].nir) {
          /* Multiview keeps ViewIndex: the Mesh consumer needs it, a Task reader is refused below. */
          struct radv_spirv_to_nir_options options = {
-            .lower_view_index_to_zero = !gfx_state->key.gfx_state.has_multiview_view_index,
+            .lower_view_index_to_zero = !stages[s].key.multiview,
          };
          stages[s].nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &stages[s], &options, false);
       }
@@ -5981,7 +5981,7 @@ radv_bc250_prepare_task(struct radv_device *device,
    /* RADV_BC250_TASK_MULTIVIEW: the Task producer runs once per draw and the Mesh consumer once per
     * view (the ordinary multiview Mesh draw loop writes the view index for it). That is exact only
     * when the Task shader does not depend on the view: a Task shader reading ViewIndex stays refused. */
-   if (gfx_state->key.gfx_state.has_multiview_view_index && stages[MESA_SHADER_TASK].nir) {
+   if (stages[MESA_SHADER_MESH].key.multiview && stages[MESA_SHADER_TASK].nir) {
       nir_shader *task = stages[MESA_SHADER_TASK].nir;
       nir_shader_gather_info(task, nir_shader_get_entrypoint(task));
       if (BITSET_TEST(task->info.system_values_read, SYSTEM_VALUE_VIEW_INDEX)) {
@@ -6706,8 +6706,8 @@ bc250_invalidate_after_task_tail(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    radv_init_cmd_stream(device, cmd_buffer->cs, AMD_IP_GFX);
-   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_GRAPHICS_PIPELINE | RADV_CMD_DIRTY_COMPUTE_PIPELINE |
-                              RADV_CMD_DIRTY_PS_STATE | RADV_CMD_DIRTY_NGG_STATE | RADV_CMD_DIRTY_INDEX_BUFFER;
+   cmd_buffer->state.dirty |= RADV_CMD_DIRTY(GRAPHICS_PIPELINE) | RADV_CMD_DIRTY(COMPUTE_PIPELINE) |
+                              RADV_CMD_DIRTY(PS_STATE) | RADV_CMD_DIRTY(NGG_STATE) | RADV_CMD_DIRTY(INDEX_BUFFER);
    cmd_buffer->state.dirty_dynamic |= cmd_buffer->state.graphics_pipeline->needed_dynamic_state;
    cmd_buffer->state.emitted_ps = NULL;
    cmd_buffer->state.last_index_type = -1;
@@ -8447,7 +8447,7 @@ static void
 bc250_idx_dirty_compute(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_descriptor_state *d = radv_get_descriptors_state(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE);
-   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_COMPUTE_PIPELINE;
+   cmd_buffer->state.dirty |= RADV_CMD_DIRTY(COMPUTE_PIPELINE);
    d->dirty |= d->valid;
    d->dirty_dynamic = true;
    d->dirty_heaps |= d->valid_heaps;
@@ -8810,7 +8810,7 @@ bc250_idx_draw_begin(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pi
    saved->restart = dyn->vk.ia.primitive_restart_enable;
    dyn->vk.ia.primitive_topology = radv_translate_prim(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
    dyn->vk.ia.primitive_restart_enable = false;
-   cmd_buffer->state.dirty_dynamic |= RADV_DYNAMIC_PRIMITIVE_TOPOLOGY | RADV_DYNAMIC_PRIMITIVE_RESTART_ENABLE;
+   cmd_buffer->state.dirty_dynamic |= RADV_DYNAMIC(PRIMITIVE_TOPOLOGY) | RADV_DYNAMIC(PRIMITIVE_RESTART_ENABLE);
    saved->ib = cmd_buffer->state.index_buffer;
    saved->restart_index = cmd_buffer->state.primitive_restart_index;
    VkBindIndexBuffer3InfoKHR bind = {.sType = VK_STRUCTURE_TYPE_BIND_INDEX_BUFFER_3_INFO_KHR,
@@ -8830,10 +8830,10 @@ bc250_idx_draw_end(struct radv_cmd_buffer *cmd_buffer, const struct bc250_idx_sa
    struct radv_dynamic_state *dyn = &cmd_buffer->state.dynamic;
    dyn->vk.ia.primitive_topology = saved->topology;
    dyn->vk.ia.primitive_restart_enable = saved->restart;
-   cmd_buffer->state.dirty_dynamic |= RADV_DYNAMIC_PRIMITIVE_TOPOLOGY | RADV_DYNAMIC_PRIMITIVE_RESTART_ENABLE;
+   cmd_buffer->state.dirty_dynamic |= RADV_DYNAMIC(PRIMITIVE_TOPOLOGY) | RADV_DYNAMIC(PRIMITIVE_RESTART_ENABLE);
    cmd_buffer->state.index_buffer = saved->ib;
    cmd_buffer->state.primitive_restart_index = saved->restart_index;
-   cmd_buffer->state.dirty |= RADV_CMD_DIRTY_INDEX_BUFFER;
+   cmd_buffer->state.dirty |= RADV_CMD_DIRTY(INDEX_BUFFER);
 }
 
 static void

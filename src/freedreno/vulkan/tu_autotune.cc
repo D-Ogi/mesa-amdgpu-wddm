@@ -21,6 +21,7 @@
 #include "tu_cs.h"
 #include "tu_device.h"
 #include "tu_image.h"
+#include "tu_knl.h"
 #include "tu_pass.h"
 
 /** Compile-time debug options **/
@@ -69,13 +70,6 @@ constexpr uint64_t
 ticks_to_us(uint64_t ticks)
 {
    return ticks / GPU_TICKS_PER_US;
-}
-
-constexpr bool
-fence_before(uint32_t a, uint32_t b)
-{
-   /* Essentially a < b, but handles wrapped values. */
-   return static_cast<int32_t>(a - b) < 0;
 }
 
 constexpr const char *
@@ -348,7 +342,7 @@ tu_autotune::get_supported_mod_flags(tu_device *device) const
 
 tu_autotune::submission_entry::submission_entry(tu_device *device): fence(0)
 {
-   tu_cs_init(&fence_cs, device, TU_CS_MODE_GROW, 5, "autotune fence cs");
+   tu_cs_init_ib1(&fence_cs, device, TU_CS_MODE_GROW, 5, "autotune fence cs");
 }
 
 tu_autotune::submission_entry::~submission_entry()
@@ -423,6 +417,8 @@ tu_autotune::get_cs_for_fence(uint32_t fence)
 struct PACKED tu_autotune::rp_gpu_data {
    /* HW requires the sample start/stop locations to be 128b aligned. */
    alignas(16) uint64_t samples_start;
+   /* The sum of the samples passed in each tile, see samples_per_tile(). */
+   uint64_t samples_accum;
    alignas(16) uint64_t samples_end;
    uint64_t ts_start;
    uint64_t ts_end;
@@ -519,6 +515,7 @@ struct tu_autotune::rp_entry {
 
    static_assert(alignof(rp_gpu_data) == 16);
    static_assert(offsetof(rp_gpu_data, samples_start) == 0);
+   static_assert(offsetof(rp_gpu_data, samples_accum) == 8);
    static_assert(offsetof(rp_gpu_data, samples_end) == 16);
    static_assert(sizeof(rp_gpu_data) % alignof(tile_gpu_data) == 0);
 
@@ -581,10 +578,21 @@ struct tu_autotune::rp_entry {
 
    /** Samples-Passed Metric **/
 
+   /* A GMEM pass can be preempted between tiles, and the sample counter doesn't carry its count over the switch, so
+    * a pair of events around the whole pass can count too few samples or end below its start. Where the events can
+    * accumulate, each tile counts its own samples instead.
+    */
+   bool samples_per_tile()
+   {
+      return !sysmem && device->physical_device->info->props.has_event_write_sample_count;
+   }
+
    uint64_t get_samples_passed()
    {
       assert(config.test(metric_flag::SAMPLES));
       rp_gpu_data &gpu = get_gpu_data();
+      if (samples_per_tile())
+         return gpu.samples_accum;
       return gpu.samples_end - gpu.samples_start;
    }
 
@@ -641,6 +649,14 @@ struct tu_autotune::rp_entry {
       }
    }
 
+   /* A command buffer can run more than once, so the sum starts from zero on the GPU. */
+   void emit_metric_samples_reset(struct tu_cs *cs, uint64_t accum_iova)
+   {
+      tu_cs_emit_pkt7(cs, CP_MEM_WRITE, 4);
+      tu_cs_emit_qw(cs, accum_iova);
+      tu_cs_emit_qw(cs, 0);
+   }
+
    /** RP/Tile Timestamp Metric **/
 
    uint64_t get_rp_duration()
@@ -692,8 +708,12 @@ struct tu_autotune::rp_entry {
    {
       assert(map && bo.iova);
       uint64_t bo_iova = bo.iova;
-      if (config.test(metric_flag::SAMPLES))
-         emit_metric_samples_start(cmd, cs, bo_iova + offsetof(rp_gpu_data, samples_start));
+      if (config.test(metric_flag::SAMPLES)) {
+         if (samples_per_tile())
+            emit_metric_samples_reset(cs, bo_iova + offsetof(rp_gpu_data, samples_accum));
+         else
+            emit_metric_samples_start(cmd, cs, bo_iova + offsetof(rp_gpu_data, samples_start));
+      }
 
       if (config.test(metric_flag::TS))
          emit_metric_timestamp(cs, bo_iova + offsetof(rp_gpu_data, ts_start));
@@ -703,7 +723,7 @@ struct tu_autotune::rp_entry {
    {
       assert(map && bo.iova);
       uint64_t bo_iova = bo.iova;
-      if (config.test(metric_flag::SAMPLES))
+      if (config.test(metric_flag::SAMPLES) && !samples_per_tile())
          emit_metric_samples_end(cmd, cs, bo_iova + offsetof(rp_gpu_data, samples_start),
                                  bo_iova + offsetof(rp_gpu_data, samples_end));
 
@@ -716,6 +736,9 @@ struct tu_autotune::rp_entry {
       assert(map && bo.iova);
       assert(!sysmem);
       assert(tile_index < tile_count);
+      if (config.test(metric_flag::SAMPLES) && samples_per_tile())
+         emit_metric_samples_start(cmd, cs, bo.iova + offsetof(rp_gpu_data, samples_start));
+
       if (config.test(metric_flag::TS_TILE))
          emit_metric_timestamp(cs, bo.iova + tile_gpu_data::offset(tile_index) + offsetof(tile_gpu_data, ts_start));
    }
@@ -725,6 +748,10 @@ struct tu_autotune::rp_entry {
       assert(map && bo.iova);
       assert(!sysmem);
       assert(tile_index < tile_count);
+      if (config.test(metric_flag::SAMPLES) && samples_per_tile())
+         emit_metric_samples_end(cmd, cs, bo.iova + offsetof(rp_gpu_data, samples_start),
+                                 bo.iova + offsetof(rp_gpu_data, samples_end));
+
       if (config.test(metric_flag::TS_TILE))
          emit_metric_timestamp(cs, bo.iova + tile_gpu_data::offset(tile_index) + offsetof(tile_gpu_data, ts_end));
    }
@@ -1005,7 +1032,7 @@ struct tu_autotune::rp_history {
    uint32_t duplicates; /* The amount of times we've seen this RP, used for identifying repeated RPs. */
 
    std::atomic<uint32_t> refcount = 0; /* Reference count to prevent deletion when active. */
-   std::atomic<uint64_t> last_use_ts;  /* Last time the reference count was updated, in monotonic nanoseconds. */
+   std::atomic<uint64_t> last_use_ts;  /* Last time a reference was dropped, in monotonic nanoseconds. */
 
    rp_history(uint64_t hash): hash(hash), last_use_ts(os_time_get_nano()), profiled(hash)
    {
@@ -1366,22 +1393,23 @@ tu_autotune::rp_history_handle::~rp_history_handle()
       return;
 
    history->last_use_ts.store(os_time_get_nano(), std::memory_order_relaxed);
-   ASSERTED uint32_t old_refcount = history->refcount.fetch_sub(1, std::memory_order_relaxed);
+
+   /* Release, so that the reaper can't free the history before the accesses through this handle. */
+   ASSERTED uint32_t old_refcount = history->refcount.fetch_sub(1, std::memory_order_release);
    assert(old_refcount != 0); /* Underflow check. */
 }
 
 tu_autotune::rp_history_handle::rp_history_handle(rp_history &history): history(&history)
 {
    history.refcount.fetch_add(1, std::memory_order_relaxed);
-   history.last_use_ts.store(os_time_get_nano(), std::memory_order_relaxed);
 }
 
 tu_autotune::rp_history_handle
 tu_autotune::find_rp_history(const rp_key &key)
 {
    std::shared_lock lock(rp_mutex);
-   auto it = rp_histories.find(key);
-   if (it != rp_histories.end())
+   auto it = rp_histories->find(key);
+   if (it != rp_histories->end())
       return rp_history_handle(it->second);
 
    return rp_history_handle(nullptr);
@@ -1390,16 +1418,16 @@ tu_autotune::find_rp_history(const rp_key &key)
 tu_autotune::rp_history_handle
 tu_autotune::find_or_create_rp_history(const rp_key &key)
 {
-   rp_history *existing = find_rp_history(key);
+   rp_history_handle existing = find_rp_history(key);
    if (existing)
-      return *existing;
+      return existing;
 
    /* If we reach here, we have to create a new history. */
    std::unique_lock lock(rp_mutex);
-   auto it = rp_histories.find(key);
-   if (it != rp_histories.end())
+   auto it = rp_histories->find(key);
+   if (it != rp_histories->end())
       return it->second; /* Another thread created the history while we were waiting for the lock. */
-   auto history = rp_histories.emplace(std::make_pair(key, key.hash));
+   auto history = rp_histories->emplace(std::make_pair(key, key.hash));
    return rp_history_handle(history.first->second);
 }
 
@@ -1416,18 +1444,18 @@ tu_autotune::reap_old_rp_histories()
    {
       /* Quicker non-unique lock, should hit this path mostly. */
       std::shared_lock lock(rp_mutex);
-      if (rp_histories.size() <= MAX_RP_HISTORIES)
+      if (rp_histories->size() <= MAX_RP_HISTORIES)
          return;
    }
 
    std::unique_lock lock(rp_mutex);
-   size_t og_size = rp_histories.size();
+   size_t og_size = rp_histories->size();
    if (og_size <= MAX_RP_HISTORIES)
       return;
 
    std::vector<rp_histories_t::iterator> candidates;
    candidates.reserve(og_size);
-   for (auto it = rp_histories.begin(); it != rp_histories.end(); ++it) {
+   for (auto it = rp_histories->begin(); it != rp_histories->end(); ++it) {
       if (it->second.refcount.load(std::memory_order_relaxed) == 0)
          candidates.push_back(it);
    }
@@ -1450,13 +1478,13 @@ tu_autotune::reap_old_rp_histories()
 
    for (auto it = candidates.begin(); it != partition_end; ++it) {
       rp_history &history = (*it)->second;
-      if (history.refcount.load(std::memory_order_relaxed) == 0) {
+      if (history.refcount.load(std::memory_order_acquire) == 0) {
          at_log_base("reaping RP history %016" PRIx64, history.hash);
-         rp_histories.erase(*it);
+         rp_histories->erase(*it);
       }
    }
 
-   at_log_base("reaped old RP histories %zu -> %zu", og_size, rp_histories.size());
+   at_log_base("reaped old RP histories %zu -> %zu", og_size, rp_histories->size());
 }
 
 std::shared_ptr<tu_autotune::rp_entry_batch>
@@ -1469,6 +1497,17 @@ bool
 tu_autotune::supports_preempt_latency_tracking() const
 {
    return supported_mod_flags & static_cast<uint32_t>(mod_flag::PREEMPT_OPTIMIZE);
+}
+
+void
+tu_autotune::rp_latency_tracker::remove_old_timestamps(uint64_t now)
+{
+   constexpr uint64_t LATENCY_WINDOW_NS = 2'000'000'000; /* 2s */
+
+   recent_latency_timestamps_ns.erase(
+      std::remove_if(recent_latency_timestamps_ns.begin(), recent_latency_timestamps_ns.end(),
+                     [&](uint64_t ts) { return (now - ts) > LATENCY_WINDOW_NS; }),
+      recent_latency_timestamps_ns.end());
 }
 
 void
@@ -1494,8 +1533,8 @@ tu_autotune::cleanup_latency_tracking()
 
       /* Check if corresponding rp_history has cleared its latency_risk flag. */
       if (tracker.info.seen_latency_spike) {
-         auto history_it = rp_histories.find(rp_key { rp_hash });
-         if (history_it == rp_histories.end() || !history_it->second.preempt_optimize.is_latency_sensitive() ||
+         auto history_it = rp_histories->find(rp_key { rp_hash });
+         if (history_it == rp_histories->end() || !history_it->second.preempt_optimize.is_latency_sensitive() ||
              history_it->second.last_use_ts.load(std::memory_order_relaxed) + FORGET_ABOUT_DELAY_AFTER_NS < now) {
             tracker.info.seen_latency_spike = false;
             at_log_preempt_h("clearing latency-sensitive flag", rp_hash);
@@ -1503,6 +1542,7 @@ tu_autotune::cleanup_latency_tracking()
       }
 
       /* Remove tracking entry if no recent latency events and flag is cleared. */
+      tracker.remove_old_timestamps(now);
       if (tracker.recent_latency_timestamps_ns.empty() && !tracker.info.seen_latency_spike) {
          it = rp_latency_tracking.erase(it);
       } else {
@@ -1534,7 +1574,7 @@ tu_autotune::process_entries()
       auto &batch = active_batches.front();
       assert(batch->active);
 
-      if (fence_before(current_fence, batch->fence))
+      if (tu_fence_before(current_fence, batch->fence))
          break; /* Entries are allocated in sequence, next will be newer and
                    also fail so we can just directly break out of the loop. */
 
@@ -1556,8 +1596,7 @@ tu_autotune::process_entries()
 void
 tu_autotune::process_batch_preempt_data(rp_entry_batch &batch)
 {
-   constexpr uint64_t LATENCY_THRESHOLD_US = 1500;       /* 1.5ms */
-   constexpr uint64_t LATENCY_WINDOW_NS = 2'000'000'000; /* 2s */
+   constexpr uint64_t LATENCY_THRESHOLD_US = 1500; /* 1.5ms */
 
    if (!batch.preempt_latency.allocated)
       return;
@@ -1595,12 +1634,7 @@ tu_autotune::process_batch_preempt_data(rp_entry_batch &batch)
 
    auto &tracker = rp_latency_tracking[gpu_data.preemption_latency_rp_hash];
    tracker.recent_latency_timestamps_ns.push_back(now);
-
-   /* Remove old timestamps outside the window. */
-   tracker.recent_latency_timestamps_ns.erase(
-      std::remove_if(tracker.recent_latency_timestamps_ns.begin(), tracker.recent_latency_timestamps_ns.end(),
-                     [&](uint64_t ts) { return (now - ts) > LATENCY_WINDOW_NS; }),
-      tracker.recent_latency_timestamps_ns.end());
+   tracker.remove_old_timestamps(now);
 
    /* Mark as latency-sensitive if 2+ occurrences in window. */
    if (tracker.recent_latency_timestamps_ns.size() >= 2) {
@@ -1663,7 +1697,8 @@ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_c
 }
 
 tu_autotune::tu_autotune(struct tu_device *device, VkResult &result)
-    : device(device), supported_mod_flags(get_supported_mod_flags(device)), active_config(get_env_config())
+    : device(device), supported_mod_flags(get_supported_mod_flags(device)), active_config(get_env_config()),
+      rp_histories(std::make_unique<rp_histories_t>())
 {
    tu_bo_suballocator_init(&suballoc, device, 128 * 1024, TU_BO_ALLOC_INTERNAL_RESOURCE, "autotune_suballoc");
 
@@ -1899,7 +1934,8 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
    else
       key = cb_ctx.generate_rp_key(pass, framebuffer, cmd_buffer);
 
-   rp_history &history = *find_or_create_rp_history(key);
+   rp_history_handle history_handle = find_or_create_rp_history(key);
+   rp_history &history = *history_handle;
    if (config.test(mod_flag::PREEMPT_OPTIMIZE)) {
       if (!latency_info && !key_opt)
          latency_info = get_rp_latency_info(key.hash, true);
@@ -1919,7 +1955,7 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
          history.preempt_optimize.mark_as_latency_sensitive();
       }
    }
-   *rp_ctx = cb_ctx.attach_rp_entry(device, history, config, rp_state->drawcall_count);
+   *rp_ctx = cb_ctx.attach_rp_entry(device, std::move(history_handle), config, rp_state->drawcall_count);
 
    if (config.test(mod_flag::PREEMPT_OPTIMIZE) && history.preempt_optimize.is_latency_sensitive()) {
       /* Try to mitigate the risk of high preemption latency by always using GMEM, which should break up any larger
@@ -1973,6 +2009,15 @@ tu_autotune::get_tile_size_divisor(struct tu_cmd_buffer *cmd_buffer)
    uint32_t tile_size_divisor = history->preempt_optimize.get_tile_size_divisor();
 
    return tile_size_divisor;
+}
+
+bool
+tu_autotune::sysmem_by_default() const
+{
+   /* Keep in sync with the early return in get_optimal_mode(). */
+   config_t config = active_config.load();
+   return config.is_enabled(algorithm::PREFER_SYSMEM) && !config.test(mod_flag::BIG_GMEM) &&
+          !config.test(mod_flag::PREEMPT_OPTIMIZE);
 }
 
 void

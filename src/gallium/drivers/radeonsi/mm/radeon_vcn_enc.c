@@ -1177,6 +1177,15 @@ static void radeon_vcn_enc_get_param(struct radeon_encoder *enc, struct pipe_pic
 static int flush(struct radeon_encoder *enc, unsigned flags, struct pipe_fence_handle **fence)
 {
    struct si_screen *sscreen = (struct si_screen *)enc->screen;
+   struct si_context *main_sctx = (struct si_context *)enc->main_ctx;
+
+   /* Reset is reported on main context, but need to query submission context. */
+   if (main_sctx->device_reset_callback.reset) {
+      struct si_context *sctx = (struct si_context *)enc->base.context;
+      enum pipe_reset_status status = enc->ws->ctx_query_reset_status(sctx->ctx, true, NULL, NULL);
+      if (status != PIPE_NO_RESET)
+         main_sctx->device_reset_callback.reset(main_sctx->device_reset_callback.data, status);
+   }
 
    if (sscreen->debug_flags & DBG(IB)) {
       struct ac_ib_parser ib_parser = {
@@ -1898,11 +1907,12 @@ static bool radeon_vcn_enc_efc_supported(struct radeon_encoder *enc,
 {
    struct si_screen *sscreen = (struct si_screen *)enc->screen;
    struct si_texture *tex = (struct si_texture *)((struct vl_video_buffer *)src)->resources[0];
+   struct ac_video_enc_codec_caps *cap =
+      &sscreen->info.video_caps.enc[si_pipe_video_profile_to_codec(enc->base.profile)];
    enum pipe_format src_format = src->buffer_format;
    enum pipe_format dst_format = vpp->dst->buffer_format;
 
-   if (!sscreen->info.video_caps.enc[si_pipe_video_profile_to_codec(enc->base.profile)].efc ||
-       sscreen->multimedia_debug_flags & DBG(NO_EFC))
+   if (!cap->efc || sscreen->multimedia_debug_flags & DBG(NO_EFC))
       return false;
 
    if (vpp->orientation != PIPE_VIDEO_VPP_ORIENTATION_DEFAULT ||
@@ -1919,6 +1929,13 @@ static bool radeon_vcn_enc_efc_supported(struct radeon_encoder *enc,
        vpp->in_transfer_characteristics != vpp->out_transfer_characteristics ||
        (vpp->out_matrix_coefficients != PIPE_VIDEO_VPP_MCF_BT709 &&
         vpp->out_matrix_coefficients != PIPE_VIDEO_VPP_MCF_BT2020_NCL))
+      return false;
+
+   if (cap->efc_range_bug &&
+       (vpp->out_matrix_coefficients != PIPE_VIDEO_VPP_MCF_BT709 ||
+        vpp->out_color_range != PIPE_VIDEO_VPP_CHROMA_COLOR_RANGE_REDUCED) &&
+       (vpp->out_matrix_coefficients != PIPE_VIDEO_VPP_MCF_BT2020_NCL ||
+        vpp->out_color_range != PIPE_VIDEO_VPP_CHROMA_COLOR_RANGE_FULL))
       return false;
 
    if (vpp->out_chroma_siting & (PIPE_VIDEO_VPP_CHROMA_SITING_VERTICAL_BOTTOM |
@@ -2227,7 +2244,7 @@ struct pipe_video_codec *radeon_create_encoder(struct pipe_context *context,
       return NULL;
 
    if (sctx->vcn_has_ctx) {
-      enc->ectx = context->screen->context_create(context->screen, NULL, PIPE_CONTEXT_COMPUTE_ONLY);
+      enc->ectx = context->screen->context_create(context->screen, NULL, sctx->context_flags);
       if (!enc->ectx)
          sctx->vcn_has_ctx = false;
    }
@@ -2247,6 +2264,7 @@ struct pipe_video_codec *radeon_create_encoder(struct pipe_context *context,
    enc->get_buffer = get_buffer;
    enc->screen = context->screen;
    enc->ws = ws;
+   enc->main_ctx = context;
 
    if (!ws->cs_create(&enc->cs,
        (sctx->vcn_has_ctx) ? ((struct si_context *)enc->ectx)->ctx : sctx->ctx,

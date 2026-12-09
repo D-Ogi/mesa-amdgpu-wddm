@@ -621,7 +621,8 @@ vk_common_CreateRenderPass2(VkDevice _device,
                                                subpass->depth_stencil_resolve_attachment,
                                                pCreateInfo);
          }
-         if (subpass->depth_stencil_resolve_attachment || mrtss) {
+         if (subpass->depth_stencil_resolve_attachment ||
+             (mrtss && subpass->depth_stencil_attachment)) {
             /* From the Vulkan 1.3.204 spec:
              *
              *    VUID-VkSubpassDescriptionDepthStencilResolve-pDepthStencilResolveAttachment-03178
@@ -1271,7 +1272,7 @@ vk_get_command_buffer_rendering_attachment_location_info(
    if (pBeginInfo->pInheritanceInfo->renderPass != VK_NULL_HANDLE)
       return NULL;
 
-   return vk_find_struct_const(pBeginInfo,
+   return vk_find_struct_const(pBeginInfo->pInheritanceInfo,
                                RENDERING_ATTACHMENT_LOCATION_INFO_KHR);
 }
 
@@ -2799,7 +2800,8 @@ vk_common_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
              (att_state->image_view->image->create_flags &
               VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT)) {
             for (uint32_t v = 0; v < MESA_VK_MAX_MULTIVIEW_VIEW_COUNT; v++)
-               att_state->views[v].sample_locations = &att_sl->sampleLocationsInfo;
+               att_state->views[v].sample_locations =
+                  &cmd_buffer->pass_sample_locations->pAttachmentInitialSampleLocations[i].sampleLocationsInfo;
          }
       }
    }

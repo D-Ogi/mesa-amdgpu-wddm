@@ -562,6 +562,7 @@ nvk_shader_dump(struct nvk_shader *shader)
 static VkResult
 nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
                 VkShaderCreateFlagsEXT shader_flags,
+                VkShaderCreateFlagsMESA internal_flags,
                 const struct vk_pipeline_robustness_state *rs,
                 const struct nak_fs_key *fs_key,
                 struct nvk_shader *shader)
@@ -569,7 +570,7 @@ nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
 
    const bool dump_asm =
-      shader_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
+      internal_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
 
    const bool has_task_shader =
       (shader_flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT) == 0;
@@ -966,8 +967,10 @@ nvk_shader_fill_push(struct nvk_device *dev,
       }
 
       P_IMMD(p, NV9097, SET_ZCULL_BOUNDS, {
-         .z_min_unbounded_enable = shader->info.fs.writes_depth,
-         .z_max_unbounded_enable = shader->info.fs.writes_depth,
+         .z_min_unbounded_enable =
+            shader->info.fs.writes_depth && !shader->info.fs.z_min_bounded,
+         .z_max_unbounded_enable =
+            shader->info.fs.writes_depth && !shader->info.fs.z_max_bounded,
       });
 
       if (pdev->info.cls_eng3d >= TURING_A) {
@@ -1158,7 +1161,8 @@ nvk_compile_shader(struct nvk_device *dev,
       fs_key = &fs_key_tmp;
    }
 
-   result = nvk_compile_nir(dev, nir, info->flags, info->robustness,
+   result = nvk_compile_nir(dev, nir, info->flags, info->internal_flags,
+                            info->robustness,
                             fs_key, shader);
    ralloc_free(nir);
    if (result != VK_SUCCESS) {
@@ -1249,7 +1253,7 @@ nir_opts(nir_shader *nir, void *data)
 
       NIR_PASS(progress, nir, nir_opt_peephole_select,
                &(nir_opt_peephole_select_options){
-                  .limit = 0,
+                  .limit = 8,
                   .discard_ok = true,
                });
 
@@ -1318,7 +1322,7 @@ nvk_compile_shaders(struct vk_device *vk_dev,
    }
 
    nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
-                         nir_opts, NULL);
+                         nir_opts, NULL, NULL);
 
    for (uint32_t i = 0; i < shader_count; i++) {
       VkResult result = nvk_compile_shader(dev, &infos[i], state,

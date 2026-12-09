@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/u_math.h"
+#include "gen_enums.h"
 #include "jay_builder.h"
 #include "jay_builder_opcodes.h"
 #include "jay_ir.h"
@@ -10,7 +12,10 @@
 #include "jay_private.h"
 
 /* We reserve an address register for spilling by ABI */
-#define ADDRESS_REG jay_bare_reg(J_ADDRESS, 2)
+#define ADDRESS_REG jay_bare_reg(J_ADDRESS, 32, 2)
+
+/* We use 32-bit spill slots per lane */
+#define SPILL_STRIDE (4)
 
 static void
 insert_spill_fill(jay_builder *b,
@@ -21,23 +26,70 @@ insert_spill_fill(jay_builder *b,
                   unsigned *sp_delta_B)
 {
    assert(mem.file == MEM && gpr.file != MEM);
+   const struct intel_device_info *devinfo = b->shader->devinfo;
+   const enum lsc_opcode op = load ? LSC_OP_LOAD : LSC_OP_STORE;
+   const enum lsc_addr_surface_type surf_type = LSC_ADDR_SURFTYPE_SS;
+   const unsigned max_imm_bits =
+      brw_max_immediate_offset_bits(devinfo, surf_type, false, false);
 
-   unsigned offs_B = mem.reg * 4;
-   unsigned mem_reg_B = offs_B * b->shader->dispatch_width;
+   unsigned nr = jay_num_regs(mem);
+   assert(nr == 1 || nr == 2);
+
+   /* However, we require 32-bits of GPR to match the d16u32 load/store we use.
+    * For fills, this is expanded in jay_spill itself since it affects RA. For
+    * spills, we can simply pad out with garbage here since it will be ignored
+    * by the hardware. Such a neighbouring register is guaranteed to exist since
+    * the stride-4 GPR is aligned.
+    */
+   if (jay_num_regs(gpr) == 1) {
+      assert(!load);
+
+      gpr.num_values_m1++;
+   }
+
+   assert(util_is_aligned(gpr.reg, 2));
+   assert(jay_def_stride(b->shader, gpr) == JAY_STRIDE_4);
+   assert(jay_num_regs(gpr) == 2);
+
+   /* Translate the logical memory register to a physical offset, noting that
+    * spill slots are strided per-lane.
+    */
+   unsigned logical_mem_reg_B = mem.reg * 2;
+   unsigned mem_reg_B = (ROUND_DOWN_TO(logical_mem_reg_B, SPILL_STRIDE) *
+                         b->shader->dispatch_width) +
+                        (logical_mem_reg_B % SPILL_STRIDE);
 
    /* The stack pointer needs to be offset to the desired offset */
    signed sp_adjust_B = mem_reg_B - (*sp_delta_B);
-   if (sp_adjust_B) {
+
+   if (devinfo->ver < 20 ||
+       sp_adjust_B < u_intN_min(max_imm_bits) ||
+       sp_adjust_B > u_intN_max(max_imm_bits) ||
+       !util_is_aligned(sp_adjust_B, 4)) {
+
+      /* Fall back to the ALU when the offset overflows the immediate. We also
+       * use this for unaligned spill slots, which the simulator seems to
+       * require (although it doesn't seem necessary on hardware?).
+       */
       jay_ADD(b, JAY_TYPE_U32, sp, sp, sp_adjust_B);
       *sp_delta_B = mem_reg_B;
+      sp_adjust_B = 0;
    }
 
-   const struct intel_device_info *devinfo = b->shader->devinfo;
    unsigned cache = load ? LSC_CACHE(devinfo, LOAD, L1STATE_L3MOCS) :
                            LSC_CACHE(devinfo, STORE, L1STATE_L3MOCS);
-   uint32_t desc = lsc_msg_desc(devinfo, load ? LSC_OP_LOAD : LSC_OP_STORE,
-                                LSC_ADDR_SURFTYPE_SS, LSC_ADDR_SIZE_A32,
-                                LSC_DATA_SIZE_D32, 1, false, cache);
+   uint64_t desc =
+      lsc_msg_desc(devinfo, op, surf_type, LSC_ADDR_SIZE_A32,
+                   nr == 1 ? LSC_DATA_SIZE_D16U32 : LSC_DATA_SIZE_D32, 1, false,
+                   cache);
+   gen_lsc_ex_desc ex_desc = {
+      .addr_type = surf_type,
+      .surface_state = {
+         .base_offset = sp_adjust_B,
+      },
+   };
+   desc |= (uint64_t) gen_lsc_ex_desc_imm_encode(devinfo, op, &ex_desc) << 32;
+
    jay_def srcs[] = { sp, gpr };
 
    jay_SEND(b, .sfid = GEN_SFID_UGM, .msg_desc = desc, .srcs = srcs,
@@ -45,9 +97,67 @@ insert_spill_fill(jay_builder *b,
             .type = JAY_TYPE_U32, .ex_desc = ADDRESS_REG, .bindless = true);
 }
 
+static unsigned
+calculate_nr_mem(jay_function *f)
+{
+   unsigned nr_mem = 0;
+
+   jay_foreach_inst_in_func(f, block, I) {
+      if (I->dst.file == MEM) {
+         nr_mem = MAX2(nr_mem, I->dst.reg + jay_num_regs(I->dst));
+      }
+   }
+
+   assert(nr_mem > 0);
+   return nr_mem;
+}
+
+static void
+lower_mem_copy_swap(jay_function *f)
+{
+   unsigned nr_mem = calculate_nr_mem(f);
+
+   jay_foreach_inst_in_func_safe(f, block, I) {
+      jay_builder b = jay_init_builder(f, jay_before_inst(I));
+
+      /* We use 32-bits worth of temporaries regardless of the copy/swap size,
+       * since 16-bit fills clobber the whole 32-bit anyway.
+       */
+      jay_def t[] = { jay_bare_regs(MEM, 16, nr_mem + 0, 2),
+                      jay_bare_regs(MEM, 16, nr_mem + 2, 2) };
+      jay_def r[] = { jay_bare_regs(GPR, 16, 0, 2),
+                      jay_bare_regs(GPR, 16, 2, 2) };
+
+      if (I->op == JAY_OPCODE_SWAP && I->src[0].file == MEM) {
+         jay_MOV(&b, t[0], r[0]);
+         jay_MOV(&b, t[1], r[1]);
+         jay_MOV(&b, r[0], I->src[0])->type = I->type;
+         jay_MOV(&b, r[1], I->src[1])->type = I->type;
+         jay_MOV(&b, I->src[0], r[1])->type = I->type;
+         jay_MOV(&b, I->src[1], r[0])->type = I->type;
+         jay_MOV(&b, r[0], t[0]);
+         jay_MOV(&b, r[1], t[1]);
+         jay_remove_instruction(I);
+      } else if (I->op == JAY_OPCODE_MOV &&
+                 (I->dst.file == MEM && I->src[0].file == MEM)) {
+
+         jay_MOV(&b, t[0], r[0]);
+         jay_MOV(&b, r[0], I->src[0])->type = I->type;
+         jay_MOV(&b, I->dst, r[0])->type = I->type;
+         jay_MOV(&b, r[0], t[0]);
+         jay_remove_instruction(I);
+      }
+   }
+}
+
 void
 jay_lower_spill(jay_function *func)
 {
+   /* Lower memory copies/swaps to load/store upfront since this burns more
+    * spill slots. Caller doesn't need to worry about it this way.
+    */
+   lower_mem_copy_swap(func);
+
    jay_builder b = jay_init_builder(func, jay_before_function(func));
    signed ugpr_reservation = -1;
 
@@ -62,20 +172,12 @@ jay_lower_spill(jay_function *func)
 
    assert(ugpr_reservation >= 0 && "must have reserved something");
 
-   jay_def sp_0 = jay_bare_reg(UGPR, ugpr_reservation);
+   jay_def sp_0 = jay_bare_reg(UGPR, 32, ugpr_reservation);
    jay_def sp =
-      jay_bare_regs(UGPR, ugpr_reservation, func->shader->dispatch_width);
+      jay_bare_regs(UGPR, 32, ugpr_reservation, func->shader->dispatch_width);
 
-   /* Calculate how much stack space we need */
-   unsigned nr_mem = 0;
-   jay_foreach_inst_in_func(func, block, I) {
-      if (I->op == JAY_OPCODE_MOV && jay_is_send_like(I)) {
-         jay_def mem = I->dst.file == MEM ? I->dst : I->src[0];
-         nr_mem = MAX2(nr_mem, mem.reg + 1);
-      }
-   }
-
-   assert(nr_mem > 0);
+   /* Calculate how much stack space we need up front */
+   unsigned nr_mem = calculate_nr_mem(func);
 
    /* We burn the address & stack pointer registers for all spills/fills in a
     * shader. Preinitialize at the top using a scratch register.
@@ -83,24 +185,26 @@ jay_lower_spill(jay_function *func)
     * TODO: Need ABI for multi-function.
     */
    assert(func->is_entrypoint);
-   jay_AND(&b, JAY_TYPE_U32, sp_0, jay_bare_reg(UGPR, 5), ~BITFIELD_MASK(10));
+   jay_AND(&b, JAY_TYPE_U32, sp_0, jay_bare_reg(UGPR, 32, 10),
+           ~BITFIELD_MASK(10));
    jay_SHR(&b, JAY_TYPE_U32, ADDRESS_REG, sp_0, 4);
 
    /* We use a 32-bit strided stack: SP = scratch + (lane ID * 4) */
    unsigned disp_width = b.shader->dispatch_width;
    unsigned native_width = 8 * reg_unit(b.shader->devinfo);
-   jay_LANE_ID_8(&b, jay_bare_regs(UGPR, ugpr_reservation, 4), 0);
+   jay_LANE_ID_8(&b, jay_bare_regs(UGPR, 16, ugpr_reservation, 8), 0);
 
    if (disp_width >= 16) {
-      jay_LANE_ID_8(&b, jay_bare_regs(UGPR, ugpr_reservation + 4, 4), 8);
+      jay_LANE_ID_8(&b, jay_bare_regs(UGPR, 16, ugpr_reservation + 8, 8), 8);
    }
 
    if (disp_width >= 32) {
-      jay_ADD(&b, JAY_TYPE_U16, jay_bare_regs(UGPR, ugpr_reservation + 8, 8),
-              jay_bare_regs(UGPR, ugpr_reservation, 8), 16);
+      jay_ADD(&b, JAY_TYPE_U16,
+              jay_bare_regs(UGPR, 16, ugpr_reservation + 16, 16),
+              jay_bare_regs(UGPR, 16, ugpr_reservation, 16), 16);
    }
 
-   jay_def lid = jay_bare_regs(UGPR, ugpr_reservation, disp_width / 2);
+   jay_def lid = jay_bare_regs(UGPR, 16, ugpr_reservation, disp_width);
    jay_SHL(&b, JAY_TYPE_U16, lid, lid, util_logbase2(4));
 
    /* We want to convert U16 -> U32 in place. However, doing so with a
@@ -114,13 +218,14 @@ jay_lower_spill(jay_function *func)
     */
    for (signed i = disp_width - native_width; i >= 0; i -= native_width) {
       jay_CVT(&b, JAY_TYPE_U32,
-              jay_bare_regs(UGPR, ugpr_reservation + i, native_width),
-              jay_bare_regs(UGPR, ugpr_reservation + (i / 2), native_width / 2),
+              jay_bare_regs(UGPR, 16, ugpr_reservation + i * 2,
+                            native_width * 2),
+              jay_bare_regs(UGPR, 16, ugpr_reservation + i, native_width),
               JAY_TYPE_U16, JAY_ROUND, 0);
    }
 
-   if (b.shader->scratch_size) {
-      jay_ADD(&b, JAY_TYPE_U32, sp, sp, b.shader->scratch_size);
+   if (b.shader->info.total_scratch) {
+      jay_ADD(&b, JAY_TYPE_U32, sp, sp, b.shader->info.total_scratch);
    }
 
    jay_foreach_block(func, block) {
@@ -136,7 +241,7 @@ jay_lower_spill(jay_function *func)
          if (I->op == JAY_OPCODE_MOV && jay_is_send_like(I)) {
             if (!address_valid) {
                jay_MOV(&b, ADDRESS_REG, sp_0);
-               jay_MOV(&b, sp_0, b.shader->scratch_size + sp_delta_B);
+               jay_MOV(&b, sp_0, b.shader->info.total_scratch + sp_delta_B);
                address_valid = true;
             }
 
@@ -162,7 +267,7 @@ jay_lower_spill(jay_function *func)
 
          if (!address_valid) {
             jay_MOV(&b, ADDRESS_REG, sp_0);
-            jay_MOV(&b, sp_0, b.shader->scratch_size + sp_delta_B);
+            jay_MOV(&b, sp_0, b.shader->info.total_scratch + sp_delta_B);
          }
 
          if (sp_delta_B > 0) {
@@ -174,5 +279,6 @@ jay_lower_spill(jay_function *func)
    /* Note this is bogus with recursion, but recursion is not supported on any
     * current graphics/compute API.
     */
-   func->shader->scratch_size += func->shader->dispatch_width * nr_mem * 4;
+   func->shader->info.total_scratch +=
+      func->shader->dispatch_width * nr_mem * 2;
 }

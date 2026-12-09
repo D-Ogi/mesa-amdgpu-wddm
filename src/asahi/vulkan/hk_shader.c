@@ -173,7 +173,6 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
 
    /* Optimize but allow copies because we haven't lowered them yet */
@@ -1283,10 +1282,10 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
       hk_shader_destroy(dev, shader);
    }
 
-   vk_shader_free(&dev->vk, pAllocator, &obj->vk);
-
    free(obj->debug_nir_dump);
    free(obj->debug_agx_dump);
+
+   vk_shader_free(&dev->vk, pAllocator, &obj->vk);
 }
 
 static void dump_shader_ir(
@@ -1349,7 +1348,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
    }
 
    const bool dump_vk =
-      info->flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
+      info->internal_flags & VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
 
    size_t debug_agx_size = 0;
    char *debug_agx_buffer = NULL;
@@ -1370,8 +1369,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
       nir_shader *count = NULL, *rast = NULL, *pre_gs = NULL;
 
-      NIR_PASS(_, nir, poly_nir_lower_gs, &count, &rast, &pre_gs,
-               &count_variant->info.gs);
+      poly_nir_lower_gs(nir, &count, &rast, &pre_gs, &count_variant->info.gs);
 
       agx_preprocess_nir(count);
       agx_preprocess_nir(rast);
@@ -1619,7 +1617,7 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    }
 
    nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
-                         nir_opts, NULL);
+                         nir_opts, NULL, NULL);
 
    for (uint32_t i = 0; i < shader_count; i++) {
       VkResult result =

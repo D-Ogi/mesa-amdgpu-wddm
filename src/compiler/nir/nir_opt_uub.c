@@ -11,20 +11,27 @@
 typedef struct {
    const nir_opt_uub_options *options;
    nir_shader *shader;
-   struct hash_table *range_ht;
-   struct hash_table *num_lsb_zero_ht;
+   struct hash_table uub_ht;
+   struct hash_table num_lsb_zero_ht;
+   nir_signed_range_state *signed_ht;
 } opt_uub_state;
 
 static uint32_t
 uub(opt_uub_state *state, nir_scalar s)
 {
-   return nir_unsigned_upper_bound(state->shader, state->range_ht, s);
+   return nir_unsigned_upper_bound(state->shader, &state->uub_ht, s);
 }
 
 static uint32_t
 num_lsb_zero(opt_uub_state *state, nir_scalar s)
 {
-   return nir_def_num_lsb_zero(state->num_lsb_zero_ht, s);
+   return nir_def_num_lsb_zero(&state->num_lsb_zero_ht, s);
+}
+
+static nir_signed_range
+signed_range(opt_uub_state *state, nir_scalar s)
+{
+   return nir_analyze_signed_range(state->signed_ht, s);
 }
 
 static void
@@ -259,10 +266,10 @@ opt_uub_cmp(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
 
 /* umin src, const: if uub(src) <= const -> src
  * umax src, const: if uub(src) <= const -> const
- * imin src, const: if uub(src) >= 0 && const <  0 -> const
- *                  if uub(src) >= 0 && const >= 0 -> umin src, const
- * imax src, const: if uub(src) >= 0 && const <  0 -> src
- *                  if uub(src) >= 0 && const >= 0 -> umax src, const
+ * imin src, const: if uub(src) >= 0 && const <= 0 -> const
+ *                  if uub(src) >= 0 && const >  0 -> umin src, const
+ * imax src, const: if uub(src) >= 0 && const <= 0 -> src
+ *                  if uub(src) >= 0 && const >  0 -> umax src, const
  */
 static bool
 opt_uub_minmax(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
@@ -283,8 +290,8 @@ opt_uub_minmax(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
       if (util_sign_extend(src_uub, src.def->bit_size) < 0)
          return false;
 
-      if (nir_scalar_as_int(const_src) < 0) {
-         /* src >= 0 && const < 0: imin -> const, imax -> src  */
+      if (nir_scalar_as_int(const_src) <= 0) {
+         /* src >= 0 && const <= 0: imin -> const, imax -> src */
          nir_scalar replacement = alu->op == nir_op_imin ? const_src : src;
          b->cursor = nir_after_instr(&alu->instr);
          nir_def_replace(&alu->def, nir_mov_scalar(b, replacement));
@@ -306,17 +313,36 @@ opt_uub_minmax(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
 
 static bool
 try_replace_imul(nir_builder *b, nir_alu_instr *alu, nir_scalar *srcs,
-                 uint32_t *src_uubs, unsigned bits_used, nir_op op)
+                 nir_signed_range *src_ranges, int32_t upper_bound,
+                 int32_t lower_bound, nir_op op)
 {
-   uint32_t max = (1 << bits_used) - 1;
-
-   if (src_uubs[0] > max || src_uubs[1] > max)
+   if (MAX2(src_ranges[0].upper_bound, src_ranges[1].upper_bound) > upper_bound)
+      return false;
+   if (MIN2(src_ranges[0].lower_bound, src_ranges[1].lower_bound) < lower_bound)
       return false;
 
    b->cursor = nir_after_instr(&alu->instr);
    nir_def_replace(&alu->def, nir_build_alu2(b, op, nir_mov_scalar(b, srcs[0]),
                                              nir_mov_scalar(b, srcs[1])));
    return true;
+}
+
+static bool
+try_replace_imul_one_src(nir_builder *b, nir_alu_instr *alu, nir_scalar *srcs,
+                         nir_signed_range *src_ranges, int32_t upper_bound,
+                         int32_t lower_bound, nir_op op)
+{
+   for (unsigned i = 0; i < 2; i++) {
+      if (src_ranges[i].upper_bound > upper_bound || src_ranges[i].lower_bound < lower_bound)
+         continue;
+
+      b->cursor = nir_after_instr(&alu->instr);
+      nir_def_replace(&alu->def, nir_build_alu2(b, op, nir_mov_scalar(b, srcs[!i]),
+                                                nir_mov_scalar(b, srcs[i])));
+      return true;
+   }
+
+   return false;
 }
 
 /* imul src0, src1: if uub(srci) < UINT16_MAX -> umul_16x16 src0, src1
@@ -335,30 +361,41 @@ opt_uub_imul(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
 
    nir_scalar srcs[2];
    get_srcs(alu, srcs);
-   uint32_t src_uubs[] = {uub(state, srcs[0]), uub(state, srcs[1])};
+   nir_signed_range src_range[] = {
+      signed_range(state, srcs[0]),
+      signed_range(state, srcs[1]),
+   };
 
    if (shader_options->has_umul_16x16 &&
-       try_replace_imul(b, alu, srcs, src_uubs, 16, nir_op_umul_16x16)) {
+       try_replace_imul(b, alu, srcs, src_range, UINT16_MAX, 0, nir_op_umul_16x16)) {
       return true;
    }
 
    if ((shader_options->has_umul24 || shader_options->has_mul24_relaxed) &&
-       try_replace_imul(b, alu, srcs, src_uubs, 24,
+       try_replace_imul(b, alu, srcs, src_range, 0xffffff, 0,
                         b->shader->options->has_mul24_relaxed
                            ? nir_op_umul24_relaxed
                            : nir_op_umul24)) {
       return true;
    }
 
-   /* imul24 sign-extends its 24-bit sources which may give the wrong result
-    * if the unsigned upper bound fits in 24-bits. Check if it fits is 23-bits
-    * to avoid sign-extension.
-    */
    if ((shader_options->has_imul24 || shader_options->has_mul24_relaxed) &&
-       try_replace_imul(b, alu, srcs, src_uubs, 23,
+       try_replace_imul(b, alu, srcs, src_range, 0x7fffff, 0xff800000,
                         b->shader->options->has_mul24_relaxed
                            ? nir_op_imul24_relaxed
                            : nir_op_imul24)) {
+      return true;
+   }
+
+   if (shader_options->has_umul_32x16 &&
+       try_replace_imul_one_src(b, alu, srcs, src_range, UINT16_MAX, 0,
+                                nir_op_umul_32x16)) {
+      return true;
+   }
+
+   if (shader_options->has_imul_32x16 &&
+       try_replace_imul_one_src(b, alu, srcs, src_range, INT16_MAX, INT16_MIN,
+                                nir_op_imul_32x16)) {
       return true;
    }
 
@@ -654,13 +691,26 @@ opt_uub_i2i32(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
 }
 
 static bool
+opt_uub_iabs(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
+{
+   nir_scalar src;
+   get_srcs(alu, &src);
+   if (uub(state, src) <= (uint32_t)u_intN_max(src.def->bit_size)) {
+      b->cursor = nir_after_instr(&alu->instr);
+      nir_def_replace(&alu->def, nir_mov_scalar(b, src));
+      return true;
+   }
+   return false;
+}
+
+static bool
 src_is_const(nir_src *src, void *data)
 {
    return nir_src_is_const(*src);
 }
 
 static bool
-opt_uub(nir_builder *b, nir_alu_instr *alu, void *data)
+opt_uub(nir_builder *b, nir_alu_instr *alu, opt_uub_state *state)
 {
    /* Ignore non-scalar instructions to simplify the code. */
    if (alu->def.num_components > 1)
@@ -669,8 +719,6 @@ opt_uub(nir_builder *b, nir_alu_instr *alu, void *data)
    /* If all sources are constant, let constant folding handle this. */
    if (nir_foreach_src(&alu->instr, src_is_const, NULL))
       return false;
-
-   opt_uub_state *state = data;
 
    /* If the upper bound is zero, zero is the only possible value.
     * nir_unsigned_upper_bound calculates 32-bit upper bounds so ignore 64-bit
@@ -715,6 +763,8 @@ opt_uub(nir_builder *b, nir_alu_instr *alu, void *data)
       return opt_uub_i2i64(b, alu, state);
    case nir_op_i2i32:
       return opt_uub_i2i32(b, alu, state);
+   case nir_op_iabs:
+      return alu->def.bit_size <= 32 && opt_uub_iabs(b, alu, state);
    default:
       return false;
    }
@@ -726,17 +776,34 @@ opt_uub(nir_builder *b, nir_alu_instr *alu, void *data)
 bool
 nir_opt_uub(nir_shader *shader, const nir_opt_uub_options *options)
 {
-   opt_uub_state state = {
-      .options = options,
-      .shader = shader,
-      .range_ht = _mesa_pointer_hash_table_create(NULL),
-      .num_lsb_zero_ht = _mesa_pointer_hash_table_create(NULL),
-   };
+   bool progress = false;
 
-   bool progress =
-      nir_shader_alu_pass(shader, opt_uub, nir_metadata_control_flow, &state);
+   nir_foreach_function_impl(impl, shader) {
+      opt_uub_state state = {
+         .options = options,
+         .shader = shader,
+      };
+      _mesa_pointer_hash_table_init(&state.uub_ht, NULL);
+      _mesa_pointer_hash_table_init(&state.num_lsb_zero_ht, NULL);
 
-   _mesa_hash_table_destroy(state.range_ht, NULL);
-   _mesa_hash_table_destroy(state.num_lsb_zero_ht, NULL);
+      state.signed_ht = nir_create_signed_analysis_state(impl, &state.uub_ht, NULL);
+
+      bool impl_progress = false;
+      nir_builder b = nir_builder_create(impl);
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_alu)
+               impl_progress |= opt_uub(&b, nir_instr_as_alu(instr), &state);
+         }
+      }
+
+      ralloc_free(state.signed_ht);
+      _mesa_hash_table_fini(&state.uub_ht, NULL);
+      _mesa_hash_table_fini(&state.num_lsb_zero_ht, NULL);
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
    return progress;
 }

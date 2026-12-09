@@ -154,9 +154,12 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
    return true;
 }
 
+/* ctx may be NULL for fences created from the screen.  Such a fence holds a
+ * reference to the screen's pipe instead, which is only used to create the
+ * fd_fence that wraps an imported sync_file fd.
+ */
 static struct pipe_fence_handle *
-fence_create(struct fd_context *ctx, struct fd_batch *batch, int fence_fd,
-             int syncobj)
+fence_alloc(struct fd_screen *screen, struct fd_context *ctx)
 {
    struct pipe_fence_handle *fence;
 
@@ -168,9 +171,21 @@ fence_create(struct fd_context *ctx, struct fd_batch *batch, int fence_fd,
    util_queue_fence_init(&fence->ready);
 
    fence->ctx = ctx;
+   fence->pipe = fd_pipe_ref(ctx ? ctx->pipe : screen->pipe);
+   fence->screen = screen;
+
+   return fence;
+}
+
+static struct pipe_fence_handle *
+fence_create(struct fd_context *ctx, struct fd_batch *batch, int fence_fd,
+             int syncobj)
+{
+   struct pipe_fence_handle *fence = fence_alloc(ctx->screen, ctx);
+   if (!fence)
+      return NULL;
+
    fd_pipe_fence_set_batch(fence, batch);
-   fence->pipe = fd_pipe_ref(ctx->pipe);
-   fence->screen = ctx->screen;
    fence->syncobj = syncobj;
 
    if (fence_fd != -1) {
@@ -192,13 +207,10 @@ fd_create_pipe_fence_fd(struct pipe_context *pctx, struct pipe_fence_handle **pf
          fence_create(fd_context(pctx), NULL, os_dupfd_cloexec(fd), 0);
       break;
    case PIPE_FD_TYPE_SYNCOBJ: {
-      int ret;
       uint32_t syncobj;
 
       assert(ctx->screen->has_syncobj);
-      ret = drmSyncobjFDToHandle(fd_device_fd(ctx->screen->dev), fd, &syncobj);
-      if (!ret)
-         close(fd);
+      drmSyncobjFDToHandle(fd_device_fd(ctx->screen->dev), fd, &syncobj);
 
       *pfence = fence_create(fd_context(pctx), NULL, -1, syncobj);
       break;
@@ -311,20 +323,54 @@ fd_pipe_fence_server_signal(struct pipe_context *pctx,
 int
 fd_pipe_fence_get_fd(struct pipe_screen *pscreen, struct pipe_fence_handle *fence)
 {
+   struct pipe_context *pctx = NULL;
+
    MESA_TRACE_FUNC();
 
    /* We don't expect deferred flush to be combined with fence-fd: */
    assert(!fence->last_fence);
 
-
-   /* NOTE: in the deferred fence case, the pctx we want is the threaded-ctx
-    * but if TC is not used, this will be null.  Which is fine, we won't call
-    * threaded_context_flush() in that case
+   /* NOTE: in the deferred fence case, the pctx we want is the threaded-ctx.
+    * fence_flush() only uses it to call threaded_context_flush() on an
+    * unflushed fence with a tc_token.  fence->ctx can already be freed once
+    * the fence is flushed, so only look at it when it is actually needed.
     */
-   fence_flush(&fence->ctx->tc->base, fence, OS_TIMEOUT_INFINITE);
+   if (!fence->flushed && fence->tc_token)
+      pctx = &fence->ctx->tc->base;
+
+   fence_flush(pctx, fence, OS_TIMEOUT_INFINITE);
    assert(fence->use_fence_fd);
    assert(fence->fence);
    return os_dupfd_cloexec(fence->fence->fence_fd);
+}
+
+struct pipe_fence_handle *
+fd_pipe_semaphore_create(struct pipe_screen *pscreen)
+{
+   struct fd_screen *screen = fd_screen(pscreen);
+   int drm_fd = fd_device_fd(screen->dev);
+   struct pipe_fence_handle *fence;
+   uint32_t syncobj;
+
+   assert(screen->has_syncobj);
+
+   /* The syncobj starts out unsignalled.  fence_server_signal() gives it a
+    * payload, and fence_server_sync() resets it again, like for a syncobj
+    * imported through create_fence_fd().  Nothing is flushed or waited on
+    * here, as required by the pipe_screen interface.
+    */
+   if (drmSyncobjCreate(drm_fd, 0, &syncobj))
+      return NULL;
+
+   fence = fence_alloc(screen, NULL);
+   if (!fence) {
+      drmSyncobjDestroy(drm_fd, syncobj);
+      return NULL;
+   }
+
+   fence->syncobj = syncobj;
+
+   return fence;
 }
 
 bool

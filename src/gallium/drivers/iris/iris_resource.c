@@ -15,7 +15,6 @@
 #include "pipe/p_state.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
-#include "util/detect_os.h"
 #include "util/os_memory.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_inlines.h"
@@ -903,6 +902,11 @@ iris_resource_configure_main(const struct iris_screen *screen,
    if (res->mod_info && !isl_drm_modifier_has_aux(modifier))
       usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
 
+   else if (!res->mod_info && res->external_format != PIPE_FORMAT_NONE) {
+      usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
+      usage |= ISL_SURF_USAGE_PREFER_4K_ALIGNMENT;
+   }
+
    /* On pre-Xe2 platforms, we still have a chance to disable CCS compression
     * in the first query (iris_resource_disable_aux_on_first_query). But that
     * function won't work on Xe2+ platforms because the compression state has
@@ -914,11 +918,6 @@ iris_resource_configure_main(const struct iris_screen *screen,
    else if (screen->devinfo->ver >= 20 && !res->mod_info &&
             (templ->bind & PIPE_BIND_SHARED))
       usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
-
-   else if (!res->mod_info && res->external_format != PIPE_FORMAT_NONE) {
-      usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
-      usage |= ISL_SURF_USAGE_PREFER_4K_ALIGNMENT;
-   }
 
    else if (templ->bind & PIPE_BIND_CONST_BW)
       usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
@@ -1283,12 +1282,8 @@ iris_resource_create_for_image(struct pipe_screen *pscreen,
                 iris_get_aux_clear_color_state_size(screen, res);
    }
 
-   /* The ISL alignment already includes AUX-TT requirements, so no additional
-    * attention required here :)
-    */
-   uint32_t alignment = MAX2(4096, res->surf.alignment_B);
-   res->bo =
-      iris_bo_alloc(screen->bufmgr, name, bo_size, alignment, memzone, flags);
+   res->bo = iris_bo_alloc(screen->bufmgr, name, bo_size,
+                           res->surf.alignment_B, memzone, flags);
 
    if (!res->bo)
       goto fail;
@@ -1908,7 +1903,7 @@ iris_resource_get_param(struct pipe_screen *pscreen,
          case ISL_TILING_X:      *value = I915_FORMAT_MOD_X_TILED; break;
          case ISL_TILING_LINEAR: *value =  DRM_FORMAT_MOD_LINEAR;  break;
          default:
-            assert("no modifier mapped for resource's tiling");
+            assert(!"no modifier mapped for resource's tiling");
             return false;
          }
       }
@@ -1985,7 +1980,7 @@ iris_resource_get_handle(struct pipe_screen *pscreen,
    iris_resource_get_param(pscreen, ctx, resource, whandle->plane, 0, 0,
                            PIPE_RESOURCE_PARAM_OFFSET, usage, &offset);
 
-   uint64_t modifier;
+   uint64_t modifier = DRM_FORMAT_MOD_INVALID;
    iris_resource_get_param(pscreen, ctx, resource, whandle->plane, 0, 0,
                            PIPE_RESOURCE_PARAM_MODIFIER, usage, &modifier);
 
@@ -2222,7 +2217,7 @@ iris_map_copy_region(struct iris_transfer *map)
 
       unsigned row_pitch_B = 0;
 
-#if DETECT_OS_ANDROID
+#ifdef HAVE_ANDROID_PLATFORM
       /* Staging buffers for stall-avoidance blits don't always have the
        * same restrictions on stride as the original buffer.  For example,
        * the original buffer may be used for scanout, while the staging

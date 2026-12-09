@@ -30,6 +30,7 @@
 #include "spirv/spirv_info.h"
 #include "util/blob.h"
 #include "dxil_spirv_nir.h"
+#include "nir_deref.h"
 #include "nir_xfb_info.h"
 
 #include "git_sha1.h"
@@ -80,6 +81,8 @@ spirv_caps = {
    .Float64 = true,
    .Tessellation = true,
    .PhysicalStorageBufferAddresses = true,
+   .VariablePointersStorageBuffer = true,
+   .VariablePointers = true,
 };
 
 static const struct spirv_to_nir_options
@@ -87,7 +90,7 @@ spirv_to_nir_options = {
    .capabilities = &spirv_caps,
    .ubo_addr_format = nir_address_format_32bit_index_offset,
    .ssbo_addr_format = nir_address_format_32bit_index_offset,
-   .shared_addr_format = nir_address_format_logical,
+   .shared_addr_format = nir_address_format_32bit_offset,
    .phys_ssbo_addr_format = nir_address_format_32bit_index_offset_pack64,
 
    .min_ubo_alignment = 256, /* D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT */
@@ -136,12 +139,11 @@ dxil_spirv_nir_prep(nir_shader *nir)
    /* Split member structs.  We do this before lower_io_to_temporaries so that
    * it doesn't lower system values to temporaries by accident.
    */
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_per_member_structs);
 
    NIR_PASS(_, nir, nir_remove_dead_variables,
               nir_var_shader_in | nir_var_shader_out | nir_var_system_value |
-              nir_var_shader_call_data | nir_var_ray_hit_attrib,
+              nir_var_shader_call_data_in | nir_var_ray_hit_attrib,
               NULL);
    
    /* This needs to happen after remove_dead_vars because GLSLang likes to
@@ -819,7 +821,7 @@ dxil_spirv_nir_link(nir_shader *nir, nir_shader *prev_stage_nir,
          prev_stage_nir->info.tess = nir->info.tess;
 
          /* Pad TES input signature so HS<->DS match for D3D12 pipeline validation. */
-         dxil_nir_pad_tes_input_signature(nir, prev_stage_nir);
+         NIR_PASS(_, nir, dxil_nir_pad_tes_input_signature, prev_stage_nir);
       }
 
       dxil_reassign_driver_locations(nir, nir_var_shader_in, prev_stage_nir->info.outputs_written, NULL);
@@ -895,6 +897,55 @@ merge_ubos_and_ssbos(nir_shader *nir)
    }
    nir_shader_preserve_all_metadata(nir);
    return progress;
+}
+
+static bool
+fold_vulkan_resource_reindex_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_vulkan_resource_reindex)
+      return false;
+
+   nir_intrinsic_instr *base = nir_src_as_intrinsic(intr->src[0]);
+   if (!base || base->intrinsic != nir_intrinsic_vulkan_resource_index)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *idx = nir_iadd(b, base->src[0].ssa, intr->src[1].ssa);
+   nir_def *reindexed =
+      nir_vulkan_resource_index(b, intr->def.num_components, intr->def.bit_size, idx,
+                                .desc_set = nir_intrinsic_desc_set(base),
+                                .binding = nir_intrinsic_binding(base),
+                                .desc_type = nir_intrinsic_desc_type(base),
+                                .resource_type = nir_intrinsic_resource_type(base));
+   nir_def_replace(&intr->def, reindexed);
+   return true;
+}
+
+static bool
+has_complex_shared_derefs(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref)
+               continue;
+
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (!nir_deref_mode_may_be(deref, nir_var_mem_shared))
+               continue;
+
+            if (deref->deref_type == nir_deref_type_cast ||
+                deref->deref_type == nir_deref_type_ptr_as_array)
+               return true;
+
+            if (deref->deref_type == nir_deref_type_var &&
+                nir_deref_instr_has_complex_use(deref,
+                   nir_deref_instr_has_complex_use_allow_atomics))
+               return true;
+         }
+      }
+   }
+   return false;
 }
 
 void
@@ -1017,13 +1068,15 @@ dxil_spirv_nir_passes(nir_shader *nir,
               conf->push_constant_cbv.base_shader_register,
               &push_constant_size);
 
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_vulkan_resource_reindex_instr,
+              nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, dxil_spirv_nir_lower_buffer_device_address);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
               nir_address_format_32bit_index_offset);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
               nir_address_format_32bit_index_offset_pack64);
 
-   if (nir->info.shared_memory_explicit_layout) {
+   if (nir->info.shared_memory_explicit_layout || has_complex_shared_derefs(nir)) {
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
                  shared_var_info);
       NIR_PASS(_, nir, dxil_nir_split_unaligned_loads_stores, nir_var_mem_shared);
@@ -1041,10 +1094,11 @@ dxil_spirv_nir_passes(nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir),
             nir_var_shader_out | nir_var_shader_in);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, false);
 
+   if (conf->depth_clip_negative_one_to_one)
+      NIR_PASS(_, nir, nir_lower_clip_halfz);
 
    if (conf->yz_flip.mode != DXIL_SPIRV_YZ_FLIP_NONE) {
       assert(nir->info.stage == MESA_SHADER_VERTEX ||

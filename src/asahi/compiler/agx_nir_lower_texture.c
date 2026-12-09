@@ -70,43 +70,28 @@ has_nonzero_lod(nir_tex_instr *tex)
 }
 
 static bool
-lower_tex_crawl(nir_builder *b, nir_instr *instr, UNUSED void *data)
+lower_tex_crawl(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 {
-   if (instr->type != nir_instr_type_tex)
-      return false;
-
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
-   b->cursor = nir_before_instr(instr);
-
-   if (tex->op != nir_texop_txs && tex->op != nir_texop_texture_samples &&
-       tex->op != nir_texop_query_levels)
+   b->cursor = nir_before_instr(&tex->instr);
+   if (tex->op != nir_texop_txs && tex->op != nir_texop_query_levels)
       return false;
 
    nir_def *ptr = texture_descriptor_ptr(b, tex);
    unsigned nr_comps = tex->def.num_components;
    assert(nr_comps <= 3);
 
-   int lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
-   nir_def *lod = lod_idx >= 0 ? nir_u2u16(b, tex->src[lod_idx].src.ssa)
-                               : nir_imm_intN_t(b, 0, 16);
+   nir_def *lod = nir_steal_tex_src(tex, nir_tex_src_lod);
+   lod = lod ? nir_u2u16(b, lod) : nir_imm_intN_t(b, 0, 16);
 
-   nir_def *res;
-   if (tex->op == nir_texop_txs) {
-      res =
-         libagx_txs(b, ptr, lod, nir_imm_int(b, nr_comps),
-                    nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_BUF),
-                    nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_1D),
-                    nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_2D),
-                    nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE),
-                    nir_imm_bool(b, tex->is_array));
-   } else if (tex->op == nir_texop_query_levels) {
-      res = libagx_texture_levels(b, ptr);
-   } else {
-      res = libagx_texture_samples(b, ptr);
+   nir_def *res = libagx_txs(b, ptr, lod, nir_imm_int(b, nr_comps),
+                             nir_imm_int(b, tex->sampler_dim),
+                             nir_imm_bool(b, tex->is_array));
+
+   if (tex->op == nir_texop_query_levels) {
+      res = nir_channel(b, res, 3);
    }
 
-   nir_def_rewrite_uses(&tex->def, nir_trim_vector(b, res, nr_comps));
-   nir_instr_remove(instr);
+   nir_def_replace(&tex->def, nir_trim_vector(b, res, nr_comps));
    return true;
 }
 
@@ -202,16 +187,17 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex)
  * tex_src_backend1 for array textures by type-converting and clamping.
  */
 static bool
-lower_regular_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
+lower_regular_texture(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 {
-   if (instr->type != nir_instr_type_tex)
-      return false;
+   b->cursor = nir_before_instr(&tex->instr);
 
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
-   b->cursor = nir_before_instr(instr);
-
-   if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod)
+   if (tex->op == nir_texop_texture_samples) {
+      nir_def *ptr = texture_descriptor_ptr(b, tex);
+      nir_def_replace(&tex->def, libagx_texture_samples(b, ptr));
+      return true;
+   } else if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod) {
       return false;
+   }
 
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
       return lower_buffer_texture(b, tex);
@@ -395,9 +381,9 @@ legalize_image_lod(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 }
 
 static nir_def *
-txs_for_image(nir_builder *b, nir_intrinsic_instr *intr,
-              unsigned num_components, unsigned bit_size, bool query_samples)
+txs_for_image(nir_builder *b, nir_intrinsic_instr *intr)
 {
+   bool query_samples = intr->intrinsic == nir_intrinsic_bindless_image_samples;
    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    nir_def *lod = query_samples ? NULL : intr->src[1].ssa;
    nir_texop op = query_samples ? nir_texop_texture_samples : nir_texop_txs;
@@ -425,8 +411,6 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *desc_address =
       nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
 
-   nir_def *coord = intr->src[1].ssa;
-
    /* For atomics, we always infer the format. We only go down this path with
     * formatless intrinsics when lowering multisampled image stores, but that
     * uses the return_index path that ignores the block size.
@@ -436,22 +420,11 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
 
    nir_def *blocksize_B = nir_imm_int(b, util_format_get_blocksize(format));
 
-   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
-   bool layered = nir_intrinsic_image_array(intr) ||
-                  (dim == GLSL_SAMPLER_DIM_CUBE) ||
-                  (dim == GLSL_SAMPLER_DIM_3D);
-
-   if (dim == GLSL_SAMPLER_DIM_BUF && return_index) {
-      return nir_channel(b, coord, 0);
-   } else if (dim == GLSL_SAMPLER_DIM_BUF) {
-      return libagx_buffer_texel_address(b, desc_address, coord, blocksize_B);
-   } else {
-      return libagx_image_texel_address(
-         b, desc_address, coord, nir_u2u32(b, intr->src[2].ssa), blocksize_B,
-         nir_imm_bool(b, dim == GLSL_SAMPLER_DIM_1D),
-         nir_imm_bool(b, dim == GLSL_SAMPLER_DIM_MS), nir_imm_bool(b, layered),
-         nir_imm_bool(b, return_index));
-   }
+   return libagx_texel_address(b, desc_address, intr->src[1].ssa,
+                               nir_u2u32(b, intr->src[2].ssa), blocksize_B,
+                               nir_imm_int(b, nir_intrinsic_image_dim(intr)),
+                               nir_imm_bool(b, nir_intrinsic_image_array(intr)),
+                               nir_imm_bool(b, return_index));
 }
 
 static void
@@ -558,31 +531,22 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
          lower_image_load_robustness(b, intr);
       }
 
-      switch (nir_intrinsic_image_dim(intr)) {
-      case GLSL_SAMPLER_DIM_1D:
+      if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_1D) {
          lower_1d_image(b, intr);
-         return true;
-
-      case GLSL_SAMPLER_DIM_BUF:
+      } else if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
          lower_buffer_image(b, intr);
-         return true;
-
-      default:
-         return true;
       }
+
+      return true;
    }
 
    case nir_intrinsic_bindless_image_size:
    case nir_intrinsic_bindless_image_samples:
-      nir_def_rewrite_uses(
-         &intr->def,
-         txs_for_image(
-            b, intr, intr->def.num_components, intr->def.bit_size,
-            intr->intrinsic == nir_intrinsic_bindless_image_samples));
+      nir_def_replace(&intr->def, txs_for_image(b, intr));
       return true;
 
    case nir_intrinsic_bindless_image_texel_address:
-      nir_def_rewrite_uses(&intr->def, image_texel_address(b, intr, false));
+      nir_def_replace(&intr->def, image_texel_address(b, intr, false));
       return true;
 
    case nir_intrinsic_is_sparse_texels_resident:
@@ -743,9 +707,9 @@ agx_nir_lower_texture(nir_shader *s)
     * 16-bit multisample indices) but before lowering queries (as the lowering
     * generates txs for array textures).
     */
-   NIR_PASS(progress, s, nir_shader_instructions_pass, lower_regular_texture,
+   NIR_PASS(progress, s, nir_shader_tex_pass, lower_regular_texture,
             nir_metadata_none, NULL);
-   NIR_PASS(progress, s, nir_shader_instructions_pass, lower_tex_crawl,
+   NIR_PASS(progress, s, nir_shader_tex_pass, lower_tex_crawl,
             nir_metadata_control_flow, NULL);
 
    return progress;

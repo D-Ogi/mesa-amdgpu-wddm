@@ -21,9 +21,9 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 	<value name="HLSQ_FLUSH" value="0x07" variants="A3XX-A4XX"/>
 	<value name="VIZQUERY_END" value="0x08" variants="A2XX"/>
 	<value name="SC_WAIT_WC" value="0x09" variants="A2XX"/>
-	<value name="WRITE_PRIMITIVE_COUNTS" value="0x09" variants="A6XX-"/>
-	<value name="START_PRIMITIVE_CTRS" value="0x0b" variants="A6XX-"/>
-	<value name="STOP_PRIMITIVE_CTRS" value="0x0c" variants="A6XX-"/>
+	<value name="WRITE_PRIMITIVE_COUNTS" value="0x09" variants="A5XX-"/>
+	<value name="START_PRIMITIVE_CTRS" value="0x0b" variants="A5XX-"/>
+	<value name="STOP_PRIMITIVE_CTRS" value="0x0c" variants="A5XX-"/>
 	<!-- Not sure that these 4 events don't have the same meaning as on A5XX+ -->
 	<value name="RST_PIX_CNT" value="0x0d" variants="A2XX-A4XX"/>
 	<value name="RST_VTX_CNT" value="0x0e" variants="A2XX-A4XX"/>
@@ -417,6 +417,14 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 		(A4x) save PM4 stream pointers to execute upon a visible draw
 	</doc>
 	<value name="CP_SET_DRAW_STATE" value="0x43" variants="A4XX-"/>
+	<doc>
+		Set the mask of CP_SET_DRAW_STATE groups that run: it's ANDed
+		with the pending groups at each draw.  If any enabled group is
+		pending, those run and all pending groups are cleared, the
+		masked-out ones included.  Otherwise the masked-out ones stay
+		pending.  It's 0xffffffff after CP_ME_INIT.
+	</doc>
+	<value name="CP_SET_DRAW_STATE_ENABLE_MASK" value="0x18" variants="A5XX"/>
 	<value name="CP_DRAW_INDX_OFFSET" value="0x38"/>
 	<value name="CP_DRAW_INDIRECT" value="0x28" variants="A4XX-"/>
 	<value name="CP_DRAW_INDX_INDIRECT" value="0x29" variants="A4XX-"/>
@@ -446,7 +454,7 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 	<doc>
 		Latch a draw predicate into the internal register.
 	</doc>
-	<value name="CP_DRAW_PRED_SET" value="0x4e"/>
+	<value name="CP_SET_DRAW_PREDICATE" value="0x4e"/>
 
 	<doc>
 		for A4xx
@@ -718,8 +726,6 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 	<doc>Load state, a4xx+</doc>
 	<enum name="a4xx_state_block">
 		<!--
-		unknown: 0x7 and 0xf <- seen in compute shader
-
 		STATE_BLOCK = 0x6, STATE_TYPE = 0x2 possibly used for preemption?
 		Seen in some GL shaders.  Payload is NUM_UNIT dwords, and it contains
 		the gpuaddr of the following shader constants block.  DST_OFF seems
@@ -757,6 +763,23 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
 		<value name="SB4_GS_TEX"    value="0x3"/>
 		<value name="SB4_FS_TEX"    value="0x4"/>
 		<value name="SB4_CS_TEX"    value="0x5"/>
+		<!--
+		UBO state for ldc, like the SSBO blocks below.  ST4_CONSTANTS is
+		the sizes, 16 bits per UBO (four per unit), and the graphics
+		stages share SB4_UBO, with the blobs putting the VS sizes at
+		DST_OFF 0 and the FS sizes at DST_OFF 16.  The a4xx and a5xx
+		blobs both write sizes in bytes, but on a5xx they actually count
+		vec4s, and ldc loads at or past the size return 0 (a4xx's units
+		and bounds checking are unverified).
+
+		On a5xx, ST4_UBO is a 64-bit base address per UBO (one per
+		unit), with the blob putting the FS addresses at DST_OFF 80.
+		The a4xx blob doesn't load ST4_UBO: a4xx's ldc takes the UBO
+		address in a register, which the blob loads from UBO pointers in
+		the const file.
+		 -->
+		<value name="SB4_UBO"       value="0x6"/>
+		<value name="SB4_CS_UBO"    value="0x7"/>
 		<value name="SB4_VS_SHADER" value="0x8"/>
 		<value name="SB4_HS_SHADER" value="0x9"/>
 		<value name="SB4_DS_SHADER" value="0xa"/>
@@ -1070,14 +1093,32 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
 	</reg32>
 </domain>
 
-<domain name="CP_DRAW_PRED_SET" width="32" varset="chip">
-	<enum name="cp_draw_pred_src">
+<domain name="CP_SET_DRAW_PREDICATE" width="32" varset="chip">
+	<enum name="cp_set_draw_predicate_src">
 		<!--
 			Sources 1-4 seem to be about combining reading
 			SO/primitive queries and setting the predicate, which is
 			a DX11-specific optimization (since in DX11 you can only
 			predicate on the result of queries).
 		-->
+		<value name="PRED_SRC_QUERY_WAIT" value="1">
+			<doc>
+				Read a query record of a 64-bit begin count, a
+				32-bit "nonzero" flag at +8, and a 64-bit end
+				count at +16.  The result is nonzero if the flag
+				is set or end != begin, in which case the CP
+				also writes 1 to the flag.  Waits while the end
+				count is ~0 (unavailable).  Unlike PRED_SRC_MEM,
+				TEST=1 passes when the result is nonzero, and
+				TEST=0 when it is zero.
+			</doc>
+		</value>
+		<value name="PRED_SRC_QUERY_NOWAIT" value="2">
+			<doc>
+				PRED_SRC_QUERY_WAIT, but passing instead of
+				waiting while the end count is ~0.
+			</doc>
+		</value>
 		<value name="PRED_SRC_MEM" value="5">
 			<doc>
 				Read a 64-bit value at the given address and
@@ -1090,7 +1131,7 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
 		<value name="EQ_0_PASS" value="1"/>
 	</enum>
 	<reg32 offset="0" name="0">
-		<bitfield name="SRC" low="4" high="7" type="cp_draw_pred_src"/>
+		<bitfield name="SRC" low="4" high="7" type="cp_set_draw_predicate_src"/>
 		<bitfield name="TEST" pos="8" type="cp_draw_pred_test"/>
 	</reg32>
 	<reg64 offset="1" name="MEM_ADDR" type="address"/>
@@ -1118,6 +1159,13 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
 			<bitfield name="ADDR_HI" low="0" high="31" type="hex"/>
 		</reg32>
 	</array>
+</domain>
+
+<domain name="CP_SET_DRAW_STATE_ENABLE_MASK" width="32" varset="chip" variants="A5XX">
+	<reg32 offset="0" name="0">
+		<doc>Bit n enables group ID n.</doc>
+		<bitfield name="MASK" low="0" high="31" type="hex"/>
+	</reg32>
 </domain>
 
 <domain name="CP_SET_BIN" width="32">

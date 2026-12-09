@@ -109,7 +109,8 @@ bool radv_bc250_mesh_amd_route(bool enabled, bool fast, bool merged, struct nir_
 struct radv_graphics_state_key;
 unsigned radv_bc250_autocull_wide_level(const char *option);
 bool radv_bc250_mesh_autocull_candidate(const struct nir_shader *mesh, bool expanded, bool merged, bool amd_mesh,
-                                        const struct radv_graphics_state_key *gfx_state, const char **reason);
+                                        bool multiview, const struct radv_graphics_state_key *gfx_state,
+                                        const char **reason);
 /* RADV_BC250_MESH_MERGE plan: K API workgroups of L invocations (lane stride S),
  * V vertices and P primitives each, become one subgroup of vm vertices, K*P
  * primitives and `lanes` threads.

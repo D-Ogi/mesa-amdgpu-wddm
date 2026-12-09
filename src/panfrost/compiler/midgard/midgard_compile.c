@@ -380,7 +380,6 @@ midgard_preprocess_nir(nir_shader *nir)
 
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_lower_var_copies);
@@ -2986,7 +2985,7 @@ midgard_compile_shader_nir(nir_shader *nir,
       memcpy(&info->varyings.formats, inputs->varying_layout,
              sizeof(*inputs->varying_layout));
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      pan_varying_collect_formats(&info->varyings.formats, nir, arch);
+      pan_varying_collect_formats(&info->varyings.formats, nir, arch, false);
       info->varyings.noperspective =
          pan_nir_collect_noperspective_varyings_fs(nir);
    }
@@ -3143,7 +3142,7 @@ midgard_compile_shader_nir(nir_shader *nir,
     * workaround by adding some padding to the end of the shader. (The
     * kernel makes sure shader BOs can't cross 16MB boundaries.) */
    if (binary->size)
-      memset(util_dynarray_grow(binary, uint8_t, 16), 0, 16);
+      util_dynarray_grow_zero(binary, uint8_t, 16);
 
    struct midgard_stats stats = {
       .quadwords = ctx->quadword_count,

@@ -31,6 +31,7 @@
 #include "pipe/p_state.h"
 
 #include "state_tracker/st_context.h"
+#include "main/glthread.h"
 
 #include "stw_st.h"
 #include "stw_device.h"
@@ -277,7 +278,8 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
          if (zink_offscreen)
             bind &= ~PIPE_BIND_DISPLAY_TARGET;
          templ.bind = bind;
-         templ.nr_samples = templ.nr_storage_samples = 1;
+         templ.nr_samples = templ.nr_storage_samples =
+            (bind & PIPE_BIND_DEPTH_STENCIL) ? MAX2(stwfb->stvis.samples, 1) : 1;
 
 #ifdef GALLIUM_ZINK
          if (stw_dev->zink && !zink_offscreen &&
@@ -300,7 +302,7 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
                                                              data);
          } else {
 #endif
-            if (stwfb->fb->winsys_framebuffer)
+            if (stwfb->fb->winsys_framebuffer && i < ST_ATTACHMENT_DEPTH_STENCIL)
                stwfb->textures[i] = stwfb->fb->winsys_framebuffer->get_resource(
                   stwfb->fb->winsys_framebuffer, i);
             else
@@ -355,12 +357,14 @@ stw_st_framebuffer_validate(struct st_context *st,
       stwfb->fb->must_resize = false;
    }
 
-   struct pipe_resource **textures =
-      stw_st_offscreen(stwfb) ? stwfb->msaa_textures
-                              : stwfb->textures;
-
-   for (i = 0; i < count; i++)
-      pipe_resource_reference(&out[i], textures[statts[i]]);
+   for (i = 0; i < count; i++) {
+      enum st_attachment_type statt = statts[i];
+      struct pipe_resource *res =
+         (statt < ST_ATTACHMENT_DEPTH_STENCIL && stw_st_offscreen(stwfb))
+            ? stwfb->msaa_textures[statt]
+            : stwfb->textures[statt];
+      pipe_resource_reference(&out[i], res);
+   }
 
    if (resolve && stwfb->stvis.samples > 1) {
       if (statt_mask & BITFIELD_BIT(ST_ATTACHMENT_FRONT_LEFT))
@@ -412,6 +416,8 @@ stw_st_flush(struct st_context *st,
    struct notify_before_flush_cb_args args;
    struct pipe_fence_handle **pfence = NULL;
    struct pipe_fence_handle *fence = NULL;
+
+   _mesa_glthread_finish(st->ctx);
 
    args.st = st;
    args.stwfb = stwfb;

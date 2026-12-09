@@ -20,37 +20,46 @@ layout(push_constant) uniform CONSTS
 void
 main(void)
 {
+   radv_header_init_data data = DEREF(INDEX(radv_header_init_data, args.headers, gl_GlobalInvocationID.x));
+
    if (RADV_TEST_BUILD_FLAG_BVH8) {
-      REF(radv_accel_struct_header_gfx12) header = REF(radv_accel_struct_header_gfx12)(args.dst);
+      REF(radv_accel_struct_header_gfx12) header = REF(radv_accel_struct_header_gfx12)(data.dst);
       DEREF(header).update_dispatch_size[0] =
-         ((DEREF(args.src).dst_node_offset - args.internal_nodes_offset) / SIZEOF(radv_gfx12_box_node) + 1) * 8;
+         ((DEREF(data.src).dst_node_offset - data.internal_nodes_offset) / SIZEOF(radv_gfx12_box_node) + 1) * 8;
       DEREF(header).update_dispatch_size[1] = 1;
       DEREF(header).update_dispatch_size[2] = 1;
    }
 
-   uint32_t compacted_size = args.bvh_offset + DEREF(args.src).dst_node_offset;
+   uint32_t compacted_size = data.bvh_offset + DEREF(data.src).dst_node_offset;
 
    uint32_t serialization_metadata_size = 0;
-   if (args.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
-      serialization_metadata_size = SIZEOF(radv_tlas_serialization_header) + SIZEOF(uint64_t) * args.primitive_count;
+   if (data.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+      serialization_metadata_size = SIZEOF(radv_tlas_serialization_header) + SIZEOF(uint64_t) * data.primitive_count;
    else
       serialization_metadata_size = SIZEOF(radv_blas_serialization_header);
 
    /* Same layout as radv_init_header(): a BLAS with micromaps serializes one micromap address per primitive. */
-   if (args.type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR && args.has_micromaps != 0)
-      serialization_metadata_size += SIZEOF(radv_blas_serialization_block) + SIZEOF(uint64_t) * args.primitive_count;
+   if (data.type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR && data.has_micromaps != 0)
+      serialization_metadata_size += SIZEOF(radv_blas_serialization_block) + SIZEOF(uint64_t) * data.primitive_count;
 
    uint32_t serialization_size = compacted_size + align(serialization_metadata_size, 128);
 
    uint32_t size = serialization_size - serialization_metadata_size;
 
-   DEREF(args.dst).compacted_size = compacted_size;
-
-   DEREF(args.dst).copy_dispatch_size[0] = DIV_ROUND_UP(compacted_size, 16 * 64);
-   DEREF(args.dst).copy_dispatch_size[1] = 1;
-   DEREF(args.dst).copy_dispatch_size[2] = 1;
-
-   DEREF(args.dst).serialization_size = serialization_size;
-
-   DEREF(args.dst).size = size;
+   DEREF(data.dst).compacted_size = compacted_size;
+   DEREF(data.dst).serialization_size = serialization_size;
+   DEREF(data.dst).copy_dispatch_size[0] = DIV_ROUND_UP(compacted_size, 16 * 64);
+   DEREF(data.dst).copy_dispatch_size[1] = 1;
+   DEREF(data.dst).copy_dispatch_size[2] = 1;
+   DEREF(data.dst).size = size;
+   DEREF(data.dst).geometry_type = data.geometry_type;
+   DEREF(data.dst).geometry_count = data.geometry_count;
+   DEREF(data.dst).leaf_nodes_offset = data.bvh_offset + SIZEOF(radv_bvh_box32_node);
+   DEREF(data.dst).primitive_count = data.primitive_count;
+   DEREF(data.dst).instance_count =
+      (data.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ? data.primitive_count : 0);
+   DEREF(data.dst).leaf_node_offsets_offset = data.leaf_node_offsets_offset;
+   DEREF(data.dst).build_flags = data.build_flags;
+   DEREF(data.dst).type = data.type;
+   DEREF(data.dst).has_micromaps = data.has_micromaps;
 }

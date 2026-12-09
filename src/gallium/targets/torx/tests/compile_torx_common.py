@@ -4,6 +4,7 @@
 
 """Shared helpers for compile_torx_model.py and compile_torx_tests.py."""
 
+import functools
 import json
 import math
 import os
@@ -117,13 +118,21 @@ def compile_to_pte(module, example_inputs, pte_path):
         exec_prog.write_to_file(f)
 
 
-def quantize_module(module, example_inputs, *, is_prepared=False):
+def clone_inputs(example_inputs):
+    return tuple(inp.clone() for inp in example_inputs)
+
+
+def quantize_module(module, example_inputs, *, is_prepared=False,
+                    float_modules=()):
     """Prepare, calibrate, and convert a module to PT2E quantized form."""
     from torx import TorxQuantizer
 
     if not is_prepared:
-        module = prepare_pt2e(module, TorxQuantizer())
-    module(*example_inputs)  # calibration
+        quantizer = TorxQuantizer()
+        for module_name in float_modules:
+            quantizer.set_module_unquantized(module_name)
+        module = prepare_pt2e(module, quantizer)
+    module(*clone_inputs(example_inputs))  # calibration
     return convert_pt2e(module)
 
 
@@ -146,7 +155,8 @@ def check_quantisation(float_outputs, quant_outputs, output_qparams, name):
         out = out.detach().flatten().to(torch.float32)
         scale, _ = output_qparams[i]
         ref_norm = torch.linalg.norm(ref).item()
-        if ref_norm <= float(scale) * math.sqrt(ref.numel()):
+        if (scale is not None
+                and ref_norm <= float(scale) * math.sqrt(ref.numel())):
             continue
         error = torch.linalg.norm(out - ref).item() / ref_norm
         cosine = torch.nn.functional.cosine_similarity(out, ref, dim=0).item()
@@ -162,6 +172,25 @@ def write_stamp(stamp_file):
     """Write the meson stamp file to signal completion."""
     stamp_file.parent.mkdir(parents=True, exist_ok=True)
     stamp_file.write_text("done\n")
+
+
+@functools.cache
+def build_identity():
+    import torx
+    from torx.gallium import libtorx_build_id
+    from torx_sources_hash import hash_files
+
+    tests = Path(__file__).parent
+    sources = [path for path in Path(torx.__file__).parent.glob("*.py")
+               if path.is_file() and not path.name.startswith(".")]
+    sources += [tests / "compile_torx_common.py",
+                tests / "compile_torx_tests.py",
+                tests / "extract_subgraph.py"]
+
+    return {
+        "libtorx_build_id": libtorx_build_id(),
+        "torx_sources_hash": hash_files(sources),
+    }
 
 
 def write_json(path, payload):

@@ -41,6 +41,11 @@
 #include "d3d12_residency.h"
 #include "d3d12_resource.h"
 #include "pipebuffer/pb_bufmgr.h"
+#include "util/u_call_once.h"
+#ifndef _WIN32
+#include <unistd.h>
+#include "util/u_cpu_detect.h"
+#endif
 #include "util/u_debug.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
@@ -81,6 +86,18 @@ DEBUG_GET_ONCE_FLAGS_OPTION(d3d12_debug, "D3D12_DEBUG", d3d12_debug_options, 0)
 
 uint32_t
 d3d12_debug;
+
+/* On WSL, the first CPU read of a D3D12 readback staging buffer mapped through
+ * /dev/dxg can take hundreds of milliseconds because pages are faulted in
+ * serially across VMBus. Split larger frontbuffer readbacks into horizontal
+ * bands so the page faults happen in parallel. Smaller copies stay on the
+ * calling thread, where thread wakeup overhead would dominate.
+ */
+#define D3D12_FRONTBUFFER_COPY_DEFAULT_THREADS 8
+#define D3D12_FRONTBUFFER_COPY_MAX_THREADS 32
+#define D3D12_FRONTBUFFER_COPY_MIN_BYTES (UINT64_C(512) * 1024)
+static_assert(D3D12_FRONTBUFFER_COPY_DEFAULT_THREADS <= D3D12_FRONTBUFFER_COPY_MAX_THREADS,
+              "default frontbuffer copy thread count exceeds maximum");
 
 enum {
     HW_VENDOR_AMD                   = 0x1002,
@@ -173,6 +190,12 @@ d3d12_init_shader_caps(struct d3d12_screen *screen)
       caps->max_temps = INT_MAX;
 
       caps->indirect_const_addr = true;
+      /* dxil_nir_split_tess_ctrl() builds PatchConstantFunc by walking SSA
+       * sources from store_output (dropping store_deref), and DXIL HS main
+       * and PatchConstantFunc phases cannot share function_temp allocas, so
+       * keep TCS indirect temporaries lowered.
+       */
+      caps->indirect_temp_addr = (i != MESA_SHADER_TESS_CTRL);
       caps->integers = true;
 
       /* Note: This is wrong, but this is the max value that
@@ -263,6 +286,18 @@ d3d12_init_screen_caps(struct d3d12_screen *screen)
 
    caps->max_texture_cube_levels = D3D12_REQ_MIP_LEVELS;
 
+   /* D3D12 requires single-resource support up to
+    * min(max(128 MB, 0.25 * local GPU memory), 2048 MB).
+    */
+   uint64_t local_mem_mb = screen->memory_device_size_megabytes;
+   if (screen->architecture.UMA)
+      local_mem_mb += screen->memory_system_size_megabytes;
+   uint64_t max_texture_mb =
+      MIN2(local_mem_mb / 4,
+           static_cast<uint64_t>(D3D12_REQ_RESOURCE_SIZE_IN_MEGABYTES_EXPRESSION_C_TERM));
+   caps->max_texture_mb =
+      MAX2(caps->max_texture_mb, static_cast<unsigned>(max_texture_mb));
+
    caps->primitive_restart = true;
    caps->indep_blend_enable = true;
    caps->indep_blend_func = true;
@@ -289,6 +324,7 @@ d3d12_init_screen_caps(struct d3d12_screen *screen)
    caps->glsl_feature_level = 460;
    caps->glsl_feature_level_compatibility = 460;
    caps->essl_feature_level = 310;
+   caps->fs_sample_variables = true;
 
    caps->compute = true;
 
@@ -545,7 +581,7 @@ d3d12_is_format_supported(struct pipe_screen *pscreen,
             return false;
       }
 
-      if (sample_count > 0)
+      if (sample_count > 1)
          return false;
    } else {
       /* all other targets are texture-targets */
@@ -575,7 +611,7 @@ d3d12_is_format_supported(struct pipe_screen *pscreen,
           !(fmt_info.Support1 & D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL))
             return false;
 
-      if (sample_count > 0) {
+      if (sample_count > 1) {
          if (!(fmt_info_sv.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD))
             return false;
 
@@ -670,6 +706,9 @@ d3d12_deinit_screen(struct d3d12_screen *screen)
 void
 d3d12_destroy_screen(struct d3d12_screen *screen)
 {
+   if (util_queue_is_initialized(&screen->frontbuffer_copy_queue))
+      util_queue_destroy(&screen->frontbuffer_copy_queue);
+
    slab_destroy_parent(&screen->transfer_pool);
    mtx_destroy(&screen->submit_mutex);
    mtx_destroy(&screen->pending_free_lock);
@@ -686,6 +725,120 @@ d3d12_destroy_screen(struct d3d12_screen *screen)
    glsl_type_singleton_decref();
 #endif // HAVE_GALLIUM_D3D12_GRAPHICS
    FREE(screen);
+}
+
+struct d3d12_frontbuffer_copy_job {
+   void *dst;
+   const void *src;
+   enum pipe_format format;
+   unsigned dst_stride;
+   int src_stride;
+   unsigned width;
+   unsigned first_row;
+   unsigned row_count;
+   struct util_queue_fence fence;
+};
+
+static void
+d3d12_frontbuffer_copy_job_execute(void *data, void *, int)
+{
+   struct d3d12_frontbuffer_copy_job *job =
+      (struct d3d12_frontbuffer_copy_job *)data;
+
+   util_copy_rect(job->dst, job->format, job->dst_stride,
+                  0, job->first_row, job->width, job->row_count,
+                  job->src, job->src_stride, 0, job->first_row);
+}
+
+static void
+d3d12_init_frontbuffer_copy_queue(const void *data)
+{
+   struct d3d12_screen *screen = (struct d3d12_screen *)data;
+   const unsigned num_threads = screen->frontbuffer_copy_target_threads;
+
+   if (util_queue_init(&screen->frontbuffer_copy_queue, "d3d12-fb",
+                       num_threads * 2, num_threads,
+                       UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                       UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
+                       nullptr)) {
+      /* util_queue starts with 1 thread and scales up on demand; start all
+       * workers up front so the first large readback faults in parallel.
+       */
+      util_queue_adjust_num_threads(&screen->frontbuffer_copy_queue,
+                                    num_threads);
+      screen->frontbuffer_copy_threads =
+         screen->frontbuffer_copy_queue.num_threads;
+   }
+}
+
+static void
+d3d12_copy_frontbuffer(struct d3d12_screen *screen,
+                       void *dst, unsigned dst_stride,
+                       const void *src, int src_stride,
+                       enum pipe_format format,
+                       unsigned width, unsigned height)
+{
+   if (!screen->frontbuffer_copy_target_threads ||
+       dst_stride == 0 || src_stride <= 0 || height < 2 ||
+       util_format_get_blockheight(format) != 1) {
+      util_copy_rect(dst, format, dst_stride, 0, 0, width, height,
+                     src, src_stride, 0, 0);
+      return;
+   }
+
+   const unsigned blockwidth = util_format_get_blockwidth(format);
+   const uint64_t copy_bytes =
+      (uint64_t)DIV_ROUND_UP(width, blockwidth) * height *
+      util_format_get_blocksize(format);
+   if (copy_bytes < D3D12_FRONTBUFFER_COPY_MIN_BYTES) {
+      util_copy_rect(dst, format, dst_stride, 0, 0, width, height,
+                     src, src_stride, 0, 0);
+      return;
+   }
+
+   util_call_once_data_slow(&screen->frontbuffer_copy_once,
+                            d3d12_init_frontbuffer_copy_queue, screen);
+   const unsigned num_threads = screen->frontbuffer_copy_threads;
+   if (!num_threads) {
+      util_copy_rect(dst, format, dst_stride, 0, 0, width, height,
+                     src, src_stride, 0, 0);
+      return;
+   }
+
+   const unsigned num_bands = MIN2(num_threads + 1, height);
+   const unsigned num_jobs = num_bands - 1;
+   struct d3d12_frontbuffer_copy_job jobs[D3D12_FRONTBUFFER_COPY_MAX_THREADS - 1];
+   assert(num_jobs <= ARRAY_SIZE(jobs));
+
+   for (unsigned i = 0; i < num_jobs; i++) {
+      struct d3d12_frontbuffer_copy_job *job = &jobs[i];
+
+      job->dst = dst;
+      job->src = src;
+      job->format = format;
+      job->dst_stride = dst_stride;
+      job->src_stride = src_stride;
+      job->width = width;
+      job->first_row = (unsigned)((uint64_t)height * (i + 1) / num_bands);
+      job->row_count =
+         (unsigned)((uint64_t)height * (i + 2) / num_bands) - job->first_row;
+
+      util_queue_fence_init(&job->fence);
+      util_queue_add_job(&screen->frontbuffer_copy_queue, job, &job->fence,
+                         d3d12_frontbuffer_copy_job_execute, nullptr,
+                         sizeof(*job));
+   }
+
+   /* Copy the first band on the calling thread while the workers handle the
+    * rest, so the copy uses all configured threads.
+    */
+   util_copy_rect(dst, format, dst_stride, 0, 0, width,
+                  height / num_bands, src, src_stride, 0, 0);
+
+   for (unsigned i = 0; i < num_jobs; i++) {
+      util_queue_fence_wait(&jobs[i].fence);
+      util_queue_fence_destroy(&jobs[i].fence);
+   }
 }
 
 static void
@@ -738,9 +891,10 @@ d3d12_flush_frontbuffer(struct pipe_screen * pscreen,
                                         u_minify(pres->height0, level),
                                         &transfer);
       if (res_map) {
-         util_copy_rect((uint8_t*)map, pres->format, res->dt_stride, 0, 0,
-                        transfer->box.width, transfer->box.height,
-                        (const uint8_t*)res_map, transfer->stride, 0, 0);
+         d3d12_copy_frontbuffer(screen, map, res->dt_stride,
+                                res_map, transfer->stride,
+                                pres->format,
+                                transfer->box.width, transfer->box.height);
          pipe_texture_unmap(pctx, transfer);
       }
       winsys->displaytarget_unmap(winsys, res->dt);
@@ -962,30 +1116,31 @@ can_shader_image_load_all_formats(struct d3d12_screen *screen)
    return true;
 }
 
+#ifdef HAVE_GALLIUM_D3D12_GRAPHICS
 static void
 d3d12_init_null_srvs(struct d3d12_screen *screen)
 {
-   for (unsigned i = 0; i < RESOURCE_DIMENSION_COUNT; ++i) {
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->null_srvs); ++i) {
       D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
 
       srv.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
       srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
       switch (i) {
-      case RESOURCE_DIMENSION_BUFFER:
-      case RESOURCE_DIMENSION_UNKNOWN:
+      case DXIL_RESOURCE_KIND_TYPED_BUFFER:
+      case DXIL_RESOURCE_KIND_INVALID:
          srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
          srv.Buffer.FirstElement = 0;
          srv.Buffer.NumElements = 0;
          srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
          srv.Buffer.StructureByteStride = 0;
          break;
-      case RESOURCE_DIMENSION_TEXTURE1D:
+      case DXIL_RESOURCE_KIND_TEXTURE1D:
          srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
          srv.Texture1D.MipLevels = 1;
          srv.Texture1D.MostDetailedMip = 0;
          srv.Texture1D.ResourceMinLODClamp = 0.0f;
          break;
-      case RESOURCE_DIMENSION_TEXTURE1DARRAY:
+      case DXIL_RESOURCE_KIND_TEXTURE1D_ARRAY:
          srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
          srv.Texture1DArray.MipLevels = 1;
          srv.Texture1DArray.ArraySize = 1;
@@ -993,14 +1148,14 @@ d3d12_init_null_srvs(struct d3d12_screen *screen)
          srv.Texture1DArray.FirstArraySlice = 0;
          srv.Texture1DArray.ResourceMinLODClamp = 0.0f;
          break;
-      case RESOURCE_DIMENSION_TEXTURE2D:
+      case DXIL_RESOURCE_KIND_TEXTURE2D:
          srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
          srv.Texture2D.MipLevels = 1;
          srv.Texture2D.MostDetailedMip = 0;
          srv.Texture2D.PlaneSlice = 0;
          srv.Texture2D.ResourceMinLODClamp = 0.0f;
          break;
-      case RESOURCE_DIMENSION_TEXTURE2DARRAY:
+      case DXIL_RESOURCE_KIND_TEXTURE2D_ARRAY:
          srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
          srv.Texture2DArray.MipLevels = 1;
          srv.Texture2DArray.ArraySize = 1;
@@ -1009,27 +1164,27 @@ d3d12_init_null_srvs(struct d3d12_screen *screen)
          srv.Texture2DArray.PlaneSlice = 0;
          srv.Texture2DArray.ResourceMinLODClamp = 0.0f;
          break;
-      case RESOURCE_DIMENSION_TEXTURE2DMS:
+      case DXIL_RESOURCE_KIND_TEXTURE2DMS:
          srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
          break;
-      case RESOURCE_DIMENSION_TEXTURE2DMSARRAY:
+      case DXIL_RESOURCE_KIND_TEXTURE2DMS_ARRAY:
          srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
          srv.Texture2DMSArray.ArraySize = 1;
          srv.Texture2DMSArray.FirstArraySlice = 0;
          break;
-      case RESOURCE_DIMENSION_TEXTURE3D:
+      case DXIL_RESOURCE_KIND_TEXTURE3D:
          srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
          srv.Texture3D.MipLevels = 1;
          srv.Texture3D.MostDetailedMip = 0;
          srv.Texture3D.ResourceMinLODClamp = 0.0f;
          break;
-      case RESOURCE_DIMENSION_TEXTURECUBE:
+      case DXIL_RESOURCE_KIND_TEXTURECUBE:
          srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
          srv.TextureCube.MipLevels = 1;
          srv.TextureCube.MostDetailedMip = 0;
          srv.TextureCube.ResourceMinLODClamp = 0.0f;
          break;
-      case RESOURCE_DIMENSION_TEXTURECUBEARRAY:
+      case DXIL_RESOURCE_KIND_TEXTURECUBE_ARRAY:
          srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
          srv.TextureCubeArray.MipLevels = 1;
          srv.TextureCubeArray.NumCubes = 1;
@@ -1050,13 +1205,13 @@ d3d12_init_null_srvs(struct d3d12_screen *screen)
 static void
 d3d12_init_null_uavs(struct d3d12_screen *screen)
 {
-   for (unsigned i = 0; i < RESOURCE_DIMENSION_COUNT; ++i) {
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->null_uavs); ++i) {
       D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
 
       uav.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
       switch (i) {
-      case RESOURCE_DIMENSION_BUFFER:
-      case RESOURCE_DIMENSION_UNKNOWN:
+      case DXIL_RESOURCE_KIND_TYPED_BUFFER:
+      case DXIL_RESOURCE_KIND_INVALID:
          uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
          uav.Buffer.FirstElement = 0;
          uav.Buffer.NumElements = 0;
@@ -1064,34 +1219,34 @@ d3d12_init_null_uavs(struct d3d12_screen *screen)
          uav.Buffer.StructureByteStride = 0;
          uav.Buffer.CounterOffsetInBytes = 0;
          break;
-      case RESOURCE_DIMENSION_TEXTURE1D:
+      case DXIL_RESOURCE_KIND_TEXTURE1D:
          uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
          uav.Texture1D.MipSlice = 0;
          break;
-      case RESOURCE_DIMENSION_TEXTURE1DARRAY:
+      case DXIL_RESOURCE_KIND_TEXTURE1D_ARRAY:
          uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
          uav.Texture1DArray.MipSlice = 0;
          uav.Texture1DArray.ArraySize = 1;
          uav.Texture1DArray.FirstArraySlice = 0;
          break;
-      case RESOURCE_DIMENSION_TEXTURE2D:
+      case DXIL_RESOURCE_KIND_TEXTURE2D:
          uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
          uav.Texture2D.MipSlice = 0;
          uav.Texture2D.PlaneSlice = 0;
          break;
-      case RESOURCE_DIMENSION_TEXTURE2DARRAY:
-      case RESOURCE_DIMENSION_TEXTURECUBE:
-      case RESOURCE_DIMENSION_TEXTURECUBEARRAY:
+      case DXIL_RESOURCE_KIND_TEXTURE2D_ARRAY:
+      case DXIL_RESOURCE_KIND_TEXTURECUBE:
+      case DXIL_RESOURCE_KIND_TEXTURECUBE_ARRAY:
          uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
          uav.Texture2DArray.MipSlice = 0;
          uav.Texture2DArray.ArraySize = 1;
          uav.Texture2DArray.FirstArraySlice = 0;
          uav.Texture2DArray.PlaneSlice = 0;
          break;
-      case RESOURCE_DIMENSION_TEXTURE2DMS:
-      case RESOURCE_DIMENSION_TEXTURE2DMSARRAY:
+      case DXIL_RESOURCE_KIND_TEXTURE2DMS:
+      case DXIL_RESOURCE_KIND_TEXTURE2DMS_ARRAY:
          break;
-      case RESOURCE_DIMENSION_TEXTURE3D:
+      case DXIL_RESOURCE_KIND_TEXTURE3D:
          uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
          uav.Texture3D.MipSlice = 0;
          uav.Texture3D.FirstWSlice = 0;
@@ -1118,6 +1273,7 @@ d3d12_init_null_rtv(struct d3d12_screen *screen)
    d3d12_descriptor_pool_alloc_handle(screen->rtv_pool, &screen->null_rtv);
    screen->dev->CreateRenderTargetView(NULL, &rtv, screen->null_rtv.cpu_handle);
 }
+#endif // HAVE_GALLIUM_D3D12_GRAPHICS
 
 static void
 d3d12_get_adapter_luid(struct pipe_screen *pscreen, char *luid)
@@ -1368,6 +1524,45 @@ d3d12_query_memory_info(struct pipe_screen *pscreen, struct pipe_memory_info *in
    info->nr_device_memory_evictions = screen->num_evictions;
 }
 
+static unsigned
+d3d12_get_frontbuffer_copy_worker_threads(const struct d3d12_screen *screen)
+{
+   /* Total number of threads used for large frontbuffer readbacks (the calling
+    * thread copies one band), or 0 for the platform default. 1 disables the
+    * parallel copy.
+    */
+   int64_t requested_threads =
+      debug_get_num_option("D3D12_FRONTBUFFER_THREADS", 0);
+
+   if (requested_threads == 0) {
+#ifdef _WIN32
+      (void)screen;
+      /* Native Windows readback is fast enough already, and extra threads
+       * would only add overhead. */
+      return 0;
+#else
+      /* Only auto-enable on WSL (/dev/dxg) with a hardware adapter, where the
+       * first CPU read of a D3D12 readback staging buffer faults in pages
+       * serially across VMBus. Native Linux WARP (without /dev/dxg) and WARP
+       * on WSL read regular RAM, where extra threads would add overhead. */
+      if (screen->vendor_id == HW_VENDOR_MICROSOFT ||
+          access("/dev/dxg", F_OK) != 0)
+         return 0;
+
+      const int nr_cpus = util_get_cpu_caps()->nr_cpus;
+      requested_threads =
+         MIN2(nr_cpus, D3D12_FRONTBUFFER_COPY_DEFAULT_THREADS);
+#endif
+   } else if (requested_threads > D3D12_FRONTBUFFER_COPY_MAX_THREADS) {
+      requested_threads = D3D12_FRONTBUFFER_COPY_MAX_THREADS;
+   }
+
+   if (requested_threads <= 1)
+      return 0;
+
+   return (unsigned)requested_threads - 1;
+}
+
 bool
 d3d12_init_screen_base(struct d3d12_screen *screen, struct sw_winsys *winsys, LUID *adapter_luid)
 {
@@ -1379,6 +1574,8 @@ d3d12_init_screen_base(struct d3d12_screen *screen, struct sw_winsys *winsys, LU
    screen->winsys = winsys;
    if (adapter_luid)
       screen->adapter_luid = *adapter_luid;
+   const once_flag once_init = ONCE_FLAG_INIT;
+   screen->frontbuffer_copy_once = once_init;
    mtx_init(&screen->descriptor_pool_mutex, mtx_plain);
    mtx_init(&screen->submit_mutex, mtx_plain);
    mtx_init(&screen->pending_free_lock, mtx_plain);
@@ -1671,6 +1868,8 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
       return false;
    }
    screen->dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &screen->opts12, sizeof(screen->opts12));
+   screen->opts13 = {};
+   screen->dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &screen->opts13, sizeof(screen->opts13));
    screen->dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &screen->opts14, sizeof(screen->opts14));
 #ifndef _GAMING_XBOX
    screen->dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &screen->opts19, sizeof(screen->opts19));
@@ -1870,6 +2069,10 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
    d3d12_init_shader_caps(screen);
    d3d12_init_compute_caps(screen);
    d3d12_init_screen_caps(screen);
+
+   if (screen->winsys && !util_queue_is_initialized(&screen->frontbuffer_copy_queue))
+      screen->frontbuffer_copy_target_threads =
+         d3d12_get_frontbuffer_copy_worker_threads(screen);
 
    return true;
 }

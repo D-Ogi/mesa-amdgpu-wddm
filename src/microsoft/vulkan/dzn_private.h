@@ -85,6 +85,11 @@ struct dzn_meta_indirect_draw {
    ID3D12PipelineState *pipeline_state;
 };
 
+struct dzn_meta_compute_stats {
+   ID3D12RootSignature *root_sig;
+   ID3D12PipelineState *pipeline_state;
+};
+
 enum dzn_index_type {
    DZN_NO_INDEX,
    DZN_INDEX_2B,
@@ -175,6 +180,26 @@ const struct dzn_meta_blit *
 dzn_meta_blits_get_context(struct dzn_device *device,
                            const struct dzn_meta_blit_key *key);
 
+struct dzn_meta_clear_key {
+   DXGI_FORMAT out_format;
+   uint32_t samples : 8;
+   uint32_t is_sint : 1;
+   uint32_t padding : 23;
+};
+
+struct dzn_meta_clears {
+   mtx_t lock;
+   ID3D12RootSignature *root_sig;
+   D3D12_SHADER_BYTECODE vs;
+   D3D12_SHADER_BYTECODE fs[2];
+   struct hash_table_u64 *psos;
+};
+
+ID3D12PipelineState *
+dzn_meta_clears_get_pso(struct dzn_device *device,
+                        const struct dzn_meta_clear_key *key,
+                        ID3D12RootSignature **root_sig);
+
 #define MAX_SYNC_TYPES 3
 #define MAX_QUEUE_FAMILIES 2
 
@@ -226,6 +251,27 @@ struct dzn_physical_device {
    float timestamp_period;
    bool support_a4b4g4r4;
 };
+
+static inline bool
+dzn_physical_device_supports_relaxed_format_casting(const struct dzn_physical_device *pdev)
+{
+   return pdev->options12.RelaxedFormatCastingSupported && pdev->dev10 != NULL;
+}
+
+static inline bool
+dzn_dxgi_format_supports_msaa(const struct dzn_physical_device *pdev,
+                              DXGI_FORMAT format,
+                              uint32_t sample_count)
+{
+   D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS ms_info = {
+      .Format = format,
+      .SampleCount = sample_count,
+   };
+   return SUCCEEDED(ID3D12Device1_CheckFeatureSupport(pdev->dev,
+                                                      D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                      &ms_info, sizeof(ms_info))) &&
+          ms_info.NumQualityLevels > 0;
+}
 
 D3D12_FEATURE_DATA_FORMAT_SUPPORT
 dzn_physical_device_get_format_support(struct dzn_physical_device *pdev,
@@ -291,7 +337,9 @@ struct dzn_device {
 
    struct dzn_meta_indirect_draw indirect_draws[DZN_NUM_INDIRECT_DRAW_TYPES];
    struct dzn_meta_triangle_fan_rewrite_index triangle_fan[DZN_NUM_INDEX_TYPE];
+   struct dzn_meta_compute_stats compute_stats;
    struct dzn_meta_blits blits;
+   struct dzn_meta_clears clears;
 
    struct {
 #define DZN_QUERY_REFS_SECTION_SIZE 4096
@@ -418,7 +466,6 @@ struct dzn_descriptor_state {
       const struct dzn_descriptor_set *set;
       uint32_t dynamic_offsets[MAX_DYNAMIC_BUFFERS];
    } sets[MAX_SETS];
-   struct dzn_descriptor_heap *heaps[NUM_POOL_TYPES];
 };
 
 struct dzn_sampler;
@@ -431,9 +478,6 @@ struct dzn_buffer_desc {
    VkDeviceSize range;
    VkDeviceSize offset;
 };
-
-#define MAX_DESCS_PER_SAMPLER_HEAP     D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE
-#define MAX_DESCS_PER_CBV_SRV_UAV_HEAP D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1
 
 VkResult
 dzn_descriptor_heap_init(struct dzn_descriptor_heap *heap,
@@ -551,6 +595,7 @@ enum dzn_event_state {
 struct dzn_cmd_buffer_push_constant_state {
    uint32_t offset;
    uint32_t end;
+   uint32_t valid_end;
    uint32_t values[MAX_PUSH_CONSTANT_DWORDS];
 };
 
@@ -641,6 +686,13 @@ struct dzn_cmd_buffer_state {
       uint32_t num_views;
       uint32_t view_mask;
    } multiview;
+   struct {
+      const struct dzn_query_pool *qpool;
+      uint32_t query;
+      uint64_t invocations;
+      ID3D12Resource *gpu_buf;
+      ID3D12Resource *last_exec_buf;
+   } compute_stats_query;
 };
 
 struct dzn_cmd_buffer_rtv_key {
@@ -829,6 +881,7 @@ struct dzn_pipeline_layout {
       uint32_t sets_param_count;
       uint32_t sysval_cbv_param_idx;
       uint32_t push_constant_cbv_param_idx;
+      uint32_t push_constant_size;
       uint32_t dynamic_buffer_bindless_param_idx;
       D3D12_DESCRIPTOR_HEAP_TYPE type[MAX_SHADER_VISIBILITIES];
       ID3D12RootSignature *sig;
@@ -908,6 +961,7 @@ struct dzn_pipeline {
       uint32_t sets_param_count;
       uint32_t sysval_cbv_param_idx;
       uint32_t push_constant_cbv_param_idx;
+      uint32_t push_constant_size;
       uint32_t dynamic_buffer_bindless_param_idx;
       D3D12_DESCRIPTOR_HEAP_TYPE type[MAX_SHADER_VISIBILITIES];
       ID3D12RootSignature *sig;
@@ -1057,6 +1111,7 @@ struct dzn_image {
       uint32_t size;
    } linear;
    D3D12_RESOURCE_DESC desc;
+   D3D12_RESOURCE_ALLOCATION_INFO allocation_info;
    ID3D12Resource *res;
    uint32_t castable_format_count;
    const DXGI_FORMAT *castable_formats;
@@ -1094,6 +1149,7 @@ dzn_image_get_dsv_desc(const struct dzn_image *image,
 
 D3D12_RENDER_TARGET_VIEW_DESC
 dzn_image_get_rtv_desc(const struct dzn_image *image,
+                       VkFormat format,
                        const VkImageSubresourceRange *range,
                        uint32_t level);
 

@@ -29,6 +29,7 @@
 #include "dxil_function.h"
 #include "dxil_module.h"
 #include "dxil_nir.h"
+#include "dxil_nir_lower_vulkan_ssbo_var_ptrs.h"
 #include "dxil_signature.h"
 
 #include "nir/nir_builder.h"
@@ -604,6 +605,7 @@ struct ntd_context {
 
    BITSET_WORD *float_types;
    BITSET_WORD *int_types;
+   bool disable_math_refactoring;
 
    const struct dxil_logger *logger;
 };
@@ -1429,20 +1431,37 @@ get_type_for_glsl_type(struct dxil_module *mod, const struct glsl_type *type)
    if (glsl_type_is_scalar(type))
       return get_type_for_glsl_base_type(mod, glsl_get_base_type(type));
 
-   if (glsl_type_is_vector(type))
-      return dxil_module_get_vector_type(mod, get_type_for_glsl_base_type(mod, glsl_get_base_type(type)),
+   if (glsl_type_is_vector(type)) {
+      const struct dxil_type *elem_type =
+         get_type_for_glsl_base_type(mod, glsl_get_base_type(type));
+      if (!elem_type)
+         return NULL;
+      return dxil_module_get_vector_type(mod, elem_type,
                                          glsl_get_vector_elements(type));
+   }
 
-   if (glsl_type_is_array(type))
-      return dxil_module_get_array_type(mod, get_type_for_glsl_type(mod, glsl_get_array_element(type)),
+   if (glsl_type_is_array(type)) {
+      const struct dxil_type *elem_type =
+         get_type_for_glsl_type(mod, glsl_get_array_element(type));
+      if (!elem_type)
+         return NULL;
+      return dxil_module_get_array_type(mod, elem_type,
                                         glsl_array_size(type));
+   }
 
    assert(glsl_type_is_struct(type));
    uint32_t size = glsl_get_length(type);
-   const struct dxil_type **fields = calloc(sizeof(const struct dxil_type *), size);
-   for (uint32_t i = 0; i < size; ++i)
+   const struct dxil_type **fields = calloc(size, sizeof(const struct dxil_type *));
+   if (!fields)
+      return NULL;
+   const struct dxil_type *ret = NULL;
+   for (uint32_t i = 0; i < size; ++i) {
       fields[i] = get_type_for_glsl_type(mod, glsl_get_struct_field(type, i));
-   const struct dxil_type *ret = dxil_module_get_struct_type(mod, glsl_get_type_name(type), fields, size);
+      if (!fields[i])
+         goto cleanup;
+   }
+   ret = dxil_module_get_struct_type(mod, glsl_get_type_name(type), fields, size);
+cleanup:
    free((void *)fields);
    return ret;
 }
@@ -1451,11 +1470,17 @@ static const struct dxil_value *
 get_value_for_const_aggregate(struct dxil_module *mod, nir_constant *c, const struct glsl_type *type)
 {
    const struct dxil_type *dxil_type = get_type_for_glsl_type(mod, type);
+   if (!dxil_type)
+      return NULL;
+
    if (glsl_type_is_vector_or_scalar(type)) {
       const struct dxil_type *element_type = get_type_for_glsl_base_type(mod, glsl_get_base_type(type));
       const struct dxil_value *elements[NIR_MAX_VEC_COMPONENTS];
-      for (uint32_t i = 0; i < glsl_get_vector_elements(type); ++i)
+      for (uint32_t i = 0; i < glsl_get_vector_elements(type); ++i) {
          elements[i] = get_value_for_const(mod, &c->values[i], element_type);
+         if (!elements[i])
+            return NULL;
+      }
       if (glsl_type_is_scalar(type))
          return elements[0];
       return dxil_module_get_vector_const(mod, dxil_type, elements);
@@ -1463,18 +1488,27 @@ get_value_for_const_aggregate(struct dxil_module *mod, nir_constant *c, const st
 
    uint32_t num_values = glsl_get_length(type);
    assert(num_values == c->num_elements);
-   const struct dxil_value **values = calloc(sizeof(const struct dxil_value *), num_values);
-   const struct dxil_value *ret;
+   const struct dxil_value **values = calloc(num_values, sizeof(const struct dxil_value *));
+   if (!values)
+      return NULL;
+   const struct dxil_value *ret = NULL;
    if (glsl_type_is_array(type)) {
       const struct glsl_type *element_type = glsl_get_array_element(type);
-      for (uint32_t i = 0; i < num_values; ++i)
+      for (uint32_t i = 0; i < num_values; ++i) {
          values[i] = get_value_for_const_aggregate(mod, c->elements[i], element_type);
+         if (!values[i])
+            goto cleanup;
+      }
       ret = dxil_module_get_array_const(mod, dxil_type, values);
    } else {
-      for (uint32_t i = 0; i < num_values; ++i)
+      for (uint32_t i = 0; i < num_values; ++i) {
          values[i] = get_value_for_const_aggregate(mod, c->elements[i], glsl_get_struct_field(type, i));
+         if (!values[i])
+            goto cleanup;
+      }
       ret = dxil_module_get_struct_const(mod, dxil_type, values);
    }
+cleanup:
    free((void *)values);
    return ret;
 }
@@ -1524,8 +1558,11 @@ emit_shared_vars(struct ntd_context *ctx)
    nir_foreach_variable_with_modes(var, ctx->shader, nir_var_mem_shared) {
       if (!var->name)
          nir_variable_set_namef(ctx->shader, var, "shared_%d", var->data.driver_location);
+      const struct dxil_type *type = get_type_for_glsl_type(&ctx->mod, var->type);
+      if (!type)
+         return false;
       const struct dxil_value *gvar = dxil_add_global_ptr_var(&ctx->mod, var->name,
-                                                              get_type_for_glsl_type(&ctx->mod, var->type),
+                                                              type,
                                                               DXIL_AS_GROUPSHARED, 16,
                                                               NULL);
       if (!gvar)
@@ -1886,7 +1923,7 @@ get_module_flags(struct ntd_context *ctx)
    if (ctx->mod.feats.extended_command_info)
       flags |= (1ull << 38);
 
-   if (ctx->opts->disable_math_refactoring)
+   if (ctx->opts->disable_math_refactoring || ctx->disable_math_refactoring)
       flags |= (1 << 1);
 
    /* Work around https://github.com/microsoft/DirectXShaderCompiler/issues/4616
@@ -2117,6 +2154,9 @@ bitcast_to_int(struct ntd_context *ctx, unsigned bit_size,
    if (!type)
       return NULL;
 
+   if (bit_size == 16)
+      ctx->mod.feats.native_low_precision = true;
+
    return dxil_emit_cast(&ctx->mod, DXIL_CAST_BITCAST, type, value);
 }
 
@@ -2127,6 +2167,9 @@ bitcast_to_float(struct ntd_context *ctx, unsigned bit_size,
    const struct dxil_type *type = dxil_module_get_float_type(&ctx->mod, bit_size);
    if (!type)
       return NULL;
+
+   if (bit_size == 16)
+      ctx->mod.feats.native_low_precision = true;
 
    return dxil_emit_cast(&ctx->mod, DXIL_CAST_BITCAST, type, value);
 }
@@ -2141,47 +2184,45 @@ is_phi_src(nir_def *ssa)
 }
 
 static void
-store_ssa_def(struct ntd_context *ctx, nir_def *ssa, unsigned chan,
-              const struct dxil_value *value)
+require_value_features(struct dxil_module *mod, const struct dxil_value *value)
+{
+   if (!value)
+      return;
+
+   const struct dxil_type *type = dxil_value_get_type(value);
+   if (type == mod->float64_type)
+      mod->feats.doubles = true;
+   if (type == mod->float16_type || type == mod->int16_type)
+      mod->feats.min_precision = true;
+   if (type == mod->int64_type)
+      mod->feats.int64_ops = true;
+}
+
+static void
+store_def(struct ntd_context *ctx, nir_def *ssa, unsigned chan,
+          const struct dxil_value *value)
 {
    assert(ssa->index < ctx->num_defs);
    assert(chan < ssa->num_components);
+   require_value_features(&ctx->mod, value);
+
    /* Insert bitcasts for phi srcs in the parent block */
-   if (is_phi_src(ssa)) {
+   if (value && is_phi_src(ssa)) {
       /* Prefer ints over floats if it could be both or if we have no type info */
       nir_alu_type expect_type =
          BITSET_TEST(ctx->int_types, ssa->index) ? nir_type_int :
          (BITSET_TEST(ctx->float_types, ssa->index) ? nir_type_float :
           nir_type_int);
       assert(ssa->bit_size != 1 || expect_type == nir_type_int);
-      if (ssa->bit_size != 1 && expect_type != dxil_type_to_nir_type(dxil_value_get_type(value)))
-         value = dxil_emit_cast(&ctx->mod, DXIL_CAST_BITCAST,
-                                expect_type == nir_type_int ?
-                                 dxil_module_get_int_type(&ctx->mod, ssa->bit_size) :
-                                 dxil_module_get_float_type(&ctx->mod, ssa->bit_size), value);
-      if (ssa->bit_size == 64) {
-         if (expect_type == nir_type_int)
-            ctx->mod.feats.int64_ops = true;
-         if (expect_type == nir_type_float)
-            ctx->mod.feats.doubles = true;
+      if (ssa->bit_size != 1 &&
+          expect_type != dxil_type_to_nir_type(dxil_value_get_type(value))) {
+         value = expect_type == nir_type_int ?
+            bitcast_to_int(ctx, ssa->bit_size, value) :
+            bitcast_to_float(ctx, ssa->bit_size, value);
+         require_value_features(&ctx->mod, value);
       }
    }
    ctx->defs[ssa->index].chans[chan] = value;
-}
-
-static void
-store_def(struct ntd_context *ctx, nir_def *def, unsigned chan,
-           const struct dxil_value *value)
-{
-   const struct dxil_type *type = dxil_value_get_type(value);
-   if (type == ctx->mod.float64_type)
-      ctx->mod.feats.doubles = true;
-   if (type == ctx->mod.float16_type ||
-       type == ctx->mod.int16_type)
-      ctx->mod.feats.min_precision = true;
-   if (type == ctx->mod.int64_type)
-      ctx->mod.feats.int64_ops = true;
-   store_ssa_def(ctx, def, chan, value);
 }
 
 static void
@@ -2221,8 +2262,6 @@ get_src(struct ntd_context *ctx, nir_src *src, unsigned chan,
          assert(ctx->mod.feats.doubles);
          ctx->mod.feats.int64_ops = true;
       }
-      if (bit_size == 16)
-         ctx->mod.feats.native_low_precision = true;
       assert(dxil_value_type_bitsize_equal_to(value, bit_size));
       return bitcast_to_int(ctx,  bit_size, value);
       }
@@ -2237,8 +2276,6 @@ get_src(struct ntd_context *ctx, nir_src *src, unsigned chan,
          assert(ctx->mod.feats.int64_ops);
          ctx->mod.feats.doubles = true;
       }
-      if (bit_size == 16)
-         ctx->mod.feats.native_low_precision = true;
       assert(dxil_value_type_bitsize_equal_to(value, bit_size));
       return bitcast_to_float(ctx, bit_size, value);
 
@@ -2270,7 +2307,8 @@ emit_binop(struct ntd_context *ctx, nir_alu_instr *alu,
    bool is_float_op = nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type) == nir_type_float;
 
    enum dxil_opt_flags flags = 0;
-   if (is_float_op && !nir_alu_instr_is_exact(alu))
+   if (is_float_op && !nir_alu_instr_is_exact(alu) &&
+       !nir_alu_instr_is_signed_zero_inf_nan_preserve(alu))
       flags |= DXIL_UNSAFE_ALGEBRA;
 
    const struct dxil_value *v = dxil_emit_binop(&ctx->mod, opcode, op0, op1, flags);
@@ -2866,8 +2904,8 @@ emit_alu(struct ntd_context *ctx, nir_alu_instr *alu)
       return emit_vec(ctx, alu, nir_op_infos[alu->op].num_inputs);
    case nir_op_mov: {
          assert(alu->def.num_components == 1);
-         store_ssa_def(ctx, &alu->def, 0, get_src_ssa(ctx,
-                        alu->src->src.ssa, alu->src->swizzle[0]));
+         store_def(ctx, &alu->def, 0,
+                   get_src_ssa(ctx, alu->src->src.ssa, alu->src->swizzle[0]));
          return true;
       }
    case nir_op_pack_double_2x32_dxil:
@@ -3317,8 +3355,7 @@ get_resource_handle(struct ntd_context *ctx, nir_src *src, enum dxil_resource_cl
    assert(src->ssa->num_components == 1 && src->ssa->bit_size == 32);
    nir_const_value *const_block_index = nir_src_as_const_value(*src);
    const struct dxil_value *handle_entry = NULL;
-   if (const_block_index) {
-      assert(ctx->opts->environment != DXIL_ENVIRONMENT_VULKAN);
+   if (const_block_index && ctx->opts->environment != DXIL_ENVIRONMENT_VULKAN) {
       switch (kind) {
       case DXIL_RESOURCE_KIND_CBUFFER:
          handle_entry = ctx->cbv_handles[const_block_index->u32];
@@ -3344,9 +3381,32 @@ get_resource_handle(struct ntd_context *ctx, nir_src *src, enum dxil_resource_cl
    if (handle_entry)
       return handle_entry;
 
-   if (nir_src_as_deref(*src) ||
-       ctx->opts->environment == DXIL_ENVIRONMENT_VULKAN) {
+   if (nir_src_as_deref(*src))
       return get_src_ssa(ctx, src->ssa, 0);
+
+   if (ctx->opts->environment == DXIL_ENVIRONMENT_VULKAN) {
+      const struct dxil_value *val = get_src_ssa(ctx, src->ssa, 0);
+      if (!val || dxil_value_get_type(val) == dxil_module_get_handle_type(&ctx->mod))
+         return val;
+
+      /* In bindless mode, SSBO/BDA accesses without a load_vulkan_descriptor
+       * carry the raw descriptor heap index (always a UAV descriptor in the
+       * heap) instead of a handle. Bound mode resolves variable pointers back
+       * to load_vulkan_descriptor before emission, so anything else is a bug.
+       */
+      if (!ctx->opts->vulkan_bindless || kind != DXIL_RESOURCE_KIND_RAW_BUFFER) {
+         assert(!"Vulkan resource access without a handle");
+         return NULL;
+      }
+
+      const struct dxil_value *heap_idx = get_src(ctx, src, 0, nir_type_uint32);
+      const struct dxil_value *unannotated_handle =
+         emit_createhandle_heap(ctx, heap_idx, false, true);
+      const struct dxil_value *res_props =
+         dxil_module_get_buffer_res_props_const(&ctx->mod, DXIL_RESOURCE_CLASS_UAV, kind);
+      if (!unannotated_handle || !res_props)
+         return NULL;
+      return emit_annotate_handle(ctx, unannotated_handle, res_props);
    }
 
    unsigned space = 0;
@@ -3657,21 +3717,28 @@ emit_store_output_via_intrinsic(struct ntd_context *ctx, nir_intrinsic_instr *in
 static bool
 emit_load_input_via_intrinsic(struct ntd_context *ctx, nir_intrinsic_instr *intr)
 {
-   bool attr_at_vertex = false;
-   if (ctx->mod.shader_kind == DXIL_PIXEL_SHADER &&
-      ctx->opts->interpolate_at_vertex &&
-      ctx->opts->provoking_vertex != 0 &&
-      (nir_intrinsic_dest_type(intr) & nir_type_float)) {
-      nir_variable *var = nir_find_variable_with_driver_location(ctx->shader, nir_var_shader_in, nir_intrinsic_base(intr));
-
-      attr_at_vertex = var && var->data.interpolation == INTERP_MODE_FLAT;
-   }
-
    bool is_patch_constant = (ctx->mod.shader_kind == DXIL_DOMAIN_SHADER &&
                              intr->intrinsic == nir_intrinsic_load_input) ||
                             (ctx->mod.shader_kind == DXIL_HULL_SHADER &&
                              intr->intrinsic == nir_intrinsic_load_output);
    bool is_output_control_point = intr->intrinsic == nir_intrinsic_load_per_vertex_output;
+
+   uint8_t *io_mappings =
+      is_patch_constant ? ctx->mod.patch_mappings :
+      is_output_control_point ? ctx->mod.output_mappings :
+      ctx->mod.input_mappings;
+   uint8_t io_index = io_mappings[nir_intrinsic_base(intr)];
+
+   bool attr_at_vertex = false;
+   if (ctx->mod.shader_kind == DXIL_PIXEL_SHADER &&
+       ctx->opts->interpolate_at_vertex &&
+       ctx->opts->provoking_vertex != 0 &&
+       intr->intrinsic == nir_intrinsic_load_input &&
+       (intr->def.bit_size == 16 || intr->def.bit_size == 32)) {
+      const struct dxil_psv_signature_element *psv_in = &ctx->mod.psv_inputs[io_index];
+      attr_at_vertex = psv_in->semantic_kind == DXIL_SEM_ARBITRARY &&
+                       psv_in->interpolation_mode == DXIL_INTERP_CONSTANT;
+   }
 
    unsigned opcode_val;
    const char *func_name;
@@ -3695,11 +3762,6 @@ emit_load_input_via_intrinsic(struct ntd_context *ctx, nir_intrinsic_instr *intr
    if (!opcode)
       return false;
 
-   uint8_t *io_mappings =
-      is_patch_constant ? ctx->mod.patch_mappings :
-      is_output_control_point ? ctx->mod.output_mappings :
-      ctx->mod.input_mappings;
-   uint8_t io_index = io_mappings[nir_intrinsic_base(intr)];
    const struct dxil_value *input_id = dxil_module_get_int32_const(&ctx->mod, io_index);
    if (!input_id)
       return false;
@@ -4514,7 +4576,7 @@ emit_load_vulkan_descriptor(struct ntd_context *ctx, nir_intrinsic_instr *intr)
       handle = emit_annotate_handle(ctx, unannotated_handle, res_props);
    }
 
-   store_ssa_def(ctx, &intr->def, 0, handle);
+   store_def(ctx, &intr->def, 0, handle);
    store_def(ctx, &intr->def, 1, get_src(ctx, &intr->src[0], 1, nir_type_uint32));
 
    return true;
@@ -4977,7 +5039,8 @@ emit_load_const(struct ntd_context *ctx, nir_load_const_instr *load_const)
 {
    for (uint32_t i = 0; i < load_const->def.num_components; ++i) {
       const struct dxil_type *type = dxil_type_for_const(ctx, &load_const->def);
-      store_ssa_def(ctx, &load_const->def, i, get_value_for_const(&ctx->mod, &load_const->value[i], type));
+      store_def(ctx, &load_const->def, i,
+                get_value_for_const(&ctx->mod, &load_const->value[i], type));
    }
    return true;
 }
@@ -5069,7 +5132,7 @@ emit_deref(struct ntd_context* ctx, nir_deref_instr* instr)
    if (!handle)
       return false;
 
-   store_ssa_def(ctx, &instr->def, 0, handle);
+   store_def(ctx, &instr->def, 0, handle);
    return true;
 }
 
@@ -5133,7 +5196,7 @@ emit_phi(struct ntd_context *ctx, nir_phi_instr *instr)
       struct dxil_instr *phi = vphi->comp[i] = dxil_emit_phi(&ctx->mod, type);
       if (!phi)
          return false;
-      store_ssa_def(ctx, &instr->def, i, dxil_instr_get_return_value(phi));
+      store_def(ctx, &instr->def, i, dxil_instr_get_return_value(phi));
    }
    _mesa_hash_table_insert(ctx->phis, instr, vphi);
    return true;
@@ -5718,17 +5781,26 @@ static bool
 emit_undefined(struct ntd_context *ctx, nir_undef_instr *undef)
 {
    for (unsigned i = 0; i < undef->def.num_components; ++i)
-      store_ssa_def(ctx, &undef->def, i, dxil_module_get_int32_const(&ctx->mod, 0));
+      store_def(ctx, &undef->def, i, dxil_module_get_int32_const(&ctx->mod, 0));
    return true;
 }
 
 static bool emit_instr(struct ntd_context *ctx, struct nir_instr* instr)
 {
    switch (instr->type) {
-   case nir_instr_type_alu:
-      return emit_alu(ctx, nir_instr_as_alu(instr));
-   case nir_instr_type_intrinsic:
-      return emit_intrinsic(ctx, nir_instr_as_intrinsic(instr));
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if ((alu->fp_math_ctrl & nir_fp_preserve_sz_inf_nan) == nir_fp_preserve_sz_inf_nan)
+         ctx->disable_math_refactoring = true;
+      return emit_alu(ctx, alu);
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (nir_intrinsic_has_fp_math_ctrl(intr) &&
+          (nir_intrinsic_fp_math_ctrl(intr) & nir_fp_preserve_sz_inf_nan) == nir_fp_preserve_sz_inf_nan)
+         ctx->disable_math_refactoring = true;
+      return emit_intrinsic(ctx, intr);
+   }
    case nir_instr_type_load_const:
       return emit_load_const(ctx, nir_instr_as_load_const(instr));
    case nir_instr_type_deref:
@@ -5942,7 +6014,11 @@ emit_scratch(struct ntd_context *ctx, nir_function_impl *impl)
 
    nir_foreach_function_temp_variable(var, impl) {
       const struct dxil_type *type = get_type_for_glsl_type(&ctx->mod, var->type);
+      if (!type)
+         return false;
       const struct dxil_value *length = dxil_module_get_int32_const(&ctx->mod, 1);
+      if (!length)
+         return false;
       const struct dxil_value *ptr = dxil_emit_alloca(&ctx->mod, type, length, 16);
       if (!ptr)
          return false;
@@ -6552,12 +6628,250 @@ static const unsigned dxil_validator_max_capable_version = DXIL_VALIDATOR_1_8;
 static const unsigned dxil_min_shader_model = SHADER_MODEL_6_0;
 static const unsigned dxil_max_shader_model = SHADER_MODEL_6_8;
 
+static bool
+write_dxil_container(struct ntd_context *ctx,
+                     struct dxil_container *container,
+                     struct blob *blob)
+{
+   /* Native low precision disables min-precision */
+   if (ctx->mod.feats.native_low_precision)
+      ctx->mod.feats.min_precision = false;
+   if (!dxil_container_add_features(container, &ctx->mod.feats)) {
+      debug_printf("D3D12: dxil_container_add_features failed\n");
+      return false;
+   }
+
+   if (!dxil_container_add_io_signature(container,
+                                        DXIL_ISG1,
+                                        ctx->mod.num_sig_inputs,
+                                        ctx->mod.inputs,
+                                        ctx->mod.minor_validator >= 7)) {
+      debug_printf("D3D12: failed to write input signature\n");
+      return false;
+   }
+
+   if (!dxil_container_add_io_signature(container,
+                                        DXIL_OSG1,
+                                        ctx->mod.num_sig_outputs,
+                                        ctx->mod.outputs,
+                                        ctx->mod.minor_validator >= 7)) {
+      debug_printf("D3D12: failed to write output signature\n");
+      return false;
+   }
+
+   if ((ctx->mod.shader_kind == DXIL_HULL_SHADER ||
+        ctx->mod.shader_kind == DXIL_DOMAIN_SHADER) &&
+       !dxil_container_add_io_signature(container,
+                                        DXIL_PSG1,
+                                        ctx->mod.num_sig_patch_consts,
+                                        ctx->mod.patch_consts,
+                                        ctx->mod.minor_validator >= 7)) {
+      debug_printf("D3D12: failed to write patch constant signature\n");
+      return false;
+   }
+
+   struct dxil_validation_state validation_state;
+   memset(&validation_state, 0, sizeof(validation_state));
+   dxil_fill_validation_state(ctx, &validation_state);
+
+   if (!dxil_container_add_state_validation(container, &ctx->mod,
+                                            &validation_state)) {
+      debug_printf("D3D12: failed to write state-validation\n");
+      return false;
+   }
+
+   if (!dxil_container_add_module(container, &ctx->mod)) {
+      debug_printf("D3D12: failed to write module\n");
+      return false;
+   }
+
+   if (!dxil_container_write(container, blob)) {
+      debug_printf("D3D12: dxil_container_write failed\n");
+      return false;
+   }
+
+   return true;
+}
+
+static bool
+emit_dxil_container(struct ntd_context *ctx, struct blob *blob)
+{
+   struct dxil_container container;
+   dxil_container_init(&container);
+   bool ret = write_dxil_container(ctx, &container, blob);
+   dxil_container_finish(&container);
+   return ret;
+}
+
+static bool
+nir_to_dxil_impl(struct ntd_context *ctx, struct blob *blob)
+{
+   struct nir_shader *s = ctx->shader;
+   const struct nir_to_dxil_options *opts = ctx->opts;
+
+   if (s->info.stage <= MESA_SHADER_FRAGMENT) {
+      uint64_t in_mask =
+         s->info.stage == MESA_SHADER_VERTEX ?
+         0 : (VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER);
+      uint64_t out_mask =
+         s->info.stage == MESA_SHADER_FRAGMENT ?
+         ((1ull << FRAG_RESULT_STENCIL) | (1ull << FRAG_RESULT_SAMPLE_MASK)) :
+         (VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER);
+
+      NIR_PASS(_, s, dxil_nir_fix_io_uint_type, in_mask, out_mask);
+   }
+
+   NIR_PASS(_, s, dxil_nir_lower_fquantize2f16);
+   NIR_PASS(_, s, nir_lower_frexp);
+   NIR_PASS(_, s, nir_lower_flrp, 16 | 32 | 64, true);
+   NIR_PASS(_, s, nir_lower_io, nir_var_shader_in | nir_var_shader_out, type_size_vec4, nir_lower_io_lower_64bit_to_32);
+   s->info.disable_input_offset_src_constant_folding = true;
+   s->info.disable_output_offset_src_constant_folding = true;
+   NIR_PASS(_, s, dxil_nir_ensure_position_writes);
+   NIR_PASS(_, s, dxil_nir_lower_system_values);
+   NIR_PASS(_, s, nir_lower_io_to_scalar, nir_var_shader_in | nir_var_system_value | nir_var_shader_out, NULL, NULL);
+
+   /* Bound-mode SSBO variable pointer lowering must run inside nir_to_dxil_impl()
+    * around optimize_nir(), nir_opt_load_store_vectorize, and
+    * nir_lower_mem_access_bit_sizes so ids fold before resolving to handles.
+    */
+   struct dxil_nir_vulkan_ssbo_var_ptr_state ssbo_var_ptrs = { 0 };
+   bool lowered_bound_ssbo_var_ptrs = false;
+   if (opts->environment == DXIL_ENVIRONMENT_VULKAN && !opts->vulkan_bindless) {
+      if (!dxil_nir_lower_vulkan_ssbo_var_ptrs_prepare(s, ctx->ralloc_ctx,
+                                                       &ssbo_var_ptrs,
+                                                       &lowered_bound_ssbo_var_ptrs))
+         return false;
+      if (lowered_bound_ssbo_var_ptrs)
+         NIR_PASS(_, s, dxil_nir_lower_vulkan_ssbo_var_ptrs, &ssbo_var_ptrs);
+   }
+
+   /* Do a round of optimization to try to vectorize loads/stores. Otherwise the addresses used for loads
+    * might be too opaque for the pass to see that they're next to each other. */
+   optimize_nir(s, opts);
+
+   /* Resolve constant bound-mode SSBO ids back to real descriptors before
+    * nir_opt_load_store_vectorize, whose nir_chase_binding() treats raw
+    * constant resource indices as GL bindings and could misattribute
+    * ACCESS_RESTRICT from an unrelated binding.
+    */
+   if (lowered_bound_ssbo_var_ptrs) {
+      bool resolved_const = false;
+      NIR_PASS(resolved_const, s, dxil_nir_resolve_vulkan_ssbo_var_ptrs_const,
+               &ssbo_var_ptrs);
+      if (resolved_const)
+         NIR_PASS(_, s, nir_opt_cse);
+   }
+
+/* Vectorize UBO/SSBO accesses aggressively. This can help increase alignment to enable us to do better
+    * chunking of loads and stores after lowering bit sizes. Ignore load/store size limitations here, we'll
+    * address them with lower_mem_access_bit_sizes */
+   nir_load_store_vectorize_options vectorize_opts = {
+      .callback = vectorize_filter,
+      .modes = nir_var_mem_ubo | nir_var_mem_ssbo,
+   };
+   NIR_PASS(_, s, nir_opt_load_store_vectorize, &vectorize_opts);
+
+   /* Now that they're bloated to the max, address bit size restrictions and overall size limitations for
+    * a single load/store op. */
+   struct lower_mem_bit_sizes_data mem_size_data = { s->options, opts };
+   nir_lower_mem_access_bit_sizes_options mem_size_options = {
+      .modes = nir_var_mem_ubo | nir_var_mem_ssbo,
+      .callback = lower_mem_access_bit_sizes_cb,
+      .may_lower_unaligned_stores_to_atomics = true,
+      .cb_data = &mem_size_data
+   };
+   NIR_PASS(_, s, nir_lower_mem_access_bit_sizes, &mem_size_options);
+
+   if (opts->environment == DXIL_ENVIRONMENT_VULKAN) {
+      NIR_PASS(_, s, dxil_nir_resolve_vulkan_ssbo_var_ptrs,
+               lowered_bound_ssbo_var_ptrs ? &ssbo_var_ptrs : NULL);
+   }
+
+   /* Lastly, conver byte-address UBO loads to vec-addressed. This pass can also deal with selecting sub-
+    * components from the load and dealing with vec-straddling loads. */
+   NIR_PASS(_, s, nir_lower_ubo_vec4);
+
+   if (opts->shader_model_max < SHADER_MODEL_6_6) {
+      /* In a later pass, load_helper_invocation will be lowered to sample mask based fallback,
+       * so both load- and is- will be emulated eventually.
+       */
+      NIR_PASS(_, s, nir_lower_is_helper_invocation);
+   }
+
+   if (ctx->mod.shader_kind == DXIL_HULL_SHADER)
+      NIR_PASS(_, s, dxil_nir_split_tess_ctrl, &ctx->tess_ctrl_patch_constant_func);
+
+   if (ctx->mod.shader_kind == DXIL_HULL_SHADER ||
+       ctx->mod.shader_kind == DXIL_DOMAIN_SHADER) {
+      /* Make sure any derefs are gone after lower_io before updating tess level vars */
+      NIR_PASS(_, s, nir_opt_dce);
+      NIR_PASS(_, s, dxil_nir_fixup_tess_level_for_domain);
+   }
+
+   NIR_PASS(_, s, dxil_nir_clamp_var_array_indices, nir_var_function_temp);
+
+   optimize_nir(s, opts);
+
+   NIR_PASS(_, s, nir_remove_dead_variables,
+              nir_var_function_temp | nir_var_mem_constant | nir_var_mem_shared, NULL);
+
+   if (!allocate_sysvalues(ctx))
+      return false;
+
+   NIR_PASS(_, s, dxil_nir_lower_sysval_to_load_input, ctx->system_value);
+   /* Must run after optimize_nir(), whose nir_opt_peephole_select folds if/phi into bcsel */
+   if (opts->lower_fp32_compare_select)
+      NIR_PASS(_, s, dxil_nir_lower_fp32_compare_select);
+   NIR_PASS(_, s, nir_opt_dce);
+
+   /* This needs to be after any copy prop is done to prevent these movs from being erased */
+   NIR_PASS(_, s, dxil_nir_move_consts);
+   NIR_PASS(_, s, nir_opt_dce);
+
+   NIR_PASS(_, s, dxil_nir_guess_image_formats);
+
+   if (debug_dxil & DXIL_DEBUG_VERBOSE)
+      nir_print_shader(s, stderr);
+
+   if (!emit_module(ctx, opts)) {
+      debug_printf("D3D12: dxil_container_add_module failed\n");
+      return false;
+   }
+
+   if (debug_dxil & DXIL_DEBUG_DUMP_MODULE) {
+      struct dxil_dumper *dumper = dxil_dump_create();
+      dxil_dump_module(dumper, &ctx->mod);
+      fprintf(stderr, "\n");
+      dxil_dump_buf_to_file(dumper, stderr);
+      fprintf(stderr, "\n\n");
+      dxil_dump_free(dumper);
+   }
+
+   if (!emit_dxil_container(ctx, blob))
+      return false;
+
+   if (debug_dxil & DXIL_DEBUG_DUMP_BLOB) {
+      static int shader_id = 0;
+      char buffer[64];
+      snprintf(buffer, sizeof(buffer), "shader_%s_%d.blob",
+               get_shader_kind_str(ctx->mod.shader_kind), shader_id++);
+      debug_printf("Try to write blob to %s\n", buffer);
+      FILE *f = fopen(buffer, "wb");
+      if (f) {
+         fwrite(blob->data, 1, blob->size, f);
+         fclose(f);
+      }
+   }
+
+   return true;
+}
+
 bool
 nir_to_dxil(struct nir_shader *s, const struct nir_to_dxil_options *opts,
             const struct dxil_logger *logger, struct blob *blob)
 {
    assert(opts);
-   bool retval = true;
    debug_dxil = (int)debug_get_option_debug_dxil();
    blob_init(blob);
 
@@ -6601,8 +6915,8 @@ nir_to_dxil(struct nir_shader *s, const struct nir_to_dxil_options *opts,
 
    ctx->ralloc_ctx = ralloc_context(NULL);
    if (!ctx->ralloc_ctx) {
-      retval = false;
-      goto out;
+      free(ctx);
+      return false;
    }
 
    util_dynarray_init(&ctx->srv_metadata_nodes, ctx->ralloc_ctx);
@@ -6619,191 +6933,10 @@ nir_to_dxil(struct nir_shader *s, const struct nir_to_dxil_options *opts,
    ctx->mod.major_validator = validator_version >> 16;
    ctx->mod.minor_validator = validator_version & 0xffff;
 
-   if (s->info.stage <= MESA_SHADER_FRAGMENT) {
-      uint64_t in_mask =
-         s->info.stage == MESA_SHADER_VERTEX ?
-         0 : (VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER);
-      uint64_t out_mask =
-         s->info.stage == MESA_SHADER_FRAGMENT ?
-         ((1ull << FRAG_RESULT_STENCIL) | (1ull << FRAG_RESULT_SAMPLE_MASK)) :
-         (VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER);
+   bool ret = nir_to_dxil_impl(ctx, blob);
 
-      NIR_PASS(_, s, dxil_nir_fix_io_uint_type, in_mask, out_mask);
-   }
-
-   NIR_PASS(_, s, dxil_nir_lower_fquantize2f16);
-   NIR_PASS(_, s, nir_lower_frexp);
-   NIR_PASS(_, s, nir_lower_flrp, 16 | 32 | 64, true);
-   NIR_PASS(_, s, nir_lower_io, nir_var_shader_in | nir_var_shader_out, type_size_vec4, nir_lower_io_lower_64bit_to_32);
-   s->info.disable_input_offset_src_constant_folding = true;
-   s->info.disable_output_offset_src_constant_folding = true;
-   NIR_PASS(_, s, dxil_nir_ensure_position_writes);
-   NIR_PASS(_, s, dxil_nir_lower_system_values);
-   NIR_PASS(_, s, nir_lower_io_to_scalar, nir_var_shader_in | nir_var_system_value | nir_var_shader_out, NULL, NULL);
-
-   /* Do a round of optimization to try to vectorize loads/stores. Otherwise the addresses used for loads
-    * might be too opaque for the pass to see that they're next to each other. */
-   optimize_nir(s, opts);
-
-/* Vectorize UBO/SSBO accesses aggressively. This can help increase alignment to enable us to do better
-    * chunking of loads and stores after lowering bit sizes. Ignore load/store size limitations here, we'll
-    * address them with lower_mem_access_bit_sizes */
-   nir_load_store_vectorize_options vectorize_opts = {
-      .callback = vectorize_filter,
-      .modes = nir_var_mem_ubo | nir_var_mem_ssbo,
-   };
-   NIR_PASS(_, s, nir_opt_load_store_vectorize, &vectorize_opts);
-
-   /* Now that they're bloated to the max, address bit size restrictions and overall size limitations for
-    * a single load/store op. */
-   struct lower_mem_bit_sizes_data mem_size_data = { s->options, opts };
-   nir_lower_mem_access_bit_sizes_options mem_size_options = {
-      .modes = nir_var_mem_ubo | nir_var_mem_ssbo,
-      .callback = lower_mem_access_bit_sizes_cb,
-      .may_lower_unaligned_stores_to_atomics = true,
-      .cb_data = &mem_size_data
-   };
-   NIR_PASS(_, s, nir_lower_mem_access_bit_sizes, &mem_size_options);
-
-   /* Lastly, conver byte-address UBO loads to vec-addressed. This pass can also deal with selecting sub-
-    * components from the load and dealing with vec-straddling loads. */
-   NIR_PASS(_, s, nir_lower_ubo_vec4);
-
-   if (opts->shader_model_max < SHADER_MODEL_6_6) {
-      /* In a later pass, load_helper_invocation will be lowered to sample mask based fallback,
-       * so both load- and is- will be emulated eventually.
-       */
-      NIR_PASS(_, s, nir_lower_is_helper_invocation);
-   }
-
-   if (ctx->mod.shader_kind == DXIL_HULL_SHADER)
-      NIR_PASS(_, s, dxil_nir_split_tess_ctrl, &ctx->tess_ctrl_patch_constant_func);
-
-   if (ctx->mod.shader_kind == DXIL_HULL_SHADER ||
-       ctx->mod.shader_kind == DXIL_DOMAIN_SHADER) {
-      /* Make sure any derefs are gone after lower_io before updating tess level vars */
-      NIR_PASS(_, s, nir_opt_dce);
-      NIR_PASS(_, s, dxil_nir_fixup_tess_level_for_domain);
-   }
-
-   optimize_nir(s, opts);
-
-   NIR_PASS(_, s, nir_remove_dead_variables,
-              nir_var_function_temp | nir_var_mem_constant | nir_var_mem_shared, NULL);
-
-   if (!allocate_sysvalues(ctx))
-      return false;
-
-   NIR_PASS(_, s, dxil_nir_lower_sysval_to_load_input, ctx->system_value);
-   NIR_PASS(_, s, nir_opt_dce);
-
-   /* This needs to be after any copy prop is done to prevent these movs from being erased */
-   NIR_PASS(_, s, dxil_nir_move_consts);
-   NIR_PASS(_, s, nir_opt_dce);
-
-   NIR_PASS(_, s, dxil_nir_guess_image_formats);
-
-   if (debug_dxil & DXIL_DEBUG_VERBOSE)
-      nir_print_shader(s, stderr);
-
-   if (!emit_module(ctx, opts)) {
-      debug_printf("D3D12: dxil_container_add_module failed\n");
-      retval = false;
-      goto out;
-   }
-
-   if (debug_dxil & DXIL_DEBUG_DUMP_MODULE) {
-      struct dxil_dumper *dumper = dxil_dump_create();
-      dxil_dump_module(dumper, &ctx->mod);
-      fprintf(stderr, "\n");
-      dxil_dump_buf_to_file(dumper, stderr);
-      fprintf(stderr, "\n\n");
-      dxil_dump_free(dumper);
-   }
-
-   struct dxil_container container;
-   dxil_container_init(&container);
-   /* Native low precision disables min-precision */
-   if (ctx->mod.feats.native_low_precision)
-      ctx->mod.feats.min_precision = false;
-   if (!dxil_container_add_features(&container, &ctx->mod.feats)) {
-      debug_printf("D3D12: dxil_container_add_features failed\n");
-      retval = false;
-      goto out;
-   }
-
-   if (!dxil_container_add_io_signature(&container,
-                                        DXIL_ISG1,
-                                        ctx->mod.num_sig_inputs,
-                                        ctx->mod.inputs,
-                                        ctx->mod.minor_validator >= 7)) {
-      debug_printf("D3D12: failed to write input signature\n");
-      retval = false;
-      goto out;
-   }
-
-   if (!dxil_container_add_io_signature(&container,
-                                        DXIL_OSG1,
-                                        ctx->mod.num_sig_outputs,
-                                        ctx->mod.outputs,
-                                        ctx->mod.minor_validator >= 7)) {
-      debug_printf("D3D12: failed to write output signature\n");
-      retval = false;
-      goto out;
-   }
-
-   if ((ctx->mod.shader_kind == DXIL_HULL_SHADER ||
-        ctx->mod.shader_kind == DXIL_DOMAIN_SHADER) &&
-       !dxil_container_add_io_signature(&container,
-                                        DXIL_PSG1,
-                                        ctx->mod.num_sig_patch_consts,
-                                        ctx->mod.patch_consts,
-                                        ctx->mod.minor_validator >= 7)) {
-      debug_printf("D3D12: failed to write patch constant signature\n");
-      retval = false;
-      goto out;
-   }
-
-   struct dxil_validation_state validation_state;
-   memset(&validation_state, 0, sizeof(validation_state));
-   dxil_fill_validation_state(ctx, &validation_state);
-
-   if (!dxil_container_add_state_validation(&container,&ctx->mod,
-                                            &validation_state)) {
-      debug_printf("D3D12: failed to write state-validation\n");
-      retval = false;
-      goto out;
-   }
-
-   if (!dxil_container_add_module(&container, &ctx->mod)) {
-      debug_printf("D3D12: failed to write module\n");
-      retval = false;
-      goto out;
-   }
-
-   if (!dxil_container_write(&container, blob)) {
-      debug_printf("D3D12: dxil_container_write failed\n");
-      retval = false;
-      goto out;
-   }
-   dxil_container_finish(&container);
-
-   if (debug_dxil & DXIL_DEBUG_DUMP_BLOB) {
-      static int shader_id = 0;
-      char buffer[64];
-      snprintf(buffer, sizeof(buffer), "shader_%s_%d.blob",
-               get_shader_kind_str(ctx->mod.shader_kind), shader_id++);
-      debug_printf("Try to write blob to %s\n", buffer);
-      FILE *f = fopen(buffer, "wb");
-      if (f) {
-         fwrite(blob->data, 1, blob->size, f);
-         fclose(f);
-      }
-   }
-
-out:
    dxil_module_release(&ctx->mod);
    ralloc_free(ctx->ralloc_ctx);
    free(ctx);
-   return retval;
+   return ret;
 }

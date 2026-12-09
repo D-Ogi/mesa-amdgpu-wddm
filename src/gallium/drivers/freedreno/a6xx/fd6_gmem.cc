@@ -485,7 +485,7 @@ patch_fb_read_gmem(struct fd_batch *batch)
          uint32_t descriptor[FDL6_TEX_CONST_DWORDS] = {
                A6XX_TEX_MEMOBJ_0_FMT(fd6_texture_format(
                      format, (enum a6xx_tile_mode)rsc->layout.tile_mode, false)) |
-               A6XX_TEX_MEMOBJ_0_SAMPLES(fd_msaa_samples(prsc->nr_samples)) |
+               A6XX_TEX_MEMOBJ_0_SAMPLES(fd_msaa_samples(pfb->samples)) |
                A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
                A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_2) |
                COND(util_format_is_srgb(format), A6XX_TEX_MEMOBJ_0_SRGB) |
@@ -520,7 +520,7 @@ patch_fb_read_gmem(struct fd_batch *batch)
 
             A8XX_TEX_MEMOBJ_2_WIDTH(pfb->width) |
             A8XX_TEX_MEMOBJ_2_HEIGHT(pfb->height) |
-            A8XX_TEX_MEMOBJ_2_SAMPLES(fd_msaa_samples(prsc->nr_samples)),
+            A8XX_TEX_MEMOBJ_2_SAMPLES(fd_msaa_samples(pfb->samples)),
 
             A8XX_TEX_MEMOBJ_3_FMT(fd6_texture_format(
                      format, (enum a6xx_tile_mode)rsc->layout.tile_mode, false)) |
@@ -800,7 +800,7 @@ emit_vsc_overflow_test(struct fd_batch *batch)
          ))
          .add(CP_COND_WRITE5_4(.mask = ~0))
          .add(CP_COND_WRITE5_WRITE_ADDR(control_ptr(fd6_ctx, vsc_overflow)))
-         .add(CP_COND_WRITE5_7(.write_data = 1 + fd6_ctx->vsc_prim_strm_pitch));
+         .add(CP_COND_WRITE5_7(.write_data = 3 + fd6_ctx->vsc_prim_strm_pitch));
    }
 
    fd_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
@@ -1941,8 +1941,29 @@ emit_restore_blits(struct fd_batch *batch, fd_cs &cs)
 
 template <chip CHIP>
 static void
+emit_fbfetch_barrier(struct fd_batch *batch, fd_cs &cs)
+{
+   struct fd_context *ctx = batch->ctx;
+
+   /* Complete GMEM BLIT writes before framebuffer-fetch reads. */
+   if (!ctx->screen->info->props.subpass_fence_cleans_resolve)
+      fd6_event_write<CHIP>(ctx, cs, FD_CCU_CLEAN_BLIT_CACHE);
+
+   if (CHIP >= A8XX) {
+      fd6_event_write<CHIP>(ctx, cs, FD_DUMMY_EVENT);
+      fd6_event_write<CHIP>(ctx, cs, FD_SUBPASS_SLICE_FENCE);
+      fd6_event_write<CHIP>(ctx, cs, FD_DUMMY_EVENT);
+   } else {
+      fd6_event_write<CHIP>(ctx, cs, FD_SUBPASS_FENCE);
+   }
+}
+
+template <chip CHIP>
+static void
 prepare_tile_setup(struct fd_batch *batch)
 {
+   const bool fb_read = CHIP >= A7XX && (batch->gmem_reason & FD_GMEM_FB_READ);
+
    if (batch->restore) {
       batch->tile_loads =
          fd_submit_new_ringbuffer(batch->submit, 0x1000, FD_RINGBUFFER_STREAMING);
@@ -1951,6 +1972,12 @@ prepare_tile_setup(struct fd_batch *batch)
 
       set_blit_scissor(batch, cs);
       emit_restore_blits<CHIP>(batch, cs);
+
+      const auto *first =
+         list_first_entry(&batch->subpasses, struct fd_batch_subpass, node);
+      if (fb_read && (batch->restore & FD_BUFFER_COLOR) &&
+          !(first->fast_cleared & FD_BUFFER_COLOR))
+         emit_fbfetch_barrier<CHIP>(batch, cs);
    }
 
    foreach_subpass (subpass, batch) {
@@ -1964,6 +1991,8 @@ prepare_tile_setup(struct fd_batch *batch)
 
       set_blit_scissor(batch, cs);
       emit_subpass_clears<CHIP>(batch, cs, subpass);
+      if (fb_read && (subpass->fast_cleared & FD_BUFFER_COLOR))
+         emit_fbfetch_barrier<CHIP>(batch, cs);
    }
 }
 
@@ -2018,6 +2047,16 @@ blit_can_resolve(enum pipe_format format)
    case PIPE_FORMAT_R8G8_UINT:
    case PIPE_FORMAT_R8G8_SINT:
    case PIPE_FORMAT_R8G8_SRGB:
+   /* For 4444 and 1555 blit event store doesn't seem to average samples */
+   case PIPE_FORMAT_R4G4B4A4_UNORM:
+   case PIPE_FORMAT_B4G4R4A4_UNORM:
+   case PIPE_FORMAT_A4R4G4B4_UNORM:
+   case PIPE_FORMAT_A4B4G4R4_UNORM:
+   case PIPE_FORMAT_R5G5B5A1_UNORM:
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_B5G5R5X1_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
    /* TODO: this one should be able to work? */
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
       return false;

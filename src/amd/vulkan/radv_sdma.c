@@ -90,7 +90,6 @@ radv_sdma_get_buf_surf(const struct radv_image *const image, const VkDeviceMemor
       .pitch = pitch,
       .slice_pitch = slice_pitch,
       .bpp = bpe,
-      .is_secure = image->vk.create_flags & VK_IMAGE_CREATE_2_PROTECTED_BIT_KHR,
    };
 
    return info;
@@ -134,7 +133,6 @@ radv_sdma_get_surf(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *
       .first_level = first_level,
       .num_levels = image->vk.mip_levels,
       .is_stencil = is_stencil,
-      .is_secure = image->vk.create_flags & VK_IMAGE_CREATE_2_PROTECTED_BIT_KHR,
    };
 
    info.offset.x = offset.x * texel_scale;
@@ -215,13 +213,13 @@ radv_sdma_emit_nop(const struct radv_device *device, struct radv_cmd_stream *cs)
 
 void
 radv_sdma_copy_memory(const struct radv_device *device, struct radv_cmd_stream *cs, uint64_t src_va, uint64_t dst_va,
-                      uint64_t size, bool tmz)
+                      uint64_t size)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
    while (size > 0) {
-      radeon_check_space(device->ws, cs->b, 7);
-      uint64_t bytes_written = ac_emit_sdma_copy_linear(cs->b, pdev->info.sdma_ip_version, src_va, dst_va, size, tmz);
+      radeon_check_space(device->ws, cs->b, 8);
+      uint64_t bytes_written = ac_emit_sdma_copy_linear(cs->b, pdev->info.sdma_ip_version, src_va, dst_va, size, false);
 
       size -= bytes_written;
       src_va += bytes_written;
@@ -262,12 +260,10 @@ radv_sdma_emit_copy_tiled_sub_window(const struct radv_device *device, struct ra
                                      const VkExtent3D extent, const bool detile)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
-   bool tmz = tiled->is_secure;
-   assert(!tmz || linear->is_secure);
 
    radeon_check_space(device->ws, cs->b, 17);
    ac_emit_sdma_copy_tiled_sub_window(cs->b, &pdev->info, linear, tiled, detile, extent.width, extent.height,
-                                      extent.depth, tmz);
+                                      extent.depth, false);
 }
 
 static void
@@ -394,9 +390,6 @@ radv_sdma_single_copy_buffer_image_unaligned(const struct radv_device *device, s
       .slice_pitch = info.aligned_row_pitch * info.extent_vertical_blocks,
    };
 
-   bool tmz = buf->is_secure;
-   assert(!tmz || img_in->is_secure);
-
    for (unsigned slice = 0; slice < base_extent.depth; ++slice) {
       for (unsigned row = 0; row < info.extent_vertical_blocks; row += info.num_rows_per_copy) {
          const unsigned rows = MIN2(info.extent_vertical_blocks - row, info.num_rows_per_copy);
@@ -460,7 +453,7 @@ radv_sdma_single_copy_buffer_image_unaligned(const struct radv_device *device, s
             const uint64_t buf_va = buf->va + slice * buf->slice_pitch * img.bpp + (row + r) * buf->pitch * img.bpp;
             const uint64_t tmp_va = tmp.va + (r * info.aligned_row_pitch + x_diff) * img.bpp;
             radv_sdma_copy_memory(device, cs, to_image ? buf_va : tmp_va, to_image ? tmp_va : buf_va,
-                                  base_extent.width * img.bpp, tmz);
+                                  base_extent.width * img.bpp);
          }
 
          /* Wait for the copy to finish. */
@@ -677,6 +670,21 @@ radv_sdma_supports_image(const struct radv_cmd_buffer *cmd_buffer, const struct 
         radv_layout_is_htile_compressed(device, image, subresource->mipLevel, image_layout, queue_mask)))
       return false;
 
+   /* Only GFX11 can write the uncompressed DWORD to HTILE for depth-only or stencil-only and
+    * without MSAA. Otherwise, fallback to compute.
+    */
+   if (pdev->info.gfx_level < GFX12 && to_image &&
+       radv_layout_is_htile_compressed(device, image, subresource->mipLevel, image_layout, queue_mask) &&
+       !radv_image_decompress_htile_on_image_stores(device, image))
+      return false;
+
+   /* GFX10.3 has an issue with the E5B9G9R9 format when DCC is enabled on SDMA, it seems to leave
+    * stale data. Fallback to compute to workaround it.
+    */
+   if (pdev->info.gfx_level == GFX10_3 && to_image && image->vk.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
+       radv_layout_dcc_compressed(device, image, subresource->mipLevel, image_layout, queue_mask))
+      return false;
+
    if (radv_is_format_emulated(pdev, image->vk.format))
       return to_image ? false : true;
 
@@ -687,4 +695,91 @@ radv_sdma_supports_image(const struct radv_cmd_buffer *cmd_buffer, const struct 
       return false;
 
    return true;
+}
+
+void
+radv_sdma_clear_hiz(const struct radv_device *device, struct radv_cmd_stream *cs, struct radv_image *image,
+                    const VkImageSubresourceRange *range, uint32_t value)
+{
+   const struct gfx12_hiz_layout *hiz = &image->planes[0].surface.u.gfx9.zs.hiz;
+   const uint32_t level_count = vk_image_subresource_level_count(&image->vk, range);
+   const uint32_t layer_count = vk_image_subresource_layer_count(&image->vk, range);
+   const uint32_t last_level = range->baseMipLevel + level_count - 1;
+   const uint64_t clear_offset = hiz->mip_levels[range->baseMipLevel].offset;
+   const uint64_t clear_end = hiz->mip_levels[last_level].offset + hiz->mip_levels[last_level].size;
+
+   radv_cs_add_buffer(device->ws, cs->b, image->bindings[0].bo);
+
+   for (uint32_t layer = 0; layer < layer_count; layer++) {
+      const uint64_t va = image->bindings[0].addr + hiz->offset +
+                          (uint64_t)(range->baseArrayLayer + layer) * hiz->slice_size + clear_offset;
+
+      radv_sdma_fill_memory(device, cs, va, clear_end - clear_offset, value);
+   }
+}
+
+void
+radv_sdma_wait_mem(const struct radv_device *device, struct radv_cmd_stream *cs, uint32_t op, uint64_t va, uint32_t ref)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 7);
+
+   ac_emit_sdma_wait_mem(cs->b, pdev->info.sdma_ip_version, op, va, ref, 0xffffffff);
+
+   assert(cs->b->cdw <= cdw_max);
+}
+
+void
+radv_sdma_write_data_head(const struct radv_device *device, struct radv_cmd_stream *cs, uint64_t va, uint32_t count)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   ac_emit_sdma_write_data_head(cs->b, pdev->info.sdma_ip_version, va, count);
+}
+
+void
+radv_sdma_write_data(const struct radv_device *device, struct radv_cmd_stream *cs, uint64_t va, uint32_t count,
+                     const uint32_t *dwords)
+{
+   ASSERTED const unsigned cdw_end = radeon_check_space(device->ws, cs->b, 4 + count);
+
+   radv_sdma_write_data_head(device, cs, va, count);
+
+   radeon_begin(cs);
+   radeon_emit_array(dwords, count);
+   radeon_end();
+
+   assert(cs->b->cdw == cdw_end);
+}
+
+void
+radv_sdma_write_fence(const struct radv_device *device, struct radv_cmd_stream *cs, uint64_t va, uint32_t value)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 5);
+
+   ac_emit_sdma_fence(cs->b, pdev->info.sdma_ip_version, va, value);
+
+   assert(cs->b->cdw <= cdw_max);
+}
+
+void
+radv_sdma_write_timestamp(const struct radv_device *device, struct radv_cmd_stream *cs, uint32_t num_queries,
+                          uint64_t va, uint32_t stride)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   if (pdev->drirc.debug.flush_before_timestamp_write)
+      radv_sdma_emit_nop(device, cs);
+
+   ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, num_queries * 3);
+
+   for (unsigned i = 0; i < num_queries; ++i) {
+      ac_emit_sdma_write_timestamp(cs->b, pdev->info.sdma_ip_version, va);
+      va += stride;
+   }
+
+   assert(cs->b->cdw <= cdw_max);
 }

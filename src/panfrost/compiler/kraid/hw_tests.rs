@@ -17,10 +17,10 @@ use crate::ssa_value::{AllocSSA, SSAValueAllocator};
 use crate::swizzle::{AsmSwizzleWiden, SwizzleByte, SwizzleWord};
 use acorn::Acorn;
 use compiler::cfg::CFGBuilder;
-use compiler::enum_as_u8::EnumAsU8;
 use compiler::float16::F16;
 use kraid_hw_runner::{HwError, InvocationInfo, TestRunner};
 use mesa_util::bitview::BitViewable;
+use mesa_util::enum_as_u8::EnumAsU8;
 use rustc_hash::FxBuildHasher;
 
 /// Enables libpanfrost_decode logs for debugging purposes.
@@ -424,12 +424,18 @@ impl<'a> TestShaderBuilder<'a> {
             CFGBuilder::new();
         cfg.add_node(start_block.label, start_block);
 
-        let mut s = Shader {
-            model,
+        let entrypoint = Function {
+            is_entrypoint: true,
+            name: "main".to_string(),
+            blocks: cfg.as_cfg(false),
             ssa_alloc,
             phi_alloc: Default::default(),
-            blocks: cfg.as_cfg(false),
+        };
+
+        let mut s = Shader {
+            model,
             info,
+            functions: vec![entrypoint],
             constant_pool: Default::default(),
         };
         s.validate();
@@ -441,7 +447,8 @@ impl<'a> TestShaderBuilder<'a> {
         pass!(s.lower_mkvec_swz());
         pass!(s.opt_dce());
         pass!(s.lower_small_constants());
-        pass!(s.legalize());
+        pass!(s.legalize_early());
+        pass!(s.legalize_late());
         pass!(s.assign_registers());
         pass!(s.lower_copy());
         pass!(s.assign_message_slots());
@@ -602,12 +609,18 @@ impl<'a> RawTestShaderBuilder<'a> {
             CFGBuilder::new();
         cfg.add_node(start_block.label, start_block);
 
-        let mut s = Shader {
-            model,
+        let entrypoint = Function {
+            is_entrypoint: true,
+            name: "main".to_string(),
+            blocks: cfg.as_cfg(false),
             ssa_alloc: Default::default(),
             phi_alloc: Default::default(),
-            blocks: cfg.as_cfg(false),
+        };
+
+        let mut s = Shader {
+            model,
             info,
+            functions: vec![entrypoint],
             constant_pool: Default::default(),
         };
 
@@ -776,7 +789,7 @@ fn test_copy_warp() {
     // only copies the first half
     const HALF_READ_SIZE: usize = READ_SIZE / 2;
     for i in 0..data.len() {
-        data[i] = (i as u8) * 4 + 1;
+        data[i] = (i * 4 + 1) as u8;
     }
     data[READ_SIZE..].fill(0);
     let case = bin.with_data_raw(&mut data, 4, WARP_SIZE / 2);
@@ -802,7 +815,7 @@ fn test_copy_large() {
     const READ_SIZE: usize = 4 * (2 * WARP_SIZE) as usize;
     let mut data = [0u8; READ_SIZE * 2];
     for i in 0..READ_SIZE {
-        data[i] = (i as u8) * 4 + 1;
+        data[i] = (i * 4 + 1) as u8;
     }
     let case = bin.with_data_raw(&mut data, 4, 2 * WARP_SIZE);
 
@@ -884,6 +897,104 @@ fn test_ld_pka() {
         _ => failures.is_empty(),
     };
     assert!(expected, "LD_PKA assumptions wrong for lanes: {failures:?}");
+}
+
+/// Test the bounds check of all ST_CHECKED widths
+/// A byte is written only if offset + i < bound, no fault otherwise
+#[test]
+fn test_st_checked() {
+    let run = RunSingleton::get();
+
+    if run.model.arch() < 12 {
+        println!("ST_CHECKED needs v12+, skipping");
+        return;
+    }
+
+    const SENTINEL: u8 = 0xA5;
+    const VALUE: [u32; 4] =
+        [0x1234_5678, 0x9ABC_DEF0, 0x0BAD_F00D, 0xCAFE_BABE];
+
+    // (offset, bound)
+    let cases: [(u32, u32); 7] = [
+        (6, 8),
+        (7, 8),
+        (8, 8),
+        (0, 0),
+        (0, 2),
+        (4, 16),
+        (0xFFFF_FFFE, 8),
+    ];
+
+    for bits in [8u8, 16, 24, 32, 48, 64, 96, 128] {
+        let bin = {
+            let mut b = RawTestShaderBuilder::new(&*run.model);
+            let addr = RegRef::new(2, RegRange::Regs(2));
+            let offset = RegRef::new(4, RegRange::Regs(1));
+            let bound = RegRef::new(5, RegRange::Regs(1));
+            let range = match bits {
+                8 => RegRange::Byte0,
+                16 => RegRange::Half0,
+                _ => RegRange::Regs(bits.div_ceil(32)),
+            };
+            let value = RegRef::new(6, range);
+
+            let instr = b.push_op(OpLeaPka {
+                dst: addr.into(),
+                offset: 0u32.into(),
+                handle: 0u32.into(),
+            });
+            instr.flow.set_msg_slot_idx(0);
+            instr.flow.set_wait_bit(FlowWaitBit::Slot0);
+
+            b.ld_test_data_to(offset.into(), 0, 32);
+            b.ld_test_data_to(bound.into(), 4, 32);
+
+            for w in 0..4u8 {
+                let reg = RegRef::new(6 + w, RegRange::Regs(1));
+                b.ld_test_data_to(reg.into(), 8 + 4 * u16::from(w), 32);
+            }
+
+            let instr = b.push_op(OpStChecked {
+                src_type: DataType::i(bits),
+                access: MemAccess::None,
+                data: value.into(),
+                addr: addr.into(),
+                offset: offset.into(),
+                bound: bound.into(),
+            });
+            instr.flow.set_msg_slot_idx(0);
+            instr.flow.set_wait_bit(FlowWaitBit::Slot0);
+
+            b.compile()
+        };
+
+        for (offset, bound) in cases {
+            let mut data =
+                [[offset, bound, VALUE[0], VALUE[1], VALUE[2], VALUE[3]]];
+            let mut buf = [SENTINEL; 32];
+            let res = {
+                let mut buffers: [&mut [u8]; 1] = [&mut buf];
+                let case = bin.with_data(&mut data).with_buffers(&mut buffers);
+                run.try_execute(case.0)
+            };
+
+            let mut expected = [SENTINEL; 32];
+            let value: Vec<u8> =
+                VALUE.iter().flat_map(|w| w.to_le_bytes()).collect();
+            for (i, byte) in value[..usize::from(bits / 8)].iter().enumerate() {
+                let pos = u64::from(offset) + i as u64;
+                if pos < u64::from(bound) && pos < 32 {
+                    expected[pos as usize] = *byte;
+                }
+            }
+
+            assert!(
+                res.is_ok(),
+                "I{bits} offset {offset} bound {bound}: {res:?}"
+            );
+            assert_eq!(buf, expected, "I{bits} offset {offset} bound {bound}");
+        }
+    }
 }
 
 /// Test lower_copy.rs
@@ -1033,6 +1144,88 @@ fn test_parallel_copy() {
                 "lane {lanes_b}, r3: expected {expected_b:08x} got {got_b:08x}"
             );
         }
+    }
+}
+
+#[test]
+fn test_parallel_copy_mkvec() {
+    let run = RunSingleton::get();
+
+    const INIT: [u32; 4] = [0x89ABCDEF, 0x41424344, 0xDEFDEFDE, 0xDEFDEFDE];
+
+    // Each case is a list of (dst half, src half) copies. The halves are
+    // numbered across two registers:
+    //   dst 0..3 = r4.h0, r4.h1, r5.h0, r5.h1
+    //   src 0..3 = r2.h0, r2.h1, r3.h0, r3.h1
+    let mut cases: Vec<Vec<(u8, u8)>> = Vec::new();
+    for lo in 0..4 {
+        for hi in 0..4 {
+            cases.push(vec![(0, lo), (1, hi)]);
+        }
+    }
+    cases.push(vec![(0, 1), (1, 2), (2, 3), (3, 0)]);
+    cases.push(vec![(0, 3), (1, 0), (2, 1), (3, 1)]);
+
+    for case in cases {
+        let bin = {
+            let mut b = RawTestShaderBuilder::new(&*run.model);
+
+            for i in 0..4 {
+                let reg = RegRef::new(2 + i, RegRange::Regs(1));
+                b.ld_test_data_to(reg.into(), u16::from(i) * 4, 32);
+            }
+
+            let mut pcopy = ParallelCopy::new(&*run.model, false);
+            for &(dst_h, src_h) in &case {
+                let dst_b = (4 * 4) + u16::from(dst_h) * 2;
+                let src_b = (2 * 4) + u16::from(src_h) * 2;
+                pcopy.add_copy(
+                    RegRef::from_byte_range(dst_b..dst_b + 2).unwrap().into(),
+                    RegRef::from_byte_range(src_b..src_b + 2).unwrap().into(),
+                );
+            }
+
+            for instr in pcopy.into_instrs::<SSAValueAllocator>(None) {
+                if let Op::Copy(copy) = &instr.op {
+                    assert_ne!(copy.dst_type, DataType::I16, "{case:?}");
+                }
+                b.push_instr(instr);
+            }
+
+            b.st_test_data(8, RegRef::new(4, RegRange::Regs(1)));
+            b.st_test_data(12, RegRef::new(5, RegRange::Regs(1)));
+
+            b.compile_with(|s| s.lower_copy())
+        };
+
+        let mut data = [INIT; 1];
+        let exec = bin.with_data(&mut data);
+        run.execute(exec);
+
+        let src_half = |h: u8| {
+            let word = INIT[usize::from(h / 2)];
+            if h % 2 == 0 {
+                word & 0xffff
+            } else {
+                word >> 16
+            }
+        };
+        let mut expected = INIT;
+        for &(dst_h, src_h) in &case {
+            let w = 2 + usize::from(dst_h / 2);
+            let src = src_half(src_h);
+            if dst_h % 2 == 0 {
+                expected[w] = (expected[w] & 0xffff0000) | src;
+            } else {
+                expected[w] = (expected[w] & 0x0000ffff) | (src << 16);
+            }
+        }
+
+        assert_eq!(
+            expected[2..4],
+            data[0][2..4],
+            "copies (dst half, src half) {case:?}"
+        );
     }
 }
 
@@ -1538,6 +1731,23 @@ fn test_op_fadd_lscale() {
 }
 
 #[test]
+fn test_op_fcos_table() {
+    let mut a = Acorn::new();
+    let rng = |_, _| match a.get_u32() % 4 {
+        0 => a.get_u32(),
+        1 => F32_CURATED[(a.get_u32() as usize) % F32_CURATED.len()].to_bits(),
+        _ => (a.get_u32() & 0x7F) | 0x49400000,
+    };
+
+    let op = OpFCosTable {
+        dst: DstRef::None.into(),
+        src: 0_u32.into(),
+        offset: false,
+    };
+    test_foldable_op_with(op, Precision::Exact, rng);
+}
+
+#[test]
 fn test_op_flush() {
     const DATA_TYPES: &[DataType] = &[DataType::F32, DataType::V2F16];
 
@@ -1713,6 +1923,23 @@ fn test_op_frsq() {
         // Hardware has 1 ULP precision, but we have double-rounding issues
         test_foldable_op(op, Precision::Ulp(2));
     }
+}
+
+#[test]
+fn test_op_fsin_table() {
+    let mut a = Acorn::new();
+    let rng = |_, _| match a.get_u32() % 4 {
+        0 => a.get_u32(),
+        1 => F32_CURATED[(a.get_u32() as usize) % F32_CURATED.len()].to_bits(),
+        _ => (a.get_u32() & 0x7F) | 0x49400000,
+    };
+
+    let op = OpFSinTable {
+        dst: DstRef::None.into(),
+        src: 0_u32.into(),
+        offset: false,
+    };
+    test_foldable_op_with(op, Precision::Exact, rng);
 }
 
 #[test]
@@ -1893,7 +2120,7 @@ fn test_op_icmp_multi() {
                 };
                 // Accum should be 0, 1, or -1
                 let rng = |i, dt| match i {
-                    2 => (a.get_u32() % 3) - 1,
+                    2 => (a.get_u32() % 3).wrapping_sub(1),
                     _ => sample_datatype(&mut a, dt),
                 };
                 test_foldable_op_with(op, Precision::Exact, rng);
@@ -2343,53 +2570,6 @@ mod builder {
                 Precision::Ulp(3)
             };
             assert_f32_eq!(comp, res, prec, "flog2({input})");
-        }
-    }
-
-    #[test]
-    fn test_sin_cos() {
-        // Vulkan Environment for SPIR-V requires an absolute precision of 2^-11
-        // in the range [-PI, PI]
-        const RANGE: Range<f32> = -PI..PI;
-        let prec = Precision::Abs(2f32.powi(-11));
-
-        let run = RunSingleton::get();
-        let shader = {
-            let mut b = TestShaderBuilder::new(&*run.model);
-            let input = b.ld_test_data(0, 32);
-
-            let sin = b.alloc_ssa(32);
-            let cos = b.alloc_ssa(32);
-            b.fsincos_32_to(sin.into(), input.clone().into(), false);
-            b.fsincos_32_to(cos.into(), input.into(), true);
-
-            b.st_test_data(4, sin.into());
-            b.st_test_data(8, cos.into());
-
-            b.compile()
-        };
-
-        let mut data = Vec::new();
-        let mut rng = Acorn::new();
-        // Notable cases
-        for c in [0f32, PI, PI / 2.0, PI / 4.0, 2.0 * PI, f32::NAN] {
-            data.push([c.to_bits(), 0, 0]);
-        }
-        for _ in 0..1000 {
-            let x = sample_f32_range(&mut rng, RANGE);
-            data.push([x.to_bits(), 0, 0]);
-        }
-
-        let case = shader.with_data(&mut data);
-        run.execute(case);
-        for arr in data {
-            let [input, csin, ccos] = arr.map(f32::from_bits);
-            // Rust doesn't specify a precision, but Kraid tests are almost surely
-            // built with glibc, that should offer more precision what what we need
-            let (esin, ecos) = input.sin_cos();
-
-            assert_f32_eq!(esin, csin, prec, "sin({input})");
-            assert_f32_eq!(ecos, ccos, prec, "cos({input})");
         }
     }
 }

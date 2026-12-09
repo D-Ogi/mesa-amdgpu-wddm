@@ -44,6 +44,9 @@ begin_debug_marker(VkCommandBuffer commandBuffer,
    case VK_ACCELERATION_STRUCTURE_BUILD_STEP_TOP:
       trace_intel_begin_as_build(&cmd_buffer->trace);
       break;
+   case VK_ACCELERATION_STRUCTURE_BUILD_STEP_INIT_SCRATCH:
+      trace_intel_begin_as_init_scratch(&cmd_buffer->trace);
+      break;
    case VK_ACCELERATION_STRUCTURE_BUILD_STEP_BUILD_LEAVES:
       trace_intel_begin_as_build_leaves(&cmd_buffer->trace);
       break;
@@ -58,6 +61,9 @@ begin_debug_marker(VkCommandBuffer commandBuffer,
       break;
    case VK_ACCELERATION_STRUCTURE_BUILD_STEP_PLOC_BUILD_INTERNAL:
       trace_intel_begin_as_ploc_build_internal(&cmd_buffer->trace);
+      break;
+   case VK_ACCELERATION_STRUCTURE_BUILD_STEP_HPLOC_BUILD_INTERNAL:
+      trace_intel_begin_as_hploc_build_internal(&cmd_buffer->trace);
       break;
    case VK_ACCELERATION_STRUCTURE_BUILD_STEP_PAIR_TRIANGLES:
       trace_intel_begin_as_pair_triangles(&cmd_buffer->trace);
@@ -82,6 +88,9 @@ end_debug_marker(VkCommandBuffer commandBuffer,
                                marker->top.tlas_count,
                                marker->top.blas_count);
       break;
+   case VK_ACCELERATION_STRUCTURE_BUILD_STEP_INIT_SCRATCH:
+      trace_intel_end_as_init_scratch(&cmd_buffer->trace);
+      break;
    case VK_ACCELERATION_STRUCTURE_BUILD_STEP_BUILD_LEAVES:
       trace_intel_end_as_build_leaves(&cmd_buffer->trace);
       break;
@@ -96,6 +105,9 @@ end_debug_marker(VkCommandBuffer commandBuffer,
       break;
    case VK_ACCELERATION_STRUCTURE_BUILD_STEP_PLOC_BUILD_INTERNAL:
       trace_intel_end_as_ploc_build_internal(&cmd_buffer->trace);
+      break;
+   case VK_ACCELERATION_STRUCTURE_BUILD_STEP_HPLOC_BUILD_INTERNAL:
+      trace_intel_end_as_hploc_build_internal(&cmd_buffer->trace);
       break;
    case VK_ACCELERATION_STRUCTURE_BUILD_STEP_PAIR_TRIANGLES:
       trace_intel_end_as_pair_triangles(&cmd_buffer->trace);
@@ -141,7 +153,7 @@ add_bvh_dump(struct anv_cmd_buffer *cmd_buffer,
    bvh_dump->dump_type = dump_type;
 
    struct anv_address dst_addr = { .bo = bvh_dump->bo, .offset = 0 };
-   struct anv_address src_addr = anv_address_from_u64(src);
+   struct anv_address src_addr = anv_address_from_u64(cmd_buffer->device->info, src);
 
    vk_bvh_build_barrier_compute_to_compute(vk_command_buffer_to_handle(&cmd_buffer->vk), false);
    anv_cmd_copy_addr(cmd_buffer, src_addr, dst_addr, bvh_dump->dump_size);
@@ -352,6 +364,9 @@ anv_get_build_config(VkDevice _device, struct vk_acceleration_structure_build_st
 
    state->config.u64_keys =
       state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+
+   if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
 }
 
 static void
@@ -407,7 +422,8 @@ anv_clear_out_bvh(struct anv_cmd_buffer *cmd_buffer,
                   VkDeviceAddress output_bvh_addr, uint64_t bvh_size)
 {
    assert(bvh_size % 4 == 0);
-   struct anv_address anv_bvh_addr = anv_address_from_u64(output_bvh_addr);
+   struct anv_address anv_bvh_addr =
+      anv_address_from_u64(cmd_buffer->device->info, output_bvh_addr);
 
    anv_cmd_buffer_fill_area(cmd_buffer, anv_bvh_addr, bvh_size, 0 /* data */);
 
@@ -481,7 +497,7 @@ anv_encode_init_batch(struct anv_cmd_buffer *cmd_buffer,
       }
 
       batch->ordered[batch->count].idx = i;
-      batch->ordered[batch->count].leaf_node_count = state->leaf_node_count;
+      batch->ordered[batch->count].leaf_node_count = MAX2(1, state->leaf_node_count);
       batch->count++;
    }
    qsort(batch->ordered, batch->count, sizeof(struct bvh_desc), bvh_reverse_size_compare);
@@ -527,7 +543,7 @@ anv_encode_init_batch(struct anv_cmd_buffer *cmd_buffer,
       batch->args[i].parent_child_count_map = bvh_layout.parent_child_count_map_offset != 0 ?
                                               (vk_acceleration_structure_get_va(dst) +
                                                bvh_layout.parent_child_count_map_offset) : 0,
-      batch->max_leaf_count = MAX2(batch->max_leaf_count, state->leaf_node_count);
+      batch->max_leaf_count = MAX3(batch->max_leaf_count, state->leaf_node_count, 1);
    }
 
    uint64_t arg_size = batch->count * sizeof(struct anv_batch_args);
@@ -539,7 +555,7 @@ anv_encode_init_batch(struct anv_cmd_buffer *cmd_buffer,
    }
 
    memcpy(alloc.map, batch->args, arg_size);
-   batch->buffer_pa = anv_address_physical(alloc.address);
+   batch->buffer_pa = anv_address_physical(cmd_buffer->device->info, alloc.address);
 
    return batch;
 }
@@ -734,9 +750,9 @@ anv_get_update_scratch_size(VkDevice _device,
 }
 
 static void
-anv_init_update_scratch(VkCommandBuffer commandBuffer,
-                        const struct vk_acceleration_structure_build_state *states,
-                        uint32_t build_count)
+anv_init_scratch(VkCommandBuffer commandBuffer,
+                 const struct vk_acceleration_structure_build_state *states,
+                 uint32_t build_count)
 {
    VK_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
    struct anv_device *device = cmd_buffer->device;
@@ -757,6 +773,18 @@ anv_init_update_scratch(VkCommandBuffer commandBuffer,
       anv_cmd_fill_buffer_addr(commandBuffer, scratch, layout.aabb_offset,
                                0x0);
    }
+
+   for (uint32_t i = 0; i < build_count; ++i) {
+      const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+         continue;
+
+      struct vk_ir_header header = VK_IR_HEADER_INIT;
+      uint64_t header_addr = state->build_info->scratchData.deviceAddress + state->scratch.header_offset;
+      anv_cmd_buffer_update_addr(cmd_buffer, anv_address_from_u64(device->info, header_addr), sizeof(header), &header);
+   }
+
+   vk_bvh_build_barrier_transfer_to_compute(commandBuffer);
 }
 
 static VkResult
@@ -791,9 +819,11 @@ anv_update_as(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
       if (src != dst) {
          assert(src->offset == 0 && dst->offset == 0);
          struct anv_address src_addr =
-            anv_address_from_u64(vk_acceleration_structure_get_va(src));
+            anv_address_from_u64(cmd_buffer->device->info,
+                                 vk_acceleration_structure_get_va(src));
          struct anv_address dst_addr =
-            anv_address_from_u64(vk_acceleration_structure_get_va(dst));
+            anv_address_from_u64(cmd_buffer->device->info,
+                                 vk_acceleration_structure_get_va(dst));
 
          assert(bvh_layout.size <= src->size);
          assert(bvh_layout.size <= dst->size);
@@ -872,7 +902,7 @@ anv_update_as(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
 static void
 anv_encode(VkCommandBuffer commandBuffer, struct vk_device *device, struct vk_meta_device *meta,
            const struct vk_acceleration_structure_build_args *args, struct vk_acceleration_structure_build_state *states,
-           uint32_t build_count, bool flushed_compute_after_init_update_scratch)
+           uint32_t build_count, bool flushed_compute_after_init_scratch)
 {
    bool has_build = false;
    bool has_update = false;
@@ -886,7 +916,7 @@ anv_encode(VkCommandBuffer commandBuffer, struct vk_device *device, struct vk_me
    }
 
    if (has_update) {
-      if (!flushed_compute_after_init_update_scratch) {
+      if (!flushed_compute_after_init_scratch) {
          vk_bvh_build_barrier_transfer_to_compute(commandBuffer);
          flushed_compute = true;
       }
@@ -917,7 +947,7 @@ static const struct vk_acceleration_structure_build_ops anv_build_ops = {
    .get_as_size = anv_get_as_size,
    .get_build_config = anv_get_build_config,
    .get_update_scratch_size = anv_get_update_scratch_size,
-   .init_update_scratch = anv_init_update_scratch,
+   .init_scratch = anv_init_scratch,
    .encode = anv_encode,
    .pair_triangles_spirv_override = pair_triangles_spv,
    .pair_triangles_spirv_override_size = sizeof(pair_triangles_spv),
@@ -933,8 +963,6 @@ anv_device_init_accel_struct_build_state(struct anv_device *device)
       goto exit;
 
    device->vk.as_build_ops = &anv_build_ops;
-   device->vk.write_buffer_cp = anv_cmd_write_buffer_cp;
-   device->vk.flush_buffer_write_cp = anv_cmd_flush_buffer_write_cp;
    device->vk.cmd_dispatch_unaligned = anv_cmd_dispatch_unaligned;
    device->vk.cmd_fill_buffer_addr = anv_cmd_fill_buffer_addr;
 

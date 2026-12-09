@@ -424,14 +424,25 @@ convert_yuv_to_rgb(nir_builder *b, nir_tex_instr *tex,
    nir_def *m1 = nir_f2fN(b, nir_build_imm(b, 4, 32, m.v[1]), bit_size);
    nir_def *m2 = nir_f2fN(b, nir_build_imm(b, 4, 32, m.v[2]), bit_size);
 
-   if (options->lower_sx10_external & (1u << texture_index)) {
-      m0 = nir_fmul_imm(b, m0, 65535.0f / 1023.0f);
-      m1 = nir_fmul_imm(b, m1, 65535.0f / 1023.0f);
-      m2 = nir_fmul_imm(b, m2, 65535.0f / 1023.0f);
-   } else if (options->lower_sx12_external & (1u << texture_index)) {
-      m0 = nir_fmul_imm(b, m0, 65535.0f / 4095.0f);
-      m1 = nir_fmul_imm(b, m1, 65535.0f / 4095.0f);
-      m2 = nir_fmul_imm(b, m2, 65535.0f / 4095.0f);
+   float scale = 1.0f;
+   if (options->lower_sx10_external & (1u << texture_index))
+      scale = 65535.0f / 1023.0f;
+   else if (options->lower_sx12_external & (1u << texture_index))
+      scale = 65535.0f / 4095.0f;
+
+   if (bpc != 8 && (options->yuv_msb_aligned_external & (1u << texture_index)))
+      scale /= (float)(1u << (16 - bpc));
+
+   /* Native 10/12-bit YUV formats already return code / (2^bpc - 1), so only
+    * the bpc-aware range coefficients are needed.
+    */
+   if (options->yuv_native_unorm_external & (1u << texture_index))
+      scale = 1.0f;
+
+   if (scale != 1.0f) {
+      m0 = nir_fmul_imm(b, m0, scale);
+      m1 = nir_fmul_imm(b, m1, scale);
+      m2 = nir_fmul_imm(b, m2, scale);
    }
 
    nir_def *result =
@@ -1383,11 +1394,13 @@ nir_lower_ms_txf_to_fragment_fetch(nir_builder *b, nir_tex_instr *tex,
    fmask_fetch->input_attachment_index = tex->input_attachment_index;
    fmask_fetch->texture_index = tex->texture_index;
    fmask_fetch->texture_array_size = tex->texture_array_size;
+   fmask_fetch->backend_flags = tex->backend_flags;
    nir_def_init(&fmask_fetch->instr, &fmask_fetch->def, 1, 32);
 
    fmask_fetch->num_srcs = 0;
    for (unsigned i = 0; i < tex->num_srcs; i++) {
-      if (tex->src[i].src_type == nir_tex_src_ms_index)
+      if (tex->src[i].src_type == nir_tex_src_lod ||
+          tex->src[i].src_type == nir_tex_src_ms_index)
          continue;
       nir_tex_src *src = &fmask_fetch->src[fmask_fetch->num_srcs++];
       src->src = nir_src_for_ssa(tex->src[i].src.ssa);

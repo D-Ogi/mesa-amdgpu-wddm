@@ -60,13 +60,14 @@ array_copy_loop_allowed(
 }
 
 static void
-emit_deref_copy_load_store(
-   nir_builder *b,
-   nir_deref_instr *dst_deref, nir_deref_instr **dst_deref_arr,
-   nir_deref_instr *src_deref, nir_deref_instr **src_deref_arr,
-   enum gl_access_qualifier dst_access,
-   enum gl_access_qualifier src_access,
-   const struct nir_lower_var_copies_options *options)
+emit_deref_copy_load_store(nir_builder *b,
+                           nir_deref_instr *dst_deref,
+                           nir_deref_instr **dst_deref_arr,
+                           nir_deref_instr *src_deref,
+                           nir_deref_instr **src_deref_arr,
+                           enum gl_access_qualifier dst_access,
+                           enum gl_access_qualifier src_access,
+                           const struct nir_lower_var_copies_options *options)
 {
    if (dst_deref_arr || src_deref_arr) {
       assert(dst_deref_arr && src_deref_arr);
@@ -109,11 +110,11 @@ emit_deref_copy_load_store(
          nir_pop_loop(b, loop);
       } else {
          for (unsigned i = 0; i < length; i++) {
-            emit_deref_copy_load_store(
-               b, nir_build_deref_array_imm(b, dst_deref, i),
-               dst_deref_arr + 1,
-               nir_build_deref_array_imm(b, src_deref, i),
-               src_deref_arr + 1, dst_access, src_access, options);
+            emit_deref_copy_load_store(b,
+                                       nir_build_deref_array_imm(b, dst_deref, i),
+                                       dst_deref_arr + 1,
+                                       nir_build_deref_array_imm(b, src_deref, i),
+                                       src_deref_arr + 1, dst_access, src_access, options);
          }
       }
    } else {
@@ -121,9 +122,9 @@ emit_deref_copy_load_store(
              glsl_get_bare_type(src_deref->type));
       assert(glsl_type_is_vector_or_scalar(dst_deref->type));
 
-      nir_store_deref_with_access(
-         b, dst_deref, nir_load_deref_with_access(b, src_deref, src_access),
-         ~0, dst_access);
+      nir_store_deref_with_access(b, dst_deref,
+                                  nir_load_deref_with_access(b, src_deref, src_access),
+                                  ~0, dst_access);
    }
 }
 

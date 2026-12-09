@@ -919,9 +919,9 @@ radv_bc250_dgc_execute(struct radv_cmd_buffer *cmd, VkBool32 preprocessed, const
    /* Captured helper dispatches and indirect draws change tracked registers.
     * Require the next ordinary draw/dispatch to re-emit all affected state. */
    radv_init_cmd_stream(device, cmd->cs, AMD_IP_GFX);
-   cmd->state.dirty |= RADV_CMD_DIRTY_GRAPHICS_PIPELINE |
-                       RADV_CMD_DIRTY_COMPUTE_PIPELINE | RADV_CMD_DIRTY_PS_STATE |
-                       RADV_CMD_DIRTY_NGG_STATE | RADV_CMD_DIRTY_INDEX_BUFFER;
+   cmd->state.dirty |= RADV_CMD_DIRTY(GRAPHICS_PIPELINE) |
+                       RADV_CMD_DIRTY(COMPUTE_PIPELINE) | RADV_CMD_DIRTY(PS_STATE) |
+                       RADV_CMD_DIRTY(NGG_STATE) | RADV_CMD_DIRTY(INDEX_BUFFER);
    cmd->state.dirty_dynamic |= cmd->state.graphics_pipeline->needed_dynamic_state;
 
    cmd->state.emitted_ps = NULL;

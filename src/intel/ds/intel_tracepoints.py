@@ -258,11 +258,13 @@ def define_tracepoints(args):
     begin_end_tp('as_build',
                  tp_args=[Arg(type='uint32_t', var='n_tlas', c_format='%u'),
                           Arg(type='uint32_t', var='n_blas', c_format='%u'),])
+    begin_end_tp('as_init_scratch', repeat_last=True)
     begin_end_tp('as_build_leaves', repeat_last=True)
     begin_end_tp('as_morton_sort', repeat_last=True)
     begin_end_tp('as_lbvh_main', repeat_last=True)
     begin_end_tp('as_lbvh_generate_ir', repeat_last=True)
     begin_end_tp('as_ploc_build_internal', repeat_last=True)
+    begin_end_tp('as_hploc_build_internal', repeat_last=True)
     begin_end_tp('as_encode', repeat_last=True,
                   tp_args=[Arg(type='uint32_t', var='build_flags', c_format='%x')])
     begin_end_tp('as_init_header', repeat_last=True,

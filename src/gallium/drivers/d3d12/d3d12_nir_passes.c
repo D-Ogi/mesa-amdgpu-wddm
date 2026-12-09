@@ -29,6 +29,7 @@
 #include "nir_format_convert.h"
 #include "mesa/program/prog_statevars.h"
 #include "dxil_nir.h"
+#include "util/set.h"
 
 /**
  * Lower Y Flip:
@@ -359,6 +360,10 @@ invert_depth_intr(nir_builder *b, struct nir_intrinsic_instr *intr, void *_state
       if (var->data.location == VARYING_SLOT_POS)
          state->store_pos_instr = &intr->instr;
    } else if (intr->intrinsic == nir_intrinsic_emit_vertex) {
+      if (!state->store_pos_instr) {
+         state->viewport_index = NULL;
+         return false;
+      }
       b->cursor = nir_before_instr(&intr->instr);
       return invert_depth_impl(b, state);
    }
@@ -595,25 +600,81 @@ d3d12_lower_primitive_id(nir_shader *shader)
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
+/* Each GL_QUADS / GL_QUAD_STRIP primitive is decomposed into 2 triangles by primconvert. */
 static bool
-lower_triangle_strip_store(nir_builder *b, nir_intrinsic_instr *intr,
-                           nir_variable *vertex_count_var,
-                           struct hash_table *varyings)
+lower_quad_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *_data)
 {
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (deref->deref_type != nir_deref_type_var)
+      return false;
+
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (var->data.mode != nir_var_shader_in ||
+       var->data.location != VARYING_SLOT_PRIMITIVE_ID)
+      return false;
+
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *prim_id = nir_ushr_imm(b, &intr->def, 1);
+   nir_def_rewrite_uses_after(&intr->def, prim_id);
+   return true;
+}
+
+bool
+d3d12_lower_quad_primitive_id(nir_shader *nir)
+{
+   assert(nir->info.stage == MESA_SHADER_FRAGMENT);
+   return nir_shader_intrinsics_pass(nir, lower_quad_primitive_id,
+                                     nir_metadata_control_flow, NULL);
+}
+
+static bool
+rewrite_triangle_strip_deref_src(nir_builder *b, nir_src *src,
+                                 nir_variable *vertex_count_var,
+                                 struct hash_table *varyings)
+{
+   nir_deref_instr *orig_deref = nir_src_as_deref(*src);
+   if (!nir_deref_mode_is(orig_deref, nir_var_shader_out))
+      return false;
+
+   nir_deref_path path;
+   nir_deref_path_init(&path, orig_deref, NULL);
+   if (path.path[0]->deref_type != nir_deref_type_var) {
+      nir_deref_path_finish(&path);
+      return false;
+   }
+
+   struct hash_entry *entry = _mesa_hash_table_search(varyings, path.path[0]->var);
+   if (!entry) {
+      nir_deref_path_finish(&path);
+      return false;
+   }
+
    /**
-    * tmp_varying[slot][min(vertex_count, 2)] = src
+    * tmp_varying[slot][min(vertex_count, 2)]...
     */
    nir_def *vertex_count = nir_load_var(b, vertex_count_var);
    nir_def *index = nir_imin(b, vertex_count, nir_imm_int(b, 2));
-   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   nir_deref_instr *deref =
+      nir_build_deref_array(b, nir_build_deref_var(b, entry->data), index);
+   for (unsigned i = 1; path.path[i]; ++i) {
+      if (path.path[i]->deref_type == nir_deref_type_cast) {
+         nir_deref_instr *cast = path.path[i];
+         deref = nir_build_deref_cast_with_alignment(b, &deref->def,
+                                                     deref->modes,
+                                                     cast->type,
+                                                     cast->cast.ptr_stride,
+                                                     cast->cast.align_mul,
+                                                     cast->cast.align_offset);
+      } else {
+         deref = nir_build_deref_follower(b, deref, path.path[i]);
+      }
+   }
+   nir_deref_path_finish(&path);
 
-   if (var->data.mode != nir_var_shader_out)
-      return false;
-
-   nir_deref_instr *deref = nir_build_deref_array(b, nir_build_deref_var(b, _mesa_hash_table_search(varyings, var)->data), index);
-   nir_def *value = intr->src[1].ssa;
-   nir_store_deref(b, deref, value, 0xf);
-   nir_instr_remove(&intr->instr);
+   nir_src_rewrite(src, &deref->def);
    return true;
 }
 
@@ -622,7 +683,6 @@ lower_triangle_strip_emit_vertex(nir_builder *b, nir_intrinsic_instr *intr,
                                  nir_variable *vertex_count_var,
                                  struct hash_table *varyings)
 {
-   // TODO xfb + flat shading + last_pv
    /**
     * if (vertex_count >= 2) {
     *    for (i = 0; i < 3; i++) {
@@ -682,11 +742,15 @@ lower_triangle_strip_end_primitive(nir_builder *b, nir_intrinsic_instr *intr,
 bool
 d3d12_lower_triangle_strip(nir_shader *shader)
 {
+   assert(shader->info.stage == MESA_SHADER_GEOMETRY);
+   assert(shader->info.gs.vertices_out >= 3);
+
    nir_builder b;
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
    struct hash_table *tmp_vars = _mesa_pointer_hash_table_create(NULL);
+   struct set *lower_vars = _mesa_pointer_set_create(NULL);
    b = nir_builder_create(impl);
-   bool progress = false;
+   bool progress = true;
 
    shader->info.gs.vertices_out = (shader->info.gs.vertices_out - 2) * 3;
 
@@ -697,7 +761,9 @@ d3d12_lower_triangle_strip(nir_shader *shader)
    b.cursor = nir_before_block(first);
    nir_foreach_variable_with_modes(var, shader, nir_var_shader_out) {
       const struct glsl_type *type = glsl_array_type(var->type, 3, 0);
-      _mesa_hash_table_insert(tmp_vars, var, nir_local_variable_create(impl, type, "tmp_var"));
+      nir_variable *tmp_var = nir_local_variable_create(impl, type, "tmp_var");
+      _mesa_hash_table_insert(tmp_vars, var, tmp_var);
+      _mesa_set_add(lower_vars, tmp_var);
    }
    nir_store_var(&b, vertex_count_var, nir_imm_int(&b, 0), 1);
 
@@ -709,9 +775,20 @@ d3d12_lower_triangle_strip(nir_shader *shader)
          nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
          switch (intrin->intrinsic) {
          case nir_intrinsic_store_deref:
+         case nir_intrinsic_load_deref:
             b.cursor = nir_before_instr(instr);
-            progress |= lower_triangle_strip_store(&b, intrin, vertex_count_var, tmp_vars);
+            progress |= rewrite_triangle_strip_deref_src(&b, &intrin->src[0],
+                                                         vertex_count_var, tmp_vars);
             break;
+         case nir_intrinsic_copy_deref: {
+            b.cursor = nir_before_instr(instr);
+            bool p0 = rewrite_triangle_strip_deref_src(&b, &intrin->src[0],
+                                                       vertex_count_var, tmp_vars);
+            bool p1 = rewrite_triangle_strip_deref_src(&b, &intrin->src[1],
+                                                       vertex_count_var, tmp_vars);
+            progress |= p0 | p1;
+            break;
+         }
          case nir_intrinsic_emit_vertex_with_counter:
          case nir_intrinsic_emit_vertex:
             b.cursor = nir_before_instr(instr);
@@ -730,7 +807,10 @@ d3d12_lower_triangle_strip(nir_shader *shader)
 
    _mesa_hash_table_destroy(tmp_vars, NULL);
    nir_progress(progress, impl, nir_metadata_none);
-   NIR_PASS(progress, shader, nir_lower_var_copies);
+   progress |= nir_lower_var_copies(shader);
+   progress |= nir_lower_indirect_var_derefs_to_if_else_trees(shader, lower_vars);
+   progress |= nir_remove_dead_derefs(shader);
+   _mesa_set_destroy(lower_vars, NULL);
    return progress;
 }
 
@@ -745,7 +825,8 @@ is_multisampling_instr(const nir_instr *instr, const void *_data)
       return semantics.location == FRAG_RESULT_SAMPLE_MASK;
    } else if (intr->intrinsic == nir_intrinsic_store_deref) {
       nir_variable *var = nir_intrinsic_get_var(intr, 0);
-      return var->data.location == FRAG_RESULT_SAMPLE_MASK;
+      return var->data.mode == nir_var_shader_out &&
+             var->data.location == FRAG_RESULT_SAMPLE_MASK;
    } else if (intr->intrinsic == nir_intrinsic_load_sample_id ||
               intr->intrinsic == nir_intrinsic_load_sample_mask_in)
       return true;
@@ -804,10 +885,10 @@ struct var_split_subvar_state {
 };
 struct var_split_var_state {
    unsigned num_subvars;
-   struct var_split_subvar_state subvars[4];
+   struct var_split_subvar_state subvars[DXIL_IO_ROW_COMPONENTS];
 };
 struct var_split_state {
-   struct var_split_var_state vars[2][VARYING_SLOT_MAX];
+   struct var_split_var_state vars[2][VARYING_SLOT_TESS_MAX];
 };
 
 static bool
@@ -826,6 +907,7 @@ split_varying_accesses(nir_builder *b, nir_intrinsic_instr *intr,
    nir_variable *var = nir_deref_instr_get_variable(deref);
    if (!var)
       return false;
+   assert(var->data.location >= 0 && var->data.location < VARYING_SLOT_TESS_MAX);
 
    uint32_t mode_index = deref->modes == nir_var_shader_out ? 0 : 1;
 
@@ -884,6 +966,7 @@ d3d12_split_needed_varyings(nir_shader *s)
 
    bool progress = false;
    nir_foreach_variable_with_modes_safe(var, s, nir_var_shader_out | nir_var_shader_in) {
+      assert(var->data.location >= 0 && var->data.location < VARYING_SLOT_TESS_MAX);
       uint32_t mode_index = var->data.mode == nir_var_shader_out ? 0 : 1;
       struct var_split_var_state *var_state = &state.vars[mode_index][var->data.location];
       struct var_split_subvar_state *subvars = var_state->subvars;

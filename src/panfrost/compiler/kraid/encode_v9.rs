@@ -11,8 +11,8 @@ use crate::isa::*;
 use crate::ops::{self, *};
 use crate::swizzle::*;
 
-use compiler::{as_slice::AsArray, enum_as_u8::EnumAsU8, index_of};
-use mesa_util::bitview::*;
+use compiler::{as_slice::AsArray, index_of};
+use mesa_util::{bitview::*, enum_as_u8::EnumAsU8};
 use paste::paste;
 use rustc_hash::FxHashMap;
 
@@ -1799,6 +1799,7 @@ impl V9Instr for OpICmpMulti {
             src_map! {
                 src0: srcs[0],
                 src1: srcs[1],
+                src2: accum,
             },
         )
     }
@@ -3091,6 +3092,32 @@ impl V9Instr for OpShiftLop {
     }
 }
 
+impl V9Instr for OpStChecked {
+    fn get_info(&self, arch: u8) -> Option<V9InstrInfo> {
+        V9InstrInfo::from_isa(
+            StChecked::get_info(self.src_type, arch),
+            src_map! {
+                sr_src: data,
+                src0: addr,
+                src1: offset,
+                src2: bound,
+            },
+        )
+    }
+
+    fn encode(&self, e: V9Encoder) -> EncodedInstr {
+        e.encode(StChecked {
+            variant: self.src_type.try_into().unwrap(),
+            access: self.access.into(),
+            message_slot_index: e.get_msg_slot_idx().unwrap(),
+            sr_src: op_encode_sr_read_swizz(self, &self.data),
+            src0: op_encode_src(self, &self.addr),
+            src1: op_encode_src(self, &self.offset),
+            src2: op_encode_src(self, &self.bound),
+        })
+    }
+}
+
 impl V9Instr for OpStCvt {
     fn get_info(&self, arch: u8) -> Option<V9InstrInfo> {
         V9InstrInfo::from_isa(
@@ -3950,6 +3977,7 @@ macro_rules! v9_op_match_else {
             Op::Nop($x) => $y,
             Op::PopCount($x) => $y,
             Op::ShiftLop($x) => $y,
+            Op::StChecked($x) => $y,
             Op::StCvt($x) => $y,
             Op::Store($x) => $y,
             Op::StTile($x) => $y,
@@ -4030,16 +4058,17 @@ pub fn v9_op_src_supports_swizzle(
         return false;
     };
 
+    let src_type = op.src_type(src);
+    let Some(asw) = AsmSwizzleWiden::from_swizzle(src_type, swizzle) else {
+        return false;
+    };
+
     let Some(src_info) = info.src_info(op.src_idx(src)) else {
         // Claim all swizzles are supported for sources we don't have.  They'll
         // never be used so it doesn't matter what the swizzle is.
         return true;
     };
 
-    let src_type = op.src_type(src);
-    let Some(asw) = AsmSwizzleWiden::from_swizzle(src_type, swizzle) else {
-        return false;
-    };
     src_info.allowed_swizzles.contains(asw.into())
 }
 
@@ -4195,7 +4224,7 @@ fn encode_instr(
 pub fn encode_v9(s: &Shader<'_>, arch: u8) -> Vec<u32> {
     let mut labels = FxHashMap::default();
     let mut ip = 0_i64;
-    for b in &s.blocks {
+    for b in s.iter_blocks() {
         labels.insert(b.label, ip);
         ip += i64::try_from(b.instrs.len()).unwrap() * INSTR_SIZE;
     }
@@ -4209,7 +4238,7 @@ pub fn encode_v9(s: &Shader<'_>, arch: u8) -> Vec<u32> {
 
     let mut enc = Vec::new();
     let mut ip = 0_i64;
-    for b in &s.blocks {
+    for b in s.iter_blocks() {
         for i in &b.instrs {
             enc.extend(encode_instr(ip, i, arch, &labels));
             ip += INSTR_SIZE;

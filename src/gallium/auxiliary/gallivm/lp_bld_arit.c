@@ -77,6 +77,10 @@
 #define _MM_FLUSH_ZERO_MASK 0x8000
 #endif
 
+#ifndef _MM_FROUND_NO_EXC
+#define _MM_FROUND_NO_EXC 0x08
+#endif
+
 #define EXP_POLY_DEGREE 5
 
 #define LOG_POLY_DEGREE 4
@@ -97,6 +101,7 @@ lp_build_min_simple(struct lp_build_context *bld,
    const struct lp_type type = bld->type;
    const char *intrinsic = NULL;
    unsigned intr_size = 0;
+   int sae = 0;
    LLVMValueRef cond;
 
    assert(lp_check_value(type, a));
@@ -114,9 +119,14 @@ lp_build_min_simple(struct lp_build_context *bld,
             intrinsic = "llvm.x86.sse.min.ps";
             intr_size = 128;
          }
-         else {
+         else if (type.length <= 8 || !util_get_cpu_caps()->has_avx512f) {
             intrinsic = "llvm.x86.avx.min.ps.256";
             intr_size = 256;
+         }
+         else {
+            intrinsic = "llvm.x86.avx512.min.ps.512";
+            intr_size = 512;
+            sae = _MM_FROUND_NO_EXC;
          }
       }
       if (type.width == 64 && util_get_cpu_caps()->has_sse2) {
@@ -128,9 +138,13 @@ lp_build_min_simple(struct lp_build_context *bld,
             intrinsic = "llvm.x86.sse2.min.pd";
             intr_size = 128;
          }
-         else {
+         else if (type.length == 4 || !util_get_cpu_caps()->has_avx512f) {
             intrinsic = "llvm.x86.avx.min.pd.256";
             intr_size = 256;
+         } else {
+            intrinsic = "llvm.x86.avx512.min.pd.512";
+            intr_size = 512;
+            sae = _MM_FROUND_NO_EXC;
          }
       }
    }
@@ -175,15 +189,15 @@ lp_build_min_simple(struct lp_build_context *bld,
       if (util_get_cpu_caps()->has_sse && type.floating &&
           nan_behavior == GALLIVM_NAN_RETURN_OTHER) {
          LLVMValueRef isnan, min;
-         min = lp_build_intrinsic_binary_anylength(bld->gallivm, intrinsic,
-                                                   type,
-                                                   intr_size, a, b);
+         min = lp_build_intrinsic_binary_anylength_sae(bld->gallivm, intrinsic,
+                                                       type,
+                                                       intr_size, a, b, sae);
          isnan = lp_build_isnan(bld, b);
          return lp_build_select(bld, isnan, a, min);
       } else {
-         return lp_build_intrinsic_binary_anylength(bld->gallivm, intrinsic,
-                                                    type,
-                                                    intr_size, a, b);
+         return lp_build_intrinsic_binary_anylength_sae(bld->gallivm, intrinsic,
+                                                        type,
+                                                        intr_size, a, b, sae);
       }
    }
 
@@ -250,6 +264,7 @@ lp_build_max_simple(struct lp_build_context *bld,
    const struct lp_type type = bld->type;
    const char *intrinsic = NULL;
    unsigned intr_size = 0;
+   int sae = 0;
    LLVMValueRef cond;
 
    assert(lp_check_value(type, a));
@@ -267,9 +282,14 @@ lp_build_max_simple(struct lp_build_context *bld,
             intrinsic = "llvm.x86.sse.max.ps";
             intr_size = 128;
          }
-         else {
+         else if (type.length <= 8 || !util_get_cpu_caps()->has_avx512f) {
             intrinsic = "llvm.x86.avx.max.ps.256";
             intr_size = 256;
+         }
+         else {
+            intrinsic = "llvm.x86.avx512.max.ps.512";
+            intr_size = 512;
+            sae = _MM_FROUND_NO_EXC;
          }
       }
       if (type.width == 64 && util_get_cpu_caps()->has_sse2) {
@@ -281,9 +301,14 @@ lp_build_max_simple(struct lp_build_context *bld,
             intrinsic = "llvm.x86.sse2.max.pd";
             intr_size = 128;
          }
-         else {
+         else if (type.length == 4 || !util_get_cpu_caps()->has_avx512f) {
             intrinsic = "llvm.x86.avx.max.pd.256";
             intr_size = 256;
+         }
+         else {
+            intrinsic = "llvm.x86.avx512.max.pd.512";
+            intr_size = 512;
+            sae = _MM_FROUND_NO_EXC;
          }
       }
    }
@@ -322,15 +347,15 @@ lp_build_max_simple(struct lp_build_context *bld,
       if (util_get_cpu_caps()->has_sse && type.floating &&
           nan_behavior == GALLIVM_NAN_RETURN_OTHER) {
          LLVMValueRef isnan, max;
-         max = lp_build_intrinsic_binary_anylength(bld->gallivm, intrinsic,
-                                                   type,
-                                                   intr_size, a, b);
+         max = lp_build_intrinsic_binary_anylength_sae(bld->gallivm, intrinsic,
+                                                       type,
+                                                       intr_size, a, b, sae);
          isnan = lp_build_isnan(bld, b);
          return lp_build_select(bld, isnan, a, max);
       } else {
-         return lp_build_intrinsic_binary_anylength(bld->gallivm, intrinsic,
-                                                    type,
-                                                    intr_size, a, b);
+         return lp_build_intrinsic_binary_anylength_sae(bld->gallivm, intrinsic,
+                                                        type,
+                                                        intr_size, a, b, sae);
       }
    }
 
@@ -820,7 +845,7 @@ lp_build_mul_norm(struct gallivm_state *gallivm,
          LLVMBuildICmp(builder, LLVMIntEQ, a, min_value, ""),
          bld.int_vec_type, ""), "");
       b = LLVMBuildAdd(builder, b, LLVMBuildZExt(builder,
-         LLVMBuildICmp(builder, LLVMIntEQ, a, min_value, ""),
+         LLVMBuildICmp(builder, LLVMIntEQ, b, min_value, ""),
          bld.int_vec_type, ""), "");
    }
 
@@ -1662,11 +1687,7 @@ lp_build_int_to_float(struct lp_build_context *bld,
 static bool
 arch_rounding_available(const struct lp_type type)
 {
-   if ((util_get_cpu_caps()->has_sse4_1 &&
-       (type.length == 1 || type.length == 2 ||
-        type.width * type.length == 128)) ||
-       (util_get_cpu_caps()->has_avx && type.width * type.length == 256) ||
-       (util_get_cpu_caps()->has_avx512f && type.width * type.length == 512))
+   if (util_get_cpu_caps()->has_sse4_1)
       return true;
    else if ((util_get_cpu_caps()->has_altivec &&
             (type.width == 32 && type.length == 4)))
@@ -1674,6 +1695,9 @@ arch_rounding_available(const struct lp_type type)
    else if (util_get_cpu_caps()->has_neon)
       return true;
    else if (DETECT_ARCH_S390 == true)
+      return true;
+   else if (LLVM_VERSION_MAJOR >= 22 && util_get_cpu_caps()->has_lsx &&
+            type.width * type.length <= util_get_cpu_caps()->max_vector_bits)
       return true;
 
    return false;
@@ -1723,6 +1747,18 @@ lp_build_iround_nearest_sse2(struct lp_build_context *bld,
 
       res = lp_build_intrinsic_unary(builder, intrinsic,
                                      ret_type, arg);
+   }
+   else if (type.width * type.length == 512) {
+      /* can't use unary path as intrinsic needs more args */
+      assert(util_get_cpu_caps()->has_avx512f);
+      LLVMValueRef args[] = {
+         a,
+         LLVMGetUndef(ret_type),
+         LLVMConstInt(LLVMInt16TypeInContext(bld->gallivm->context), 0xffff, 0),
+         LLVMConstInt(i32t, 4, 0),
+      };
+      res = lp_build_intrinsic(builder, "llvm.x86.avx512.mask.cvtps2dq.512",
+                               ret_type, args, ARRAY_SIZE(args), 0);
    }
    else {
       if (type.width* type.length == 128) {
@@ -1786,7 +1822,8 @@ lp_build_round_arch(struct lp_build_context *bld,
 {
    /* VMX vrfi* honor VSCR[NJ]; VSX follows IEEE for denormals. */
    if (util_get_cpu_caps()->has_sse4_1 || util_get_cpu_caps()->has_neon ||
-       util_get_cpu_caps()->has_vsx || DETECT_ARCH_S390 == true) {
+       util_get_cpu_caps()->has_vsx || DETECT_ARCH_S390 == true ||
+       util_get_cpu_caps()->has_lsx) {
       LLVMBuilderRef builder = bld->gallivm->builder;
       const struct lp_type type = bld->type;
       const char *intrinsic_root;
@@ -1798,7 +1835,23 @@ lp_build_round_arch(struct lp_build_context *bld,
 
       switch (mode) {
       case LP_BUILD_ROUND_NEAREST:
-         intrinsic_root = "llvm.nearbyint";
+         /*
+          * As we assume the default floating-point environment (the
+          * rounding mode is FE_TO_NEAREST), we may use "nearbyint"
+          * (rounding with the current mode) or "roundeven" (rounding to
+          * the nearest integer, halfway cases to even, regardless of the
+          * current rounding mode).  Since the LLVM targets vary on the
+          * support of those intrinsics, we may select one based on the
+          * platform.
+          *
+          * For now we use nearbyint for most targets because roundeven
+          * is only available since LLVM 11, but for LSX we use roundeven
+          * because LSX lacks an instruction for nearbyint and it already
+          * requires LLVM 22 or later for vector rounding anyway (see
+          * arch_rounding_available).
+          */
+         intrinsic_root = util_get_cpu_caps()->has_lsx ? "llvm.roundeven"
+                                                       : "llvm.nearbyint";
          break;
       case LP_BUILD_ROUND_FLOOR:
          intrinsic_root = "llvm.floor";
@@ -2195,7 +2248,8 @@ lp_build_iround(struct lp_build_context *bld,
 
    if ((util_get_cpu_caps()->has_sse2 &&
        ((type.width == 32) && (type.length == 1 || type.length == 4))) ||
-       (util_get_cpu_caps()->has_avx && type.width == 32 && type.length == 8)) {
+       (util_get_cpu_caps()->has_avx && type.width == 32 && type.length == 8) ||
+       (util_get_cpu_caps()->has_avx512f && type.width == 32 && type.length == 16)) {
       return lp_build_iround_nearest_sse2(bld, a);
    }
    if (arch_rounding_available(type)) {

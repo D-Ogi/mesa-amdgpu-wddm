@@ -34,16 +34,25 @@ is_ubo_or_input(UNUSED const nir_search_state *state, const nir_alu_instr *instr
 }
 
 static inline bool
+is_not_single_use_alu(UNUSED const nir_search_state *state, const nir_alu_instr *instr, unsigned src,
+                      unsigned num_components, const uint8_t *swizzle)
+{
+   nir_def *def = instr->src[src].src.ssa;
+   return !nir_def_is_alu(def) || !list_is_singular(&def->uses);
+}
+
+static inline bool
+has_single_use_condition(const nir_alu_instr *alu)
+{
+   return list_is_singular(&alu->src[0].src.ssa->uses);
+}
+
+static inline bool
 is_not_used_in_single_if(const nir_alu_instr *instr)
 {
-   unsigned if_uses = 0;
-   nir_foreach_use (src, &instr->def) {
-      if (nir_src_is_if(src))
-         if_uses++;
-      else
-         return true;
-   }
-   return if_uses != 1;
+   /* The ALU result is consumed by the next flow control instruction. */
+   nir_if *nif = nir_block_get_following_if(instr->instr.block);
+   return !nif || nif->condition.ssa != &instr->def || !list_is_singular(&instr->def.uses);
 }
 
 static inline bool
@@ -143,7 +152,7 @@ extern bool r300_transform_vs_trig_input(struct nir_shader *shader);
 
 extern bool r300_transform_fs_trig_input(struct nir_shader *shader);
 
-extern bool r300_nir_fuse_fround_d3d9(struct nir_shader *shader);
+extern bool r300_nir_opt_vs_rounding(struct nir_shader *shader);
 
 extern bool r300_nir_lower_bool_to_float(struct nir_shader *shader);
 

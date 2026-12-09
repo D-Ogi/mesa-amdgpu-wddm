@@ -164,7 +164,6 @@ handle_submit(struct rknpu_submit *args, uint32_t *output_address)
       dump_buffer(name, tasks[i].regcmd_addr + tasks[i].regcfg_offset, size);
 
       uint32_t input_address = 0x0;
-      *output_address = 0x0;
       uint32_t weights_address = 0x0;
       uint32_t biases_address = 0x0;
       uint32_t eltwise_address = 0x0;
@@ -323,9 +322,6 @@ ioctl(int fd, ioctl_req request, ...)
    case DRM_IOCTL_RKNPU_MEM_SYNC:
       // handle_mem_sync(ptr_);
       break;
-   case DRM_IOCTL_RKNPU_ACTION:
-      // handle_action(ptr_);
-      break;
    }
 
    ret = real_ioctl(fd, request, ptr_);
@@ -338,6 +334,10 @@ ioctl(int fd, ioctl_req request, ...)
 
       break;
    }
+   case DRM_IOCTL_RKNPU_ACTION:
+      if (ret == 0)
+         handle_action(ptr_);
+      break;
    case DRM_IOCTL_RKNPU_MEM_CREATE:
    case IOCTL_RKNPU_MEM_CREATE:
    case 0xc0286442:

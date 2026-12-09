@@ -89,6 +89,7 @@ d3d12_context_destroy(struct pipe_context *pctx)
 #ifdef HAVE_GALLIUM_D3D12_GRAPHICS
    if ((screen->max_feature_level >= D3D_FEATURE_LEVEL_11_0) && !(ctx->flags & PIPE_CONTEXT_MEDIA_ONLY)) {
       util_blitter_destroy(ctx->blitter); // Must be called before d3d12_destroy_batch
+      d3d12_unbind_context_resources(ctx);
    }
 #endif // HAVE_GALLIUM_D3D12_GRAPHICS
 
@@ -105,12 +106,14 @@ d3d12_context_destroy(struct pipe_context *pctx)
    mtx_lock(&screen->submit_mutex);
    list_del(&ctx->context_list_entry);
    if (ctx->id != D3D12_CONTEXT_NO_ID) {
-      unsigned context_bit = 1u << ctx->id;
+      uint16_t context_bit = (uint16_t)(1u << ctx->id);
       set_foreach(ctx->local_state_bos, entry) {
          struct d3d12_bo *bo = (struct d3d12_bo *)entry->key;
          if (bo->local_context_state_mask & context_bit) {
             d3d12_destroy_context_state_table_entry(&bo->local_context_states[ctx->id]);
-            bo->local_context_state_mask &= ~context_bit;
+            d3d12_atomic_bitmask_clear(&bo->local_context_state_mask, context_bit);
+            if (bo->local_needs_resolve_state & context_bit)
+               d3d12_atomic_bitmask_clear(&bo->local_needs_resolve_state, context_bit);
          }
       }
       _mesa_set_clear(ctx->local_state_bos, nullptr);
@@ -252,6 +255,12 @@ d3d12_replace_buffer_storage(struct pipe_context *pctx,
    struct d3d12_resource *dst = d3d12_resource(pdst);
    struct d3d12_resource *src = d3d12_resource(psrc);
 
+   if (d3d12_buffer_maps_directly(pdst)) {
+      /* TC maps src concurrently on the app thread (including after this runs),
+       * so copying its range races/misses writes; full range is free under TC. */
+      util_range_add(pdst, &dst->valid_buffer_range, 0, pdst->width0);
+   }
+
    struct d3d12_bo *old_bo = dst->bo;
    d3d12_bo_reference(src->bo);
    dst->bo = src->bo;
@@ -279,7 +288,7 @@ d3d12_memory_barrier(struct pipe_context *pctx, unsigned flags)
    if (flags & PIPE_BARRIER_STREAMOUT_BUFFER)
       ctx->state_dirty |= D3D12_DIRTY_STREAM_OUTPUT;
 
-   for (unsigned i = 0; i < D3D12_GFX_SHADER_STAGES; ++i) {
+   for (unsigned i = 0; i < MESA_SHADER_STAGES; ++i) {
       if (flags & PIPE_BARRIER_CONSTANT_BUFFER)
          ctx->shader_dirty[i] |= D3D12_SHADER_DIRTY_CONSTBUF;
       if (flags & PIPE_BARRIER_TEXTURE)
@@ -635,9 +644,9 @@ d3d12_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
                      PIPE_USAGE_DEFAULT,
                      0, false);
 
-      ctx->has_flat_varyings = false;
       ctx->missing_dual_src_outputs = false;
       ctx->manual_depth_range = false;
+      ctx->initial_api_prim = MESA_PRIM_COUNT;
       
       d3d12_compute_pipeline_state_cache_init(ctx);
       d3d12_root_signature_cache_init(ctx);

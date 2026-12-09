@@ -61,9 +61,9 @@ NON_EXISTANT_CAPS = [
     # Exclude the one beta cap.
     'ShaderEnqueueAMDX',
 
-    'ImageGatherLinearQCOM',
-    'ImageGatherExtendedModesQCOM',
-    'MultipleWaitQueuesQCOM',
+    # Beta (VK_AMDX_multi_level_acceleration_structure)
+    'RayTracingMultiLevelAccelerationStructureAMDX',
+    'RayQueryMultiLevelAccelerationStructureAMDX',
 ]
 
 def process_enable(enab):
@@ -105,7 +105,8 @@ def get_capabilities(doc, beta):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--out-c', required=True, help='Output C file.')
-    parser.add_argument('--beta', required=True, help='Enable beta extensions.')
+    parser.add_argument('--beta', action='store_true',
+                        help='Enable beta extensions.')
     parser.add_argument('--xml', required=True, help='Vulkan API XML file.')
     args = parser.parse_args()
 

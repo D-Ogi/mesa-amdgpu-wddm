@@ -1624,6 +1624,13 @@ DEFINE_ALIAS_FUNCTION(deepcopy_VkMemoryDedicatedAllocateInfo,
                       deepcopy_VkMemoryDedicatedAllocateInfoKHR)
 
 #endif
+#ifdef VK_KHR_shader_bfloat16
+void deepcopy_VkPhysicalDeviceShaderBfloat16FeaturesKHR(
+    Allocator* alloc, VkStructureType rootType,
+    const VkPhysicalDeviceShaderBfloat16FeaturesKHR* from,
+    VkPhysicalDeviceShaderBfloat16FeaturesKHR* to);
+
+#endif
 #ifdef VK_KHR_get_memory_requirements2
 DEFINE_ALIAS_FUNCTION(deepcopy_VkBufferMemoryRequirementsInfo2,
                       deepcopy_VkBufferMemoryRequirementsInfo2KHR)
@@ -1838,6 +1845,12 @@ DEFINE_ALIAS_FUNCTION(deepcopy_VkPhysicalDeviceShaderIntegerDotProductProperties
                       deepcopy_VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR)
 
 #endif
+#ifdef VK_KHR_pipeline_library
+void deepcopy_VkPipelineLibraryCreateInfoKHR(Allocator* alloc, VkStructureType rootType,
+                                             const VkPipelineLibraryCreateInfoKHR* from,
+                                             VkPipelineLibraryCreateInfoKHR* to);
+
+#endif
 #ifdef VK_KHR_synchronization2
 DEFINE_ALIAS_FUNCTION(deepcopy_VkMemoryBarrier2, deepcopy_VkMemoryBarrier2KHR)
 
@@ -1930,6 +1943,22 @@ DEFINE_ALIAS_FUNCTION(deepcopy_VkPipelineCreateFlags2CreateInfo,
 
 DEFINE_ALIAS_FUNCTION(deepcopy_VkBufferUsageFlags2CreateInfo,
                       deepcopy_VkBufferUsageFlags2CreateInfoKHR)
+
+#endif
+#ifdef VK_KHR_cooperative_matrix
+void deepcopy_VkCooperativeMatrixPropertiesKHR(Allocator* alloc, VkStructureType rootType,
+                                               const VkCooperativeMatrixPropertiesKHR* from,
+                                               VkCooperativeMatrixPropertiesKHR* to);
+
+void deepcopy_VkPhysicalDeviceCooperativeMatrixFeaturesKHR(
+    Allocator* alloc, VkStructureType rootType,
+    const VkPhysicalDeviceCooperativeMatrixFeaturesKHR* from,
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR* to);
+
+void deepcopy_VkPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    Allocator* alloc, VkStructureType rootType,
+    const VkPhysicalDeviceCooperativeMatrixPropertiesKHR* from,
+    VkPhysicalDeviceCooperativeMatrixPropertiesKHR* to);
 
 #endif
 #ifdef VK_KHR_vertex_attribute_divisor
@@ -2560,6 +2589,10 @@ void deepcopy_VkGuestCapabilitiesGOOGLE(Allocator* alloc, VkStructureType rootTy
                                         const VkGuestCapabilitiesGOOGLE* from,
                                         VkGuestCapabilitiesGOOGLE* to);
 
+void deepcopy_VkHostPointerResolveGOOGLE(Allocator* alloc, VkStructureType rootType,
+                                         const VkHostPointerResolveGOOGLE* from,
+                                         VkHostPointerResolveGOOGLE* to);
+
 void deepcopy_VkDebugMetadataGOOGLE(Allocator* alloc, VkStructureType rootType,
                                     const VkDebugMetadataGOOGLE* from, VkDebugMetadataGOOGLE* to);
 
@@ -2574,6 +2607,13 @@ void deepcopy_VkSamplerBorderColorComponentMappingCreateInfoEXT(
     Allocator* alloc, VkStructureType rootType,
     const VkSamplerBorderColorComponentMappingCreateInfoEXT* from,
     VkSamplerBorderColorComponentMappingCreateInfoEXT* to);
+
+#endif
+#ifdef VK_EXT_non_seamless_cube_map
+void deepcopy_VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT(
+    Allocator* alloc, VkStructureType rootType,
+    const VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT* from,
+    VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT* to);
 
 #endif
 #ifdef VK_EXT_image_compression_control_swapchain

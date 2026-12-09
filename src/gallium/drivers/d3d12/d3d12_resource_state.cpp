@@ -38,9 +38,15 @@ static bool
 desired_resource_state_init(d3d12_desired_resource_state *state, uint32_t subresource_count)
 {
    state->homogenous = true;
+   state->pending_memory_barrier = false;
    state->num_subresources = subresource_count;
    state->subresource_states = (D3D12_RESOURCE_STATES *)calloc(subresource_count, sizeof(D3D12_RESOURCE_STATES));
-   return state->subresource_states != nullptr;
+   if (!state->subresource_states)
+      return false;
+
+   if (subresource_count > 0)
+      state->subresource_states[0] = UNKNOWN_RESOURCE_STATE;
+   return true;
 }
 
 static void
@@ -264,10 +270,10 @@ static d3d12_context_state_table_entry *
 find_or_create_state_entry(struct d3d12_context *ctx, d3d12_bo *bo)
 {
    if (ctx->id != D3D12_CONTEXT_NO_ID) {
-      unsigned context_bit = 1 << ctx->id;
+      uint16_t context_bit = (uint16_t)(1u << ctx->id);
       if ((bo->local_context_state_mask & context_bit) == 0) {
          init_state_table_entry(&bo->local_context_states[ctx->id], bo);
-         bo->local_context_state_mask |= context_bit;
+         d3d12_atomic_bitmask_set(&bo->local_context_state_mask, context_bit);
          _mesa_set_add(ctx->local_state_bos, bo);
       }
       return &bo->local_context_states[ctx->id];
@@ -511,9 +517,10 @@ d3d12_transition_resource_state(struct d3d12_context *ctx,
       set_desired_resource_state(&state_entry->desired, state, pending_memory_barrier);
 
       if (ctx->id != D3D12_CONTEXT_NO_ID) {
-         if ((res->bo->local_needs_resolve_state & (1 << ctx->id)) == 0) {
+         uint16_t context_bit = (uint16_t)(1u << ctx->id);
+         if ((res->bo->local_needs_resolve_state & context_bit) == 0) {
             util_dynarray_append(&ctx->local_pending_barriers_bos, res->bo);
-            res->bo->local_needs_resolve_state |= (1 << ctx->id);
+            d3d12_atomic_bitmask_set(&res->bo->local_needs_resolve_state, context_bit);
          }
       }
       else 
@@ -573,9 +580,10 @@ d3d12_transition_subresources_state(struct d3d12_context *ctx,
 
    if (is_accumulate) {
       if (ctx->id != D3D12_CONTEXT_NO_ID) {
-         if ((res->bo->local_needs_resolve_state & (1 << ctx->id)) == 0) {
+         uint16_t context_bit = (uint16_t)(1u << ctx->id);
+         if ((res->bo->local_needs_resolve_state & context_bit) == 0) {
             util_dynarray_append(&ctx->local_pending_barriers_bos, res->bo);
-            res->bo->local_needs_resolve_state |= (1 << ctx->id);
+            d3d12_atomic_bitmask_set(&res->bo->local_needs_resolve_state, context_bit);
          }
       }
       else
@@ -618,7 +626,7 @@ d3d12_apply_resource_states(struct d3d12_context *ctx, bool is_implicit_dispatch
    
    util_dynarray_foreach(&ctx->local_pending_barriers_bos, struct d3d12_bo*, bo) {
       apply_resource_state(ctx, is_implicit_dispatch, *bo);
-      (*bo)->local_needs_resolve_state &= ~(1 << ctx->id);
+      d3d12_atomic_bitmask_clear(&(*bo)->local_needs_resolve_state, (uint16_t)(1u << ctx->id));
    }
    util_dynarray_clear(&ctx->local_pending_barriers_bos);
 

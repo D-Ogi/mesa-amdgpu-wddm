@@ -38,7 +38,10 @@ transform_trig_input_fs_r500 = [
 lowered_fsign = ('fadd', ('b2f', ('!flt', 0.0, a)),
                          ('fneg', ('b2f', ('!flt', a, 0.0))))
 
-r300_nir_fuse_fround_d3d9 = [
+r300_nir_opt_vs_rounding = [
+        # Don't truncate twice when converting a clamped value to an integer.
+        (('f2i32', ('fmin(is_used_once)', ('fmax(is_used_once)', ('ftrunc', 'a@32'), b), c)),
+         ('f2i32', ('fmin', ('fmax', a, b), c))),
         (('f2i32', ('fadd', a, ('fmul', lowered_fsign, 0.5))),
          ('f2i32', ('fround_even', a))),
         (('f2i32', ('fmad', lowered_fsign, 0.5, a)),
@@ -68,10 +71,18 @@ r300_nir_prepare_presubtract = [
         (('fmul', 'a(is_ubo_or_input)', 2.0), ('fadd', a, a)),
 ]
 
-for multiplier in [2.0, 4.0, 8.0, 16.0, 0.5, 0.25, 0.125, 0.0625]:
+# Loads and shared values cannot absorb output modifiers. Move supported scales
+# after the product, leaving single-use ALU results for the backend to fold.
+for multiplier in [2.0, 4.0, 8.0, 0.5, 0.25, 0.125]:
     r300_nir_prepare_presubtract.extend([
-        (('fmul', a, ('fmul(is_used_once)', 'b(is_ubo_or_input)', multiplier)), ('fmul', multiplier, ('fmul', a, b))),
+        (('fmul', a, ('fmul(is_used_once)', 'b(is_not_single_use_alu)', multiplier)), ('fmul', multiplier, ('fmul', a, b))),
 ])
+
+    # Keep common biases inside the MAD so its output modifier absorbs the scale.
+    for bias in [0.5, -0.5, 1.0, -1.0]:
+        r300_nir_prepare_presubtract.append(
+            (('fmad', a, ('fmul(is_used_once)', 'b(is_not_single_use_alu)', multiplier), bias),
+             ('fmul', multiplier, ('fmad', a, b, bias / multiplier))))
 
 r300_nir_opt_algebraic_late = [
         # Previous prepare_presubtract pass can sometimes produce double fneg patterns.
@@ -88,10 +99,22 @@ r300_nir_opt_algebraic_late = [
         (('fmad(nsz)', 0.0, ('sne', a, b), c), c),
         (('fmad(nsz)', 0.0, ('slt', a, b), c), c),
         (('fmad(nsz)', 0.0, ('sge', a, b), c), c),
-        (('fcsel_gt', ('fcsel_ge', ('fadd', '#a(is_finite)', ('fneg', b)), 0.0, 1.0), c, d),
-         ('fcsel_gt', ('fadd', b, ('fneg', a)), c, d)),
         (('fcsel_ge', ('fneg', ('fcsel_ge', a, 0.0, 1.0)), b, c), ('fcsel_ge', a, b, c)),
         (('fcsel_ge', ('fneg', ('fcsel_ge', a, 1.0, 0.0)), b, c), ('fcsel_ge', a, c, b)),
+        # Combine sign tests which select the same value. Keep shared conditions
+        # available for presubtract.
+        (('fcsel_ge', 'a(is_a_number)', c, ('fcsel_ge(has_single_use_condition)', 'b(is_a_number)', c, d)),
+         ('fcsel_ge', ('fmax', a, b), c, d)),
+        (('fcsel_ge', 'a(is_a_number)', ('fcsel_ge(has_single_use_condition)', 'b(is_a_number)', c, d), d),
+         ('fcsel_ge', ('fmin', a, b), c, d)),
+        # Select directly on comparisons lowered to 0.0 or 1.0.
+        (('fcsel_gt', ('fcsel_ge', a, 1.0, 0.0), b, c), ('fcsel_ge', a, b, c)),
+        (('fcsel_gt', ('fcsel_ge', a, 0.0, 1.0), b, c), ('fcsel_ge', a, c, b)),
+        # Fold multiplication by a boolean into the select.
+        (('fmul(nsz)', ('fcsel_ge(is_used_once)', a, 0.0, 1.0), 'b(is_finite)'),
+         ('fcsel_ge', a, 0.0, b)),
+        (('fmul(nsz)', ('fcsel_ge(is_used_once)', a, 1.0, 0.0), 'b(is_finite)'),
+         ('fcsel_ge', a, b, 0.0)),
         # NIR terminate_if expects bools, but we can handle floats just fine
         # so get rid of the unneeded select.
         (('fcsel_ge(is_only_used_by_terminate_if)', a, 0.0, 1.0), ('fneg', a)),
@@ -106,6 +129,8 @@ r300_nir_lower_vs_alu_r300 = [
         # fcsel_ge from ftrunc.
         (('fcsel_ge', a, b, c), ('flrp', c, b, ('sge', a, 0.0))),
         # seq/sne may be produced by bool/int lowering.
+        (('seq', 'a@32(is_not_negative)', 0.0), ('sge', 0.0, a)),
+        (('seq', 'a@32', 0.0), ('sge', 0.0, ('fabs', a))),
         (('seq', 'a@32', 'b@32'), ('fmul', ('sge', a, b), ('sge', b, a))),
         (('sne', 'a@32', 'b@32'), ('fmax', ('slt', a, b), ('slt', b, a))),
 ]
@@ -124,17 +149,24 @@ r300_nir_lower_comparison_fs = [
             ('fcsel_ge', ('fadd', a, ('fneg', b)), 1.0, 0.0)),
 ]
 
+# floor(abs(a)), shared by both signs of trunc(a).
+trunc_abs = ('fadd', ('fabs', a), ('fneg', ('ffract', ('fabs', a))))
+
 r300_nir_post_integer_lowering = [
-        # If ffloor result is used only for indirect constant load, we can get rid of it
-        # completely as ntt emits ARL by default which already does the flooring.
-        # This actually checks for the lowered ffloor(a) = a - ffract(a) patterns.
+        # ARL already floors indirect constant indices.
         (('fadd(is_only_used_by_load_ubo_vec4)', a, ('fneg', ('ffract', a))), a),
+        (('ftrunc(is_only_used_by_load_ubo_vec4)', 'a@32(is_a_number_not_negative)'), a),
         # This is a D3D9 pattern from Wine when shader wants ffloor instead of fround on register load.
         (('fround_even(is_only_used_by_load_ubo_vec4)', ('fadd', a, ('fneg', ('ffract', a)))), a),
-        # Lower ftrunc
-        (('ftrunc', 'a@32'), ('fcsel_ge', a, ('fadd', ('fabs', a), ('fneg', ('ffract', ('fabs', a)))),
-                                     ('fneg', ('fadd', ('fabs', a), ('fneg', ('ffract', ('fabs', a)))))))
+        (('ftrunc', 'a@32(is_a_number_not_negative)'), trunc_abs),
+        (('ftrunc', 'a@32'), ('fcsel_ge', a, trunc_abs, ('fneg', trunc_abs))),
 ]
+
+# Let CMP select the other operand of a boolean OR, saving a MAX.
+for op in ['flt', 'fge', 'feq', 'fneu']:
+    r300_nir_post_integer_lowering.append(
+        (('ior@1', (op + '(is_used_once)', a, b), c), ('bcsel', (op, a, b), True, c),
+         'info->stage == MESA_SHADER_FRAGMENT'))
 
 def main():
     parser = argparse.ArgumentParser()
@@ -196,8 +228,8 @@ def main():
         f.write(nir_algebraic.AlgebraicPass("r300_transform_fs_trig_input",
                                             transform_trig_input_fs_r500).render())
 
-        f.write(nir_algebraic.AlgebraicPass("r300_nir_fuse_fround_d3d9",
-                                            r300_nir_fuse_fround_d3d9).render())
+        f.write(nir_algebraic.AlgebraicPass("r300_nir_opt_vs_rounding",
+                                            r300_nir_opt_vs_rounding).render())
 
         f.write(nir_algebraic.AlgebraicPass("r300_nir_lower_bool_to_float",
                                             r300_nir_lower_bool_to_float).render())

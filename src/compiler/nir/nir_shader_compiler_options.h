@@ -46,6 +46,7 @@ typedef enum {
    nir_lower_iadd3_64 = (1 << 25),
    nir_lower_bitfield_reverse64 = (1 << 26),
    nir_lower_bitfield_extract64 = (1 << 27),
+   nir_lower_imad64 = (1 << 28),
 } nir_lower_int64_options;
 
 typedef enum {
@@ -67,7 +68,7 @@ typedef enum {
 } nir_lower_doubles_options;
 
 typedef enum {
-   nir_divergence_single_prim_per_subgroup = (1 << 0),
+   nir_divergence_single_prim_per_fs_subgroup = (1 << 0),
    nir_divergence_single_patch_per_tcs_subgroup = (1 << 1),
    nir_divergence_single_patch_per_tes_subgroup = (1 << 2),
    nir_divergence_view_index_uniform = (1 << 3),
@@ -526,12 +527,6 @@ typedef struct nir_shader_compiler_options {
    bool lower_iadd_sat;
 
    /**
-    * Set if imul_32x16 and umul_32x16 should be lowered to simple
-    * arithmetic.
-    */
-   bool lower_mul_32x16;
-
-   /**
     * Set if bf2f and f2bf should be lowered to arithmetic.
     */
    bool lower_bfloat16_conversions;
@@ -632,8 +627,20 @@ typedef struct nir_shader_compiler_options {
    /** Backend supports umul_16x16. */
    bool has_umul_16x16;
 
+   /** Backend supports imul_32x16. */
+   bool has_imul_32x16;
+
+   /** Backend supports umul_32x16. */
+   bool has_umul_32x16;
+
    /** Backend supports 32-bit imad */
    bool has_imad32;
+
+   /** Backend supports 16-bit imad */
+   bool has_imad16;
+
+   /** Backend supports 8-bit imad */
+   bool has_imad8;
 
    /** Backend supports umad24, if not set  umad24 will automatically be lowered
     * to imul with masked inputs and iadd */
@@ -746,6 +753,9 @@ typedef struct nir_shader_compiler_options {
 
    /** Backend supports load_global_bounded intrinsics. */
    bool has_load_global_bounded;
+
+   /** Backend supports store_global_bounded intrinsics. */
+   bool has_store_global_bounded;
 
    /** Backend supports load/store_global_offset*/
    bool has_global_offset;

@@ -47,6 +47,56 @@
 namespace gfxstream {
 namespace vk {
 
+inline void writeStreamBytes(uint8_t** ptr, const void* buffer, size_t size) {
+    memcpy(*ptr, buffer, size);
+    *ptr += size;
+}
+
+template <typename T>
+inline void writeStreamVal(uint8_t** ptr, const T& val) {
+    memcpy(*ptr, &val, sizeof(T));
+    *ptr += sizeof(T);
+}
+
+inline void putByteWithStreamPtr(uint8_t** ptr, uint8_t val) {
+    **ptr = val;
+    *ptr += sizeof(uint8_t);
+}
+
+inline void putBe16WithStreamPtr(uint8_t** ptr, uint16_t val) {
+    memcpy(*ptr, &val, sizeof(uint16_t));
+    gfxstream::aemu::Stream::toBe16(*ptr);
+    *ptr += sizeof(uint16_t);
+}
+
+inline void putBe32WithStreamPtr(uint8_t** ptr, uint32_t val) {
+    memcpy(*ptr, &val, sizeof(uint32_t));
+    gfxstream::aemu::Stream::toBe32(*ptr);
+    *ptr += sizeof(uint32_t);
+}
+
+inline void putBe64WithStreamPtr(uint8_t** ptr, uint64_t val) {
+    memcpy(*ptr, &val, sizeof(uint64_t));
+    gfxstream::aemu::Stream::toBe64(*ptr);
+    *ptr += sizeof(uint64_t);
+}
+
+inline void putStringWithStreamPtr(uint8_t** ptr, const char* str) {
+    uint32_t l = str ? strlen(str) : 0;
+    putBe32WithStreamPtr(ptr, l);
+    writeStreamBytes(ptr, str, l);
+}
+
+inline void putStringArrayWithStreamPtr(uint8_t** ptr, const char* const* strings, uint32_t count) {
+    putBe32WithStreamPtr(ptr, count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t l = strings ? strlen(strings[i]) : 0;
+        putBe32WithStreamPtr(ptr, l);
+        if (l) {
+            writeStreamBytes(ptr, strings[i], l);
+        }
+    }
+}
 #ifdef VK_BASE_VERSION_1_0
 void reservedmarshal_VkExtent2D(VulkanStreamGuest* vkStream, VkStructureType rootType,
                                 const VkExtent2D* forMarshaling, uint8_t** ptr);
@@ -1640,6 +1690,12 @@ DEFINE_ALIAS_FUNCTION(reservedmarshal_VkMemoryDedicatedAllocateInfo,
                       reservedmarshal_VkMemoryDedicatedAllocateInfoKHR)
 
 #endif
+#ifdef VK_KHR_shader_bfloat16
+void reservedmarshal_VkPhysicalDeviceShaderBfloat16FeaturesKHR(
+    VulkanStreamGuest* vkStream, VkStructureType rootType,
+    const VkPhysicalDeviceShaderBfloat16FeaturesKHR* forMarshaling, uint8_t** ptr);
+
+#endif
 #ifdef VK_KHR_get_memory_requirements2
 DEFINE_ALIAS_FUNCTION(reservedmarshal_VkBufferMemoryRequirementsInfo2,
                       reservedmarshal_VkBufferMemoryRequirementsInfo2KHR)
@@ -1861,6 +1917,12 @@ DEFINE_ALIAS_FUNCTION(reservedmarshal_VkPhysicalDeviceShaderIntegerDotProductPro
                       reservedmarshal_VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR)
 
 #endif
+#ifdef VK_KHR_pipeline_library
+void reservedmarshal_VkPipelineLibraryCreateInfoKHR(
+    VulkanStreamGuest* vkStream, VkStructureType rootType,
+    const VkPipelineLibraryCreateInfoKHR* forMarshaling, uint8_t** ptr);
+
+#endif
 #ifdef VK_KHR_synchronization2
 DEFINE_ALIAS_FUNCTION(reservedmarshal_VkMemoryBarrier2, reservedmarshal_VkMemoryBarrier2KHR)
 
@@ -1959,6 +2021,20 @@ DEFINE_ALIAS_FUNCTION(reservedmarshal_VkPipelineCreateFlags2CreateInfo,
 
 DEFINE_ALIAS_FUNCTION(reservedmarshal_VkBufferUsageFlags2CreateInfo,
                       reservedmarshal_VkBufferUsageFlags2CreateInfoKHR)
+
+#endif
+#ifdef VK_KHR_cooperative_matrix
+void reservedmarshal_VkCooperativeMatrixPropertiesKHR(
+    VulkanStreamGuest* vkStream, VkStructureType rootType,
+    const VkCooperativeMatrixPropertiesKHR* forMarshaling, uint8_t** ptr);
+
+void reservedmarshal_VkPhysicalDeviceCooperativeMatrixFeaturesKHR(
+    VulkanStreamGuest* vkStream, VkStructureType rootType,
+    const VkPhysicalDeviceCooperativeMatrixFeaturesKHR* forMarshaling, uint8_t** ptr);
+
+void reservedmarshal_VkPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    VulkanStreamGuest* vkStream, VkStructureType rootType,
+    const VkPhysicalDeviceCooperativeMatrixPropertiesKHR* forMarshaling, uint8_t** ptr);
 
 #endif
 #ifdef VK_KHR_vertex_attribute_divisor
@@ -2560,6 +2636,11 @@ void reservedmarshal_VkGuestCapabilitiesGOOGLE(VulkanStreamGuest* vkStream,
                                                const VkGuestCapabilitiesGOOGLE* forMarshaling,
                                                uint8_t** ptr);
 
+void reservedmarshal_VkHostPointerResolveGOOGLE(VulkanStreamGuest* vkStream,
+                                                VkStructureType rootType,
+                                                const VkHostPointerResolveGOOGLE* forMarshaling,
+                                                uint8_t** ptr);
+
 void reservedmarshal_VkDebugMetadataGOOGLE(VulkanStreamGuest* vkStream, VkStructureType rootType,
                                            const VkDebugMetadataGOOGLE* forMarshaling,
                                            uint8_t** ptr);
@@ -2573,6 +2654,12 @@ void reservedmarshal_VkPhysicalDeviceBorderColorSwizzleFeaturesEXT(
 void reservedmarshal_VkSamplerBorderColorComponentMappingCreateInfoEXT(
     VulkanStreamGuest* vkStream, VkStructureType rootType,
     const VkSamplerBorderColorComponentMappingCreateInfoEXT* forMarshaling, uint8_t** ptr);
+
+#endif
+#ifdef VK_EXT_non_seamless_cube_map
+void reservedmarshal_VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT(
+    VulkanStreamGuest* vkStream, VkStructureType rootType,
+    const VkPhysicalDeviceNonSeamlessCubeMapFeaturesEXT* forMarshaling, uint8_t** ptr);
 
 #endif
 #ifdef VK_EXT_image_compression_control_swapchain

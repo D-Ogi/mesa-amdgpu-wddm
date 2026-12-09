@@ -263,6 +263,8 @@ GENX(pan_fb_fold_resolve_into_store)(const struct pan_fb_layout *fb,
                                   PAN_FB_RESOLVE_Z, &resolve->z, &store->zs);
    fold_resolve_into_store_target(fb->s_format, fb->sample_count,
                                   PAN_FB_RESOLVE_S, &resolve->s, &store->s);
+
+   assert(fb->rt_count <= PAN_MAX_RTS);
    for (unsigned rt = 0; rt < fb->rt_count; rt++) {
       fold_resolve_into_store_target(fb->rt_formats[rt], fb->sample_count,
                                      PAN_FB_RESOLVE_RT(rt),
@@ -567,7 +569,7 @@ emit_yuv_rt_desc(const struct pan_fb_desc_info *info,
                  uint32_t tile_rt_offset_B,
                  struct mali_yuv_render_target_packed *yuv_rt)
 {
-#if PAN_ARCH >= 10
+#if PAN_ARCH >= 9
    const struct pan_fb_layout *fb = info->fb;
    const struct pan_fb_load *load = info->load;
    const struct pan_fb_store *store = info->store;

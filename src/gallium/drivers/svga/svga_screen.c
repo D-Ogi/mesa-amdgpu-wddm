@@ -60,6 +60,7 @@ static const struct debug_named_value svga_debug_flags[] = {
    { "image",       DEBUG_IMAGE, NULL },
    { "uav",         DEBUG_UAV, NULL },
    { "retry",       DEBUG_RETRY, NULL },
+   { "nir",         DEBUG_NIR, NULL },
    DEBUG_NAMED_VALUE_END
 };
 #endif
@@ -149,6 +150,14 @@ get_bool_cap(struct svga_winsys_screen *sws, SVGA3dDevCapIndex cap,
    .lower_doubles_options = nir_lower_dfloor | nir_lower_dsign | nir_lower_dceil | nir_lower_dtrunc | nir_lower_dround_even, \
    .lower_fmod = true,                                                        \
    .lower_fpow = true,                                                        \
+   .lower_pack_snorm_2x16 = true,                                             \
+   .lower_pack_unorm_2x16 = true,                                             \
+   .lower_pack_snorm_4x8 = true,                                              \
+   .lower_pack_unorm_4x8 = true,                                              \
+   .lower_unpack_snorm_2x16 = true,                                           \
+   .lower_unpack_unorm_2x16 = true,                                           \
+   .lower_unpack_snorm_4x8 = true,                                            \
+   .lower_unpack_unorm_4x8 = true,                                            \
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |           \
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |           \
                               BITFIELD_BIT(MESA_SHADER_FRAGMENT),             \
@@ -189,17 +198,23 @@ svga_get_compiler_options(struct pipe_screen *pscreen,
 {
    struct svga_screen *svgascreen = svga_screen(pscreen);
    struct svga_winsys_screen *sws = svgascreen->sws;
+   const struct nir_shader_compiler_options *options;
 
    if (sws->have_gl43 || sws->have_sm5)
-      return &svga_gl4_compiler_options;
+      options = &svga_gl4_compiler_options;
    else if (sws->have_vgpu10)
-      return &svga_vgpu10_compiler_options;
-   else {
-      if (shader == MESA_SHADER_FRAGMENT)
-         return &svga_vgpu9_fragment_compiler_options;
-      else
-         return &svga_vgpu9_vertex_compiler_options;
-   }
+      options = &svga_vgpu10_compiler_options;
+   else if (shader == MESA_SHADER_FRAGMENT)
+      options = &svga_vgpu9_fragment_compiler_options;
+   else
+      options = &svga_vgpu9_vertex_compiler_options;
+
+   /* The backends count a register per element of an I/O array, see
+    * svga_nir_get_var_len(), so the clip and cull distances and the tess
+    * levels must come as vec4s, not as compact arrays.
+    */
+   assert(!options->compact_arrays);
+   return options;
 }
 
 static void
@@ -425,6 +440,8 @@ svga_init_screen_caps(struct svga_screen *svgascreen)
    caps->glsl_feature_level =
    caps->glsl_feature_level_compatibility =
       sws->have_gl43 ? 430 : (sws->have_sm5 ? 410 : (sws->have_vgpu10 ? 330 : 120));
+
+   caps->fs_sample_variables = sws->have_gl43 || sws->have_sm5;
 
    caps->texture_transfer_modes = 0;
 
@@ -784,6 +801,8 @@ svga_screen_create(struct svga_winsys_screen *sws)
       debug_get_bool_option("SVGA_NO_SAMPLER_VIEW", false);
    svgascreen->debug.no_cache_index_buffers =
       debug_get_bool_option("SVGA_NO_CACHE_INDEX_BUFFERS", false);
+   svgascreen->debug.nir =
+      debug_get_bool_option("SVGA_NIR", true);
 
    screen = &svgascreen->screen;
 

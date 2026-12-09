@@ -104,6 +104,8 @@ optimize(nir_shader *nir)
 
       NIR_PASS(progress, nir, nir_opt_deref);
       NIR_PASS(progress, nir, nir_opt_copy_prop_vars);
+      NIR_PASS(progress, nir, nir_opt_dead_write_vars);
+      NIR_PASS(progress, nir, nir_opt_memcpy);
       NIR_PASS(progress, nir, nir_opt_undef);
 
       NIR_PASS(progress, nir, nir_opt_loop_unroll);
@@ -176,9 +178,7 @@ compile(void *memctx, const uint32_t *spirv, size_t spirv_size)
                nir_var_mem_global | nir_var_mem_constant);
 
    /* Bit more lowering... this doesn't seem to be load-bearing though.. */
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
-   NIR_PASS(_, nir, nir_lower_var_copies);
 
    /* We assign explicit types early so that the optimizer can take advantage
     * of that information and hopefully get rid of some of our memcpys.
@@ -199,14 +199,6 @@ compile(void *memctx, const uint32_t *spirv, size_t spirv_size)
             glsl_get_cl_type_size_align);
    assert(nir->constant_data_size == 0);
 
-   NIR_PASS(_, nir, nir_lower_memcpy);
-
-   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_constant,
-            nir_address_format_64bit_global);
-
-   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_uniform,
-            nir_address_format_32bit_offset_as_64bit);
-
    lower_to_bindgen_return(nir);
 
    NIR_PASS(_, nir, nir_opt_deref);
@@ -217,10 +209,35 @@ compile(void *memctx, const uint32_t *spirv, size_t spirv_size)
 
    /* Now lower returns so we can get rid of derefs */
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+
+   /* Remove dead variables so we don't generate unnecessary scratch */
+   NIR_PASS(_, nir, nir_remove_dead_derefs);
+   NIR_PASS(_, nir, nir_remove_dead_variables,
+            nir_var_function_temp | nir_var_shader_temp, NULL);
+
+   /* Reset scratch and shared memory before we call
+    * nir_lower_vars_to_explicit_types().  The previous values were set by our
+    * first call to nir_lower_vars_to_explicit_types() but we're about to
+    * re-assign locations so those no longer matter.  If we don't reset them
+    * first, nir_lower_vars_to_explicit_types() will simply append them on the
+    * end, resulting in using way more scratch and shared memory than needed.
+    */
+   nir->scratch_size = 0;
+   nir->info.shared_size = 0;
+
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
             nir_var_shader_temp | nir_var_function_temp | nir_var_mem_shared |
                nir_var_mem_global | nir_var_mem_constant,
             glsl_get_cl_type_size_align);
+
+   NIR_PASS(_, nir, nir_lower_memcpy);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_constant,
+            nir_address_format_64bit_global);
+
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_uniform,
+            nir_address_format_32bit_offset_as_64bit);
 
    NIR_PASS(_, nir, nir_lower_explicit_io,
             nir_var_shader_temp | nir_var_function_temp | nir_var_mem_shared |
