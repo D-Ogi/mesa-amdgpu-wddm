@@ -19,6 +19,7 @@
 #include "radv_cp_reg_shadowing.h"
 #include "radv_cs.h"
 #include "radv_device_memory.h"
+#include "radv_entrypoints.h"
 #include "radv_image.h"
 #include "vk_common_entrypoints.h"
 #include "vk_semaphore.h"

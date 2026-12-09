@@ -23,10 +23,6 @@
 #include "radv_shader_graphics.h"
 #include "radv_shader_object.h"
 
-struct radv_shader_object_metadata {
-   uint32_t dynamic_offset_count;
-};
-
 #define RADV_BC250_OBJECT_MAGIC UINT64_C(0x384a424f30353242)
 
 struct radv_bc250_shader_object_context {
@@ -861,7 +857,6 @@ radv_shader_object_create_linked(VkDevice _device, uint32_t createInfoCount, con
 
       shader_obj->stage = s;
       shader_obj->code_type = pCreateInfo->codeType;
-      shader_obj->dynamic_offset_count = stages[s].layout.dynamic_offset_count;
       if (device->bc250_env.shader_object_plan) {
          radv_bc250_shader_object_policy(device, shader_obj);
          radv_bc250_object_layout_hash(pCreateInfo, shader_obj->bc250_layout_hash);

@@ -200,7 +200,7 @@ test_bd451_gpl_stencil_export(void)
       struct radv_shader_info info = {0};
       radv_nir_shader_info_init(MESA_SHADER_FRAGMENT, MESA_SHADER_NONE, &info);
       radv_nir_shader_info_pass(&env.device.compiler_info, fs, &shader_layout, &stage_key, gkey,
-                                RADV_PIPELINE_GRAPHICS_LIB, false, &info);
+                                false, &info);
       CHECK(info.ps.writes_stencil, "BD-451 PS (with_color=%d) writes_stencil=1", with_color);
       CHECK(info.ps.has_epilog, "BD-451 GPL PS (with_color=%d) has_epilog=1 (got %u)", with_color,
             info.ps.has_epilog);

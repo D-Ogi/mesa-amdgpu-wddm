@@ -264,7 +264,6 @@ radv_bc250_idx_build_cs(const nir_shader *mesh, bool indirect, unsigned provokin
                         nir_intrinsic_pass_cb lower_constants)
 {
    nir_shader *cs = nir_shader_clone(NULL, mesh);
-   NIR_PASS(_, cs, nir_split_var_copies);
    NIR_PASS(_, cs, nir_lower_var_copies);
    const unsigned V = cs->info.mesh.max_vertices_out, P = cs->info.mesh.max_primitives_out;
    const unsigned threads = cs->info.workgroup_size[0];

@@ -84,6 +84,8 @@ static struct {
    unsigned calls;
 } local_query;
 
+bool radv_wddm2_query_local(struct radeon_winsys *ws, uint64_t *budget, uint64_t *usage);
+
 bool
 radv_wddm2_query_local(struct radeon_winsys *ws, uint64_t *budget, uint64_t *usage)
 {

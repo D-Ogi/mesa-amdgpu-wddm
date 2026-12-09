@@ -24,4 +24,8 @@ void radv_destroy_compute_pipeline(struct radv_device *device, struct radv_compu
 void radv_compute_pipeline_hash(const struct radv_device *device, const VkComputePipelineCreateInfo *pCreateInfo,
                                 unsigned char *hash);
 
+VkResult radv_compute_pipeline_create(VkDevice _device, VkPipelineCache _cache,
+                                      const VkComputePipelineCreateInfo *pCreateInfo,
+                                      const VkAllocationCallbacks *pAllocator, VkPipeline *pPipeline);
+
 #endif /* RADV_PIPELINE_COMPUTE_H */

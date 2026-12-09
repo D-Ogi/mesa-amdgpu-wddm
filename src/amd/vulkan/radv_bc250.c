@@ -1714,8 +1714,7 @@ radv_bc250_merge_mesh(nir_shader *mesh, nir_shader *fs, const struct radv_bc250_
    nir_progress(true, impl, nir_metadata_none);
    if (plan->pp) {
       /* The staging arrays are laid out after the K API shared slices. */
-      NIR_PASS(_, mesh, nir_split_var_copies);
-      NIR_PASS(_, mesh, nir_lower_var_copies);
+         NIR_PASS(_, mesh, nir_lower_var_copies);
       NIR_PASS(_, mesh, nir_lower_vars_to_explicit_types, nir_var_mem_shared, bc250_shared_type);
       NIR_PASS(_, mesh, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
    }
@@ -2420,7 +2419,6 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
    nir_pop_loop(&b, NULL);
    mesh->info.mesh.max_vertices_out = expanded;
    nir_progress(true, impl, nir_metadata_none);
-   NIR_PASS(_, mesh, nir_split_var_copies);
    NIR_PASS(_, mesh, nir_lower_var_copies);
    if (replaced->entries) {
       /* The arrays the staging parts replaced have dead derefs only. */
@@ -3718,7 +3716,6 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
    }
    mesh->info.mesh.max_primitives_out = limit;
    nir_progress(true, impl, nir_metadata_none);
-   NIR_PASS(_, mesh, nir_split_var_copies);
    NIR_PASS(_, mesh, nir_lower_var_copies);
    if (slice_stores) {
       NIR_PASS(_, mesh, nir_remove_dead_derefs);
@@ -5380,7 +5377,6 @@ static nir_shader *
 bc250_idx_build_vs(struct radv_device *device, const nir_shader *mesh, const char **why)
 {
    nir_shader *vs = nir_shader_clone(NULL, mesh);
-   NIR_PASS(_, vs, nir_split_var_copies);
    NIR_PASS(_, vs, nir_lower_var_copies);
    const unsigned V = vs->info.mesh.max_vertices_out;
    const unsigned threads = vs->info.workgroup_size[0];
@@ -6306,7 +6302,6 @@ radv_bc250_restore_cached_plan(struct radv_device *device, struct radv_graphics_
          radv_pipeline_init(device, &compute[i]->base, RADV_PIPELINE_COMPUTE);
          compute[i]->base.is_internal = true;
          compute[i]->base.shaders[MESA_SHADER_COMPUTE] = radv_shader_ref(shaders[i]);
-         radv_compute_pipeline_init(compute[i], compute_layout, shaders[i]);
       }
       pipeline->bc250_task_pipeline = radv_pipeline_to_handle(&compute[0]->base);
       pipeline->bc250_setup_pipeline = radv_pipeline_to_handle(&compute[1]->base);
@@ -6374,7 +6369,6 @@ radv_bc250_clone_task_library(struct radv_device *device, struct radv_graphics_p
       radv_pipeline_init(device, &compute[i]->base, RADV_PIPELINE_COMPUTE);
       compute[i]->base.is_internal = true;
       compute[i]->base.shaders[MESA_SHADER_COMPUTE] = radv_shader_ref(shaders[i]);
-      radv_compute_pipeline_init(compute[i], compute_layout, shaders[i]);
    }
    pipeline->bc250_task_pipeline = radv_pipeline_to_handle(&compute[0]->base);
    pipeline->bc250_setup_pipeline = radv_pipeline_to_handle(&compute[1]->base);
@@ -6483,7 +6477,7 @@ bc250_emit_indirect_chunk(struct radv_cmd_buffer *cmd_buffer, struct radv_graphi
       /* The Y dispatch dimension is exactly 1 for active chunks, 0 otherwise.
        * Use this Boolean, not the workgroup count: a constant predicate of
        * 4096 failed on BC250 while 1 passed the same full-range fixture. */
-      ac_emit_cp_cond_exec(cs, pdev->info.gfx_level, constants->compute_args + (uint64_t)k * 16 + 4, 0);
+      ac_emit_cp_cond_exec(cs, pdev->info.gfx_level, constants->compute_args + (uint64_t)k * 16 + 4, 0, false);
    }
    if (k)
       cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
@@ -7098,7 +7092,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
          radv_emit_cache_flush(cmd_buffer, false);
          ac_emit_cp_pfp_sync_me(cs, false);
          radeon_check_space(device->ws, cs, 16);
-         ac_emit_cp_cond_exec(cs, pdev->info.gfx_level, constants.compute_args + 16 + 4, 4);
+         ac_emit_cp_cond_exec(cs, pdev->info.gfx_level, constants.compute_args + 16 + 4, 4, false);
          ac_emit_cp_indirect_buffer(cs, cmd_buffer->bc250_dgc_tail_va, (*task_tail)->b->cdw,
                                     AC_CP_INDIRECT_BUFFER_CHAIN, false);
          cmd_buffer->bc250_dgc_tail = *task_tail;
@@ -7117,7 +7111,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
          radeon_check_space(device->ws, cs, 1024);
          uint32_t *conditional_buf = cs->buf;
          const unsigned conditional_start = cs->cdw;
-         ac_emit_cp_cond_exec(cs, pdev->info.gfx_level, constants.compute_args + 16 + 4, 0);
+         ac_emit_cp_cond_exec(cs, pdev->info.gfx_level, constants.compute_args + 16 + 4, 0, false);
          device->ws->cs_execute_secondary(cs, (*task_tail)->b, true);
          if (conditional_buf != cs->buf || cs->cdw - conditional_start - 5 > 1000 ||
              cs->cdw == conditional_start + 5) {
@@ -8016,8 +8010,7 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
    struct radv_bc250_idx_cost cost = {0};
    const char *why = NULL;
    if (mesh) {
-      NIR_PASS(_, mesh, nir_split_var_copies);
-      NIR_PASS(_, mesh, nir_lower_var_copies);
+         NIR_PASS(_, mesh, nir_lower_var_copies);
    }
    if (!mesh || !frag || !bc250_idx_eligible(mesh, frag, &why)) {
       if (trace)

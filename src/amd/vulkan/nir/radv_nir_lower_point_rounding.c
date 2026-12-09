@@ -92,7 +92,7 @@ gradient_lod(nir_builder *b, nir_tex_instr *tex, nir_def *sampler, nir_def *imag
    const unsigned dimensions = dx->num_components;
    nir_def *width = nir_iadd(b, field(b, image, 1, ~C_00A004_WIDTH_LO),
                              nir_ishl_imm(b, field(b, image, 2, ~C_00A008_WIDTH_HI), 2));
-   nir_def *height = field(b, image, 2, ~C_00A008_HEIGHT);
+   nir_def *height = field(b, image, 2, ~C_00A008_HEIGHT_GFX10);
    nir_def *depth = field(b, image, 4, ~C_00A010_DEPTH_GFX10);
    nir_def *base = field(b, image, 3, ~C_00A00C_BASE_LEVEL);
    nir_def *size[3] = {tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ? height : width, height, depth};

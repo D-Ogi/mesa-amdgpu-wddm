@@ -45,7 +45,6 @@ struct radv_shader_object {
    struct {
       struct radv_shader *copy_shader;
    } gs;
-   uint32_t dynamic_offset_count;
 
    bool bc250_policy_valid;
    uint8_t bc250_route_key[28];
