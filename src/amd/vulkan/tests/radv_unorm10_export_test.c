@@ -41,6 +41,7 @@
 #include "radv_pipeline_graphics.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
+#include "radv_shader_graphics.h"
 /* After radv_shader.h, whose structures its inline functions read. */
 #include "radv_aco_shader_info.h"
 
@@ -156,6 +157,7 @@ init_compiler(bool rbplus)
    compiler.hw.rbplus_allowed = rbplus;
    compiler.key.ps_wave_size = 64;
    compiler.debug.family = CHIP_GFX1013;
+   radv_init_ps_epilog_format_infos(&compiler);
 }
 
 static struct radv_ps_epilog_key

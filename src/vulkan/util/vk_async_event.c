@@ -74,7 +74,7 @@ vk_async_event_wait(HANDLE event, uint64_t rel_timeout_ns)
    case WAIT_OBJECT_0:
       return VK_SUCCESS;
    default:
-      fprintf(stderr, "WaitForSingleObject failed: 0x%X\n", ret);
+      fprintf(stderr, "WaitForSingleObject failed: 0x%lX\n", ret);
       return VK_ERROR_UNKNOWN;
    }
 #else
