@@ -74,6 +74,10 @@ llvmpipe_destroy(struct pipe_context *pipe)
    if (llvmpipe->mesh_ctx) {
       lp_csctx_destroy(llvmpipe->mesh_ctx);
    }
+   for (i = 0; i < llvmpipe->max_global_buffers; i++)
+      pipe_resource_reference(&llvmpipe->global_buffers[i], NULL);
+   free(llvmpipe->global_buffers);
+
    if (llvmpipe->blitter) {
       util_blitter_destroy(llvmpipe->blitter);
    }
@@ -258,7 +262,7 @@ llvmpipe_create_context(struct pipe_screen *screen, void *priv,
    if (!llvmpipe_screen_late_init(lp_screen))
       return NULL;
 
-   llvmpipe = align_malloc(sizeof(struct llvmpipe_context), 16);
+   llvmpipe = align_malloc(sizeof(struct llvmpipe_context), MESA_CACHE_LINE_SIZE);
    if (!llvmpipe)
       return NULL;
 

@@ -361,7 +361,7 @@ anv_block_pool_init(struct anv_block_pool *pool,
    pool->device = device;
    pool->nbos = 0;
    pool->size = 0;
-   pool->start_address = intel_canonical_address(start_address);
+   pool->start_address = intel_canonical_address(device->info, start_address);
    pool->max_size = max_size;
 
    pool->bo = NULL;
@@ -436,7 +436,8 @@ anv_block_pool_expand_range(struct anv_block_pool *pool, uint32_t size)
                                          pool->name,
                                          new_bo_size,
                                          pool->bo_alloc_flags,
-                                         intel_48b_address(pool->start_address + pool->size),
+                                         intel_uncanonical_address(pool->device->info,
+                                                                   pool->start_address + pool->size),
                                          &new_bo);
    if (result != VK_SUCCESS)
       return result;
@@ -1388,8 +1389,8 @@ anv_scratch_pool_alloc(struct anv_device *device, struct anv_scratch_pool *pool,
       return NULL;
 
    unsigned scratch_size_log2 =
-      per_thread_scratch < 2048 ? 11 : util_logbase2_ceil(per_thread_scratch);
-   unsigned bucket = scratch_size_log2 - 11;
+      per_thread_scratch < 1024 ? 10 : util_logbase2_ceil(per_thread_scratch);
+   unsigned bucket = scratch_size_log2 - 10;
    assert(bucket < 16);
 
    const struct intel_device_info *devinfo = device->info;
@@ -1456,8 +1457,8 @@ anv_scratch_pool_get_surf(struct anv_device *device,
       return 0;
 
    unsigned scratch_size_log2 =
-      per_thread_scratch < 2048 ? 11 : util_logbase2_ceil(per_thread_scratch);
-   unsigned bucket = scratch_size_log2 - 11;
+      per_thread_scratch < 1024 ? 10 : util_logbase2_ceil(per_thread_scratch);
+   unsigned bucket = scratch_size_log2 - 10;
    assert(bucket < 16);
 
    uint32_t surf = p_atomic_read(&pool->surfs[bucket]);
@@ -1478,7 +1479,7 @@ anv_scratch_pool_get_surf(struct anv_device *device,
       ISL_SURF_USAGE_PROTECTED_BIT : 0;
 
    isl_buffer_fill_state(&device->isl_dev, state.map,
-                         .address = anv_address_physical(addr),
+                         .address = anv_address_physical(device->info, addr),
                          .size_B = bo->size,
                          .mocs = anv_mocs(device, bo, usage),
                          .format = ISL_FORMAT_RAW,
@@ -1549,7 +1550,7 @@ anv_bo_vma_free(struct anv_device *device, struct anv_bo *bo)
 {
    if (bo->offset != 0 && !(bo->alloc_flags & ANV_BO_ALLOC_FIXED_ADDRESS)) {
       assert(bo->vma_heap != NULL);
-      anv_vma_free(device, bo->vma_heap, bo->offset, bo->size);
+      anv_vma_free(device, bo->vma_heap, bo->offset, bo->actual_size);
    }
    bo->vma_heap = NULL;
 }
@@ -1605,7 +1606,8 @@ anv_bo_vma_alloc_or_close(struct anv_device *device,
                           uint32_t align)
 {
    assert(bo->vma_heap == NULL);
-   assert(explicit_address == intel_48b_address(explicit_address));
+   assert(explicit_address == intel_uncanonical_address(device->info,
+                                                        explicit_address));
    const bool is_small_heap = anv_bo_is_small_heap(alloc_flags);
 
    /* KMD alignment requirement */
@@ -1619,13 +1621,13 @@ anv_bo_vma_alloc_or_close(struct anv_device *device,
     * Only available on ICL+.
     */
    if (anv_device_has_perf_improvement_with_2mb_pages(device) &&
-       (bo->size >= 1 * 1024 * 1024) && !is_small_heap)
+       (bo->actual_size >= 1 * 1024 * 1024) && !is_small_heap)
       align = MAX2(2 * 1024 * 1024, align);
 
    if (alloc_flags & ANV_BO_ALLOC_FIXED_ADDRESS) {
-      bo->offset = intel_canonical_address(explicit_address);
+      bo->offset = intel_canonical_address(device->info, explicit_address);
    } else {
-      bo->offset = anv_vma_alloc(device, bo->size, align, alloc_flags,
+      bo->offset = anv_vma_alloc(device, bo->actual_size, align, alloc_flags,
                                  explicit_address, &bo->vma_heap);
       if (bo->offset == 0) {
          anv_bo_unmap_close(device, bo);
@@ -1910,7 +1912,7 @@ anv_device_unmap_bo(struct anv_device *device,
 
 VkResult
 anv_device_import_bo_from_host_ptr(struct anv_device *device,
-                                   void *host_ptr, uint32_t size,
+                                   void *host_ptr, uint64_t size,
                                    enum anv_bo_alloc_flags alloc_flags,
                                    uint64_t client_address,
                                    struct anv_bo **bo_out)
@@ -1958,15 +1960,8 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
                           "same host pointer imported two different ways");
       }
 
-      if ((bo->alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS) !=
-          (alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS)) {
-         simple_mtx_unlock(&cache->mutex);
-         return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                          "The same BO was imported with and without buffer "
-                          "device address");
-      }
-
-      if (client_address && client_address != intel_48b_address(bo->offset)) {
+      if (client_address &&
+          client_address != intel_uncanonical_address(device->info, bo->offset)) {
          simple_mtx_unlock(&cache->mutex);
          return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                           "The same BO was imported at two different "
@@ -1995,6 +1990,8 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
                                                   client_address,
                                                   alignment);
       if (result != VK_SUCCESS) {
+         if (device->info->kmd_type == INTEL_KMD_TYPE_XE)
+            vk_free(&device->vk.alloc, bo);
          simple_mtx_unlock(&cache->mutex);
          return result;
       }
@@ -2002,6 +1999,8 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
       result = device->kmd_backend->vm_bind_bo(device, &new_bo);
       if (result != VK_SUCCESS) {
          anv_bo_vma_free(device, &new_bo);
+         if (device->info->kmd_type == INTEL_KMD_TYPE_XE)
+            vk_free(&device->vk.alloc, bo);
          simple_mtx_unlock(&cache->mutex);
          return result;
       }
@@ -2052,15 +2051,8 @@ anv_device_import_bo(struct anv_device *device,
    }
 
    if (bo->refcount > 0) {
-      if ((bo->alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS) !=
-          (alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS)) {
-         simple_mtx_unlock(&cache->mutex);
-         return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                          "The same BO was imported with and without buffer "
-                          "device address");
-      }
-
-      if (client_address && client_address != intel_48b_address(bo->offset)) {
+      if (client_address &&
+          client_address != intel_uncanonical_address(device->info, bo->offset)) {
          simple_mtx_unlock(&cache->mutex);
          return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                           "The same BO was imported at two different "
@@ -2186,6 +2178,12 @@ anv_device_release_bo(struct anv_device *device,
    if (p_atomic_dec_not_one(&bo->refcount))
       return;
 
+   if (bo->slab_parent) {
+      if (p_atomic_dec_zero(&bo->refcount))
+         anv_slab_bo_free(device, bo);
+      return;
+   }
+
    simple_mtx_lock(&cache->mutex);
 
    /* We are probably the last reference since our attempt to decrement above
@@ -2199,12 +2197,6 @@ anv_device_release_bo(struct anv_device *device,
       return;
    }
    assert(bo->refcount == 0);
-
-   if (bo->slab_parent) {
-      simple_mtx_unlock(&cache->mutex);
-      anv_slab_bo_free(device, bo);
-      return;
-   }
 
    assert(bo_is_xe_userptr ||
           anv_device_lookup_bo(device, bo->gem_handle) == bo);

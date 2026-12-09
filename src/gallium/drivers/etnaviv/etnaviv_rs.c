@@ -45,7 +45,7 @@
 #include "util/u_memory.h"
 #include "util/u_surface.h"
 
-#include "layout/eil_format.h"
+#include "layout/eil.h"
 #include "hw/state.xml.h"
 #include "hw/state_3d.xml.h"
 
@@ -752,7 +752,7 @@ etna_try_rs_blit(struct pipe_context *pctx,
    }
 
    /* try to find a exact format match first */
-   uint32_t format = translate_rs_format(blit_info->dst.format, ctx->screen->info->halti >= 5);
+   uint32_t format = translate_rs_format(blit_info->dst.format, ctx->screen->info);
    /* When not resolving MSAA, but only doing a layout conversion, we can get
     * away with a fallback format of matching size.
     */
@@ -951,8 +951,8 @@ etna_try_rs_blit(struct pipe_context *pctx,
       .width = width,
       .height = height,
       .tile_count = src_lev->layer_stride /
-                    etna_screen_get_tile_size(ctx->screen, src_lev->ts_mode,
-                                              src->base.nr_samples > 1),
+                    eil_ts_tile_size_B(ctx->screen->info, src_lev->ts_mode,
+                                       src->base.nr_samples > 1),
    });
 
    etna_submit_rs_state(ctx, &copy_to_screen);
@@ -1003,6 +1003,7 @@ etna_emit_yuv_tiler_state_rs(struct etna_context *ctx, struct etna_yuv_config *c
    etna_yuv_emit_plane(ctx, config->dst, ETNA_PENDING_WRITE, VIVS_YUV_DEST_BASE, VIVS_YUV_DEST_STRIDE);
 
    /* configure RS */
+   etna_set_state(stream, VIVS_RS_CONFIG, 0);
    etna_set_state(stream, VIVS_RS_SOURCE_STRIDE, 0);
    etna_set_state(stream, VIVS_RS_CLEAR_CONTROL, 0);
 

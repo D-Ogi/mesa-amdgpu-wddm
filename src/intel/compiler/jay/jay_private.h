@@ -28,29 +28,34 @@ struct jay_fs_perprim_data {
    const struct brw_mue_map *mue;
 };
 
-bool jay_nir_lower_bool(nir_shader *nir);
-bool jay_nir_lower_fsign(nir_shader *nir, unsigned verx10);
+bool jay_nir_lower_bool(nir_shader *nir, unsigned flag_width);
+bool jay_nir_lower_algebraic(nir_shader *nir, unsigned verx10);
 bool jay_nir_lower_bfloat_math(nir_shader *nir);
 
-void jay_populate_prog_data(const struct intel_device_info *devinfo,
-                            nir_shader *nir,
-                            union brw_any_prog_data *prog_data,
-                            union brw_any_prog_key *key,
-                            struct jay_fs_perprim_data *fs_perprim);
+void jay_populate_shader_info(const struct intel_device_info *devinfo,
+                              nir_shader *nir,
+                              struct intel_shader_info *info,
+                              union brw_any_prog_key *key,
+                              struct jay_fs_perprim_data *fs_perprim);
 void jay_process_nir(const struct intel_device_info *devinfo,
                      const struct jay_compile_params *params,
-                     struct jay_fs_perprim_data *fs_perprim);
+                     struct jay_fs_perprim_data *fs_perprim,
+                     struct intel_shader_info *info);
 unsigned jay_select_simd(const struct intel_device_info *, nir_shader *nir);
 void jay_process_nir_for_simd(const struct intel_device_info *devinfo,
                               const struct jay_compile_params *params,
                               unsigned simd_width,
-                              bool *track_helpers);
+                              bool *track_helpers,
+                              struct intel_shader_info *info);
 
 void jay_compute_liveness(jay_function *f);
 void jay_calculate_last_use(jay_function *func);
 void jay_calculate_register_demands(jay_function *f);
 
-void jay_spill(jay_function *func, enum jay_file file, unsigned limit);
+void jay_spill(jay_function *func,
+               enum jay_file file,
+               enum jay_file target,
+               unsigned limit);
 void jay_partition_grf(jay_shader *shader);
 void jay_print_partition(FILE *fp, jay_shader *s);
 void jay_register_allocate(jay_shader *s);
@@ -94,6 +99,7 @@ jay_validate_ra(jay_function *func)
 
 void jay_opt_propagate_forwards(jay_shader *s);
 void jay_opt_propagate_backwards(jay_shader *s);
+void jay_opt_bfn(jay_shader *s);
 void jay_opt_dead_code(jay_shader *s);
 void jay_opt_predicate(jay_shader *s);
 void jay_opt_postra_vectorize(jay_shader *s);
@@ -101,15 +107,20 @@ void jay_opt_postra_vectorize(jay_shader *s);
 void jay_schedule(jay_shader *s);
 
 void jay_lower_flags(jay_shader *s);
+void jay_lower_to_16b(jay_shader *s);
 void jay_lower_pre_ra(jay_shader *s);
 void jay_lower_post_ra(jay_shader *s);
 void jay_lower_helpers(jay_shader *s);
+void jay_lower_helpers_pre_ra(jay_shader *s);
+void jay_lower_send(jay_shader *func);
 void jay_lower_spill(jay_function *func);
 void jay_lower_simd_width(jay_shader *s);
 void jay_lower_scoreboard(jay_shader *s);
 void jay_lower_scoreboard_trivial(jay_shader *s);
 void
 jay_lower_post_sched(jay_shader *shader, uint32_t api, uint32_t float_sizes);
+
+bool jay_try_swap_src01(jay_inst *I);
 
 gen_pipe jay_inferred_sync_pipe(const struct intel_device_info *devinfo,
                                 const jay_inst *I);
@@ -119,10 +130,12 @@ gen_pipe jay_inst_exec_pipe(const struct intel_device_info *devinfo,
 unsigned jay_latency(jay_shader *s, jay_inst *I, bool bias_acc);
 unsigned jay_estimate_cycles(jay_function *f);
 
-struct jay_shader_bin *jay_to_binary(jay_shader *s,
-                                     void *const_data,
-                                     size_t const_data_size,
-                                     bool debug);
+unsigned jay_reg_offset_B(jay_shader *s, const jay_inst *I, signed idx);
+
+intel_shader_bin *jay_to_binary(jay_shader *s,
+                                void *const_data,
+                                size_t const_data_size,
+                                bool debug);
 
 /*
  * Check whether the Early EOT feature is possibly enabled. This feature was

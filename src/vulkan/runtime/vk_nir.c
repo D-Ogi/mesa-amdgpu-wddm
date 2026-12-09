@@ -242,6 +242,37 @@ vk_nir_lower_input_attachment_loads(nir_shader *shader)
                                        nir_metadata_control_flow, NULL);
 }
 
+struct nir_spirv_specialization *
+vk_spec_info_to_nir_spirv(const VkSpecializationInfo *vk_spec_info)
+{
+   if (vk_spec_info == NULL || vk_spec_info->mapEntryCount == 0)
+      return NULL;
+
+   struct nir_spirv_specialization *spec =
+      vtn_alloc_specialization(vk_spec_info->mapEntryCount);
+   if (!spec)
+      return NULL;
+
+   for (uint32_t i = 0; i < vk_spec_info->mapEntryCount; i++) {
+      VkSpecializationMapEntry vk_entry = vk_spec_info->pMapEntries[i];
+      const void *vk_data = (uint8_t *)vk_spec_info->pData + vk_entry.offset;
+
+      assert((uint8_t *)vk_data + vk_entry.size <=
+             (uint8_t *)vk_spec_info->pData + vk_spec_info->dataSize);
+
+      if (!vtn_add_specialization_entry(spec, i,
+                                        vk_spec_info->pMapEntries[i].constantID,
+                                        vk_entry.size, vk_data, false))
+         goto fail;
+   }
+
+   return spec;
+
+fail:
+   vtn_free_specialization(spec);
+   return NULL;
+}
+
 nir_shader *
 vk_spirv_to_nir(struct vk_device *device,
                 const uint32_t *spirv_data, size_t spirv_size_B,
@@ -321,7 +352,6 @@ vk_spirv_to_nir(struct vk_device *device,
    /* Split member structs.  We do this before lower_io_to_temporaries so that
     * it doesn't lower system values to temporaries by accident.
     */
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_per_member_structs);
 
    nir_remove_dead_variables_options dead_vars_opts = {
@@ -329,7 +359,7 @@ vk_spirv_to_nir(struct vk_device *device,
    };
    NIR_PASS(_, nir, nir_remove_dead_variables,
               nir_var_shader_in | nir_var_shader_out | nir_var_system_value |
-              nir_var_shader_call_data | nir_var_ray_hit_attrib,
+              nir_var_shader_call_data_in | nir_var_ray_hit_attrib,
               &dead_vars_opts);
 
    /* This needs to happen after remove_dead_vars because GLSLang likes to

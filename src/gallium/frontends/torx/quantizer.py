@@ -21,6 +21,7 @@ from torchao.quantization.pt2e.quantizer import (
     SharedQuantizationSpec,
     annotate_input_qspec_map,
     annotate_output_qspec,
+    get_module_name_filter,
 )
 
 from .dim_order_pass import merges_spatial_dims
@@ -28,6 +29,7 @@ from .exir_to_gallium import (
     FUSABLE_ACTIVATION_OPS_ATEN,
     activation_is_absorbable,
     is_2x_resize,
+    keeps_last_axis_innermost,
 )
 
 Q_ANNOTATION_KEY = "quantization_annotation"
@@ -52,7 +54,7 @@ def _shares_input_quantization(node: fx.Node) -> bool:
     return False
 
 
-def _derive_conv_bias_qparams(obs_or_fqs):
+def _derive_bias_qparams(obs_or_fqs):
     """Derive a convolution's bias quantisation from its input activation
     and weight observers: bias scale is input_scale * weight_scale[c] per
     output channel, zero point 0, as the accumulator it feeds expects."""
@@ -115,6 +117,16 @@ class TorxQuantizer(Quantizer):
                 scale=1.0 / 256.0, zero_point=-128),
             qscheme=per_tensor_affine)
 
+        self.unquantized_module_filters = {}
+
+    def set_module_unquantized(self, module_name: str) -> "TorxQuantizer":
+        self.unquantized_module_filters[module_name] = (
+            get_module_name_filter(module_name))
+        return self
+
+    def _is_unquantized(self, node: fx.Node) -> bool:
+        return any(f(node) for f in self.unquantized_module_filters.values())
+
     def _annotate_io(
         self,
         model: fx.GraphModule,
@@ -130,6 +142,8 @@ class TorxQuantizer(Quantizer):
                 mark_node_as_annotated(node)
             if node.op == "output":
                 parent = node.all_input_nodes[0]
+                if self._is_unquantized(parent):
+                    continue
                 annotate_input_qspec_map(
                     node, parent, self.io_spec
                 )
@@ -141,6 +155,7 @@ class TorxQuantizer(Quantizer):
         users = list(node.users.keys())
         act_node = None
         if (len(users) == 1 and users[0].target in FUSABLE_ACTIVATION_OPS_ATEN and
+                not self._is_unquantized(users[0]) and
                 activation_is_absorbable(
                     users[0], node.target == torch.ops.aten.conv2d.default)):
             act_node = users[0]
@@ -173,6 +188,30 @@ class TorxQuantizer(Quantizer):
             _annotated=True,
         )
 
+    def _weighted_input_qspec_map(self, node: fx.Node) -> dict:
+        input_qspec_map = {}
+        input_act = node.args[0]
+        assert isinstance(input_act, fx.Node)
+        input_qspec_map[input_act] = self.io_spec
+
+        weight = node.args[1]
+        assert isinstance(weight, fx.Node)
+        input_qspec_map[weight] = self.weight_spec
+
+        if len(node.args) > 2:
+            bias = node.args[2]
+            if isinstance(bias, fx.Node):
+                input_qspec_map[bias] = DerivedQuantizationSpec(
+                    derived_from=[(input_act, node),
+                                  (weight, node)],
+                    derive_qparams_fn=_derive_bias_qparams,
+                    dtype=qint32,
+                    quant_min=-(2 ** 31) + 1,
+                    quant_max=2 ** 31 - 1,
+                    qscheme=per_channel_symmetric,
+                    ch_axis=0)
+        return input_qspec_map
+
     def _sigmoid_output_spec(self, node: fx.Node) -> QuantizationSpec:
         """Return sigmoid's output spec, pinned to [0, 1] unless a consumer
         would make other tensors share that range."""
@@ -182,37 +221,26 @@ class TorxQuantizer(Quantizer):
 
     def _annotate_operations(self, model: fx.GraphModule):
         for node in model.graph.nodes:
-            if is_annotated(node):
+            if is_annotated(node) or self._is_unquantized(node):
                 continue
             if node.op == "call_function":
                 if node.target == torch.ops.aten.conv2d.default:
-                    input_qspec_map = {}
-                    input_act = node.args[0]
-                    assert isinstance(input_act, fx.Node)
-                    input_qspec_map[input_act] = self.io_spec
-
-                    weight = node.args[1]
-                    assert isinstance(weight, fx.Node)
-                    input_qspec_map[weight] = self.weight_spec
-
-                    if len(node.args) > 2:
-                        bias = node.args[2]
-                        if isinstance(bias, fx.Node):
-                            input_qspec_map[bias] = DerivedQuantizationSpec(
-                                derived_from=[(input_act, node),
-                                              (weight, node)],
-                                derive_qparams_fn=_derive_conv_bias_qparams,
-                                dtype=qint32,
-                                quant_min=-(2 ** 31) + 1,
-                                quant_max=2 ** 31 - 1,
-                                qscheme=per_channel_symmetric,
-                                ch_axis=0)
+                    input_qspec_map = self._weighted_input_qspec_map(node)
 
                     # Fused conv+activation: output Q/DQ goes after the
                     # activation so the observer sees clamped values.
                     self._annotate_with_optional_fused_act(node, input_qspec_map)
 
-                elif node.target == torch.ops.aten.add.Tensor:
+                elif node.target == torch.ops.aten.linear.default:
+                    if keeps_last_axis_innermost(node):
+                        node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                            input_qspec_map=self._weighted_input_qspec_map(node),
+                            output_qspec=self.io_spec,
+                            _annotated=True,
+                        )
+
+                elif node.target in (torch.ops.aten.add.Tensor,
+                                     torch.ops.aten.add_.Tensor):
                     input_qspec_map = {}
                     input_qspec_map[node.args[0]] = self.io_spec
                     input_qspec_map[node.args[1]] = self.io_spec
@@ -227,7 +255,8 @@ class TorxQuantizer(Quantizer):
                     if _shares_input_quantization(node):
                         self._annotate_shared_io(node, [node.args[0]])
 
-                elif node.target == torch.ops.aten.sigmoid.default:
+                elif node.target in (torch.ops.aten.sigmoid.default,
+                                     torch.ops.aten.sigmoid_.default):
                     output = node.meta.get("val")
                     if isinstance(output, torch.Tensor) and output.dim() == 4:
                         node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
@@ -247,6 +276,12 @@ class TorxQuantizer(Quantizer):
                         self._annotate_shared_io(node, [node.args[0]])
 
     def annotate(self, model):
+        for module_name, module_filter in (
+                self.unquantized_module_filters.items()):
+            if not any(module_filter(node) for node in model.graph.nodes):
+                raise ValueError(
+                    f"No node of the model belongs to module {module_name}")
+
         # Annotate operations first, then only add I/O quantisation if at
         # least one operation was annotated.  This avoids triggering the
         # expensive convert_pt2e() path for graphs that contain only

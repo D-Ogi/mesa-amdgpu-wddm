@@ -521,13 +521,7 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
 
       NIR_PASS(progress, nir, nir_shrink_vec_array_vars, nir_var_function_temp);
       NIR_PASS(progress, nir, nir_opt_deref);
-
-      bool progress_opt_memcpy = false;
-      NIR_PASS(progress_opt_memcpy, nir, nir_opt_memcpy);
-      progress |= progress_opt_memcpy;
-
-      if (progress_opt_memcpy)
-         NIR_PASS(progress, nir, nir_split_var_copies);
+      NIR_PASS(progress, nir, nir_opt_memcpy);
 
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
 
@@ -664,7 +658,6 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             nir_var_shader_out | nir_var_shader_in);
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_split_per_member_structs);
    NIR_PASS(_,
@@ -915,6 +908,15 @@ static inline bool should_spill_shmem(const pco_ctx *ctx, unsigned shared_size)
    return ((float)shared_size / (float)max_shmem) > PCO_SHMEM_THRESHOLD;
 }
 
+static void
+nir_remove_non_entrypoints_or_preamble(nir_shader *nir)
+{
+   nir_foreach_function_safe(func, nir) {
+      if (!func->is_entrypoint && !func->is_preamble)
+         exec_node_remove(&func->node);
+   }
+}
+
 /**
  * \brief Lowers a NIR shader.
  *
@@ -1095,12 +1097,20 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, pco_nir_lower_vs_intrinsics);
    }
 
+   if (!nir->info.internal && PCO_DEBUG(PREAMBLE)) {
+      NIR_PASS(_, nir, nir_opt_reassociate, nir_reassociate_scalar_math |
+                                            nir_reassociate_cse_heuristic);
+
+      NIR_PASS(_, nir, pco_nir_opt_preamble, data);
+      NIR_PASS(_, nir, pco_nir_lower_preamble_to_scalar);
+   }
+
    if (data->common.uses.usclib) {
       assert(ctx->usclib);
 
       nir_link_shader_functions(nir, ctx->usclib);
       NIR_PASS(_, nir, nir_inline_functions);
-      nir_remove_non_entrypoints(nir);
+      nir_remove_non_entrypoints_or_preamble(nir);
       NIR_PASS(_, nir, nir_opt_deref);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, nir, nir_remove_dead_derefs);

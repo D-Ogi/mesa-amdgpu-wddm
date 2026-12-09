@@ -232,9 +232,6 @@ sync_update(struct ir3_legalize_state *state, struct ir3_compiler *compiler,
 
    bool n_is_scalar_alu = is_scalar_alu(n, compiler);
 
-   if (is_sfu(n) || n->opc == OPC_SHFL)
-      regmask_set(&state->needs_ss, n->dsts[0]);
-
    foreach_dst (dst, n) {
       if (dst->flags & IR3_REG_SHARED) {
          if (n_is_scalar_alu) {
@@ -252,25 +249,16 @@ sync_update(struct ir3_legalize_state *state, struct ir3_compiler *compiler,
       }
    }
 
-   if (is_tex_or_prefetch(n) && !has_dummy_dst(n)) {
-      regmask_set(&state->needs_sy, n->dsts[0]);
-   } else if ((n->opc == OPC_RESINFO || n->opc == OPC_RESBASE) && !has_dummy_dst(n)) {
+   /* The scalar ALU case for ss-producers is handled above. */
+   if (!n_is_scalar_alu && is_ss_producer(n)) {
       regmask_set(&state->needs_ss, n->dsts[0]);
-   } else if (is_load(n)) {
-      if (is_local_mem_load(n))
-         regmask_set(&state->needs_ss, n->dsts[0]);
-      else
-         regmask_set(&state->needs_sy, n->dsts[0]);
-   } else if (is_atomic(n->opc)) {
-      if (is_bindless_atomic(n->opc)) {
-         regmask_set(&state->needs_sy, n->srcs[2]);
-      } else if (is_global_a3xx_atomic(n->opc) ||
-                 is_global_a6xx_atomic(n->opc)) {
-         regmask_set(&state->needs_sy, n->dsts[0]);
-      } else {
-         regmask_set(&state->needs_ss, n->dsts[0]);
-      }
-   } else if (n->opc == OPC_PUSH_CONSTS_LOAD_MACRO) {
+   }
+
+   if (is_sy_producer(n)) {
+      regmask_set(&state->needs_sy, n->dsts[0]);
+   }
+
+   if (n->opc == OPC_PUSH_CONSTS_LOAD_MACRO) {
       unsigned const_dst = n->push_consts.dst_base;
       unsigned const_size = n->push_consts.src_size * 2;
       BITSET_SET_COUNT(state->needs_ss_for_const, const_dst, const_size);
@@ -587,6 +575,10 @@ delay_update(struct ir3_compiler *compiler,
 
          for (unsigned consumer_alu = 0; consumer_alu < 2; consumer_alu++) {
             for (unsigned matching_size = 0; matching_size < 2; matching_size++) {
+               /* half and full registers only alias with merged register files */
+               if (!matching_size && !compiler->mergedregs)
+                  continue;
+
                unsigned *ready_slot =
                   get_ready_slot(state, dst, num, consumer_alu, matching_size);
 
@@ -780,6 +772,11 @@ legalize_block(struct ir3_legalize_ctx *ctx, struct ir3_block *block)
       if ((n->opc == OPC_SHPE) && (ctx->compiler->gen >= 8) &&
           block->in_early_preamble &&
           regmask_get_any_shared(&state->needs_sy)) {
+         last_n = insert_nop_flags(ctx, state, last_n, &build, IR3_INSTR_SY);
+      } else if ((n->opc == OPC_SHPE) && block->in_early_preamble &&
+                 IR3_QUIRK(ctx->compiler, QCTDD11168486_ep_ldc_k_sync) &&
+                 BITSET_TEST_RANGE(state->needs_sy_for_const, 255 * 4,
+                                   BITSET_SIZE(state->needs_sy_for_const) - 1)) {
          last_n = insert_nop_flags(ctx, state, last_n, &build, IR3_INSTR_SY);
       }
 
@@ -1195,6 +1192,18 @@ opt_jump(struct ir3 *ir)
             continue;
          struct ir3_block *tblock = jumps[i]->cat0.target;
          if (&tblock->node == block->node.next) {
+            /* Move the jump's (ss)/(sy) to the other branch, or to a nop if
+             * there is none.
+             */
+            unsigned sync = jumps[i]->flags & (IR3_INSTR_SS | IR3_INSTR_SY);
+            struct ir3_instruction *other = jumps[1 - i];
+            if (other) {
+               other->flags |= sync;
+            } else if (sync) {
+               struct ir3_builder build =
+                  ir3_builder_at(ir3_before_instr(jumps[i]));
+               ir3_NOP(&build)->flags |= sync;
+            }
             list_delinit(&jumps[i]->node);
             progress = true;
             break;

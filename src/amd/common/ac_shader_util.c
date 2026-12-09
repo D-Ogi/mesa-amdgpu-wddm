@@ -111,7 +111,202 @@ unsigned ac_get_tbuffer_format(enum amd_gfx_level gfx_level, unsigned dfmt, unsi
    if (dfmt == V_008F0C_GFX10_FORMAT_INVALID)
       return V_008F0C_GFX10_FORMAT_INVALID;
 
-   if (gfx_level >= GFX11) {
+   if (gfx_level >= GFX13) {
+      switch (dfmt) {
+      default:
+         UNREACHABLE("bad dfmt");
+      case V_008F0C_BUF_DATA_FORMAT_INVALID:
+         return V_008F10_GFX13_FORMAT_INVALID;
+
+      case V_008F0C_BUF_DATA_FORMAT_8:
+         switch (nfmt) {
+         case V_008F0C_BUF_NUM_FORMAT_UNORM:
+            return V_008F10_GFX13_FORMAT_8_UNORM;
+         case V_008F0C_BUF_NUM_FORMAT_SNORM:
+            return V_008F10_GFX13_FORMAT_8_SNORM;
+         case V_008F0C_BUF_NUM_FORMAT_USCALED:
+            return V_008F10_GFX13_FORMAT_8_USCALED;
+         case V_008F0C_BUF_NUM_FORMAT_SSCALED:
+            return V_008F10_GFX13_FORMAT_8_SSCALED;
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_8_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_8_SINT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_8_8:
+         switch (nfmt) {
+         case V_008F0C_BUF_NUM_FORMAT_UNORM:
+            return V_008F10_GFX13_FORMAT_8_8_UNORM;
+         case V_008F0C_BUF_NUM_FORMAT_SNORM:
+            return V_008F10_GFX13_FORMAT_8_8_SNORM;
+         case V_008F0C_BUF_NUM_FORMAT_USCALED:
+            return V_008F10_GFX13_FORMAT_8_8_USCALED;
+         case V_008F0C_BUF_NUM_FORMAT_SSCALED:
+            return V_008F10_GFX13_FORMAT_8_8_SSCALED;
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_8_8_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_8_8_SINT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_8_8_8_8:
+         switch (nfmt) {
+         case V_008F0C_BUF_NUM_FORMAT_UNORM:
+            return V_008F10_GFX13_FORMAT_8_8_8_8_UNORM;
+         case V_008F0C_BUF_NUM_FORMAT_SNORM:
+            return V_008F10_GFX13_FORMAT_8_8_8_8_SNORM;
+         case V_008F0C_BUF_NUM_FORMAT_USCALED:
+            return V_008F10_GFX13_FORMAT_8_8_8_8_USCALED;
+         case V_008F0C_BUF_NUM_FORMAT_SSCALED:
+            return V_008F10_GFX13_FORMAT_8_8_8_8_SSCALED;
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_8_8_8_8_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_8_8_8_8_SINT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_16:
+         switch (nfmt) {
+         case V_008F0C_BUF_NUM_FORMAT_UNORM:
+            return V_008F10_GFX13_FORMAT_16_UNORM;
+         case V_008F0C_BUF_NUM_FORMAT_SNORM:
+            return V_008F10_GFX13_FORMAT_16_SNORM;
+         case V_008F0C_BUF_NUM_FORMAT_USCALED:
+            return V_008F10_GFX13_FORMAT_16_USCALED;
+         case V_008F0C_BUF_NUM_FORMAT_SSCALED:
+            return V_008F10_GFX13_FORMAT_16_SSCALED;
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_16_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_16_SINT;
+         case V_008F0C_BUF_NUM_FORMAT_FLOAT:
+            return V_008F10_GFX13_FORMAT_16_FLOAT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_16_16:
+         switch (nfmt) {
+         case V_008F0C_BUF_NUM_FORMAT_UNORM:
+            return V_008F10_GFX13_FORMAT_16_16_UNORM;
+         case V_008F0C_BUF_NUM_FORMAT_SNORM:
+            return V_008F10_GFX13_FORMAT_16_16_SNORM;
+         case V_008F0C_BUF_NUM_FORMAT_USCALED:
+            return V_008F10_GFX13_FORMAT_16_16_USCALED;
+         case V_008F0C_BUF_NUM_FORMAT_SSCALED:
+            return V_008F10_GFX13_FORMAT_16_16_SSCALED;
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_16_16_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_16_16_SINT;
+         case V_008F0C_BUF_NUM_FORMAT_FLOAT:
+            return V_008F10_GFX13_FORMAT_16_16_FLOAT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_16_16_16_16:
+         switch (nfmt) {
+         case V_008F0C_BUF_NUM_FORMAT_UNORM:
+            return V_008F10_GFX13_FORMAT_16_16_16_16_UNORM;
+         case V_008F0C_BUF_NUM_FORMAT_SNORM:
+            return V_008F10_GFX13_FORMAT_16_16_16_16_SNORM;
+         case V_008F0C_BUF_NUM_FORMAT_USCALED:
+            return V_008F10_GFX13_FORMAT_16_16_16_16_USCALED;
+         case V_008F0C_BUF_NUM_FORMAT_SSCALED:
+            return V_008F10_GFX13_FORMAT_16_16_16_16_SSCALED;
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_16_16_16_16_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_16_16_16_16_SINT;
+         case V_008F0C_BUF_NUM_FORMAT_FLOAT:
+            return V_008F10_GFX13_FORMAT_16_16_16_16_FLOAT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_32:
+         switch (nfmt) {
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_32_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_32_SINT;
+         case V_008F0C_BUF_NUM_FORMAT_FLOAT:
+            return V_008F10_GFX13_FORMAT_32_FLOAT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_32_32:
+         switch (nfmt) {
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_32_32_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_32_32_SINT;
+         case V_008F0C_BUF_NUM_FORMAT_FLOAT:
+            return V_008F10_GFX13_FORMAT_32_32_FLOAT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_32_32_32:
+         switch (nfmt) {
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_32_32_32_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_32_32_32_SINT;
+         case V_008F0C_BUF_NUM_FORMAT_FLOAT:
+            return V_008F10_GFX13_FORMAT_32_32_32_FLOAT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_32_32_32_32:
+         switch (nfmt) {
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_32_32_32_32_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_32_32_32_32_SINT;
+         case V_008F0C_BUF_NUM_FORMAT_FLOAT:
+            return V_008F10_GFX13_FORMAT_32_32_32_32_FLOAT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_2_10_10_10:
+         switch (nfmt) {
+         case V_008F0C_BUF_NUM_FORMAT_UNORM:
+            return V_008F10_GFX13_FORMAT_2_10_10_10_UNORM;
+         case V_008F0C_BUF_NUM_FORMAT_SNORM:
+            return V_008F10_GFX13_FORMAT_2_10_10_10_SNORM;
+         case V_008F0C_BUF_NUM_FORMAT_USCALED:
+            return V_008F10_GFX13_FORMAT_2_10_10_10_USCALED;
+         case V_008F0C_BUF_NUM_FORMAT_SSCALED:
+            return V_008F10_GFX13_FORMAT_2_10_10_10_SSCALED;
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_UINT:
+            return V_008F10_GFX13_FORMAT_2_10_10_10_UINT;
+         case V_008F0C_BUF_NUM_FORMAT_SINT:
+            return V_008F10_GFX13_FORMAT_2_10_10_10_SINT;
+         }
+
+      case V_008F0C_BUF_DATA_FORMAT_10_11_11:
+         switch (nfmt) {
+         default:
+            UNREACHABLE("bad nfmt");
+         case V_008F0C_BUF_NUM_FORMAT_FLOAT:
+            return V_008F10_GFX13_FORMAT_10_11_11_FLOAT;
+         }
+      }
+   } else if (gfx_level >= GFX11) {
       switch (dfmt) {
       default:
          UNREACHABLE("bad dfmt");
@@ -478,11 +673,19 @@ static const struct ac_vtx_format_info vb_formats_gfx10[] = {VB_FORMATS};
 #define HW_FMT(dfmt, nfmt) V_008F0C_GFX11_FORMAT_##dfmt##_##nfmt
 #define HW_FMT_INVALID V_008F0C_GFX11_FORMAT_INVALID
 static const struct ac_vtx_format_info vb_formats_gfx11[] = {VB_FORMATS};
+#undef HW_FMT_INVALID
+#undef HW_FMT
+
+#define HW_FMT(dfmt, nfmt) V_008F10_GFX13_FORMAT_##dfmt##_##nfmt
+#define HW_FMT_INVALID V_008F10_GFX13_FORMAT_INVALID
+static const struct ac_vtx_format_info vb_formats_gfx13[] = {VB_FORMATS};
 
 const struct ac_vtx_format_info *
 ac_get_vtx_format_info_table(enum amd_gfx_level level, bool has_alpha_adjust_bug)
 {
-   if (level >= GFX11)
+   if (level >= GFX13)
+      return vb_formats_gfx13;
+   else if (level >= GFX11)
       return vb_formats_gfx11;
    else if (level >= GFX10)
       return vb_formats_gfx10;
@@ -1109,11 +1312,9 @@ union ac_hw_cache_flags ac_get_hw_cache_flags(enum amd_gfx_level gfx_level,
 
       if (access & ACCESS_NON_TEMPORAL) {
          if (type == ac_access_type_load) {
-            /* Don't use non_temporal for SMEM because it can't set regular_temporal for MALL. */
-            if (!(access & ACCESS_SMEM_AMD))
-               result.gfx12.temporal_hint = gfx12_load_near_non_temporal_far_regular_temporal;
+            result.gfx12.temporal_hint = gfx12_load_non_temporal;
          } else if (is_store) {
-            result.gfx12.temporal_hint = gfx12_store_near_non_temporal_far_regular_temporal;
+            result.gfx12.temporal_hint = gfx12_store_non_temporal;
          } else {
             result.gfx12.temporal_hint = gfx12_atomic_non_temporal;
          }
@@ -1130,8 +1331,12 @@ union ac_hw_cache_flags ac_get_hw_cache_flags(enum amd_gfx_level gfx_level,
       if (type == ac_access_type_load && scope_is_device)
          result.value |= ac_glc;
 
-      if (access & ACCESS_NON_TEMPORAL && !(access & ACCESS_SMEM_AMD))
-         result.value |= ac_slc;
+      if (access & ACCESS_NON_TEMPORAL) {
+         result.value |= ac_dlc;
+
+         if (!(access & ACCESS_SMEM_AMD))
+            result.value |= ac_slc;
+      }
    } else if (gfx_level >= GFX10) {
       /* GFX10-10.3:
        *

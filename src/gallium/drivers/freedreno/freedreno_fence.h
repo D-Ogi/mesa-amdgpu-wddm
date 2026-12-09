@@ -54,6 +54,9 @@ struct pipe_fence_handle {
    /* Note that a fence can outlive the ctx, so we can only assume this is a
     * valid ptr for unflushed fences.  However we hold a reference to the
     * fence->pipe so that is safe to use after flushing.
+    *
+    * Fences created from the screen have a NULL ctx, and fence->pipe is
+    * the screen's pipe.
     */
    struct fd_context *ctx;
    struct fd_pipe *pipe;
@@ -83,6 +86,7 @@ void fd_pipe_fence_server_signal(struct pipe_context *ctx,
 int fd_pipe_fence_get_fd(struct pipe_screen *pscreen,
                          struct pipe_fence_handle *pfence);
 bool fd_pipe_fence_is_fd(struct pipe_fence_handle *fence);
+struct pipe_fence_handle *fd_pipe_semaphore_create(struct pipe_screen *pscreen);
 
 struct fd_batch;
 struct pipe_fence_handle *fd_pipe_fence_create(struct fd_batch *batch);

@@ -453,6 +453,9 @@ struct pvr_cmd_buffer_xfb_state {
    /* Whether transform feedback is currently active for the cmd_buffer. */
    bool is_active;
 
+   /* Cached output primitive vertex count used for active XFB programs. */
+   uint32_t output_primitive_vertex_count;
+
    struct pvr_xfb_binding bindings[PVR_XFB_MAX_BUFFERS];
 
    uint32_t counter_buffer_count;
@@ -548,6 +551,9 @@ struct pvr_cmd_buffer_state {
 
    uint32_t max_shared_regs;
 
+   uint64_t cond_render_buffer_addr;
+   bool cond_render_invert;
+
    /* Address of data segment for vertex attrib upload program. */
    uint32_t pds_vertex_attrib_offset;
 
@@ -638,11 +644,6 @@ static inline bool pvr_sub_cmd_gfx_requires_split_submit(
 {
    return sub_cmd->job.run_frag && sub_cmd->rstate->layers > 1;
 }
-
-VkResult
-pvr_cmd_buffer_insert_mid_frag_barrier_event(struct pvr_cmd_buffer *cmd_buffer,
-                                             uint32_t src_stage_mask,
-                                             uint32_t dst_stage_mask);
 
 #define PVR_CHECK_COMMAND_BUFFER_BUILDING_STATE(cmd_buffer)                  \
    do {                                                                      \
@@ -842,6 +843,18 @@ VkResult PVR_PER_ARCH(emit_xfb_sync_state)(
    const struct pvr_program_info *pds_program_info);
 
 #   define pvr_arch_emit_xfb_sync_state PVR_PER_ARCH(emit_xfb_sync_state)
+
+VkResult PVR_PER_ARCH(validate_xfb_state)(struct pvr_cmd_buffer *cmd_buffer);
+
+#   define pvr_arch_validate_xfb_state PVR_PER_ARCH(validate_xfb_state)
+
+VkResult PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)(
+   struct pvr_cmd_buffer *cmd_buffer,
+   uint32_t src_stage_mask,
+   uint32_t dst_stage_mask);
+
+#   define pvr_arch_cmd_buffer_insert_mid_frag_barrier_event \
+      PVR_PER_ARCH(cmd_buffer_insert_mid_frag_barrier_event)
 
 #endif /* PVR_PER_ARCH */
 

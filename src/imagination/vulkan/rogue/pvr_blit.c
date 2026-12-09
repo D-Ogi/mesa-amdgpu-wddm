@@ -54,6 +54,8 @@
 #include "vk_format.h"
 #include "vk_log.h"
 
+#include "pdsc/programs/pdsc_texture_uniform.h"
+
 /* TODO: Investigate where this limit comes from. */
 #define PVR_MAX_TRANSFER_SIZE_IN_TEXELS 2048U
 #define PVR_RESOLVE_DEFAULT PVR_RESOLVE_BLEND
@@ -901,6 +903,7 @@ end_cmd_copy_image2:
 VkResult
 pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const pvr_dev_addr_t buffer_dev_addr,
+                                       const uint32_t buffer_alignment,
                                        const struct pvr_image *const image,
                                        const VkBufferImageCopy2 *const region,
                                        const VkFormat src_format,
@@ -939,6 +942,7 @@ pvr_copy_buffer_to_image_region_format(struct pvr_cmd_buffer *const cmd_buffer,
 
    buffer_slice_size = height_in_blks * row_length;
    buffer_layer_size = buffer_slice_size * region->imageExtent.depth;
+   buffer_layer_size = align(buffer_layer_size, buffer_alignment);
 
    layer_count =
       vk_image_subresource_layer_count(&image->vk, &region->imageSubresource);
@@ -1010,6 +1014,7 @@ pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
                                 const VkBufferImageCopy2 *const region)
 {
    const VkImageAspectFlags aspect_mask = region->imageSubresource.aspectMask;
+   const uint32_t buffer_alignment = 1;
    VkFormat src_format;
    VkFormat dst_format;
    uint32_t flags = 0;
@@ -1040,6 +1045,7 @@ pvr_copy_buffer_to_image_region(struct pvr_cmd_buffer *const cmd_buffer,
 
    return pvr_copy_buffer_to_image_region_format(cmd_buffer,
                                                  buffer_dev_addr,
+                                                 buffer_alignment,
                                                  image,
                                                  region,
                                                  src_format,
@@ -1077,6 +1083,7 @@ VkResult
 pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
                                        const struct pvr_image *const image,
                                        const pvr_dev_addr_t buffer_dev_addr,
+                                       const uint32_t buffer_alignment,
                                        const VkBufferImageCopy2 *const region,
                                        const VkFormat src_format,
                                        const VkFormat dst_format)
@@ -1110,6 +1117,8 @@ pvr_copy_image_to_buffer_region_format(struct pvr_cmd_buffer *const cmd_buffer,
 
    buffer_slice_size = buffer_image_height * buffer_row_length *
                        vk_format_get_blocksize(dst_format);
+
+   buffer_slice_size = align(buffer_slice_size, buffer_alignment);
 
    max_depth_slice = region->imageExtent.depth + region->imageOffset.z;
 
@@ -1216,7 +1225,9 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
    const VkImageAspectFlags aspect_mask = region->imageSubresource.aspectMask;
 
    VkFormat src_format = pvr_get_copy_format(image->vk.format, aspect_mask);
+   const uint32_t buffer_alignment = 1;
    VkFormat dst_format;
+
 
    /* From the Vulkan spec:
     *
@@ -1249,6 +1260,7 @@ pvr_copy_image_to_buffer_region(struct pvr_cmd_buffer *const cmd_buffer,
    return pvr_copy_image_to_buffer_region_format(cmd_buffer,
                                                  image,
                                                  buffer_dev_addr,
+                                                 buffer_alignment,
                                                  region,
                                                  src_format,
                                                  dst_format);
@@ -1776,9 +1788,8 @@ static VkResult pvr_clear_color_attachment_static(
    const bool uses_tile_buffer = mrt_resource->type ==
                                  USC_MRT_RESOURCE_TYPE_MEMORY;
    const struct pvr_pds_clear_attachment_program_info *clear_attachment_program;
-   struct pvr_pds_pixel_shader_sa_program texture_program;
    uint32_t pds_state[PVR_PDS_STATE_LENGTH];
-   struct pvr_suballoc_bo *pds_texture_program_bo;
+   struct pvr_pds_upload pds_texture_upload;
    struct pvr_static_clear_ppp_template template;
    struct pvr_suballoc_bo *const_shareds_buffer;
    uint64_t pds_texture_program_addr;
@@ -1820,31 +1831,24 @@ static VkResult pvr_clear_color_attachment_static(
    if (result != VK_SUCCESS)
       return result;
 
-   texture_program =
-      (struct pvr_pds_pixel_shader_sa_program){ .num_texture_dma_kicks = 1,
-                                                .texture_dma_address = {
-                                                   [0] = const_shareds_buffer
-                                                            ->dev_addr.addr,
-                                                } };
-
-   pvr_csb_pack (&texture_program.texture_dma_control[0],
-                 PDSINST_DOUT_FIELDS_DOUTD_SRC1,
-                 doutd_src1) {
-      doutd_src1.dest = ROGUE_PDSINST_DOUTD_DEST_COMMON_STORE;
-      doutd_src1.bsize = _PVR_CLEAR_ATTACH_DATA_COUNT;
-   }
-
    clear_attachment_program =
       &dev_clear_state->pds_clear_attachment_program_info[program_idx];
 
    /* TODO: This doesn't need to be aligned to slc size. Alignment to 4 is fine.
     * Change pvr_arch_cmd_buffer_alloc_mem() to take in an alignment?
     */
-   result = pvr_arch_cmd_buffer_alloc_mem(
+   pdsc_program *texture_uniform =
+      device->pdsc_precomp_programs.texture_uniform;
+   result = pvr_arch_cmd_buffer_upload_pds(
       cmd_buffer,
-      device->heaps.pds_heap,
-      clear_attachment_program->texture_program_data_size,
-      &pds_texture_program_bo);
+      pdsc_program_data(texture_uniform),
+      pdsc_program_data_size(texture_uniform) / sizeof(uint32_t),
+      16,
+      NULL,
+      0,
+      16,
+      16,
+      &pds_texture_upload);
    if (result != VK_SUCCESS) {
       list_del(&const_shareds_buffer->link);
       pvr_bo_suballoc_free(const_shareds_buffer);
@@ -1852,14 +1856,14 @@ static VkResult pvr_clear_color_attachment_static(
       return result;
    }
 
-   buffer = pvr_bo_suballoc_get_map_addr(pds_texture_program_bo);
-   pds_texture_program_addr = pds_texture_program_bo->dev_addr.addr -
-                              device->heaps.pds_heap->base_addr.addr;
+   buffer = pvr_bo_suballoc_get_map_addr(pds_texture_upload.pvr_bo);
+   pds_texture_program_addr = pds_texture_upload.data_offset;
 
-   pvr_pds_generate_pixel_shader_sa_texture_state_data(
-      &texture_program,
-      buffer,
-      &device->pdevice->dev_info);
+   struct pdsc_texture_uniform_arguments args = {
+      .buffer_addr = const_shareds_buffer->dev_addr.addr,
+      .buffer_count = _PVR_CLEAR_ATTACH_DATA_COUNT,
+   };
+   pdsc_patch_texture_uniform(texture_uniform, &args, buffer);
 
    pvr_csb_pack (&pds_state[PVR_STATIC_CLEAR_PPP_PDS_TYPE_SHADERBASE],
                  TA_STATE_PDS_SHADERBASE,
@@ -1870,18 +1874,19 @@ static VkResult pvr_clear_color_attachment_static(
    pvr_csb_pack (&pds_state[PVR_STATIC_CLEAR_PPP_PDS_TYPE_TEXUNICODEBASE],
                  TA_STATE_PDS_TEXUNICODEBASE,
                  texunicodebase) {
-      texunicodebase.addr = clear_attachment_program->texture_program_offset;
+      texunicodebase.addr = PVR_DEV_ADDR(
+         device->pdsc_precomp_programs.texture_uniform_code.code_offset);
    }
 
    pvr_csb_pack (&pds_state[PVR_STATIC_CLEAR_PPP_PDS_TYPE_SIZEINFO1],
                  TA_STATE_PDS_SIZEINFO1,
                  sizeinfo1) {
       sizeinfo1.pds_texturestatesize = DIV_ROUND_UP(
-         clear_attachment_program->texture_program_data_size,
+         pdsc_program_data_size(texture_uniform),
          ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_TEXTURESTATESIZE_UNIT_SIZE);
 
       sizeinfo1.pds_tempsize =
-         DIV_ROUND_UP(clear_attachment_program->texture_program_pds_temps_count,
+         DIV_ROUND_UP(pdsc_program_temps_used(texture_uniform),
                       ROGUE_TA_STATE_PDS_SIZEINFO1_PDS_TEMPSIZE_UNIT_SIZE);
    }
 
@@ -1928,9 +1933,6 @@ static VkResult pvr_clear_color_attachment_static(
       &template,
       &pvr_bo);
    if (result != VK_SUCCESS) {
-      list_del(&pds_texture_program_bo->link);
-      pvr_bo_suballoc_free(pds_texture_program_bo);
-
       list_del(&const_shareds_buffer->link);
       pvr_bo_suballoc_free(const_shareds_buffer);
 
@@ -2211,9 +2213,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
 
    for (uint32_t i = 0; i < attachment_count; i++) {
       const VkClearAttachment *attachment = &attachments[i];
-      struct pvr_pds_vertex_shader_program pds_program;
       struct pvr_pds_upload pds_program_upload = { 0 };
-      uint64_t current_base_array_layer = ~0;
       VkResult result;
       float depth;
 
@@ -2353,47 +2353,7 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
       else
          depth = 1.0f;
 
-      if (vs_has_rt_id_output) {
-         const struct pvr_device_static_clear_state *dev_clear_state =
-            cmd_buffer->device->static_clear_state;
-         const struct pvr_suballoc_bo *multi_layer_vert_bo =
-            dev_clear_state->usc_multi_layer_vertex_shader_bo;
-
-         /* We can't use the device's passthrough pds program since it doesn't
-          * have iterate_instance_id enabled. We'll be uploading code sections
-          * per each clear rect.
-          */
-
-         /* TODO: See if we can allocate all the code section memory in one go.
-          * We'd need to make sure that changing instance_id_modifier doesn't
-          * change the code section size.
-          * Also check if we can reuse the same code segment for each rect.
-          * Seems like the instance_id_modifier is written into the data section
-          * and used by the pds ADD instruction that way instead of it being
-          * embedded into the code section.
-          */
-
-         pvr_pds_clear_rta_vertex_shader_program_init_base(&pds_program,
-                                                           multi_layer_vert_bo);
-      } else {
-         /* We can reuse the device's code section but we'll need to upload data
-          * sections so initialize the program.
-          */
-         pvr_pds_clear_vertex_shader_program_init_base(
-            &pds_program,
-            cmd_buffer->device->static_clear_state->usc_vertex_shader_bo);
-
-         pds_program_upload.code_offset =
-            cmd_buffer->device->static_clear_state->pds.code_offset;
-         /* TODO: The code size doesn't get used by pvr_clear_vdm_state() maybe
-          * let's change its interface to make that clear and not set this?
-          */
-         pds_program_upload.code_size =
-            cmd_buffer->device->static_clear_state->pds.code_size;
-      }
-
       for (uint32_t j = 0; j < rect_count; j++) {
-         struct pvr_pds_upload pds_program_data_upload;
          const VkClearRect *clear_rect = &rects[j];
          struct pvr_suballoc_bo *vertices_bo;
          uint32_t vdm_cs_size_in_dw;
@@ -2428,52 +2388,20 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
          list_add(&vertices_bo->link, &cmd_buffer->bo_list);
 
          if (vs_has_rt_id_output) {
-            if (current_base_array_layer != clear_rect->baseArrayLayer) {
-               const uint32_t base_array_layer = clear_rect->baseArrayLayer;
-               struct pvr_pds_upload pds_program_code_upload;
-
-               result =
-                  pvr_pds_clear_rta_vertex_shader_program_create_and_upload_code(
-                     &pds_program,
-                     cmd_buffer,
-                     base_array_layer,
-                     &pds_program_code_upload);
-               if (result != VK_SUCCESS) {
-                  pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
-                  return;
-               }
-
-               pds_program_upload.code_offset =
-                  pds_program_code_upload.code_offset;
-               /* TODO: The code size doesn't get used by pvr_clear_vdm_state()
-                * maybe let's change its interface to make that clear and not
-                * set this?
-                */
-               pds_program_upload.code_size = pds_program_code_upload.code_size;
-
-               current_base_array_layer = base_array_layer;
-            }
-
-            result =
-               pvr_pds_clear_rta_vertex_shader_program_create_and_upload_data(
-                  &pds_program,
-                  cmd_buffer,
-                  vertices_bo,
-                  &pds_program_data_upload);
-            if (result != VK_SUCCESS)
-               return;
-         } else {
-            result = pvr_pds_clear_vertex_shader_program_create_and_upload_data(
-               &pds_program,
-               cmd_buffer,
+            result = pvr_pds_clear_rta_vertex_shader_program_create_and_upload(
+               cmd_buffer->device,
+               cmd_buffer->device->static_clear_state->usc_vertex_shader_bo,
                vertices_bo,
-               &pds_program_data_upload);
-            if (result != VK_SUCCESS)
-               return;
+               &pds_program_upload);
+         } else {
+            result = pvr_pds_clear_vertex_shader_program_create_and_upload(
+               cmd_buffer->device,
+               cmd_buffer->device->static_clear_state->usc_vertex_shader_bo,
+               vertices_bo,
+               &pds_program_upload);
          }
-
-         pds_program_upload.data_offset = pds_program_data_upload.data_offset;
-         pds_program_upload.data_size = pds_program_data_upload.data_size;
+         if (result != VK_SUCCESS)
+            return;
 
          vdm_cs_size_in_dw =
             pvr_clear_vdm_state_get_size_in_dw(dev_info,
@@ -2489,9 +2417,8 @@ static void pvr_clear_attachments(struct pvr_cmd_buffer *cmd_buffer,
             return;
          }
 
-         pvr_pack_clear_vdm_state(dev_info,
+         pvr_pack_clear_vdm_state(cmd_buffer->device,
                                   &pds_program_upload,
-                                  pds_program.temps_used,
                                   4,
                                   vs_output_size_in_bytes,
                                   clear_rect->layerCount,

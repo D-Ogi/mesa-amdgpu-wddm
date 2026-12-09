@@ -62,6 +62,23 @@ dzn_image_destroy(struct dzn_image *image,
    vk_free2(&device->vk.alloc, pAllocator, image);
 }
 
+static D3D12_RESOURCE_ALLOCATION_INFO
+dzn_image_get_allocation_info(struct dzn_device *device,
+                              const struct dzn_image *image)
+{
+   if (device->dev12 && image->castable_format_count > 0) {
+      D3D12_RESOURCE_DESC1 desc1;
+      memcpy(&desc1, &image->desc, sizeof(image->desc));
+      memset(&desc1.SamplerFeedbackMipRegion, 0, sizeof(desc1.SamplerFeedbackMipRegion));
+      return dzn_ID3D12Device12_GetResourceAllocationInfo3(device->dev12, 0, 1, &desc1,
+                                                           &image->castable_format_count,
+                                                           (const DXGI_FORMAT *const *) &image->castable_formats,
+                                                           NULL);
+   }
+
+   return dzn_ID3D12Device4_GetResourceAllocationInfo(device->dev, 0, 1, &image->desc);
+}
+
 static VkResult
 dzn_image_create(struct dzn_device *device,
                  const VkImageCreateInfo *pCreateInfo,
@@ -70,10 +87,12 @@ dzn_image_create(struct dzn_device *device,
 {
    struct dzn_physical_device *pdev =
       container_of(device->vk.physical, struct dzn_physical_device, vk);
+   bool relaxed_casting =
+      dzn_physical_device_supports_relaxed_format_casting(pdev);
    VkFormat *compat_formats = NULL;
    uint32_t compat_format_count = 0;
 
-   if (pdev->options12.RelaxedFormatCastingSupported) {
+   if (relaxed_casting) {
       VkResult ret =
          vk_image_create_get_format_list(&device->vk, pCreateInfo, pAllocator,
                                          &compat_formats, &compat_format_count);
@@ -120,11 +139,15 @@ dzn_image_create(struct dzn_device *device,
    image->castable_formats = castable_formats;
    image->castable_format_count = 0;
    for (uint32_t i = 0; i < compat_format_count; i++) {
-      castable_formats[image->castable_format_count] =
+      DXGI_FORMAT dxgi_fmt =
          dzn_image_get_dxgi_format(pdev, compat_formats[i], usage, 0);
+      if (dxgi_fmt == DXGI_FORMAT_UNKNOWN)
+         continue;
+      if (pCreateInfo->samples > 1 &&
+          !dzn_dxgi_format_supports_msaa(pdev, dxgi_fmt, pCreateInfo->samples))
+         continue;
 
-      if (castable_formats[image->castable_format_count] != DXGI_FORMAT_UNKNOWN)
-         image->castable_format_count++;
+      castable_formats[image->castable_format_count++] = dxgi_fmt;
    }
 
    vk_free2(&device->vk.alloc, pAllocator, compat_formats);
@@ -204,7 +227,7 @@ dzn_image_create(struct dzn_device *device,
    }
 
    if ((image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
-       !pdev->options12.RelaxedFormatCastingSupported)
+       !relaxed_casting)
       image->desc.Format = dzn_get_typeless_dxgi_format(image->desc.Format);
 
    if (image->desc.SampleDesc.Count > 1)
@@ -239,13 +262,44 @@ dzn_image_create(struct dzn_device *device,
    }
 
    /* Images with TRANSFER_DST can be cleared or passed as a blit/resolve
-    * destination. Both operations require the RT or DS cap flags.
+    * destination. Both operations require the RT or DS cap flags. D3D12
+    * also requires RT or DS flags on all multisampled resources.
     */
-   if ((usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+   if (((usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        image->desc.SampleDesc.Count > 1) &&
        image->vk.tiling == VK_IMAGE_TILING_OPTIMAL) {
-
       D3D12_FEATURE_DATA_FORMAT_SUPPORT dfmt_info =
          dzn_physical_device_get_format_support(pdev, pCreateInfo->format, pCreateInfo->flags);
+      /* For uncompressed MSAA images with EXTENDED_USAGE + MUTABLE_FORMAT
+       * (e.g. E5B9G9R9 or B4G4R4A4), the base DXGI format may not support
+       * MSAA render targets even though its castable view formats do, so
+       * D3D12 would reject resource allocation/creation. Pick a same-size
+       * byte/word UNORM base format instead of a float format like R32_FLOAT:
+       * vkCmdClearColorImage cannot copy-clear MSAA resources and instead
+       * clears via ClearRenderTargetView in image->desc.Format, where a
+       * float format would corrupt bit patterns that alias signaling NaNs
+       * (e.g. E5B9G9R9 (0, 0, 0.95) -> 0x7f980000).
+       */
+      if (image->desc.SampleDesc.Count > 1 && relaxed_casting &&
+          dfmt_info.Format != image->desc.Format &&
+          !vk_format_is_depth_or_stencil(pCreateInfo->format) &&
+          !vk_format_is_block_compressed(pCreateInfo->format) &&
+          (!dzn_dxgi_format_supports_msaa(pdev, image->desc.Format, image->desc.SampleDesc.Count) ||
+           !(dzn_physical_device_get_format_support(pdev, pCreateInfo->format, 0).Support1 &
+             D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET))) {
+         DXGI_FORMAT unorm_fmt = dfmt_info.Format;
+         switch (util_format_get_blocksize(pfmt)) {
+         case 1: unorm_fmt = DXGI_FORMAT_R8_UNORM; break;
+         case 2: unorm_fmt = DXGI_FORMAT_R16_UNORM; break;
+         case 4: unorm_fmt = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+         case 8: unorm_fmt = DXGI_FORMAT_R16G16B16A16_UNORM; break;
+         default: break;
+         }
+         image->desc.Format =
+            dzn_dxgi_format_supports_msaa(pdev, unorm_fmt, image->desc.SampleDesc.Count) ?
+            unorm_fmt : dfmt_info.Format;
+      }
+
       if (dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) {
          image->desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
          image->valid_access |= D3D12_BARRIER_ACCESS_RENDER_TARGET;
@@ -254,16 +308,25 @@ dzn_image_create(struct dzn_device *device,
                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) == D3D12_RESOURCE_FLAG_NONE) {
          image->desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
          image->valid_access |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
-      } else if (dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) {
+      } else if (image->desc.SampleDesc.Count == 1 &&
+                 (dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)) {
          image->desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
          image->valid_access |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
       }
    }
 
    if (pCreateInfo->sharingMode == VK_SHARING_MODE_CONCURRENT &&
+       image->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
        !(image->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
        image->desc.SampleDesc.Count == 1)
       image->desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+
+   image->allocation_info = dzn_image_get_allocation_info(device, image);
+   if (image->allocation_info.SizeInBytes == UINT64_MAX) {
+      dzn_image_destroy(image, pAllocator);
+      return vk_errorf(device, VK_ERROR_UNKNOWN,
+                       "D3D12 failed to determine image allocation requirements");
+   }
 
    *out = dzn_image_to_handle(image);
    return VK_SUCCESS;
@@ -521,6 +584,7 @@ dzn_image_get_dsv_desc(const struct dzn_image *image,
 
 D3D12_RENDER_TARGET_VIEW_DESC
 dzn_image_get_rtv_desc(const struct dzn_image *image,
+                       VkFormat format,
                        const VkImageSubresourceRange *range,
                        uint32_t level)
 {
@@ -529,7 +593,7 @@ dzn_image_get_rtv_desc(const struct dzn_image *image,
    uint32_t layer_count = dzn_get_layer_count(image, range);
    D3D12_RENDER_TARGET_VIEW_DESC rtv_desc = {
       .Format =
-         dzn_image_get_dxgi_format(pdev, image->vk.format,
+         dzn_image_get_dxgi_format(pdev, format,
                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                                    VK_IMAGE_ASPECT_COLOR_BIT),
    };
@@ -891,22 +955,9 @@ dzn_GetImageMemoryRequirements2(VkDevice _device,
       }
    }
 
-   D3D12_RESOURCE_ALLOCATION_INFO info;
-   if (device->dev12 && image->castable_format_count > 0) {
-      D3D12_RESOURCE_DESC1 desc1;
-      memcpy(&desc1, &image->desc, sizeof(image->desc));
-      memset(&desc1.SamplerFeedbackMipRegion, 0, sizeof(desc1.SamplerFeedbackMipRegion));
-      info = dzn_ID3D12Device12_GetResourceAllocationInfo3(device->dev12, 0, 1, &desc1,
-                                                           &image->castable_format_count,
-                                                           (const DXGI_FORMAT *const *) &image->castable_formats,
-                                                           NULL);
-   } else {
-      info = dzn_ID3D12Device4_GetResourceAllocationInfo(device->dev, 0, 1, &image->desc);
-   }
-
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
-      .size = info.SizeInBytes,
-      .alignment = info.Alignment,
+      .size = image->allocation_info.SizeInBytes,
+      .alignment = image->allocation_info.Alignment,
       .memoryTypeBits =
          dzn_physical_device_get_mem_type_mask_for_resource(pdev, &image->desc,
                                                             image->vk.external_handle_types != 0),

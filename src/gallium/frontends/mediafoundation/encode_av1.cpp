@@ -320,15 +320,12 @@ CDX12EncHMFT::PrepareForEncodeHelper( LPDX12EncodeContext pDX12EncodeContext,
                                       uint32_t moveRegionFrameNum )
 {
    HRESULT hr = S_OK;
-   hr;
    pipe_av1_enc_picture_desc *pPicInfo = &pDX12EncodeContext->encoderPicInfo.av1enc;
    // Initialize raw headers array
    pPicInfo->raw_headers = UTIL_DYNARRAY_INIT;
 
    const reference_frames_tracker_frame_descriptor_av1 *cur_frame_desc = nullptr;
 
-   uint32_t height_in_blocks = 0;
-   uint32_t width_in_blocks = 0;
    uint32_t rate_ctrl_active_layer_index = 0;
 
    pPicInfo->requested_metadata = m_EncoderCapabilities.m_HWSupportedMetadataFlags;
@@ -377,10 +374,6 @@ CDX12EncHMFT::PrepareForEncodeHelper( LPDX12EncodeContext pDX12EncodeContext,
       pPicInfo->roi.region[0].height =
          ( pDX12EncodeContext->video_roi_area.rect.bottom - pDX12EncodeContext->video_roi_area.rect.top );
    }
-
-   // Slices data
-   height_in_blocks = ( ( pDX12EncodeContext->pPipeVideoBuffer->height + 15 ) >> 4 );
-   width_in_blocks = ( ( pDX12EncodeContext->pPipeVideoBuffer->width + 15 ) >> 4 );
 
    // Rate control
    // Currently frame_descriptor_h26x decides which temporal layer the current frame is on (e.g temporal_id)
@@ -658,10 +651,12 @@ CDX12EncHMFT::CreateGOPTracker( uint32_t textureWidth, uint32_t textureHeight )
    // Validate logic expression (m_uiMaxLongTermReferences != 0) => (m_uiBFrameCount == 0)
    CHECKBOOL_GOTO( ( m_uiMaxLongTermReferences == 0 ) || ( m_uiBFrameCount == 0 ), MF_E_OUT_OF_RANGE, done );
 
-   // Ensure that the number of long term references is <= than the max supported by HW
-   CHECKBOOL_GOTO( ( m_uiMaxLongTermReferences <= m_EncoderCapabilities.m_uiMaxHWSupportedLongTermReferences ),
-                   MF_E_OUT_OF_RANGE,
-                   done );
+   if( m_uiMaxLongTermReferences > 0 )
+   {
+      CHECKBOOL_GOTO( m_EncoderCapabilities.m_uiMaxHWSupportedLongTermReferences >= 1,
+                      E_INVALIDARG,
+                      done );
+   }
 
    assert( m_uiBFrameCount == 0 );
    assert( m_uiMaxNumRefFrame == m_pPipeVideoCodec->max_references );
@@ -720,6 +715,8 @@ CDX12EncHMFT::ConvertAVEncVProfileToPipeVideoProfile( struct vl_screen *vlScreen
          break;
       case eAVEncAV1VProfile_Main_420_10:
          pipeProfile = PIPE_VIDEO_PROFILE_AV1_MAIN;
+         break;
+      default:
          break;
    }
 

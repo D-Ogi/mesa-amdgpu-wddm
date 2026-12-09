@@ -391,6 +391,7 @@ iris_init_screen_caps(struct iris_screen *screen)
    caps->max_stream_output_interleaved_components = IRIS_MAX_SOL_BINDINGS;
    caps->glsl_feature_level =
    caps->glsl_feature_level_compatibility = 460;
+   caps->fs_sample_variables = true;
    /* 3DSTATE_CONSTANT_XS requires the start of UBOs to be 32B aligned */
    caps->constant_buffer_offset_alignment = 32;
    caps->min_map_buffer_alignment = IRIS_MAP_BUFFER_ALIGNMENT;
@@ -482,7 +483,7 @@ iris_init_screen_caps(struct iris_screen *screen)
     * The easy way to go about this is to take the highest address and simply
     * shift it right by one, so the highest valid address bit gets unset.
     */
-   caps->max_vma = intel_48b_address(UINT64_MAX) >> 1;
+   caps->max_vma = intel_uncanonical_address(screen->devinfo, UINT64_MAX) >> 1;
 
    /* We could implement two-sided color via SBE attribute swizzling but
     * opt to use common NIR lowering instead of maintaining the complexity
@@ -731,7 +732,7 @@ iris_screen_create(int fd, const struct pipe_screen_config *config)
    if (!screen->workaround_bo)
       return NULL;
 
-   screen->breakpoint_bo = iris_bo_alloc(screen->bufmgr, "breakpoint", 4, 4,
+   screen->breakpoint_bo = iris_bo_alloc(screen->bufmgr, "breakpoint", 8, 8,
                                          IRIS_MEMZONE_OTHER, BO_ALLOC_ZEROED);
    if (!screen->breakpoint_bo)
       return NULL;
@@ -773,6 +774,12 @@ iris_screen_create(int fd, const struct pipe_screen_config *config)
       driQueryOptioni(config->options, "generated_indirect_threshold");
    screen->driconf.disable_threaded_context =
       driQueryOptionb(config->options, "intel_disable_threaded_context");
+   screen->driconf.sample_d_performance =
+      driQueryOptioni(config->options, "intel_sample_d_performance");
+   screen->driconf.intel_tbimr_poly_trigger_width =
+      driQueryOptioni(config->options, "intel_tbimr_poly_trigger_width");
+   screen->driconf.intel_tbimr_poly_trigger_height =
+      driQueryOptioni(config->options, "intel_tbimr_poly_trigger_height");
 
    screen->precompile = debug_get_bool_option("shader_precompile", true);
 

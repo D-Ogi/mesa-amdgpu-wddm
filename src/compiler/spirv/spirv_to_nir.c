@@ -17,8 +17,8 @@
 #include "util/u_string.h"
 #include "util/u_debug.h"
 #include "util/u_printf.h"
+#include "util/string_buffer.h"
 #include "util/mesa-blake3.h"
-#include "util/stack_array.h"
 
 #include <stdio.h>
 
@@ -59,6 +59,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .CooperativeMatrixConversionsNV = true,
    .CooperativeMatrixTensorAddressingNV = true,
    .CooperativeMatrixBlockLoadsNV = true,
+   .CooperativeMatrixDecodeVectorNV = true,
    .CoreBuiltinsARM = true,
    .CullDistance = true,
    .DemoteToHelperInvocation = true,
@@ -161,6 +162,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .SampleRateShading = true,
    .Shader = true,
    .ShaderClockKHR = true,
+   .ShaderEarlyAndLateFragmentTestsEXT = true,
    .ShaderEnqueueAMDX = true,
    .ShaderLayer = true,
    .ShaderNonUniformEXT = true,
@@ -1488,7 +1490,8 @@ vtn_type_get_nir_type(struct vtn_builder *b, struct vtn_type *type,
       case vtn_base_type_struct: {
          bool need_new_struct = false;
          const uint32_t num_fields = type->length;
-         STACK_ARRAY(struct glsl_struct_field, fields, num_fields);
+         struct glsl_struct_field *fields =
+            vtn_zalloc_array(b, struct glsl_struct_field, num_fields);
          for (unsigned i = 0; i < num_fields; i++) {
             fields[i] = *glsl_get_struct_field_data(type->type, i);
             const struct glsl_type *field_nir_type =
@@ -1515,7 +1518,6 @@ vtn_type_get_nir_type(struct vtn_builder *b, struct vtn_type *type,
             result = type->type;
          }
 
-         STACK_ARRAY_FINISH(fields);
          return result;
       }
 
@@ -2186,7 +2188,8 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
       val->type->offsets = vtn_alloc_array(b, unsigned, num_fields);
       val->type->packed = false;
 
-      STACK_ARRAY(struct glsl_struct_field, fields, count);
+      struct glsl_struct_field *fields =
+         vtn_zalloc_array(b, struct glsl_struct_field, num_fields);
       for (unsigned i = 0; i < num_fields; i++) {
          val->type->members[i] = vtn_get_type(b, w[i + 2]);
          const char *name = NULL;
@@ -2243,7 +2246,6 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
                                             val->type->packed);
       }
 
-      STACK_ARRAY_FINISH(fields);
       break;
    }
 
@@ -3804,10 +3806,11 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
       val->image = vtn_alloc(b, struct vtn_image_pointer);
 
       val->image->image = vtn_nir_deref(b, w[3]);
-      val->image->coord = get_image_coord(b, w[4], val->image->image->type);
+      val->image->type = type->pointed->glsl_image;
+      val->image->coord = get_image_coord(b, w[4], type->pointed->glsl_image);
       val->image->sample = vtn_get_nir_ssa(b, w[5]);
       val->image->lod = nir_imm_int(&b->nb, 0);
-      val->image->format = type->image_format;
+      val->image->format = type->pointed->image_format;
       return;
    } else if (opcode == SpvOpUntypedImageTexelPointerEXT) {
       struct vtn_type *type = vtn_get_value_type(b, w[3]);
@@ -3818,6 +3821,7 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
       val->image->image = nir_build_deref_cast(&b->nb, vtn_get_nir_ssa(b, w[4]),
                                                nir_var_image,
                                                type->glsl_image, 0);
+      val->image->type = type->glsl_image;
       val->image->coord = get_image_coord(b, w[5], val->image->image->type);
       val->image->sample = vtn_get_nir_ssa(b, w[6]);
       val->image->lod = nir_imm_int(&b->nb, 0);
@@ -3873,6 +3877,7 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
    case SpvOpImageQuerySizeLod:
       res_val = vtn_untyped_value(b, w[3]);
       image.image = vtn_get_image(b, w[3], &access, &image_format);
+      image.type = image.image->type;
       image.format = image_format;
       image.coord = NULL;
       image.sample = NULL;
@@ -3886,6 +3891,7 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
    case SpvOpImageQuerySize:
       res_val = vtn_untyped_value(b, w[3]);
       image.image = vtn_get_image(b, w[3], &access, &image_format);
+      image.type = image.image->type;
       image.format = image_format;
       image.coord = NULL;
       image.sample = NULL;
@@ -3896,6 +3902,7 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
    case SpvOpImageSparseRead: {
       res_val = vtn_untyped_value(b, w[3]);
       image.image = vtn_get_image(b, w[3], &access, &image_format);
+      image.type = image.image->type;
       image.format = image_format;
       image.coord = get_image_coord(b, w[4], image.image->type);
 
@@ -3914,7 +3921,6 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
                      "MakeTexelVisible requires NonPrivateTexel to also be set.");
          uint32_t arg = image_operand_arg(b, w, count, 5,
                                           SpvImageOperandsMakeTexelVisibleMask);
-         semantics = SpvMemorySemanticsMakeVisibleMask;
          scope = vtn_constant_uint(b, w[arg]);
       }
 
@@ -3937,6 +3943,7 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
    case SpvOpImageWrite: {
       res_val = vtn_untyped_value(b, w[1]);
       image.image = vtn_get_image(b, w[1], &access, &image_format);
+      image.type = image.image->type;
       image.format = image_format;
       image.coord = get_image_coord(b, w[2], image.image->type);
 
@@ -3957,7 +3964,6 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
                      "MakeTexelAvailable requires NonPrivateTexel to also be set.");
          uint32_t arg = image_operand_arg(b, w, count, 4,
                                           SpvImageOperandsMakeTexelAvailableMask);
-         semantics = SpvMemorySemanticsMakeAvailableMask;
          scope = vtn_constant_uint(b, w[arg]);
       }
 
@@ -4031,10 +4037,10 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
       nir_intrinsic_set_atomic_op(intrin, translate_atomic_op(opcode));
 
    intrin->src[0] = nir_src_for_ssa(&image.image->def);
-   nir_intrinsic_set_image_dim(intrin, glsl_get_sampler_dim(image.image->type));
-   nir_intrinsic_set_image_array(intrin,
-      glsl_sampler_type_is_array(image.image->type));
+   nir_intrinsic_set_image_dim(intrin, glsl_get_sampler_dim(image.type));
+   nir_intrinsic_set_image_array(intrin, glsl_sampler_type_is_array(image.type));
    nir_intrinsic_set_format(intrin, image.format);
+   b->wa_image_function_vars |= nir_deref_mode_is(image.image, nir_var_function_temp);
 
    switch (opcode) {
    case SpvOpImageQueryLevels:
@@ -4145,6 +4151,17 @@ vtn_handle_image(struct vtn_builder *b, SpvOp opcode,
    SpvMemorySemanticsMask before_semantics;
    SpvMemorySemanticsMask after_semantics;
    vtn_split_barrier_semantics(b, semantics, &before_semantics, &after_semantics);
+
+   /* Unlike memory semantics of barriers, MakeTexelVisible/Available apply to
+    * this access, so visibility happens before the read and availability after
+    * the write.
+    */
+   if (operands & SpvImageOperandsMakeTexelVisibleMask)
+      before_semantics |= SpvMemorySemanticsMakeVisibleMask |
+                          SpvMemorySemanticsImageMemoryMask;
+   if (operands & SpvImageOperandsMakeTexelAvailableMask)
+      after_semantics |= SpvMemorySemanticsMakeAvailableMask |
+                         SpvMemorySemanticsImageMemoryMask;
 
    if (before_semantics)
       vtn_emit_memory_barrier(b, scope, before_semantics);
@@ -5424,6 +5441,10 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
 
    case SpvExecutionModeStencilRefReplacingEXT:
       vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
+      if (b->shader->info.fs.stencil_front_layout == FRAG_STENCIL_LAYOUT_NONE)
+         b->shader->info.fs.stencil_front_layout = FRAG_STENCIL_LAYOUT_ANY;
+      if (b->shader->info.fs.stencil_back_layout == FRAG_STENCIL_LAYOUT_NONE)
+         b->shader->info.fs.stencil_back_layout = FRAG_STENCIL_LAYOUT_ANY;
       break;
 
    case SpvExecutionModeDerivativeGroupQuadsKHR:
@@ -5551,6 +5572,7 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
       break;
 
    case SpvExecutionModeEarlyAndLateFragmentTestsAMD:
+   case SpvExecutionModeEarlyAndLateFragmentTestsEXT:
       vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
       b->shader->info.fs.early_and_late_fragment_tests = true;
       break;
@@ -6353,6 +6375,7 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
       break;
 
    case SpvOpVariable:
+   case SpvOpUntypedVariableKHR:
    case SpvOpLoad:
    case SpvOpStore:
    case SpvOpCopyMemory:
@@ -7138,39 +7161,98 @@ can_remove(nir_variable *var, void *data)
 static void
 create_shader_name(struct vtn_builder *b)
 {
-   struct nir_spirv_specialization *spec = b->specialization;
-   /* A ralloc string rather than a u_memstream: this runs for every shader with specialization constants, and on
-    * Windows a memstream is a temporary file.
-    */
-   char *str = spec ? ralloc_strdup(b->shader, "") : NULL;
-   if (str) {
-      size_t len = 0;
-      for (unsigned i = 0; i < spec->num_entries; i++) {
-         struct nir_spirv_specialization_entry *entry = &spec->entries[i];
-         ralloc_asprintf_rewrite_tail(&str, &len, "spec[%u] =", entry->id);
-         for (unsigned j = 0; j < entry->size;) {
-            if (entry->size - j >= 4) {
-               uint32_t v;
-               memcpy(&v, entry->data + j, 4);
-               ralloc_asprintf_rewrite_tail(&str, &len, " 0x%.8"PRIx32, v);
-               j += 4;
-            } else if (entry->size - j >= 2) {
-               uint16_t v;
-               memcpy(&v, entry->data + j, 2);
-               ralloc_asprintf_rewrite_tail(&str, &len, " 0x%.4"PRIx16, v);
-               j += 2;
-            } else {
-               ralloc_asprintf_rewrite_tail(&str, &len, " 0x%"PRIx8, entry->data[j]);
-               j++;
-            }
-         }
-         ralloc_asprintf_rewrite_tail(&str, &len, "\n");
-      }
+   b->shader->info.name = ralloc_strdup(b->shader, b->source_file);
 
-      b->shader->info.spec = str;
+   struct nir_spirv_specialization *spec = b->specialization;
+   if (!spec || spec->num_entries == 0)
+      return;
+
+   struct _mesa_string_buffer *buf = _mesa_string_buffer_create(b, 0);
+   for (unsigned i = 0; i < spec->num_entries; i++) {
+      struct nir_spirv_specialization_entry *entry = &spec->entries[i];
+      _mesa_string_buffer_printf(buf, "spec[%u] =", entry->id);
+      for (unsigned j = 0; j < entry->size;) {
+         if (entry->size - j >= 4) {
+            uint32_t v;
+            memcpy(&v, entry->data + j, 4);
+            _mesa_string_buffer_printf(buf, " 0x%.8"PRIx32, v);
+            j += 4;
+         } else if (entry->size - j >= 2) {
+            uint16_t v;
+            memcpy(&v, entry->data + j, 2);
+            _mesa_string_buffer_printf(buf, " 0x%.4"PRIx16, v);
+            j += 2;
+         } else {
+            _mesa_string_buffer_printf(buf, " 0x%"PRIx8, entry->data[j]);
+            j++;
+         }
+      }
+      _mesa_string_buffer_append_char(buf, '\n');
    }
 
-   b->shader->info.name = ralloc_strdup(b->shader, b->source_file);
+   ralloc_steal(b->shader, buf->buf);
+   b->shader->info.spec = buf->buf;
+   _mesa_string_buffer_destroy(buf);
+}
+
+/* DXC has a bug which can cause it to create Function variables and store
+ * OpTypeImage values to them and pass that variable's pointer to
+ * OpImageTexelPointer.
+ *
+ * We rewrite stores to this variable to store the descriptor index instead.
+ *
+ * This pass assumes that the stores are before the atomics, and that only one
+ * nir_var_image variable is used for each nir_var_function_temp variable.
+ */
+static bool
+fixup_dxc_image_derefs(nir_builder *b, nir_intrinsic_instr *intrin, void *ht)
+{
+   struct hash_table *image_stores = ht;
+
+   if (intrin->intrinsic == nir_intrinsic_store_deref) {
+      nir_deref_instr *img = nir_src_as_deref(intrin->src[1]);
+      if (!img || !nir_deref_mode_is(img, nir_var_image))
+         return false;
+
+      nir_variable *var = nir_intrinsic_get_var(intrin, 0);
+      if (!var || var->data.mode != nir_var_function_temp)
+         return false;
+
+      assert(var->type == &glsl_type_builtin_uint);
+
+      if (img->deref_type == nir_deref_type_array)
+         nir_src_rewrite(&intrin->src[1], img->arr.index.ssa);
+      else
+         assert(img->deref_type == nir_deref_type_var);
+
+      nir_variable *img_var = nir_deref_instr_get_variable(img);
+      struct hash_entry *entry = _mesa_hash_table_search(image_stores, var);
+      if (entry)
+         assert(entry->data == img_var);
+      _mesa_hash_table_insert(image_stores, var, img_var);
+   } else if (intrin->intrinsic == nir_intrinsic_image_deref_atomic ||
+              intrin->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
+      nir_variable *var = nir_intrinsic_get_var(intrin, 0);
+      if (!var || var->data.mode != nir_var_function_temp)
+         return false;
+
+      struct hash_entry *entry = _mesa_hash_table_search(image_stores, var);
+      assert(entry);
+
+      b->cursor = nir_before_instr(&intrin->instr);
+
+      nir_variable *img_var = entry->data;
+      nir_deref_instr *deref = nir_build_deref_var(b, img_var);
+      if (glsl_type_is_array(img_var->type)) {
+         nir_def *idx = nir_load_deref(b, nir_src_as_deref(intrin->src[0]));
+         deref = nir_build_deref_array(b, deref, idx);
+      }
+
+      nir_src_rewrite(&intrin->src[0], &deref->def);
+      return true;
+   }
+
+   return false;
 }
 
 nir_shader *
@@ -7440,8 +7522,16 @@ spirv_to_nir(const uint32_t *words, size_t word_count,
     * https://gitlab.freedesktop.org/mesa/mesa/-/issues/11585
     */
    if (mesa_shader_stage_is_rt(b->shader->info.stage)) {
-      NIR_PASS(_, b->shader, nir_remove_dead_variables, nir_var_shader_call_data,
+      NIR_PASS(_, b->shader, nir_remove_dead_variables, nir_var_shader_call_data_in,
                NULL);
+   }
+
+   if (b->wa_image_function_vars) {
+      struct hash_table image_stores;
+      _mesa_pointer_hash_table_init(&image_stores, NULL);
+      nir_shader_intrinsics_pass(b->shader, &fixup_dxc_image_derefs,
+                                 nir_metadata_none, &image_stores);
+      _mesa_hash_table_fini(&image_stores, NULL);
    }
 
    nir_validate_shader(b->shader, "after spirv cfg");

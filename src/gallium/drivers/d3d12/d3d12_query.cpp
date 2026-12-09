@@ -155,7 +155,7 @@ d3d12_create_query(struct pipe_context *pctx,
       }
       if (FAILED(screen->dev->CreateQueryHeap(&desc,
                                               IID_PPV_ARGS(&query->subqueries[i].query_heap)))) {
-         FREE(query);
+         d3d12_destroy_query(query);
          return NULL;
       }
 
@@ -163,6 +163,10 @@ d3d12_create_query(struct pipe_context *pctx,
       unsigned buffer_size = query->subqueries[i].query_size * query->subqueries[i].num_queries;
       u_suballocator_alloc(&ctx->query_allocator, buffer_size, 256,
                            &query->subqueries[i].buffer_offset, &query->subqueries[i].buffer);
+      if (!query->subqueries[i].buffer) {
+         d3d12_destroy_query(query);
+         return NULL;
+      }
 
       query->subqueries[i].active = (query_type == PIPE_QUERY_TIMESTAMP);
    }
@@ -173,10 +177,13 @@ d3d12_create_query(struct pipe_context *pctx,
 void
 d3d12_destroy_query(struct d3d12_query *query)
 {
-   pipe_resource *predicate = &query->predicate->base.b;
-   pipe_resource_reference(&predicate, NULL);
+   if (query->predicate) {
+      pipe_resource *predicate = &query->predicate->base.b;
+      pipe_resource_reference(&predicate, NULL);
+   }
    for (unsigned i = 0; i < num_sub_queries(query->type, query->index); ++i) {
-      query->subqueries[i].query_heap->Release();
+      if (query->subqueries[i].query_heap)
+         query->subqueries[i].query_heap->Release();
       pipe_resource_reference(&query->subqueries[i].buffer, NULL);
    }
    FREE(query);
@@ -258,7 +265,7 @@ accumulate_subresult_cpu(struct d3d12_context *ctx, struct d3d12_query *q_parent
       case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM3:
          if (q_parent->type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE ||
              q_parent->type == PIPE_QUERY_SO_OVERFLOW_PREDICATE) {
-            result->b = results_so[i].NumPrimitivesWritten != results_so[i].PrimitivesStorageNeeded;
+            result->b |= results_so[i].NumPrimitivesWritten != results_so[i].PrimitivesStorageNeeded;
          } else {
             result->so_statistics.num_primitives_written += results_so[i].NumPrimitivesWritten;
             result->so_statistics.primitives_storage_needed += results_so[i].PrimitivesStorageNeeded;
@@ -366,8 +373,8 @@ static void
 accumulate_subresult_gpu(struct d3d12_context *ctx, struct d3d12_query *q_parent,
                          unsigned sub_query)
 {
-   d3d12_compute_transform_save_restore save;
-   d3d12_save_compute_transform_state(ctx, &save);
+   assert(ctx->queries_disabled);
+   struct d3d12_query_impl *q = &q_parent->subqueries[sub_query];
 
    d3d12_compute_transform_key key;
    memset(&key, 0, sizeof(key));
@@ -379,36 +386,47 @@ accumulate_subresult_gpu(struct d3d12_context *ctx, struct d3d12_query *q_parent
    key.query_resolve.single_subquery_index = sub_query;
    key.query_resolve.is_signed = false;
    key.query_resolve.timestamp_multiplier = 1.0;
-   ctx->base.bind_compute_state(&ctx->base, d3d12_get_compute_transform(ctx, &key));
+   struct d3d12_shader_selector *cs = d3d12_get_compute_transform(ctx, &key);
+   if (!cs) {
+      q->accumulate_failed_submit_id = ctx->submit_id;
+      return;
+   }
 
-   ctx->transform_state_vars[0] = q_parent->subqueries[sub_query].curr_query;
+   d3d12_compute_transform_save_restore save;
+   d3d12_save_compute_transform_state(ctx, &save);
+
+   ctx->base.bind_compute_state(&ctx->base, cs);
+
+   ctx->transform_state_vars[0] = q->curr_query;
    ctx->transform_state_vars[1] = 0;
    ctx->transform_state_vars[2] = 0;
    ctx->transform_state_vars[3] = 0;
    ctx->transform_state_vars[4] = 0;
 
    pipe_shader_buffer new_cs_ssbos[1];
-   new_cs_ssbos[0].buffer = q_parent->subqueries[sub_query].buffer;
-   new_cs_ssbos[0].buffer_offset = q_parent->subqueries[sub_query].buffer_offset;
-   new_cs_ssbos[0].buffer_size = q_parent->subqueries[sub_query].query_size * q_parent->subqueries[sub_query].num_queries;
+   new_cs_ssbos[0].buffer = q->buffer;
+   new_cs_ssbos[0].buffer_offset = q->buffer_offset;
+   new_cs_ssbos[0].buffer_size = q->query_size * q->num_queries;
    ctx->base.set_shader_buffers(&ctx->base, MESA_SHADER_COMPUTE, 0, 1, new_cs_ssbos, 1);
 
    pipe_grid_info grid = {};
    grid.block[0] = grid.block[1] = grid.block[2] = 1;
    grid.grid[0] = grid.grid[1] = grid.grid[2] = 1;
-   ctx->base.launch_grid(&ctx->base, &grid);
+   if (d3d12_launch_grid_internal(ctx, &grid)) {
+      q->curr_query = 1;
+      q->accumulate_failed_submit_id = 0;
+   } else {
+      q->accumulate_failed_submit_id = ctx->submit_id;
+   }
 
    d3d12_restore_compute_transform_state(ctx, &save);
 }
 
-static void
+static bool
 accumulate_result_gpu(struct d3d12_context *ctx, struct d3d12_query *q,
                       struct pipe_resource *dst, uint32_t dst_offset,
                       int index, enum pipe_query_value_type result_type)
 {
-   d3d12_compute_transform_save_restore save;
-   d3d12_save_compute_transform_state(ctx, &save);
-
    d3d12_compute_transform_key key;
    memset(&key, 0, sizeof(key));
    key.type = d3d12_compute_transform_type::query_resolve;
@@ -419,7 +437,14 @@ accumulate_result_gpu(struct d3d12_context *ctx, struct d3d12_query *q,
    key.query_resolve.single_result_field_offset = index;
    key.query_resolve.is_signed = result_type == PIPE_QUERY_TYPE_I32 || result_type == PIPE_QUERY_TYPE_I64;
    key.query_resolve.timestamp_multiplier = d3d12_screen(ctx->base.screen)->timestamp_multiplier;
-   ctx->base.bind_compute_state(&ctx->base, d3d12_get_compute_transform(ctx, &key));
+   struct d3d12_shader_selector *cs = d3d12_get_compute_transform(ctx, &key);
+   if (!cs)
+      return false;
+
+   d3d12_compute_transform_save_restore save;
+   d3d12_save_compute_transform_state(ctx, &save);
+
+   ctx->base.bind_compute_state(&ctx->base, cs);
 
    pipe_shader_buffer new_cs_ssbos[5];
    uint32_t num_ssbos = 0;
@@ -438,26 +463,26 @@ accumulate_result_gpu(struct d3d12_context *ctx, struct d3d12_query *q,
    new_cs_ssbos[num_ssbos].buffer_offset = 0;
    new_cs_ssbos[num_ssbos].buffer_size = dst->width0;
    num_ssbos++;
-   
+
    ctx->base.set_shader_buffers(&ctx->base, MESA_SHADER_COMPUTE, 0, num_ssbos, new_cs_ssbos, 1 << (num_ssbos - 1));
 
    pipe_grid_info grid = {};
    grid.block[0] = grid.block[1] = grid.block[2] = 1;
    grid.grid[0] = grid.grid[1] = grid.grid[2] = 1;
-   ctx->base.launch_grid(&ctx->base, &grid);
+   bool dispatched = d3d12_launch_grid_internal(ctx, &grid);
 
    d3d12_restore_compute_transform_state(ctx, &save);
+   return dispatched;
 }
 
 static void
 begin_subquery(struct d3d12_context *ctx, struct d3d12_query *q_parent, unsigned sub_query)
 {
    struct d3d12_query_impl *q = &q_parent->subqueries[sub_query];
-   if (q->curr_query == q->num_queries) {
-      /* Accumulate current results and store in first slot */
-      accumulate_subresult_gpu(ctx, q_parent, sub_query);
-      q->curr_query = 1;
-   }
+   assert(!q->active);
+   assert(q->curr_query <= q->num_queries);
+   if (q->curr_query == q->num_queries)
+      return;
 
    ctx->cmdlist->BeginQuery(q->query_heap, q->d3d12qtype, q->curr_query);
    ctx->has_commands = true;
@@ -468,8 +493,10 @@ static void
 begin_query(struct d3d12_context *ctx, struct d3d12_query *q_parent, bool restart)
 {
    for (unsigned i = 0; i < num_sub_queries(q_parent->type, q_parent->index); ++i) {
-      if (restart)
+      if (restart) {
          q_parent->subqueries[i].curr_query = 0;
+         q_parent->subqueries[i].accumulate_failed_submit_id = 0;
+      }
 
       if (!subquery_should_be_active(ctx, q_parent, i))
          continue;
@@ -480,24 +507,15 @@ begin_query(struct d3d12_context *ctx, struct d3d12_query *q_parent, bool restar
 
 
 static void
-begin_timer_query(struct d3d12_context *ctx, struct d3d12_query *q_parent, bool restart)
+begin_timer_query(struct d3d12_context *ctx, struct d3d12_query *q_parent)
 {
    struct d3d12_query_impl *q = &q_parent->subqueries[0];
 
    /* For PIPE_QUERY_TIME_ELAPSED we record one time with BeginQuery and one in
     * EndQuery, so we need two query slots */
-   unsigned query_index = 2 * q->curr_query;
+   q->curr_query = 0;
 
-   if (restart) {
-      q->curr_query = 0;
-      query_index = 0;
-   } else if (query_index == q->num_queries) {
-      /* Accumulate current results and store in first slot */
-      accumulate_subresult_gpu(ctx, q_parent, 0);
-      q->curr_query = 1;
-   }
-
-   ctx->cmdlist->EndQuery(q->query_heap, q->d3d12qtype, query_index);
+   ctx->cmdlist->EndQuery(q->query_heap, q->d3d12qtype, 0);
    ctx->has_commands = true;
    q->active = true;
 }
@@ -511,13 +529,13 @@ d3d12_begin_query(struct pipe_context *pctx,
 
    assert(query->type != PIPE_QUERY_TIMESTAMP);
 
-   if (unlikely(query->type == PIPE_QUERY_TIME_ELAPSED))
-      begin_timer_query(ctx, query, true);
-   else {
-      begin_query(ctx, query, true);
-      list_addtail(&query->active_list, &ctx->active_queries);
+   if (unlikely(query->type == PIPE_QUERY_TIME_ELAPSED)) {
+      begin_timer_query(ctx, query);
+      return true;
    }
 
+   begin_query(ctx, query, true);
+   list_addtail(&query->active_list, &ctx->active_queries);
    return true;
 }
 
@@ -578,11 +596,18 @@ d3d12_end_query(struct pipe_context *pctx,
    struct d3d12_context *ctx = d3d12_context(pctx);
    struct d3d12_query *query = (struct d3d12_query *)q;
 
-   // Assign the sentinel and track now that the query is ended
-   query->fence_value = UINT64_MAX;
-   d3d12_batch_reference_query(d3d12_current_batch(ctx), query);
-
    end_query(ctx, query);
+
+   if (ctx->has_commands) {
+      /* Assign the sentinel and track now that the query is ended */
+      query->fence_value = UINT64_MAX;
+      d3d12_batch_reference_query(d3d12_current_batch(ctx), query);
+   } else {
+      struct d3d12_screen *screen = d3d12_screen(pctx->screen);
+      mtx_lock(&screen->submit_mutex);
+      query->fence_value = screen->fence_value;
+      mtx_unlock(&screen->submit_mutex);
+   }
 
    if (query->type != PIPE_QUERY_TIMESTAMP &&
        query->type != PIPE_QUERY_TIME_ELAPSED)
@@ -621,7 +646,7 @@ d3d12_get_query_result_resource(struct pipe_context *pctx,
       /* Write the "available" bit, which is always true */
       struct d3d12_resource *res = d3d12_resource(resource);
       d3d12_batch_reference_resource(d3d12_current_batch(ctx), res, true);
-      d3d12_transition_resource_state(ctx, res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TRANSITION_FLAG_NONE);
+      d3d12_transition_resource_state(ctx, res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TRANSITION_FLAG_INVALIDATE_BINDINGS);
       d3d12_apply_resource_states(ctx, false);
 
       D3D12_GPU_VIRTUAL_ADDRESS gpuva_base = d3d12_resource_gpu_virtual_address(res) + offset;
@@ -630,8 +655,16 @@ d3d12_get_query_result_resource(struct pipe_context *pctx,
          { gpuva_base + sizeof(uint32_t), 0 },
       };
       D3D12_WRITEBUFFERIMMEDIATE_MODE modes[2] = { D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT, D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT };
-      ctx->cmdlist8->WriteBufferImmediate(result_type == PIPE_QUERY_TYPE_I64 || result_type == PIPE_QUERY_TYPE_U64 ? 2 : 1,
+
+      if (ctx->current_predication)
+         ctx->cmdlist->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+
+      ctx->cmdlist2->WriteBufferImmediate(result_type == PIPE_QUERY_TYPE_I64 || result_type == PIPE_QUERY_TYPE_U64 ? 2 : 1,
                                           params, modes);
+      ctx->has_commands = true;
+
+      if (ctx->current_predication)
+         d3d12_enable_predication(ctx);
       return;
    }
 
@@ -650,6 +683,26 @@ d3d12_suspend_queries(struct d3d12_context *ctx)
 void
 d3d12_resume_queries(struct d3d12_context *ctx)
 {
+   /* Accumulate any full subqueries while queries are disabled before
+    * beginning any queries on the command list. Running the resolve compute
+    * shader while queries are enabled would re-enter d3d12_resume_queries()
+    * on compute-transform state restore.
+    */
+   bool queries_disabled = ctx->queries_disabled;
+   ctx->queries_disabled = true;
+
+   list_for_each_entry(struct d3d12_query, query, &ctx->active_queries, active_list) {
+      for (unsigned i = 0; i < num_sub_queries(query->type, query->index); ++i) {
+         struct d3d12_query_impl *q = &query->subqueries[i];
+         if (q->curr_query == q->num_queries &&
+             q->accumulate_failed_submit_id != ctx->submit_id &&
+             subquery_should_be_active(ctx, query, i))
+            accumulate_subresult_gpu(ctx, query, i);
+      }
+   }
+
+   ctx->queries_disabled = queries_disabled;
+
    list_for_each_entry(struct d3d12_query, query, &ctx->active_queries, active_list) {
       begin_query(ctx, query, false);
    }
@@ -661,6 +714,27 @@ d3d12_validate_queries(struct d3d12_context *ctx)
    /* Nothing to do, all queries are suspended */
    if (ctx->queries_disabled)
       return;
+
+   bool needs_accumulate = false;
+   list_for_each_entry(struct d3d12_query, query, &ctx->active_queries, active_list) {
+      for (unsigned i = 0; i < num_sub_queries(query->type, query->index); ++i) {
+         struct d3d12_query_impl *q = &query->subqueries[i];
+         if (!q->active && subquery_should_be_active(ctx, query, i) &&
+             q->curr_query == q->num_queries &&
+             q->accumulate_failed_submit_id != ctx->submit_id) {
+            needs_accumulate = true;
+            break;
+         }
+      }
+      if (needs_accumulate)
+         break;
+   }
+
+   if (needs_accumulate) {
+      d3d12_suspend_queries(ctx);
+      d3d12_resume_queries(ctx);
+      return;
+   }
 
    list_for_each_entry(struct d3d12_query, query, &ctx->active_queries, active_list) {
       for (unsigned i = 0; i < num_sub_queries(query->type, query->index); ++i) {
@@ -676,6 +750,9 @@ static void
 d3d12_set_active_query_state(struct pipe_context *pctx, bool enable)
 {
    struct d3d12_context *ctx = d3d12_context(pctx);
+   if (ctx->queries_disabled == !enable)
+      return;
+
    ctx->queries_disabled = !enable;
 
    if (enable)
@@ -693,17 +770,16 @@ d3d12_render_condition(struct pipe_context *pctx,
    struct d3d12_context *ctx = d3d12_context(pctx);
    struct d3d12_query *query = (struct d3d12_query *)pquery;
 
-   if (query == nullptr) {
+   if (query && !query->predicate)
+      query->predicate = d3d12_resource(pipe_buffer_create(pctx->screen, 0,
+                                                           PIPE_USAGE_DEFAULT, sizeof(uint64_t)));
+
+   if (!query || !query->predicate ||
+       !accumulate_result_gpu(ctx, query, &query->predicate->base.b, 0, 0, PIPE_QUERY_TYPE_U64)) {
       ctx->cmdlist->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
       ctx->current_predication = nullptr;
       return;
    }
-
-   if (!query->predicate)
-      query->predicate = d3d12_resource(pipe_buffer_create(pctx->screen, 0,
-                                                           PIPE_USAGE_DEFAULT, sizeof(uint64_t)));
-
-   accumulate_result_gpu(ctx, query, &query->predicate->base.b, 0, 0, PIPE_QUERY_TYPE_U64);
 
    d3d12_transition_resource_state(ctx, query->predicate, D3D12_RESOURCE_STATE_PREDICATION, D3D12_TRANSITION_FLAG_NONE);
    d3d12_apply_resource_states(ctx, false);

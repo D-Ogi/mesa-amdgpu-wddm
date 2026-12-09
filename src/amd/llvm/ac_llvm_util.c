@@ -10,6 +10,7 @@
 
 #include <llvm-c/Core.h>
 #include <llvm-c/Support.h>
+#include <llvm-c/Target.h>
 
 #include "c11/threads.h"
 #include "ac_llvm_util.h"
@@ -31,9 +32,12 @@ static void ac_init_llvm_target(void)
    const char *argv[] = {
       /* error messages prefix */
       "mesa",
-      "-amdgpu-atomic-optimizations=true",
-      /* image_msaa_load currently doesn't work with LLVM + GFX12 */
+#if LLVM_VERSION_MAJOR < 24
+      /* The image intrinsic optimizer merged MSAA loads with different
+       * dmasks, see llvm-project commit b53cccf32fcf.
+       */
       "-amdgpu-enable-image-intrinsic-optimizer=false",
+#endif
    };
 
    ac_reset_llvm_all_options_occurrences();
@@ -101,7 +105,9 @@ static LLVMTargetMachineRef ac_create_target_machine(enum radeon_family family,
       fprintf(stderr, "amd: LLVM doesn't support %s, bailing out...\n", subarch);
       return NULL;
    }
-   triple_len = snprintf(triple, sizeof(triple), "%s%s", subarch, vendor_os);
+   /* The mesa3d OS carries the Mesa version, e.g. amdgpu9.00-mesa-mesa3d27.0.0. */
+   const char *os_version = (tm_options & AC_TM_SUPPORTS_SPILL) ? PACKAGE_VERSION_NUMERIC : "";
+   triple_len = snprintf(triple, sizeof(triple), "%s%s%s", subarch, vendor_os, os_version);
    const char *name = "";
 #else
    triple_len = snprintf(triple, sizeof(triple), "amdgcn%s", vendor_os);
@@ -140,6 +146,15 @@ void ac_add_function_attr(LLVMContextRef ctx, LLVMValueRef function, int attr_id
    LLVMAddAttributeAtIndex(function, attr_idx, ac_get_llvm_attribute(ctx, attr));
 }
 
+void ac_add_module_flag(LLVMModuleRef module, const char *name, unsigned value)
+{
+   LLVMContextRef ctx = LLVMGetModuleContext(module);
+   LLVMValueRef md = LLVMConstInt(LLVMInt32TypeInContext(ctx), value, false);
+
+   LLVMAddModuleFlag(module, LLVMModuleFlagBehaviorError, name, strlen(name),
+                     LLVMValueAsMetadata(md));
+}
+
 void ac_dump_module(LLVMModuleRef module)
 {
    char *str = LLVMPrintModuleToString(module);
@@ -165,17 +180,21 @@ void ac_llvm_set_workgroup_size(LLVMValueRef F, unsigned size)
    LLVMAddTargetDependentFunctionAttr(F, "amdgpu-flat-work-group-size", str);
 }
 
-void ac_llvm_set_target_features(LLVMValueRef F, struct ac_llvm_context *ctx, bool wgp_mode)
+void ac_llvm_set_target_features(LLVMValueRef F, struct ac_llvm_context *ctx, bool wgp_mode,
+                                 bool record_asm)
 {
    char features[2048];
 
-   snprintf(features, sizeof(features), "+dumpcode%s%s",
+   snprintf(features, sizeof(features), "%s%s%s",
+            record_asm ? ",+dumpcode" : "",
             /* Wave32 is the default. */
             ctx->gfx_level >= GFX10 && ctx->wave_size == 64 ?
                ",+wavefrontsize64,-wavefrontsize32" : "",
             ctx->gfx_level >= GFX10 && !wgp_mode ? ",+cumode" : "");
 
-   LLVMAddTargetDependentFunctionAttr(F, "target-features", features);
+   /* Skip the leading comma. */
+   if (features[0])
+      LLVMAddTargetDependentFunctionAttr(F, "target-features", features + 1);
 }
 
 bool ac_init_llvm_compiler(struct ac_llvm_compiler *compiler, enum radeon_family family,

@@ -215,26 +215,22 @@ enum ir3_const_alloc_type {
    IR3_CONST_ALLOC_PREAMBLE = 5,
    /* Vulkan, inline uniforms loaded into consts in the preamble.*/
    IR3_CONST_ALLOC_GLOBAL = 6,
-   /* OpenGL, pre-a6xx; pointers to UBOs */
+   /* OpenGL, pre-a5xx; pointers to UBOs */
    IR3_CONST_ALLOC_UBO_PTRS = 7,
-   /* OpenGL, a5xx only; needed to calculate pixel offset, but only
-    * for images that have image_{load,store,size,atomic*} intrinsics.
-    */
-   IR3_CONST_ALLOC_IMAGE_DIMS = 8,
    /* OpenGL, TFBO addresses only for vs on a3xx/a4xx */
-   IR3_CONST_ALLOC_TFBO = 9,
+   IR3_CONST_ALLOC_TFBO = 8,
    /* Common, stage-dependent primitive params:
     *  vs, gs: uvec4(primitive_stride, vertex_stride, 0, 0)
     *  hs, ds: uvec4(primitive_stride, vertex_stride,
     *                patch_stride, patch_vertices_in)
     *          uvec4(tess_param_base, tess_factor_base)
     */
-   IR3_CONST_ALLOC_PRIMITIVE_PARAM = 10,
+   IR3_CONST_ALLOC_PRIMITIVE_PARAM = 9,
    /* Common, mapping from varying location to offset. */
-   IR3_CONST_ALLOC_PRIMITIVE_MAP = 11,
+   IR3_CONST_ALLOC_PRIMITIVE_MAP = 10,
    /* For SSBO emulation */
-   IR3_CONST_ALLOC_BINDLESS_BASE_ADDRS = 12,
-   IR3_CONST_ALLOC_MAX = 13,
+   IR3_CONST_ALLOC_BINDLESS_BASE_ADDRS = 11,
+   IR3_CONST_ALLOC_MAX = 12,
 };
 
 struct ir3_const_allocation {
@@ -259,17 +255,6 @@ ir3_const_can_upload(const struct ir3_const_allocations *const_alloc,
    return const_alloc->consts[type].size_vec4 > 0 &&
           const_alloc->consts[type].offset_vec4 < shader_const_size_vec4;
 }
-
-struct ir3_const_image_dims {
-   uint32_t mask;  /* bitmask of images that have image_store */
-   uint32_t count; /* number of consts allocated */
-   /* three const allocated per image which has image_store:
-      *  + cpp         (bytes per pixel)
-      *  + pitch       (y pitch)
-      *  + array_pitch (z pitch)
-      */
-   uint32_t off[IR3_MAX_SHADER_IMAGES];
-};
 
 struct ir3_imm_const_state {
    unsigned size;
@@ -303,8 +288,6 @@ struct ir3_const_state {
    struct ir3_driver_ubo primitive_map_ubo, primitive_param_ubo;
 
    struct ir3_const_allocations allocs;
-
-   struct ir3_const_image_dims image_dims;
 
    /* State of ubo access lowered to push consts: */
    struct ir3_ubo_analysis_state ubo_state;
@@ -868,6 +851,9 @@ struct ir3_shader_variant {
     */
    bool fb_read;
 
+   /* without bindless, the fb-read slots: fb_read_base + render target */
+   int fb_read_base;
+
    /* do we have one or more SSBO instructions: */
    bool has_ssbo;
 
@@ -989,6 +975,7 @@ struct ir3_shader_variant {
          unsigned req_local_mem;
          bool force_linear_dispatch;
          bool round_robin_mode;
+         bool writes_3d_image;
          uint32_t local_invocation_id;
          uint32_t work_group_id;
       } cs;
@@ -1514,6 +1501,51 @@ ir3_shader_branchstack_hw(const struct ir3_shader_variant *v)
       return v->branchstack;
 
    return align(MIN2(v->branchstack, v->compiler->max_branchstack), 2);
+}
+
+/* Z column order (SP_CS_WGE_CNTL.WORKGROUPRASTORDERZFIRSTEN) launches all
+ * workgroups along z of one (x, y) back to back, which keeps data shared by
+ * neighbouring slices in the cache. When writing a 3D image, launching slice by
+ * slice gives better cache locality if a workgroup spans several slices, or if
+ * a slice is small. num_groups is NULL when it is not known.
+ */
+static inline bool
+ir3_cs_z_column_order(const struct ir3_shader_variant *v,
+                      const uint16_t *local_size, const uint32_t *num_groups)
+{
+   if (!v->cs.writes_3d_image)
+      return true;
+   if (local_size[2] > 1)
+      return false;
+   if (!num_groups)
+      return true;
+
+   /* Assuming the CS reads some data per invocation shared across z, a larger
+    * slice reads more than the cache holds, and z column order keeps that data
+    * cached.
+    */
+   uint64_t slice_size =
+      (uint64_t)num_groups[0] * local_size[0] * num_groups[1] * local_size[1];
+   return slice_size > 16384;
+}
+
+/* The GPU launches workgroups in tiles of WGTILEWIDTH x WGTILEHEIGHT
+ * workgroups. Without z column order, pick the smallest tile height that
+ * makes a tile a multiple of 16 invocations tall, i.e. 16 / gcd(local_size_y, 16).
+ * When invocations map to texels, tiles then line up with UBWC macrotiles,
+ * which are 16 texels tall for most formats. The blob does the same.
+ */
+static inline unsigned
+ir3_cs_wg_tile_height(unsigned local_size_y, bool z_column_order)
+{
+   assert(local_size_y > 0);
+   if (z_column_order) {
+      return (local_size_y % 8 == 0)   ? 3
+             : (local_size_y % 4 == 0) ? 5
+             : (local_size_y % 2 == 0) ? 9
+                                       : 17;
+   }
+   return 16 >> MIN2(ffs(local_size_y) - 1, 4);
 }
 
 ENDC;

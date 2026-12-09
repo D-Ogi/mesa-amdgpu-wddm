@@ -72,6 +72,10 @@ resolve_supported(const struct pipe_blit_info *info)
    if (src->dxgi_format != dst->dxgi_format)
       return false;
 
+   if (info->src.format != info->src.resource->format ||
+       info->dst.format != info->dst.resource->format)
+      return false;
+
    if (util_format_is_pure_integer(src->base.b.format))
       return false;
 
@@ -403,11 +407,9 @@ get_stencil_resolve_fs(struct d3d12_context *ctx, bool no_flip)
    pos_in->data.location = VARYING_SLOT_POS; // VARYING_SLOT_VAR0?
    nir_def *pos = nir_load_var(&b, pos_in);
 
-   nir_def *pos_src;
+   nir_def *pos_src = nir_f2i32(&b, nir_trim_vector(&b, pos, 2));
 
-   if (no_flip)
-      pos_src = pos;
-   else {
+   if (!no_flip) {
       nir_tex_instr *txs = nir_tex_instr_create(b.shader, 1);
       txs->op = nir_texop_txs;
       txs->sampler_dim = GLSL_SAMPLER_DIM_MS;
@@ -418,23 +420,19 @@ get_stencil_resolve_fs(struct d3d12_context *ctx, bool no_flip)
       nir_def_init(&txs->instr, &txs->def, 2, 32);
       nir_builder_instr_insert(&b, &txs->instr);
 
-      pos_src = nir_vec4(&b,
-                         nir_channel(&b, pos, 0),
-                         /*Height - pos_dest.y - 1*/
-                         nir_fsub(&b,
-                                  nir_fsub(&b,
-                                           nir_channel(&b, nir_i2f32(&b, &txs->def), 1),
-                                           nir_channel(&b, pos, 1)),
-                                  nir_imm_float(&b, 1.0)),
-                         nir_channel(&b, pos, 2),
-                         nir_channel(&b, pos, 3));
+      /* Height - pos_dest.y - 1 */
+      nir_def *y_flipped = nir_iadd_imm(&b,
+                                        nir_isub(&b,
+                                                 nir_channel(&b, &txs->def, 1),
+                                                 nir_channel(&b, pos_src, 1)),
+                                        -1);
+      pos_src = nir_vec2(&b, nir_channel(&b, pos_src, 0), y_flipped);
    }
 
    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
    tex->sampler_dim = GLSL_SAMPLER_DIM_MS;
    tex->op = nir_texop_txf_ms;
-   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
-                                     nir_trim_vector(&b, nir_f2i32(&b, pos_src), 2));
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, pos_src);
    tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_imm_int(&b, 0)); /* just use first sample */
    tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, tex_deref);
    tex->dest_type = nir_type_uint32;
@@ -634,6 +632,8 @@ d3d12_blit(struct pipe_context *pctx,
            const struct pipe_blit_info *info)
 {
    struct d3d12_context *ctx = d3d12_context(pctx);
+   enum mesa_prim saved_initial_api_prim = ctx->initial_api_prim;
+   ctx->initial_api_prim = MESA_PRIM_COUNT;
 
    if (!info->render_condition_enable && ctx->current_predication) {
       if (D3D12_DEBUG_BLIT & d3d12_debug)
@@ -693,6 +693,8 @@ d3d12_blit(struct pipe_context *pctx,
             debug_printf("D3D12 BLIT: Re-enable predication\n");
       }
    }
+
+   ctx->initial_api_prim = saved_initial_api_prim;
 }
 
 void

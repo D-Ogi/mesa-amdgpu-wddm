@@ -117,6 +117,7 @@ def has_access(format):
         'r16g16_r16b16_422_unorm',
         'x6r10x6g10_x6r10x6b10_422_unorm',
         'x6g10_x6b10x6r10_420_unorm',
+        'x6r10_x6g10x6b10_420_unorm',
         'x4g12_x4b12x4r12_420_unorm',
         'x6g10_x6b10x6r10_422_unorm',
         'y8_400_unorm',
@@ -305,8 +306,14 @@ def write_format_enum(formats):
     print('   /* Formats with a fixed little-endian byte order. */', file=sys.stdout3)
     write_le_byte_order_enum_section(le_formats)
 
-    print('   PIPE_FORMAT_COUNT,', file=sys.stdout3)
     print('};', file=sys.stdout3)
+    print('', file=sys.stdout3)
+
+    print('#if UTIL_ARCH_BIG_ENDIAN', file=sys.stdout3)
+    print('#define PIPE_FORMAT_COUNT %d' % (len(formats)), file=sys.stdout3)
+    print('#else', file=sys.stdout3)
+    print('#define PIPE_FORMAT_COUNT %d' % (len(formats) - len(le_formats)), file=sys.stdout3)
+    print('#endif', file=sys.stdout3)
 
 def write_format_aliases(formats):
     for f in formats:
@@ -428,7 +435,9 @@ def write_get_plane_format(formats):
         'G8B8': 'RG88',
         'B8G8': 'GR88',
         'B8R8': 'GR88',
+        'X6R10': 'X6R10',
         'X6G10': 'X6R10',
+        'X6G10X6B10': 'X6R10X6G10',
         'X6B10X6R10': 'X6R10X6G10',
         'X4G12': 'X4R12',
         'X4B12X4R12': 'X4R12X4G12',

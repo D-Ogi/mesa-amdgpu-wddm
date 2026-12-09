@@ -251,15 +251,14 @@ nir_shader_add_variable(nir_shader *shader, nir_variable *var)
    case nir_var_system_value:
    case nir_var_mem_push_const:
    case nir_var_mem_constant:
-   case nir_var_shader_call_data:
+   case nir_var_shader_call_data_in:
+   case nir_var_shader_call_data_out:
    case nir_var_ray_hit_attrib:
    case nir_var_mem_task_payload:
    case nir_var_mem_node_payload:
    case nir_var_mem_node_payload_in:
    case nir_var_mem_global:
-   case nir_var_mem_pixel_local_in:
-   case nir_var_mem_pixel_local_out:
-   case nir_var_mem_pixel_local_inout:
+   case nir_var_mem_pixel_local:
    case nir_var_resource_heap:
    case nir_var_sampler_heap:
       break;
@@ -938,7 +937,8 @@ nir_cmat_call_op_params(nir_cmat_call_op op, nir_function *callee)
 }
 
 nir_cmat_call_instr *
-nir_cmat_call_instr_create(nir_shader *shader, nir_cmat_call_op op, nir_function *callee)
+nir_cmat_call_instr_create(nir_shader *shader, nir_cmat_call_op op, nir_function *callee,
+			   nir_function *decode_vec_fn)
 {
    const unsigned num_params = nir_cmat_call_op_params(op, callee);
    nir_cmat_call_instr *instr =
@@ -946,6 +946,7 @@ nir_cmat_call_instr_create(nir_shader *shader, nir_cmat_call_op op, nir_function
                        sizeof(nir_cmat_call_instr) + sizeof(nir_src) * num_params);
 
    instr->callee = callee;
+   instr->decode_vec_fn = decode_vec_fn;
    instr->op = op;
    instr->num_params = num_params;
    for (unsigned i = 0; i < num_params; i++)
@@ -1661,7 +1662,7 @@ nir_src_is_always_uniform(nir_src src)
 }
 
 nir_block *
-nir_src_get_block(nir_src *src)
+nir_src_get_block(const nir_src *src)
 {
    if (nir_src_is_if(src))
       return nir_cf_node_cf_tree_prev(&nir_src_use_if(src)->cf_node);
@@ -2158,6 +2159,18 @@ nir_block_get_following_loop(nir_block *block)
    return nir_cf_node_as_loop(next_node);
 }
 
+nir_loop *
+nir_find_next_loop(nir_block *block)
+{
+   for (; block; block = nir_block_cf_tree_next(block)) {
+      nir_loop *loop = nir_block_get_following_loop(block);
+      if (loop)
+         return loop;
+   }
+
+   return NULL;
+}
+
 static int
 compare_block_index(const void *p1, const void *p2)
 {
@@ -2249,6 +2262,16 @@ nir_index_instrs(nir_function_impl *impl)
    return index;
 }
 
+nir_loop *
+nir_get_loop_from_first_loop_block(nir_block *block)
+{
+   nir_cf_node *parent = block->cf_node.parent;
+
+   return parent->type == nir_cf_node_loop &&
+          block == nir_loop_first_block(nir_cf_node_as_loop(parent)) ?
+            nir_cf_node_as_loop(parent) : NULL;
+}
+
 void
 nir_shader_clear_pass_flags(nir_shader *shader)
 {
@@ -2257,6 +2280,11 @@ nir_shader_clear_pass_flags(nir_shader *shader)
          nir_foreach_instr(instr, block) {
             instr->pass_flags = 0;
          }
+
+         nir_loop *loop = nir_get_loop_from_first_loop_block(block);
+
+         if (loop)
+            loop->pass_flags = 0;
       }
    }
 }
@@ -2832,12 +2860,27 @@ nir_system_value_from_instr(nir_instr *instr)
       if (intr->intrinsic == nir_intrinsic_load_deref) {
          nir_variable *var = nir_intrinsic_get_var(intr, 0);
 
-         if (var->data.mode == nir_var_system_value)
+         if (var && var->data.mode == nir_var_system_value)
             return var->data.location;
       }
    }
 
    return SYSTEM_VALUE_MAX;
+}
+
+bool
+nir_def_is_invocation_id(const nir_shader *shader, nir_def *def)
+{
+   if (def->num_components != 1)
+      return false;
+
+   nir_scalar scalar = nir_scalar_resolved(def, 0);
+   if (shader->info.stage == MESA_SHADER_TESS_CTRL &&
+       shader->info.tess.tcs_vertices_out == 1 && nir_scalar_is_zero(scalar))
+      return true;
+
+   return nir_system_value_from_instr(nir_def_instr(scalar.def)) ==
+          SYSTEM_VALUE_INVOCATION_ID;
 }
 
 void
@@ -3018,6 +3061,33 @@ nir_instr_can_speculate(nir_instr *instr)
    }
 
    return false;
+}
+
+bool
+nir_instr_can_change_active_invocations(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+      /* Disabling invocations is change. */
+      return true;
+   case nir_intrinsic_trace_ray:
+   case nir_intrinsic_execute_callable:
+   case nir_intrinsic_report_ray_intersection:
+      /* These are allowed to completely change the set of active invocations. */
+      return true;
+   default:
+      return false;
+   }
 }
 
 nir_src *
@@ -3551,7 +3621,8 @@ nir_tex_instr_result_size(const nir_tex_instr *instr)
       return 1;
 
    case nir_texop_descriptor_amd:
-      return instr->sampler_dim == GLSL_SAMPLER_DIM_BUF ? 4 : 8;
+      /* Variable number of components: 4 or 8. */
+      return 0;
 
    case nir_texop_sampler_descriptor_amd:
       return 4;
@@ -3894,7 +3965,9 @@ nir_slot_is_sysval_output(gl_varying_slot slot, mesa_shader_stage next_shader)
              slot == VARYING_SLOT_PRIMITIVE_SHADING_RATE ||
              /* NV_mesh_shader_only */
              slot == VARYING_SLOT_PRIMITIVE_COUNT ||
-             slot == VARYING_SLOT_PRIMITIVE_INDICES;
+             slot == VARYING_SLOT_PRIMITIVE_INDICES ||
+             /* EXT_mesh_shader_only */
+             slot == VARYING_SLOT_CULL_PRIMITIVE;
 
    case MESA_SHADER_TESS_EVAL:
       return slot == VARYING_SLOT_TESS_LEVEL_OUTER ||

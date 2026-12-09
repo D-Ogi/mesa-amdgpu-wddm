@@ -6,7 +6,6 @@ import operator
 import torch
 
 from executorch.exir.backend.backend_details import ExportedProgram
-from executorch.exir.backend.canonical_partitioners.pattern_op_partitioner import generate_pattern_op_partitions
 from executorch.exir.backend.partitioner import (
    DelegationSpec,
    Partitioner,
@@ -24,13 +23,181 @@ from .exir_to_gallium import (
     get_ml_device,
     is_torx_convertible,
     is_torx_supported,
+    keeps_last_axis_innermost,
     max_pool_values,
 )
-from .fold_qdq_with_annotated_qparams_pass import is_dequantize, is_quantize
+from .fold_qdq_with_annotated_qparams_pass import (
+    is_dequantize,
+    is_dequantize_per_channel,
+    is_quantize,
+)
 
 
-def _is_partitioned(node: torch.fx.Node, tag: str) -> bool:
-    return node.meta.get("delegation_tag") == tag
+def _set_bits(mask: int):
+    while mask:
+        low = mask & -mask
+        yield low.bit_length() - 1
+        mask ^= low
+
+
+class _PartitionSet:
+    def __init__(self) -> None:
+        self.parent: list[int] = []
+        self.members: list[int] = []
+        self.upstream: list[int] = []
+
+    def add(self, upstream: int) -> int:
+        partition = len(self.parent)
+        self.parent.append(partition)
+        self.members.append(1 << partition)
+        self.upstream.append(upstream)
+        return partition
+
+    def find(self, partition: int) -> int:
+        while self.parent[partition] != partition:
+            self.parent[partition] = self.parent[self.parent[partition]]
+            partition = self.parent[partition]
+        return partition
+
+    def roots(self) -> list[int]:
+        return [p for p in range(len(self.parent)) if self.parent[p] == p]
+
+    def closure(self, mask: int) -> int:
+        closed = mask
+        for partition in {self.find(bit) for bit in _set_bits(mask)}:
+            closed |= self.upstream[partition]
+        return closed
+
+    def can_merge(self, a: int, b: int) -> bool:
+        return (not self.upstream[a] & self.members[b] and
+                not self.upstream[b] & self.members[a])
+
+    def merge(self, a: int, b: int) -> int:
+        self.parent[b] = a
+        self.members[a] |= self.members[b]
+        self.upstream[a] |= self.upstream[b]
+        self.propagate(a)
+        return a
+
+    def grow_upstream(self, partition: int, upstream: int) -> None:
+        if upstream & ~self.upstream[partition]:
+            self.upstream[partition] |= upstream
+            self.propagate(partition)
+
+    def propagate(self, partition: int) -> None:
+        for other in self.roots():
+            if self.upstream[other] & self.members[partition]:
+                self.upstream[other] |= self.upstream[partition]
+
+
+def _is_tuple_item(node: torch.fx.Node) -> bool:
+    if node.op != "call_function" or node.target is not operator.getitem:
+        return False
+    return all(user.op == "call_function" and user.target is operator.getitem
+               for user in node.args[0].users)
+
+
+def _is_quantize_pair_node(node: torch.fx.Node) -> bool:
+    return is_quantize(node) or is_dequantize(node)
+
+
+def _source(node: torch.fx.Node) -> torch.fx.Node:
+    while _is_quantize_pair_node(node):
+        node = node.args[0]
+    return node
+
+
+def _is_quantised_value(node: torch.fx.Node) -> bool:
+    dtype = node_tensor_dtype(node)
+    return dtype is None or dtype == torch.int8
+
+
+def partition_supported_nodes(
+        graph_module: torch.fx.GraphModule,
+        op_support: OperatorSupportBase) -> list[list[torch.fx.Node]]:
+    submodules = dict(graph_module.named_modules())
+    partitions = _PartitionSet()
+    partition_of: dict[torch.fx.Node, int] = {}
+    upstream_of: dict[torch.fx.Node, int] = {}
+
+    for node in graph_module.graph.nodes:
+        if _is_quantize_pair_node(node):
+            continue
+
+        producers = []
+        needed = []
+        shares_dequantize = False
+        upstream = 0
+        for input_node in node.all_input_nodes:
+            source = _source(input_node)
+            if source in partition_of:
+                producer = partitions.find(partition_of[source])
+                if producer not in producers:
+                    producers.append(producer)
+                upstream |= partitions.upstream[producer]
+            else:
+                producer = None
+                upstream |= partitions.closure(upstream_of[source])
+            if is_dequantize(input_node):
+                shares_dequantize |= len(input_node.users) > 1
+            elif not _is_quantised_value(input_node):
+                needed.append(producer)
+
+        if _is_tuple_item(node):
+            supported = node.args[0] in partition_of
+        else:
+            supported = op_support.is_node_supported(submodules, node)
+        supported = supported and not shares_dequantize and all(
+            producer is not None and
+            not partitions.members[producer] & upstream
+            for producer in needed)
+
+        joined = None
+        for producer in producers:
+            if supported and not partitions.members[producer] & upstream:
+                if joined is None:
+                    joined = producer
+                else:
+                    joined = partitions.merge(joined, producer)
+            else:
+                upstream |= partitions.members[producer]
+
+        if not supported:
+            upstream_of[node] = upstream
+        elif joined is None:
+            partition_of[node] = partitions.add(upstream)
+        else:
+            partition_of[node] = joined
+            partitions.grow_upstream(joined, upstream)
+
+    operations = {partitions.find(partition)
+                  for node, partition in partition_of.items()
+                  if node.op == "call_function"}
+    roots = [root for root in partitions.roots() if root in operations]
+    for i, a in enumerate(roots):
+        if partitions.find(a) != a:
+            continue
+        for b in roots[i + 1:]:
+            if partitions.find(b) == b and partitions.can_merge(a, b):
+                partitions.merge(a, b)
+
+    for node in graph_module.graph.nodes:
+        if is_quantize(node):
+            neighbours = [node.args[0]]
+        elif is_dequantize(node):
+            neighbours = list(node.users)
+        else:
+            continue
+        found = {partitions.find(partition_of[neighbour])
+                 if neighbour in partition_of else None
+                 for neighbour in neighbours}
+        if len(found) == 1 and None not in found:
+            partition_of[node] = found.pop()
+
+    members: dict[int, list[torch.fx.Node]] = {}
+    for node, partition in partition_of.items():
+        members.setdefault(partitions.find(partition), []).append(node)
+    return list(members.values())
 
 
 PER_CHANNEL_QDQ_OPS = (
@@ -69,6 +236,37 @@ class TorxSupportedOperators(OperatorSupportBase):
     def _is_frozen_param(node: torch.fx.Node) -> bool:
         """A placeholder carrying constant weights or biases (not a user input)."""
         return node.op == "placeholder" and "from_node" in node.meta
+
+    @staticmethod
+    def _is_integer(node: torch.fx.Node) -> bool:
+        dtype = node_tensor_dtype(node)
+        return dtype is not None and not dtype.is_floating_point
+
+    @staticmethod
+    def _writes_quantised(node: torch.fx.Node) -> bool:
+        """Whether every reader of node's output quantises it."""
+        if TorxSupportedOperators._is_integer(node):
+            return True
+        activation = fused_activation(node)
+        values = max_pool_values(node)
+        for user in node.users:
+            if is_quantize(user):
+                continue
+            if user is activation or user is values:
+                if all(is_quantize(reader) for reader in user.users):
+                    continue
+            return False
+        return True
+
+    @staticmethod
+    def _is_quantised(node: torch.fx.Node) -> bool:
+        for input_node in node.all_input_nodes:
+            if not (is_dequantize(input_node) or
+                    is_dequantize_per_channel(input_node) or
+                    TorxSupportedOperators._is_frozen_param(input_node) or
+                    TorxSupportedOperators._is_integer(input_node)):
+                return False
+        return TorxSupportedOperators._writes_quantised(node)
 
     def is_node_supported(self, submodules, node: torch.fx.Node) -> bool:
 
@@ -119,7 +317,8 @@ class TorxSupportedOperators(OperatorSupportBase):
             return True
 
         ml_device = get_ml_device()
-        return is_torx_supported(node, ml_device)
+        return (is_torx_supported(node, ml_device) and
+                self._is_quantised(node))
 
 class TorxPartitioner(Partitioner):
     def __init__(self) -> None:
@@ -130,67 +329,35 @@ class TorxPartitioner(Partitioner):
             [],
         )
 
-    def _detag_boundary_nodes(self, graph_module: torch.fx.GraphModule, tag: str) -> None:
-        # Detag boundary Q/DQ just like Arm integer-only partitioning does:
-        # keep Q/DQ on the host side and delegate only int kernels.
-        for node in graph_module.graph.nodes:
-            if not _is_partitioned(node, tag):
-                continue
+    def ops_to_not_decompose(self, ep: ExportedProgram):
+        def is_quantised_linear(node: torch.fx.Node) -> bool:
+            return (keeps_last_axis_innermost(node) and
+                    all(is_dequantize(input_node) or
+                        is_dequantize_per_channel(input_node)
+                        for input_node in node.all_input_nodes) and
+                    all(is_quantize(user) for user in node.users))
 
-            is_q_node = is_quantize(node)
-            is_dq_node = is_dequantize(node)
-
-            is_boundary_q_node = (
-                is_q_node
-                and len(node.all_input_nodes) > 0
-                and not _is_partitioned(node.all_input_nodes[0], tag)
-            )
-            is_boundary_dq_node = is_dq_node and any(
-                not _is_partitioned(user, tag) for user in node.users
-            )
-
-            if is_boundary_q_node or is_boundary_dq_node:
-                node.meta.pop("delegation_tag", None)
-                continue
-
-            if not is_q_node and not is_dq_node:
-                for input_node in node.all_input_nodes:
-                    if _is_partitioned(input_node, tag):
-                        continue
-                    dtype = node_tensor_dtype(input_node)
-                    if dtype is not None and dtype != torch.int8:
-                        node.meta.pop("delegation_tag", None)
-                        break
+        return [torch.ops.aten.linear.default], is_quantised_linear
 
     def partition(self, edge_exported_program: ExportedProgram) -> PartitionResult:
         AnnotateDimOrderPass()(edge_exported_program.graph_module)
         dump_graph_support(edge_exported_program.graph_module, self.op_support)
 
         partition_tags = {}
-        partition_list = generate_pattern_op_partitions(
-            edge_exported_program.graph_module, op_support=self.op_support
+        partition_list = partition_supported_nodes(
+            edge_exported_program.graph_module, self.op_support
         )
-        for partition in partition_list:
-            delegation_tag = f"tag{partition.id}"
-            for node in partition.nodes:
-                node.meta["delegation_tag"] = delegation_tag
-
-            self._detag_boundary_nodes(edge_exported_program.graph_module, delegation_tag)
-
-            tagged_nodes = [
-                n for n in partition.nodes
-                if n.meta.get("delegation_tag") == delegation_tag
-            ]
+        for partition_id, partition_nodes in enumerate(partition_list):
             has_ml_op = any(
                 n.op == "call_function" and is_torx_convertible(n)
-                for n in tagged_nodes
+                for n in partition_nodes
             )
-
-            if not tagged_nodes or not has_ml_op:
-                for n in tagged_nodes:
-                    n.meta.pop("delegation_tag", None)
+            if not has_ml_op:
                 continue
 
+            delegation_tag = f"tag{partition_id}"
+            for node in partition_nodes:
+                node.meta["delegation_tag"] = delegation_tag
             partition_tags[delegation_tag] = self.delegation_spec
 
         graph_module = edge_exported_program.graph_module

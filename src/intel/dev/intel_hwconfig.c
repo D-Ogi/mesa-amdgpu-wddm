@@ -27,7 +27,6 @@
 #include "intel_device_info.h"
 #include "intel_hwconfig.h"
 #include "intel_hwconfig_types.h"
-#include "intel/common/intel_gem.h"
 #include "i915/intel_device_info.h"
 #include "xe/intel_device_info.h"
 
@@ -306,6 +305,9 @@ process_hwconfig_item(struct intel_device_info *devinfo,
       break;
    case INTEL_HWCONFIG_GEOMETRY_PIPES_PER_SLICE:
       DEVINFO_HWCONFIG_KV(200, num_geom_pipes, item->key, item->val[0]);
+      break;
+   case INTEL_HWCONFIG_SLM_SIZE_PER_SS_IN_KB:
+      DEVINFO_HWCONFIG(350, slm_size_per_ss_in_kb, item);
       break;
    default:
       break; /* ignore */

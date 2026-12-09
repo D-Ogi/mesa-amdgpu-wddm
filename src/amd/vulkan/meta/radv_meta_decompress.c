@@ -446,21 +446,28 @@ radv_decompress_depth_stencil(struct radv_cmd_buffer *cmd_buffer, struct radv_im
 {
    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
+   const bool use_gang = cmd_buffer->qf == RADV_QUEUE_TRANSFER;
    struct radv_barrier_data barrier = {0};
 
-   if (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE &&
-       !radv_cmd_buffer_is_transfer_gang(cmd_buffer))
+   if (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE && !use_gang)
       return;
 
    barrier.layout_transitions.depth_stencil_expand = 1;
    radv_describe_layout_transition(cmd_buffer, &barrier);
 
-   if (cmd_buffer->qf == RADV_QUEUE_GENERAL) {
+   /* We can only do draw-based decompression outside render passes. */
+   const bool use_draw_based_decompression = cmd_buffer->qf == RADV_QUEUE_GENERAL && !cmd_buffer->state.render.active;
+
+   if (use_draw_based_decompression) {
       radv_process_depth_stencil(cmd_buffer, image, subresourceRange, sample_locs);
 
       cmd_buffer->state.flush_bits |=
          AC_BARRIER_SYNC_AND_INV_DB | (pdev->info.gfx_level < GFX10 ? AC_BARRIER_SYNC_AND_INV_DB_META : 0);
    } else {
+      /* Fallback to compute because HTILE decompression on SDMA isn't possible. */
+      if (use_gang && !radv_meta_gang_compute_begin(cmd_buffer))
+         return;
+
       u_foreach_bit (i, subresourceRange->aspectMask) {
          VkImageSubresourceRange range = *subresourceRange;
          range.aspectMask = 1 << i;
@@ -471,11 +478,14 @@ radv_decompress_depth_stencil(struct radv_cmd_buffer *cmd_buffer, struct radv_im
                                          radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                                                VK_ACCESS_2_SHADER_WRITE_BIT, 0, image, &range);
       }
+
+      if (use_gang)
+         radv_meta_gang_compute_end(cmd_buffer);
    }
 
    enum radv_meta_htile_preserve_flags preserve = RADV_HTILE_PRESERVE_VRS | RADV_HTILE_DYNAMIC_ZRANGE_PRECISION;
 
-   if (cmd_buffer->qf == RADV_QUEUE_GENERAL) {
+   if (use_draw_based_decompression) {
       /* Z/S decompression via DB always sets the compression bits. */
       preserve |= RADV_HTILE_PRESERVE_Z_COMPRESSION | RADV_HTILE_PRESERVE_STENCIL_COMPRESSION;
    } else if (radv_image_decompress_htile_on_image_stores(device, image)) {

@@ -29,6 +29,7 @@
 #include "nir.h"
 #include "nir_builder.h"
 
+#include "util/u_inlines.h"
 #include "util/u_memory.h"
 
 nir_shader *
@@ -263,12 +264,13 @@ get_query_resolve(const nir_shader_compiler_options *options, const d3d12_comput
    }
 
    /* For each subquery... */
+   uint32_t base_offset = 0;
    for (uint32_t i = 0; i < key->query_resolve.num_subqueries; ++i) {
       nir_def *num_results = nir_channel(&b, state_var_data, i);
 
       uint32_t subquery_index = key->query_resolve.num_subqueries == 1 ?
          key->query_resolve.single_subquery_index : i;
-      uint32_t base_offset = 0;
+      base_offset = 0;
       uint32_t stride = 0;
       switch (key->query_resolve.pipe_query_type) {
       case PIPE_QUERY_OCCLUSION_COUNTER:
@@ -287,11 +289,11 @@ get_query_resolve(const nir_shader_compiler_options *options, const d3d12_comput
          stride = sizeof(D3D12_QUERY_DATA_SO_STATISTICS) / sizeof(UINT64);
          break;
       case PIPE_QUERY_PRIMITIVES_GENERATED:
-         if (subquery_index == 0)
+         if (subquery_index == 0) {
             stride = sizeof(D3D12_QUERY_DATA_SO_STATISTICS) / sizeof(UINT64);
-         else
+            base_offset = offsetof(D3D12_QUERY_DATA_SO_STATISTICS, PrimitivesStorageNeeded) / sizeof(UINT64);
+         } else {
             stride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) / sizeof(UINT64);
-         if (!key->query_resolve.is_resolve_in_place) {
             if (subquery_index == 1)
                base_offset = offsetof(D3D12_QUERY_DATA_PIPELINE_STATISTICS, GSPrimitives) / sizeof(UINT64);
             else if (subquery_index == 2)
@@ -305,7 +307,9 @@ get_query_resolve(const nir_shader_compiler_options *options, const d3d12_comput
          UNREACHABLE("Unhandled query resolve");
       }
 
-      if (!key->query_resolve.is_resolve_in_place && key->query_resolve.num_subqueries == 1)
+      if (!key->query_resolve.is_resolve_in_place &&
+          key->query_resolve.num_subqueries == 1 &&
+          key->query_resolve.pipe_query_type != PIPE_QUERY_PRIMITIVES_GENERATED)
          base_offset = key->query_resolve.single_result_field_offset;
 
       nir_def *base_array_index = nir_imm_int(&b, base_offset);
@@ -348,12 +352,15 @@ get_query_resolve(const nir_shader_compiler_options *options, const d3d12_comput
    /* Results are accumulated, now store the final values */
    nir_def *output_base_index = nir_channel(&b, state_var_data1, 0);
    for (uint32_t i = 0; i < num_result_values; ++i) {
-      /* When resolving in-place, resolve each field, otherwise just write the one result */
-      uint32_t field_offset = key->query_resolve.is_resolve_in_place ? i : 0;
+      /* When resolving in-place, write back to each resolved field, otherwise just write the one result */
+      uint32_t field_offset = key->query_resolve.is_resolve_in_place ? base_offset + i : 0;
 
-      /* When resolving time elapsed in-place, write [0, time], as the only special case */
+      /* When resolving time elapsed or SO overflow in-place, write [0, result]
+       * so subsequent end - start / val_a != val_b checks preserve the result. */
       if (key->query_resolve.is_resolve_in_place &&
-          key->query_resolve.pipe_query_type == PIPE_QUERY_TIME_ELAPSED) {
+          (key->query_resolve.pipe_query_type == PIPE_QUERY_TIME_ELAPSED ||
+           key->query_resolve.pipe_query_type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ||
+           key->query_resolve.pipe_query_type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE)) {
          nir_store_ssbo(&b, nir_imm_int64(&b, 0), nir_imm_int(&b, output->data.binding),
                         nir_imul_imm(&b, output_base_index, bit_size / 8), 1, (gl_access_qualifier)0, bit_size / 8, 0);
          field_offset++;
@@ -480,19 +487,20 @@ d3d12_compute_transform_cache_destroy(struct d3d12_context *ctx)
 void
 d3d12_save_compute_transform_state(struct d3d12_context *ctx, d3d12_compute_transform_save_restore *save)
 {
-   if (ctx->current_predication)
-      ctx->cmdlist->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
-
    memset(save, 0, sizeof(*save));
+
+   if (ctx->current_predication) {
+      save->current_predication = ctx->current_predication;
+      ctx->current_predication = nullptr;
+      ctx->cmdlist->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+   }
+
    save->cs = ctx->compute_state;
 
-   pipe_resource_reference(&save->cbuf0.buffer, ctx->cbufs[MESA_SHADER_COMPUTE][1].buffer);
-   save->cbuf0 = ctx->cbufs[MESA_SHADER_COMPUTE][1];
+   util_copy_constant_buffer(&save->cbuf0, &ctx->cbufs[MESA_SHADER_COMPUTE][1]);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(save->ssbos); ++i) {
-      pipe_resource_reference(&save->ssbos[i].buffer, ctx->ssbo_views[MESA_SHADER_COMPUTE][i].buffer);
-      save->ssbos[i] = ctx->ssbo_views[MESA_SHADER_COMPUTE][i];
-   }
+   for (unsigned i = 0; i < ARRAY_SIZE(save->ssbos); ++i)
+      util_copy_shader_buffer(&save->ssbos[i], &ctx->ssbo_views[MESA_SHADER_COMPUTE][i]);
 
    save->queries_disabled = ctx->queries_disabled;
    ctx->base.set_active_query_state(&ctx->base, false);
@@ -506,8 +514,14 @@ d3d12_restore_compute_transform_state(struct d3d12_context *ctx, d3d12_compute_t
    ctx->base.bind_compute_state(&ctx->base, save->cs);
 
    ctx->base.set_constant_buffer(&ctx->base, MESA_SHADER_COMPUTE, 1, &save->cbuf0);
-   ctx->base.set_shader_buffers(&ctx->base, MESA_SHADER_COMPUTE, 0, ARRAY_SIZE(save->ssbos), save->ssbos, (1u << ARRAY_SIZE(save->ssbos)) - 1);
+   util_copy_constant_buffer(&save->cbuf0, NULL);
 
-   if (ctx->current_predication)
+   ctx->base.set_shader_buffers(&ctx->base, MESA_SHADER_COMPUTE, 0, ARRAY_SIZE(save->ssbos), save->ssbos, (1u << ARRAY_SIZE(save->ssbos)) - 1);
+   for (unsigned i = 0; i < ARRAY_SIZE(save->ssbos); ++i)
+      util_copy_shader_buffer(&save->ssbos[i], NULL);
+
+   if (save->current_predication) {
+      ctx->current_predication = save->current_predication;
       d3d12_enable_predication(ctx);
+   }
 }

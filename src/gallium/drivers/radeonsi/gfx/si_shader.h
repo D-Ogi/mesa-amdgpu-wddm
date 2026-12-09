@@ -204,6 +204,19 @@ enum
    SI_SGPR_VS_VB_DESCRIPTOR_FIRST = 12,
 };
 
+union si_vbo_args {
+   struct {
+      struct ac_arg descriptors[1];
+   } gfx6;
+   struct {
+      struct ac_arg descriptors[5];
+   } gfx9;
+   struct {
+      struct ac_arg formats;
+      struct ac_arg descriptors[4];
+   } gfx13;
+};
+
 /* LLVM function parameter indices */
 enum
 {
@@ -757,7 +770,7 @@ struct si_shader_binary {
 
    char *llvm_ir_string;
 
-   const char *disasm_string;
+   char *disasm_string;
    size_t disasm_size;
 
    const unsigned *symbols;

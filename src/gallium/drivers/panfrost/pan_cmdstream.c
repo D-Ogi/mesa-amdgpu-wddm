@@ -1163,7 +1163,9 @@ panfrost_upload_image_size_sysval(struct panfrost_batch *batch,
 
    if (image->resource->target == PIPE_BUFFER) {
       unsigned blocksize = util_format_get_blocksize(image->format);
-      uniform->i[0] = image->u.buf.size / blocksize;
+      uniform->i[0] =
+         MIN2(image->u.buf.size / blocksize,
+              pan_get_max_texel_buffer_elements(PAN_ARCH));
       return;
    }
 
@@ -1567,7 +1569,9 @@ panfrost_emit_const_buf(struct panfrost_batch *batch,
          ((user_ubo_mask & ~BITFIELD_MASK(PAN_UBO_SYSVALS + 1)) >> 1);
 
    u_foreach_bit(ubo_adj, user_ubo_mask_adj & buf->enabled_mask) {
+      assert(ubo_adj < ARRAY_SIZE(buf->cb));
       unsigned ubo = ubo_adj + (ubo_adj >= sysval_ubo ? 1 : 0);
+      assert(ubo < shader->info.ubo_count);
 
       size_t usz = buf->cb[ubo_adj].buffer_size;
       uint64_t address = 0;
@@ -1720,6 +1724,52 @@ panfrost_get_tex_desc(struct panfrost_batch *batch,
 }
 #endif
 
+#if PAN_ARCH >= 7
+static void
+panfrost_set_yuv_cr_siting(struct pan_image_view *iview,
+                           const struct pipe_sampler_view *pview)
+{
+   if (!pan_format_is_yuv(iview->format))
+      return;
+
+   const struct util_format_description *desc =
+      util_format_description(iview->format);
+   bool x_co_sited = pview->chroma_siting_x == PIPE_CHROMA_SITING_0;
+   bool y_co_sited = pview->chroma_siting_y == PIPE_CHROMA_SITING_0;
+
+   if (desc->subsampling == PIPE_VIDEO_CHROMA_FORMAT_420) {
+      /* Use a chroma location centered between the luma samples by
+       * default. Most codecs use co-siting (top-left) but using the center
+       * keeps the behavior expected by importers not setting the EGL dma-buf
+       * siting attribs. */
+      if (!x_co_sited && !y_co_sited)
+         return;
+
+      iview->yuv.override_cr_siting = true;
+      if (x_co_sited && y_co_sited) {
+         /* Chroma location is at the top-left luma sample. */
+         iview->yuv.cr_siting = MALI_YUV_CR_SITING_CO_SITED;
+      } else if (x_co_sited) {
+         /* Chroma location is vertically centered between the left luma
+          * samples. */
+         iview->yuv.cr_siting = MALI_YUV_CR_SITING_CENTER_Y;
+      } else {
+         /* Chroma location is horizontally centered between the top luma
+          * samples. */
+         iview->yuv.cr_siting = MALI_YUV_CR_SITING_CENTER_X;
+      }
+   } else if (desc->subsampling == PIPE_VIDEO_CHROMA_FORMAT_422) {
+      /* The horizontal chroma resolution is halved for YUV 4:2:2 so we can
+       * ignore the Y chroma siting hint. */
+      if (!x_co_sited)
+         return;
+
+      iview->yuv.override_cr_siting = true;
+      iview->yuv.cr_siting = MALI_YUV_CR_SITING_CO_SITED;
+   }
+}
+#endif
+
 static void
 panfrost_create_sampler_view_bo(struct panfrost_sampler_view *so,
                                 struct pipe_context *pctx,
@@ -1855,6 +1905,10 @@ panfrost_create_sampler_view_bo(struct panfrost_sampler_view *so,
 #endif
 
    panfrost_set_image_view_planes(&iview, texture);
+
+#if PAN_ARCH >= 7
+   panfrost_set_yuv_cr_siting(&iview, &so->base);
+#endif
 
    unsigned size = (PAN_ARCH <= 5 ? pan_size(TEXTURE) : 0) +
                    GENX(pan_texture_estimate_payload_size)(&iview);
@@ -3835,6 +3889,11 @@ panfrost_launch_grid(struct pipe_context *pipe,
    panfrost_flush_all_batches(ctx, "Launch grid pre-barrier");
 
    struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+   if (!batch) {
+      mesa_loge("panfrost_launch_grid failed");
+      return;
+   }
+
    panfrost_launch_grid_on_batch(pipe, batch, info);
 
    panfrost_flush_all_batches(ctx, "Launch grid post-barrier");
@@ -3976,6 +4035,10 @@ panfrost_compute_copy_buffer(struct pipe_context *pctx,
    panfrost_flush_all_batches(ctx, "Compute buffer copy pre-barrier");
 
    struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+   if (!batch) {
+      mesa_loge("panfrost_compute_copy_buffer failed");
+      return;
+   }
 
    panfrost_batch_read_rsrc(batch, src);
    panfrost_batch_write_rsrc(batch, dst);
@@ -4096,6 +4159,11 @@ panfrost_mtk_detile_compute(struct panfrost_context *ctx, struct pipe_blit_info 
    panfrost_flush_all_batches(ctx, "mtk_detile pre-barrier");
 
    struct panfrost_batch *batch = panfrost_get_compute_batch(ctx);
+   if (!batch) {
+      mesa_loge("panfrost_mtk_detile_compute failed");
+      goto out_restore_res;
+   }
+
    pipe->set_shader_images(pipe, MESA_SHADER_COMPUTE, 0, 4, 0, image);
 
    /* launch the compute shader */
@@ -4132,6 +4200,7 @@ panfrost_mtk_detile_compute(struct panfrost_context *ctx, struct pipe_blit_info 
    pipe->bind_compute_state(pipe, saved_cso);
    pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, 0, &saved_const);
 
+out_restore_res:
    panfrost_resource_restore_format(pan_resource(y_src), &y_src_save);
    panfrost_resource_restore_format(pan_resource(uv_src), &uv_src_save);
    panfrost_resource_restore_format(pan_resource(y_dst), &y_dst_save);

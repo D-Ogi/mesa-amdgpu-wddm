@@ -38,66 +38,51 @@ get_intrinsic_info(nir_intrinsic_instr *intrin, nir_variable_mode *modes,
    switch (intrin->intrinsic) {
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_sparse_load:
-      *modes = nir_src_as_deref(intrin->src[0])->modes;
-      *reads = true;
-      break;
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_image_heap_load:
+   case nir_intrinsic_image_heap_sparse_load:
    case nir_intrinsic_image_deref_store:
-      *modes = nir_src_as_deref(intrin->src[0])->modes;
-      *writes = true;
-      break;
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_heap_store:
    case nir_intrinsic_image_deref_atomic:
    case nir_intrinsic_image_deref_atomic_swap:
-      *modes = nir_src_as_deref(intrin->src[0])->modes;
-      *reads = true;
-      *writes = true;
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
+      *modes = nir_var_image;
       break;
    case nir_intrinsic_load_ssbo:
-      *modes = nir_var_mem_ssbo;
-      *reads = true;
-      break;
    case nir_intrinsic_store_ssbo:
-      *modes = nir_var_mem_ssbo;
-      *writes = true;
-      break;
    case nir_intrinsic_ssbo_atomic:
    case nir_intrinsic_ssbo_atomic_swap:
       *modes = nir_var_mem_ssbo;
-      *reads = true;
-      *writes = true;
       break;
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_transpose_amd:
-      *modes = nir_var_mem_global;
-      *reads = true;
-      break;
    case nir_intrinsic_store_global:
-      *modes = nir_var_mem_global;
-      *writes = true;
-      break;
    case nir_intrinsic_global_atomic:
    case nir_intrinsic_global_atomic_swap:
       *modes = nir_var_mem_global;
-      *reads = true;
-      *writes = true;
       break;
    case nir_intrinsic_load_deref:
    case nir_intrinsic_load_deref_transpose_amd:
-      *modes = nir_src_as_deref(intrin->src[0])->modes;
-      *reads = true;
-      break;
    case nir_intrinsic_store_deref:
-      *modes = nir_src_as_deref(intrin->src[0])->modes;
-      *writes = true;
-      break;
    case nir_intrinsic_deref_atomic:
    case nir_intrinsic_deref_atomic_swap:
       *modes = nir_src_as_deref(intrin->src[0])->modes;
-      *reads = true;
-      *writes = true;
       break;
    default:
       return false;
    }
+   *reads = nir_intrinsic_infos[intrin->intrinsic].has_dest;
+   *writes = nir_intrinsic_writes_external_memory(intrin);
    return true;
 }
 
@@ -145,7 +130,7 @@ visit_instr(nir_instr *instr, uint32_t *cur_modes, unsigned vis_avail_sem)
 
    unsigned access = nir_intrinsic_access(intrin);
 
-   if (access & (ACCESS_NON_READABLE | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_COHERENT))
+   if (access & (ACCESS_CAN_REORDER | ACCESS_COHERENT))
       return false;
 
    if (*cur_modes & modes) {

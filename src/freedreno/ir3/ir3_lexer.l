@@ -153,6 +153,7 @@ static int parse_reg(const char *str)
 "@pvtmem"                         return TOKEN(T_A_PVTMEM);
 "@localmem"                       return TOKEN(T_A_LOCALMEM);
 "@constlen"                       return TOKEN(T_A_CONSTLEN);
+"@wavesize"                       return TOKEN(T_A_WAVESIZE);
 "@earlypreamble"                  return TOKEN(T_A_EARLYPREAMBLE);
 "@fullnopstart"                   return TOKEN(T_A_FULLNOPSTART);
 "@fullnopend"                     return TOKEN(T_A_FULLNOPEND);
@@ -162,6 +163,9 @@ static int parse_reg(const char *str)
 "(ss)"                            return TOKEN(T_SS);
 "(absneg)"                        return TOKEN(T_ABSNEG);
 "(neg)"                           return TOKEN(T_NEG);
+"(high)"                          return TOKEN(T_HI);
+"(low)"                           return TOKEN(T_LO);
+"(not)"                           return TOKEN(T_NOT);
 "(abs)"                           return TOKEN(T_ABS);
 "(r)"                             return TOKEN(T_R);
 "(last)"                          return TOKEN(T_LAST);
@@ -315,6 +319,8 @@ static int parse_reg(const char *str)
 "dp4acc"                          return TOKEN(T_OP_DP4ACC);
 "wmm"                             return TOKEN(T_OP_WMM);
 "wmm.accu"                        return TOKEN(T_OP_WMM_ACCU);
+"mad32.u16"                       return TOKEN(T_OP_MAD32_U16);
+"mad32.bf16"                      return TOKEN(T_OP_MAD32_BF16);
 
                                   /* category 4: */
 "rcp"                             return TOKEN(T_OP_RCP);

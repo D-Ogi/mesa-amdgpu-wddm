@@ -21,6 +21,22 @@
  */
 #define MAX_GENERIC_VARYING 64
 
+/**
+ * VGPU9 has GENERIC and TEXCOORD varyings both in texcoord registers,
+ * through the same generic remap table. TEXCOORD[i] takes generic index
+ * SVGA_TEXCOORD_GENERIC_BASE + i there, past every GENERIC index
+ * (VARYING_SLOT_VAR0..31), so the two never share an entry, and every
+ * stage puts a texcoord at the same index.
+ */
+#define SVGA_TEXCOORD_GENERIC_BASE 32
+
+static inline unsigned
+svga_texcoord_generic_index(unsigned texcoord_index)
+{
+   assert(texcoord_index < 8);
+   return SVGA_TEXCOORD_GENERIC_BASE + texcoord_index;
+}
+
 
 struct svga_context;
 
@@ -50,6 +66,10 @@ struct svga_compile_key
       uint64_t passthrough_generic_outputs;
       int8_t passthrough_color_index;
       int8_t passthrough_fog_index;
+      /* The varying slots of the fragment shader's inputs, for the
+       * passthrough VS made from NIR, see compile_nir_passthrough_vs().
+       */
+      uint64_t passthrough_fs_inputs;
    } vs;
 
    /* geometry shader only */
@@ -58,6 +78,7 @@ struct svga_compile_key
       unsigned need_prescale:1;
       unsigned writes_psize:1;
       unsigned wide_point:1;
+      unsigned aa_point:1;
       unsigned writes_viewport_index:1;
       unsigned num_prescale:5;
    } gs;
@@ -307,6 +328,7 @@ struct svga_shader_info
    bool uses_hw_atomic;
    bool uses_images;
    bool uses_image_size;
+   bool uses_pcoord;
    bool uses_shader_buffers;
    bool uses_samplers;
 
@@ -348,6 +370,9 @@ struct svga_shader
    struct svga_token_key token_key;     /* token key for the token string */
    struct tgsi_shader_info tgsi_info;
 
+   /* NIR */
+   void *nir;
+
    /* List of shaders with tokens derived from the same token string */
    struct svga_shader *next;
    struct svga_shader *parent;   /* shader with the original token string */
@@ -371,6 +396,10 @@ struct svga_fragment_shader
    struct svga_shader base;
 
    struct draw_fragment_shader *draw_shader;
+
+   /** The inputs as the draw module names them, see svga_swtnl_fs_inputs() */
+   struct tgsi_shader_info draw_info;
+   bool draw_info_valid;
 
    /** Mask of which generic varying variables are read by this shader */
    uint64_t generic_inputs;
@@ -435,6 +464,18 @@ struct svga_compute_shader
 };
 
 
+struct svga_shader_const_offset
+{
+   unsigned prescale:8;
+   unsigned viewport:8;
+   unsigned clip_plane:8;
+   unsigned vertex_id_bias:8;
+   unsigned wide_point:8;
+   unsigned texture:8;
+   unsigned image_size:8;
+   unsigned const_count:8;
+};
+
 static inline bool
 svga_compile_keys_equal(const struct svga_compile_key *a,
                         const struct svga_compile_key *b)
@@ -446,10 +487,12 @@ svga_compile_keys_equal(const struct svga_compile_key *a,
 
 
 uint64_t
-svga_get_generic_inputs_mask(const struct tgsi_shader_info *info);
+svga_get_generic_inputs_mask(mesa_shader_stage shader_type,
+                             const struct svga_shader_info *info);
 
 uint64_t
-svga_get_generic_outputs_mask(const struct tgsi_shader_info *info);
+svga_get_generic_outputs_mask(mesa_shader_stage shader_type,
+                              const struct svga_shader_info *info);
 
 void
 svga_remap_generics(uint64_t generics_mask,
@@ -478,6 +521,10 @@ svga_create_shader(struct pipe_context *pipe,
                    const struct pipe_shader_state *templ,
                    mesa_shader_stage stage,
                    unsigned len);
+
+void
+svga_destroy_shader(struct svga_context *svga,
+                    struct svga_shader *shader);
 
 enum pipe_error
 svga_compile_shader(struct svga_context *svga,
@@ -617,10 +664,41 @@ svga_get_compiled_dummy_geometry_shader(struct svga_context *svga,
                                         struct svga_shader *shader,
                                         const struct svga_compile_key *key);
 
+void
+svga_get_extra_const_offsets(struct svga_context *svga,
+                             mesa_shader_stage unit,
+                             const struct svga_compile_key *key,
+                             struct svga_shader_const_offset *offset);
+
+struct svga_shader *
+svga_get_previous_stage_shader(struct svga_context *svga,
+                               mesa_shader_stage unit);
 static inline bool
 svga_shader_use_samplers(struct svga_shader *shader)
 {
    return shader ? (shader->info.uses_samplers != 0) : false;
+}
+
+/* Neither TGSI nor NIR provide us with VS input semantics (they're
+ * actually pretty meaningless), so we just generate some plausible ones
+ * here. This is called both from within the VGPU9 translators and when
+ * building vdecls to ensure they match up.
+ *
+ * The real use of this information is matching vertex elements to
+ * fragment shader inputs in the case where vertex shader is disabled.
+ */
+static inline void
+svga_generate_vdecl_semantics(unsigned idx,
+                              unsigned *usage,
+                              unsigned *usage_index)
+{
+   if (idx == 0) {
+      *usage = SVGA3D_DECLUSAGE_POSITION;
+      *usage_index = 0;
+   } else {
+      *usage = SVGA3D_DECLUSAGE_TEXCOORD;
+      *usage_index = idx - 1;
+   }
 }
 
 #endif /* SVGA_SHADER_H */

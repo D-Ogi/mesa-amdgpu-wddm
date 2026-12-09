@@ -9,6 +9,7 @@
 #include "util/format/u_format.h"
 #include "util/format/u_format_rgtc.h"
 #include "util/format/u_format_zs.h"
+#include "util/libsync.h"
 #include "util/set.h"
 #include "util/u_drm.h"
 #include "util/u_inlines.h"
@@ -954,6 +955,14 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
          if (ret)
             return NULL;
       }
+
+      if (rsc->b.is_shared && ctx->in_fence_fd != -1) {
+         int timeout = (usage & PIPE_MAP_DONTBLOCK) ? 0 : -1;
+         if (sync_wait(ctx->in_fence_fd, timeout))
+            return NULL;
+         close(ctx->in_fence_fd);
+         ctx->in_fence_fd = -1;
+      }
    }
 
    return resource_transfer_map_unsync(pctx, prsc, level, usage, box, trans);
@@ -1517,8 +1526,8 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
         tmpl->format == PIPE_FORMAT_Y8_U8V8_420_UNORM)) {
       struct pipe_resource uv_tmpl = *tmpl;
       uv_tmpl.format = PIPE_FORMAT_R8G8_UNORM;
-      uv_tmpl.width0 = tmpl->width0 / 2;
-      uv_tmpl.height0 = tmpl->height0 / 2;
+      uv_tmpl.width0 = DIV_ROUND_UP(tmpl->width0, 2);
+      uv_tmpl.height0 = DIV_ROUND_UP(tmpl->height0, 2);
 
       uint32_t uv_size = 0;
       uv_prsc = fd_resource_allocate_and_resolve(pscreen, &uv_tmpl, modifiers, count, &uv_size);
@@ -1601,7 +1610,15 @@ fd_resource_from_handle(struct pipe_screen *pscreen,
       goto fail;
    }
 
-   if (rsc->layout.pitch0 != handle->stride) {
+   /* Make sure the whole resource is backed by the imported BO: */
+   if (rsc->layout.size > fd_bo_size(bo)) {
+      if (FD_DBG(LAYOUT))
+         mesa_loge("invalid size (%" PRIu64 " vs %u) for: %" PRSC_FMT,
+                   rsc->layout.size, fd_bo_size(bo), PRSC_ARGS(tmpl));
+      goto fail;
+   }
+
+   if (tmpl->target != PIPE_BUFFER && rsc->layout.pitch0 != handle->stride) {
       if (FD_DBG(LAYOUT))
          mesa_loge("invalid pitch (%u vs %u) for: %" PRSC_FMT, rsc->layout.pitch0,
                    handle->stride, PRSC_ARGS(tmpl));
@@ -1812,6 +1829,7 @@ fd_resource_from_memobj(struct pipe_screen *pscreen,
 
    /* Share the bo with the memory object. */
    fd_resource_set_bo(rsc, fd_bo_ref(memobj->bo));
+   rsc->valid = true;
 
    return prsc;
 }

@@ -330,7 +330,9 @@ static const struct vk_device_extension_table lvp_device_extensions_supported = 
    .EXT_line_rasterization                = true,
    .EXT_robustness2                       = true,
    .EXT_zero_initialize_device_memory     = true,
+#ifdef VK_ENABLE_BETA_EXTENSIONS
    .AMDX_shader_enqueue                   = true,
+#endif
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
    .ANDROID_native_buffer                 = true,
 #endif
@@ -1541,21 +1543,15 @@ lvp_physical_device_init(struct lvp_physical_device *device,
 #if defined(HAVE_LIBDRM) && defined(HAVE_LINUX_UDMABUF_H)
    int dmabuf_bits = DRM_PRIME_CAP_EXPORT | DRM_PRIME_CAP_IMPORT;
    int supported_dmabuf_bits = device->pscreen->caps.dmabuf;
-   const bool dmabuf_import_export = (supported_dmabuf_bits & dmabuf_bits) == dmabuf_bits;
-   const char *engine_name = instance->vk.app_info.engine_name;
-   /* if import or export is supported then EXT_external_memory_dma_buf is supported
-    *
-    * For zink, advertise the extension only when both import and export are
-    * supported since zink has assumed both for dmabuf support.
-    */
-   if (engine_name && strcmp(engine_name, "mesa zink") == 0)
-      device->vk.supported_extensions.EXT_external_memory_dma_buf = dmabuf_import_export;
-   else
-      device->vk.supported_extensions.EXT_external_memory_dma_buf = !!supported_dmabuf_bits;
-   if (dmabuf_import_export)
+   /* if import or export is supported then EXT_external_memory_dma_buf is supported */
+   if (supported_dmabuf_bits)
+      device->vk.supported_extensions.EXT_external_memory_dma_buf = true;
+   if ((supported_dmabuf_bits & dmabuf_bits) == dmabuf_bits)
       device->vk.supported_extensions.EXT_image_drm_format_modifier = true;
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    if (supported_dmabuf_bits & DRM_PRIME_CAP_IMPORT)
       device->vk.supported_extensions.ANDROID_external_memory_android_hardware_buffer = true;
+#endif
 #endif
 
    lvp_get_features(device, &device->vk.supported_features);
@@ -1757,25 +1753,25 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceQueueFamilyProperties2(
 {
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out, pQueueFamilyProperties, pCount);
 
-   VkQueueFamilyGlobalPriorityPropertiesKHR *prio = vk_find_struct(pQueueFamilyProperties, QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR);
-   if (prio) {
-      prio->priorityCount = 4;
-      prio->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
-      prio->priorities[1] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
-      prio->priorities[2] = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
-      prio->priorities[3] = VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR;
-   }
-   VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR *gran = vk_find_struct(pQueueFamilyProperties, QUEUE_FAMILY_OPTIMAL_IMAGE_TRANSFER_GRANULARITY_PROPERTIES_KHR);
-   if (gran) {
-      gran->optimalImageTransferGranularity.width = 1;
-      gran->optimalImageTransferGranularity.height = 1;
-      gran->optimalImageTransferGranularity.depth = 1;
-   }
-   VkQueueFamilyOwnershipTransferPropertiesKHR *prop = vk_find_struct(pQueueFamilyProperties, QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR);
-   if (prop)
-      prop->optimalImageTransferToQueueFamilies = ~0;
-
    vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
+      VkQueueFamilyGlobalPriorityPropertiesKHR *prio = vk_find_struct(p, QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR);
+      if (prio) {
+         prio->priorityCount = 4;
+         prio->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+         prio->priorities[1] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+         prio->priorities[2] = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+         prio->priorities[3] = VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR;
+      }
+      VkQueueFamilyOptimalImageTransferGranularityPropertiesKHR *gran = vk_find_struct(p, QUEUE_FAMILY_OPTIMAL_IMAGE_TRANSFER_GRANULARITY_PROPERTIES_KHR);
+      if (gran) {
+         gran->optimalImageTransferGranularity.width = 1;
+         gran->optimalImageTransferGranularity.height = 1;
+         gran->optimalImageTransferGranularity.depth = 1;
+      }
+      VkQueueFamilyOwnershipTransferPropertiesKHR *prop = vk_find_struct(p, QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR);
+      if (prop)
+         prop->optimalImageTransferToQueueFamilies = ~0;
+
       p->queueFamilyProperties = (VkQueueFamilyProperties) {
          .queueFlags = VK_QUEUE_GRAPHICS_BIT |
          VK_QUEUE_COMPUTE_BIT |

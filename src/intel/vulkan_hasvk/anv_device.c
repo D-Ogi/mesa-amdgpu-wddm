@@ -38,6 +38,7 @@
 #include "drm-uapi/drm_fourcc.h"
 #include "drm-uapi/drm.h"
 #include <xf86drm.h>
+#include "c11/time.h"
 
 #include "anv_private.h"
 #include "anv_measure.h"
@@ -71,11 +72,6 @@
 
 /* Render engine timestamp register */
 #define TIMESTAMP 0x2358
-
-/* The "RAW" clocks on Linux are called "FAST" on FreeBSD */
-#if !defined(CLOCK_MONOTONIC_RAW) && defined(CLOCK_MONOTONIC_FAST)
-#define CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC_FAST
-#endif
 
 static void
 compiler_debug_log(void *data, UNUSED unsigned *id, const char *fmt, ...)
@@ -317,7 +313,7 @@ get_device_extensions(const struct anv_physical_device *device,
       .EXT_transform_feedback                = true,
       .EXT_vertex_attribute_divisor          = true,
       .EXT_ycbcr_image_arrays                = true,
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
       .ANDROID_external_memory_android_hardware_buffer = true,
       .ANDROID_native_buffer                 = true,
 #endif
@@ -973,12 +969,12 @@ get_properties(const struct anv_physical_device *pdevice,
       isl_device_get_sample_counts(&pdevice->isl_dev);
 
    *props = (struct vk_properties) {
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
       .apiVersion = ANV_API_VERSION,
 #else
       .apiVersion = (pdevice->use_softpin || pdevice->instance->drirc.performance.report_vk_1_3_version) ?
          ANV_API_VERSION_1_3 : ANV_API_VERSION_1_2,
-#endif /* DETECT_OS_ANDROID */
+#endif /* VK_USE_PLATFORM_ANDROID_KHR */
       .driverVersion = vk_get_driver_version(),
       .vendorID = 0x8086,
       .deviceID = pdevice->info.pci_device_id,
@@ -1259,11 +1255,11 @@ get_properties(const struct anv_physical_device *pdevice,
    }
 
    /* VK_ANDROID_native_buffer */
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
    {
       props->sharedImage = VK_FALSE;
    }
-#endif /* DETECT_OS_ANDROID */
+#endif /* VK_USE_PLATFORM_ANDROID_KHR */
 
    /* VK_KHR_maintenance5 */
    {
@@ -2273,7 +2269,8 @@ get_bo_from_pool(struct intel_batch_decode_bo *ret,
                  uint64_t address)
 {
    anv_block_pool_foreach_bo(bo, pool) {
-      uint64_t bo_address = intel_48b_address(bo->offset);
+      uint64_t bo_address = intel_uncanonical_address(pool->device->info,
+                                                      bo->offset);
       if (address >= bo_address && address < (bo_address + bo->size)) {
          *ret = (struct intel_batch_decode_bo) {
             .addr = bo_address,
@@ -2911,15 +2908,15 @@ anv_vma_alloc(struct anv_device *device,
 done:
    pthread_mutex_unlock(&device->vma_mutex);
 
-   assert(addr == intel_48b_address(addr));
-   return intel_canonical_address(addr);
+   assert(addr == intel_uncanonical_address(device->info, addr));
+   return intel_canonical_address(device->info, addr);
 }
 
 void
 anv_vma_free(struct anv_device *device,
              uint64_t address, uint64_t size)
 {
-   const uint64_t addr_48b = intel_48b_address(address);
+   const uint64_t addr_48b = intel_uncanonical_address(device->info, address);
 
    pthread_mutex_lock(&device->vma_mutex);
 
@@ -3279,7 +3276,7 @@ void anv_FreeMemory(
 
    anv_device_release_bo(device, mem->bo);
 
-#if DETECT_OS_ANDROID && ANDROID_API_LEVEL >= 26
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
    if (mem->ahw)
       AHardwareBuffer_release(mem->ahw);
 #endif
@@ -3727,12 +3724,13 @@ VkDeviceAddress anv_GetBufferDeviceAddress(
     VkDevice                                    device,
     const VkBufferDeviceAddressInfo*            pInfo)
 {
+   ANV_FROM_HANDLE(anv_device, anv_device, device);
    ANV_FROM_HANDLE(anv_buffer, buffer, pInfo->buffer);
 
    assert(!anv_address_is_null(buffer->address));
    assert(anv_bo_is_pinned(buffer->address.bo));
 
-   return anv_address_physical(buffer->address);
+   return anv_address_physical(anv_device->info, buffer->address);
 }
 
 uint64_t anv_GetBufferOpaqueCaptureAddress(
@@ -3746,12 +3744,13 @@ uint64_t anv_GetDeviceMemoryOpaqueCaptureAddress(
     VkDevice                                    device,
     const VkDeviceMemoryOpaqueCaptureAddressInfo* pInfo)
 {
+   ANV_FROM_HANDLE(anv_device, anv_device, device);
    ANV_FROM_HANDLE(anv_device_memory, memory, pInfo->memory);
 
    assert(anv_bo_is_pinned(memory->bo));
    assert(memory->bo->has_client_visible_address);
 
-   return intel_48b_address(memory->bo->offset);
+   return intel_uncanonical_address(anv_device->info, memory->bo->offset);
 }
 
 void
@@ -3763,7 +3762,7 @@ anv_fill_buffer_surface_state(struct anv_device *device, struct anv_state state,
                               uint32_t range, uint32_t stride)
 {
    isl_buffer_fill_state(&device->isl_dev, state.map,
-                         .address = anv_address_physical(address),
+                         .address = anv_address_physical(device->info, address),
                          .mocs = isl_mocs(&device->isl_dev, usage,
                                           address.bo && address.bo->is_external),
                          .size_B = range,

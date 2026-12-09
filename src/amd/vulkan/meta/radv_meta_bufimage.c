@@ -9,6 +9,8 @@
 #include "radv_entrypoints.h"
 #include "radv_formats.h"
 #include "radv_meta.h"
+#include "radv_sdma.h"
+#include "vk_command_pool.h"
 #include "vk_shader_module.h"
 
 /*
@@ -185,242 +187,6 @@ get_btoi_pipeline(struct radv_device *device, const struct radv_image *image, Vk
    return result;
 }
 
-static VkResult
-get_itoi_pipeline_layout(struct radv_device *device, VkPipelineLayout *layout_out)
-{
-   enum radv_meta_object_key_type key = RADV_META_OBJECT_KEY_COPY_IMAGE;
-
-   const VkDescriptorSetLayoutBinding bindings[] = {
-      {
-         .binding = 0,
-         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-         .descriptorCount = 1,
-         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      },
-      {
-         .binding = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-         .descriptorCount = 1,
-         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      },
-   };
-
-   const VkDescriptorSetLayoutCreateInfo desc_info = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-      .bindingCount = 2,
-      .pBindings = bindings,
-   };
-
-   const VkPushConstantRange pc_range = {
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .size = 24,
-   };
-
-   return vk_meta_get_pipeline_layout(&device->vk, &device->meta_state.device, &desc_info, &pc_range, &key, sizeof(key),
-                                      layout_out);
-}
-
-struct radv_copy_image_key {
-   enum radv_meta_object_key_type type;
-   bool src_3d;
-   bool dst_3d;
-   uint8_t samples_log2;
-};
-
-static VkResult
-get_itoi_pipeline(struct radv_device *device, const struct radv_image *src_image, const struct radv_image *dst_image,
-                  uint32_t samples, VkPipeline *pipeline_out, VkPipelineLayout *layout_out)
-{
-   const bool src_3d = src_image->vk.image_type == VK_IMAGE_TYPE_3D;
-   const bool dst_3d = dst_image->vk.image_type == VK_IMAGE_TYPE_3D;
-   const uint32_t samples_log2 = ffs(samples) - 1;
-   VkResult result;
-   struct radv_copy_image_key key;
-
-   result = get_itoi_pipeline_layout(device, layout_out);
-   if (result != VK_SUCCESS)
-      return result;
-
-   memset(&key, 0, sizeof(key));
-   key.type = RADV_META_OBJECT_KEY_COPY_IMAGE;
-   key.src_3d = src_3d;
-   key.dst_3d = dst_3d;
-   key.samples_log2 = samples_log2;
-
-   VkPipeline pipeline_from_cache = vk_meta_lookup_pipeline(&device->meta_state.device, &key, sizeof(key));
-   if (pipeline_from_cache != VK_NULL_HANDLE) {
-      *pipeline_out = pipeline_from_cache;
-      return VK_SUCCESS;
-   }
-
-   nir_shader *cs = radv_meta_nir_build_itoi_compute_shader(src_3d, dst_3d, samples);
-
-   const VkPipelineShaderStageCreateInfo stage_info = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-      .module = vk_shader_module_handle_from_nir(cs),
-      .pName = "main",
-      .pSpecializationInfo = NULL,
-   };
-
-   const VkComputePipelineCreateInfo pipeline_info = {
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage = stage_info,
-      .flags = 0,
-      .layout = *layout_out,
-   };
-
-   result = vk_meta_create_compute_pipeline(&device->vk, &device->meta_state.device, &pipeline_info, &key, sizeof(key),
-                                            pipeline_out);
-
-   ralloc_free(cs);
-   return result;
-}
-
-static VkResult
-get_cleari_pipeline_layout(struct radv_device *device, VkPipelineLayout *layout_out)
-{
-   enum radv_meta_object_key_type key = RADV_META_OBJECT_KEY_CLEAR_CS;
-
-   const VkDescriptorSetLayoutBinding binding = {
-      .binding = 0,
-      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-      .descriptorCount = 1,
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-   };
-
-   const VkDescriptorSetLayoutCreateInfo desc_info = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-      .bindingCount = 1,
-      .pBindings = &binding,
-   };
-
-   const VkPushConstantRange pc_range = {
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .size = 20,
-   };
-
-   return vk_meta_get_pipeline_layout(&device->vk, &device->meta_state.device, &desc_info, &pc_range, &key, sizeof(key),
-                                      layout_out);
-}
-
-struct radv_clear_key {
-   enum radv_meta_object_key_type type;
-   bool is_3d;
-   uint8_t samples_log2;
-};
-
-static VkResult
-get_cleari_pipeline(struct radv_device *device, const struct radv_image *image, VkPipeline *pipeline_out,
-                    VkPipelineLayout *layout_out)
-{
-   const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
-   const uint32_t samples = image->vk.samples;
-   const uint32_t samples_log2 = ffs(samples) - 1;
-   struct radv_clear_key key;
-   VkResult result;
-
-   result = get_cleari_pipeline_layout(device, layout_out);
-   if (result != VK_SUCCESS)
-      return result;
-
-   memset(&key, 0, sizeof(key));
-   key.type = RADV_META_OBJECT_KEY_CLEAR_CS;
-   key.is_3d = is_3d;
-   key.samples_log2 = samples_log2;
-
-   VkPipeline pipeline_from_cache = vk_meta_lookup_pipeline(&device->meta_state.device, &key, sizeof(key));
-   if (pipeline_from_cache != VK_NULL_HANDLE) {
-      *pipeline_out = pipeline_from_cache;
-      return VK_SUCCESS;
-   }
-
-   nir_shader *cs = radv_meta_nir_build_cleari_compute_shader(is_3d, samples);
-
-   const VkPipelineShaderStageCreateInfo stage_info = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-      .module = vk_shader_module_handle_from_nir(cs),
-      .pName = "main",
-      .pSpecializationInfo = NULL,
-   };
-
-   const VkComputePipelineCreateInfo pipeline_info = {
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage = stage_info,
-      .flags = 0,
-      .layout = *layout_out,
-   };
-
-   result = vk_meta_create_compute_pipeline(&device->vk, &device->meta_state.device, &pipeline_info, &key, sizeof(key),
-                                            pipeline_out);
-
-   ralloc_free(cs);
-   return result;
-}
-
-static VkResult
-get_cleari_96bit_pipeline(struct radv_device *device, VkPipeline *pipeline_out, VkPipelineLayout *layout_out)
-{
-   enum radv_meta_object_key_type key = RADV_META_OBJECT_KEY_CLEAR_CS_96BIT;
-   VkResult result;
-
-   const VkDescriptorSetLayoutBinding binding = {
-      .binding = 0,
-      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-      .descriptorCount = 1,
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-   };
-
-   const VkDescriptorSetLayoutCreateInfo desc_info = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
-      .bindingCount = 1,
-      .pBindings = &binding,
-   };
-
-   const VkPushConstantRange pc_range = {
-      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .size = 16,
-   };
-
-   result = vk_meta_get_pipeline_layout(&device->vk, &device->meta_state.device, &desc_info, &pc_range, &key,
-                                        sizeof(key), layout_out);
-   if (result != VK_SUCCESS)
-      return result;
-
-   VkPipeline pipeline_from_cache = vk_meta_lookup_pipeline(&device->meta_state.device, &key, sizeof(key));
-   if (pipeline_from_cache != VK_NULL_HANDLE) {
-      *pipeline_out = pipeline_from_cache;
-      return VK_SUCCESS;
-   }
-
-   nir_shader *cs = radv_meta_nir_build_cleari_96bit_compute_shader();
-
-   const VkPipelineShaderStageCreateInfo stage_info = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-      .module = vk_shader_module_handle_from_nir(cs),
-      .pName = "main",
-      .pSpecializationInfo = NULL,
-   };
-
-   const VkComputePipelineCreateInfo pipeline_info = {
-      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-      .stage = stage_info,
-      .flags = 0,
-      .layout = *layout_out,
-   };
-
-   result = vk_meta_create_compute_pipeline(&device->vk, &device->meta_state.device, &pipeline_info, &key, sizeof(key),
-                                            pipeline_out);
-
-   ralloc_free(cs);
-   return result;
-}
-
 static void
 create_iview(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_blit2d_surf *surf, struct radv_image_view *iview,
              VkFormat format, VkImageAspectFlagBits aspects, VkImageUsageFlags2KHR usage)
@@ -506,7 +272,22 @@ fixup_gfx9_cs_copy(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_bl
        hw_mip_extent.height >= mip_offset.y + mip_extent.height)
       return;
 
-   if (!to_image) {
+   if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+      ASSERTED const VkImageSubresourceLayers subresource = {
+         .aspectMask = img_bsurf->aspect_mask,
+         .mipLevel = img_bsurf->level,
+         .baseArrayLayer = img_bsurf->layer,
+         .layerCount = 1,
+      };
+
+      assert(
+         !radv_sdma_supports_image(cmd_buffer, img_bsurf->image, img_bsurf->current_layout, &subresource, to_image));
+
+      /* Wait on SDMA for the ACE copy to finish. */
+      cmd_buffer->gang.sem.follower_value++;
+      if (radv_flush_gang_follower_semaphore(cmd_buffer))
+         radv_wait_gang_follower(cmd_buffer);
+   } else if (!to_image) {
       /* If we are writing to a buffer, then we need to wait for the compute
        * shader to finish because it may write over the unaddressable texels
        * while we're fixing them. If we're writing to an image, we do not need
@@ -534,10 +315,16 @@ fixup_gfx9_cs_copy(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_bl
          const uint64_t img_va = image->bindings[0].addr + img_offset;
          /* buf_bsurf->offset already includes the layer offset */
          const uint64_t mem_va = buf_bsurf->addr + buf_bsurf->offset + y * buf_bsurf->pitch * surf->bpe + x * surf->bpe;
-         if (to_image) {
-            radv_copy_memory(cmd_buffer, mem_va, img_va, surf->bpe, mem_copy_flags, img_copy_flags);
+
+         if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+            radv_sdma_copy_memory(device, cmd_buffer->cs, to_image ? mem_va : img_va, to_image ? img_va : mem_va,
+                                  surf->bpe);
          } else {
-            radv_copy_memory(cmd_buffer, img_va, mem_va, surf->bpe, img_copy_flags, mem_copy_flags);
+            if (to_image) {
+               radv_copy_memory(cmd_buffer, mem_va, img_va, surf->bpe, mem_copy_flags, img_copy_flags);
+            } else {
+               radv_copy_memory(cmd_buffer, img_va, mem_va, surf->bpe, img_copy_flags, mem_copy_flags);
+            }
          }
       }
    }
@@ -660,206 +447,4 @@ radv_meta_buffer_to_image_cs(struct radv_cmd_buffer *cmd_buffer, struct radv_met
    fixup_gfx9_cs_copy(cmd_buffer, src, dst, offset, extent, true);
 
    radv_image_view_finish(&dst_view);
-}
-
-void
-radv_meta_image_to_image_cs(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_blit2d_surf *src,
-                            struct radv_meta_blit2d_surf *dst, const VkOffset3D *src_offset,
-                            const VkOffset3D *dst_offset, const VkExtent3D *extent)
-{
-   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-   struct radv_image_view src_view, dst_view;
-   uint32_t samples = src->image->vk.samples;
-   uint32_t texel_scale = 1;
-   VkPipelineLayout layout;
-   VkPipeline pipeline;
-   VkResult result;
-
-   if (vk_format_is_96bit(src->format)) {
-      /* 96-bit formats are only compatible to themselves. */
-      assert(vk_format_is_96bit(dst->format));
-
-      src->format = radv_meta_get_96bit_channel_format(src->format);
-      dst->format = src->format;
-      texel_scale = 3;
-   }
-
-   result = get_itoi_pipeline(device, src->image, dst->image, samples, &pipeline, &layout);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      return;
-   }
-
-   u_foreach_bit (i, dst->aspect_mask) {
-      unsigned dst_aspect_mask = 1u << i;
-      unsigned src_aspect_mask = dst_aspect_mask;
-      VkFormat depth_format = 0;
-      if (dst_aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT)
-         depth_format = vk_format_stencil_only(dst->image->vk.format);
-      else if (dst_aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT)
-         depth_format = vk_format_depth_only(dst->image->vk.format);
-      else {
-         /*
-          * "Multi-planar images can only be copied on a per-plane basis, and the subresources used in each region when
-          * copying to or from such images must specify only one plane, though different regions can specify different
-          * planes."
-          */
-         assert((dst->aspect_mask & (dst->aspect_mask - 1)) == 0);
-         assert((src->aspect_mask & (src->aspect_mask - 1)) == 0);
-         src_aspect_mask = src->aspect_mask;
-      }
-
-      /* Adjust the aspect for color to depth/stencil image copies. */
-      if (vk_format_is_color(src->image->vk.format) && vk_format_is_depth_or_stencil(dst->image->vk.format)) {
-         assert(src->aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT);
-         src_aspect_mask = src->aspect_mask;
-      } else if (vk_format_is_depth_or_stencil(src->image->vk.format) && vk_format_is_color(dst->image->vk.format)) {
-         if (src->aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT) {
-            depth_format = vk_format_stencil_only(src->image->vk.format);
-         } else {
-            assert(src->aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT);
-            depth_format = vk_format_depth_only(src->image->vk.format);
-         }
-      }
-
-      create_iview(cmd_buffer, src, &src_view,
-                   (src_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ? depth_format : 0,
-                   src_aspect_mask, VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR);
-      create_iview(cmd_buffer, dst, &dst_view,
-                   dst_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) ? depth_format : 0,
-                   dst_aspect_mask, VK_IMAGE_USAGE_2_STORAGE_BIT_KHR);
-
-      radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 2,
-                                 (VkDescriptorGetInfoEXT[]){{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
-                                                             .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                                             .data.pSampledImage =
-                                                                (VkDescriptorImageInfo[]){
-                                                                   {
-                                                                      .sampler = VK_NULL_HANDLE,
-                                                                      .imageView = radv_image_view_to_handle(&src_view),
-                                                                      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                                                   },
-                                                                }},
-                                                            {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
-                                                             .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                                                             .data.pStorageImage = (VkDescriptorImageInfo[]){
-                                                                {
-                                                                   .sampler = VK_NULL_HANDLE,
-                                                                   .imageView = radv_image_view_to_handle(&dst_view),
-                                                                   .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                                                },
-                                                             }}});
-
-      radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
-
-      unsigned push_constants[6] = {
-         src_offset->x * texel_scale, src_offset->y, src->layer, dst_offset->x * texel_scale, dst_offset->y, dst->layer,
-      };
-
-      radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants),
-                               push_constants);
-
-      radv_unaligned_dispatch(cmd_buffer, extent->width * texel_scale, extent->height, 1);
-
-      radv_image_view_finish(&src_view);
-      radv_image_view_finish(&dst_view);
-   }
-}
-
-static void
-radv_meta_clear_image_cs_96bit(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_blit2d_surf *dst,
-                               const VkClearColorValue *clear_color)
-{
-   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-   struct radv_cmd_stream *cs = cmd_buffer->cs;
-   VkPipelineLayout layout;
-   VkPipeline pipeline;
-   unsigned stride;
-   VkResult result;
-
-   result = get_cleari_96bit_pipeline(device, &pipeline, &layout);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      return;
-   }
-
-   radv_cs_add_buffer(device->ws, cs->b, dst->image->bindings[0].bo);
-
-   radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1,
-                              (VkDescriptorGetInfoEXT[]){{
-                                 .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
-                                 .type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-                                 .data.pStorageTexelBuffer =
-                                    &(VkDescriptorAddressInfoEXT){
-                                       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
-                                       .address = dst->image->bindings[0].addr,
-                                       .range = dst->image->size,
-                                       .format = radv_meta_get_96bit_channel_format(dst->format),
-                                    },
-                              }});
-
-   radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
-
-   stride = radv_get_image_stride_for_96bit(device, dst->image);
-
-   unsigned push_constants[4] = {
-      clear_color->uint32[0],
-      clear_color->uint32[1],
-      clear_color->uint32[2],
-      stride,
-   };
-
-   radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants), push_constants);
-
-   radv_unaligned_dispatch(cmd_buffer, dst->image->vk.extent.width, dst->image->vk.extent.height, 1);
-}
-
-void
-radv_meta_clear_image_cs(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_blit2d_surf *dst,
-                         const VkClearColorValue *clear_color)
-{
-   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-   struct radv_image_view dst_iview;
-   VkPipelineLayout layout;
-   VkPipeline pipeline;
-   VkResult result;
-
-   if (vk_format_is_96bit(dst->format)) {
-      radv_meta_clear_image_cs_96bit(cmd_buffer, dst, clear_color);
-      return;
-   }
-
-   result = get_cleari_pipeline(device, dst->image, &pipeline, &layout);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
-      return;
-   }
-
-   create_iview(cmd_buffer, dst, &dst_iview, VK_FORMAT_UNDEFINED, dst->aspect_mask, VK_IMAGE_USAGE_2_STORAGE_BIT_KHR);
-
-   radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1,
-                              (VkDescriptorGetInfoEXT[]){
-                                 {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
-                                  .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                                  .data.pStorageImage =
-                                     (VkDescriptorImageInfo[]){
-                                        {
-                                           .sampler = VK_NULL_HANDLE,
-                                           .imageView = radv_image_view_to_handle(&dst_iview),
-                                           .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                        },
-                                     }},
-                              });
-
-   radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
-
-   unsigned push_constants[5] = {
-      clear_color->uint32[0], clear_color->uint32[1], clear_color->uint32[2], clear_color->uint32[3], dst->layer,
-   };
-
-   radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants), push_constants);
-
-   radv_unaligned_dispatch(cmd_buffer, dst->image->vk.extent.width, dst->image->vk.extent.height, 1);
-
-   radv_image_view_finish(&dst_iview);
 }

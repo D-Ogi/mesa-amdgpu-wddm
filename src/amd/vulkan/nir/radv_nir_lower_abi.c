@@ -9,9 +9,9 @@
 #include "nir_builder.h"
 #include "radv_constants.h"
 #include "radv_nir.h"
-#include "radv_pipeline_graphics.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
+#include "radv_shader_graphics.h"
 
 #define GET_SGPR_FIELD_NIR(arg, field)                                                                                 \
    ac_nir_unpack_arg(b, &s->args->ac, arg, field##__SHIFT, util_bitcount(field##__MASK))
@@ -112,9 +112,15 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       /* Note, the HW always assumes there is at least 1 per-vertex param. */
       const unsigned total_num_params = MAX2(1, s->info->outinfo.param_exports) + s->info->outinfo.prim_param_exports;
 
-      nir_def *dword1 = nir_channel(b, replacement, 1);
-      dword1 = nir_ior_imm(b, dword1, S_008F04_STRIDE(16 * total_num_params));
-      replacement = nir_vector_insert_imm(b, replacement, dword1, 1);
+      if (s->gfx_level >= GFX13) {
+         nir_def *dword3 = nir_channel(b, replacement, 3);
+         dword3 = nir_ior_imm(b, dword3, S_008F0C_STRIDE(16 * total_num_params));
+         replacement = nir_vector_insert_imm(b, replacement, dword3, 3);
+      } else {
+         nir_def *dword1 = nir_channel(b, replacement, 1);
+         dword1 = nir_ior_imm(b, dword1, S_008F04_STRIDE(16 * total_num_params));
+         replacement = nir_vector_insert_imm(b, replacement, dword1, 1);
+      }
       break;
 
    case nir_intrinsic_load_patch_vertices_in:
@@ -420,11 +426,36 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       break;
    case nir_intrinsic_load_fully_covered: {
       nir_def *sample_coverage = ac_nir_load_arg(b, &s->args->ac, s->args->ac.sample_coverage);
-      replacement = nir_ine_imm(b, sample_coverage, 0);
+      if (s->gfx_level >= GFX10_3 && !s->gfx_state->has_vrs_ds_export_bug) {
+         nir_def *sample_count = NULL;
+         if (s->gfx_state->dynamic_rasterization_samples) {
+            sample_count = GET_SGPR_FIELD_NIR(s->args->ps_state, PS_STATE_NUM_SAMPLES);
+         } else {
+            sample_count = nir_imm_int(b, s->gfx_state->ms.rasterization_samples);
+         }
+         sample_count = nir_imax_imm(b, sample_count, 1);
+
+         nir_def *ancillary = ac_nir_load_arg(b, &s->args->ac, s->args->ac.ancillary);
+         nir_def *x_rate = nir_ishl(b, nir_imm_int(b, 1), nir_ubfe_imm(b, ancillary, 2, 2));
+         nir_def *y_rate = nir_ishl(b, nir_imm_int(b, 1), nir_ubfe_imm(b, ancillary, 4, 2));
+
+         /* sample_count * x_rate * y_rate */
+         nir_def *coarse_sample_count = nir_imul(b, sample_count, nir_imul(b, x_rate, y_rate));
+
+         nir_def *sample_coverage_count = nir_bit_count(b, sample_coverage);
+
+         /* fragment is fully covered if all samples of all pixels are covered */
+         replacement = nir_ieq(b, sample_coverage_count, coarse_sample_count);
+      } else {
+         replacement = nir_ine_imm(b, sample_coverage, 0);
+      }
       break;
    }
    case nir_intrinsic_load_poly_line_smooth_enabled:
       replacement = nir_ieq_imm(b, GET_SGPR_FIELD_NIR(s->args->ps_state, PS_STATE_SMOOTH_LINES), 1);
+      break;
+   case nir_intrinsic_load_poly_line_smooth_coverage:
+      replacement = ac_nir_load_arg(b, &s->args->ac, s->args->ac.sample_coverage);
       break;
    case nir_intrinsic_load_initial_edgeflags_amd:
       replacement = nir_imm_int(b, 0);

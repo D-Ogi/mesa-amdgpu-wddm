@@ -496,7 +496,7 @@ struct tu_cmd_state
 
    struct tu_shader *shaders[MESA_SHADER_STAGES];
 
-   struct tu_program_state program;
+   const struct tu_program_state *program;
 
    struct tu_render_pass_state rp;
 
@@ -650,6 +650,14 @@ struct tu_cmd_state
 
    bool occlusion_query_may_be_running;
 
+   /* The occlusion query begun outside of a render pass, if any, and how its
+    * samples are counted.
+    */
+   struct tu_query_pool *outside_occlusion_query_pool;
+   uint32_t outside_occlusion_query;
+   uint64_t own_occlusion_query_iova;
+   uint64_t rendering_occlusion_query_iova;
+
    bool trace_draws_enabled;
    enum tu_pipeline_type trace_draws_pipeline_type;
 
@@ -726,6 +734,7 @@ struct tu_cmd_buffer
    VkCommandBufferUsageFlags usage_flags;
 
    VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
+   bool inherited_occlusion_query;
 
    struct tu_cmd_state state;
    uint32_t queue_family_index;
@@ -904,7 +913,8 @@ tu_emit_event_write(struct tu_cmd_buffer *cmd,
 
 template <chip CHIP>
 void
-tu_flush_for_access(struct tu_cache_state *cache,
+tu_flush_for_access(struct tu_device *dev,
+                    struct tu_cache_state *cache,
                     enum tu_cmd_access_mask src_mask,
                     enum tu_cmd_access_mask dst_mask);
 
@@ -1036,6 +1046,9 @@ tu7_set_thread_br_patchpoint(struct tu_cmd_buffer *cmd,
 void
 tu7_set_thread_both_patchpoint(struct tu_cmd_buffer *cmd,
                                struct tu_cs *cs);
+
+void
+tu7_wait_for_rb_done(struct tu_cs *cs, enum cp_thread threads, bool clear);
 
 /* For bin offsetting we want to do "Euclidean division," where the remainder
  * (i.e. the offset of the bin) is always positive. Unfortunately C/C++

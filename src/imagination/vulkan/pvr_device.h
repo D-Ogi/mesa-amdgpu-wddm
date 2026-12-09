@@ -25,10 +25,10 @@
 #include "util/mesa-blake3.h"
 
 #include "ds/pvr_driver_ds.h"
+#include "pdsc/pdsc.h"
 #include "pvr_bo.h"
 #include "pvr_common.h"
 #include "pvr_macros.h"
-#include "pvr_pds.h"
 #include "pvr_spm.h"
 #include "pvr_usc.h"
 #include "pvr_winsys.h"
@@ -48,9 +48,6 @@ struct pvr_compute_query_shader {
    struct pvr_pds_upload pds_prim_code;
    uint32_t primary_data_size_dw;
    uint32_t primary_num_temps;
-
-   struct pvr_pds_info info;
-   struct pvr_pds_upload pds_sec_code;
 };
 
 struct pvr_device {
@@ -72,12 +69,9 @@ struct pvr_device {
    /* Running count of the number of presentations across all queues. */
    uint32_t global_queue_present_count;
 
-   uint32_t pixel_event_data_size_in_dwords;
-
    uint64_t input_attachment_sampler;
 
    struct pvr_pds_upload pds_compute_fence_program;
-   struct pvr_pds_upload pds_compute_empty_program;
 
    /* Compute shaders for queries. */
    struct pvr_compute_query_shader availability_shader;
@@ -95,10 +89,6 @@ struct pvr_device {
       struct pvr_suballoc_bo *usc;
    } nop_program;
 
-   struct pvr_pds_view_index_init_program
-      view_index_init_info[PVR_MAX_MULTIVIEW];
-   struct pvr_pds_upload view_index_init_programs[PVR_MAX_MULTIVIEW];
-
    /* Issue Data Fence, Wait for Data Fence state. */
    struct {
       uint32_t usc_shareds;
@@ -110,7 +100,6 @@ struct pvr_device {
       struct pvr_bo *shareds_bo;
 
       struct pvr_pds_upload pds;
-      struct pvr_pds_upload sw_compute_barrier_pds;
    } idfwdf_state;
 
    struct pvr_device_static_clear_state *static_clear_state;
@@ -121,10 +110,6 @@ struct pvr_device {
 
       struct pvr_spm_per_load_program_state {
          pvr_dev_addr_t pds_pixel_program_offset;
-         pvr_dev_addr_t pds_uniform_program_offset;
-
-         uint32_t pds_texture_program_data_size;
-         uint32_t pds_texture_program_temps_count;
       } load_program[PVR_NUM_SPM_LOAD_SHADERS];
    } spm_load_state;
 
@@ -159,6 +144,55 @@ struct pvr_device {
    } dummy_rt;
 
    struct {
+      pdsc_program *compute_shader;
+      struct pvr_pds_upload compute_shader_code;
+
+      pdsc_program *descriptor;
+      struct pvr_pds_upload descriptor_code;
+
+      pdsc_program *draw_indirect[4];
+      struct pvr_pds_upload draw_indirect_code[4];
+
+      pdsc_program *draw_indexed_indirect[4];
+      struct pvr_pds_upload draw_indexed_indirect_code[4];
+
+      pdsc_program *fence;
+      struct pvr_pds_upload fence_code;
+
+      pdsc_program *fence_terminate;
+      struct pvr_pds_upload fence_terminate_code;
+
+      pdsc_program *kick_usc;
+      struct pvr_pds_upload kick_usc_code;
+
+      pdsc_program *pixel_event;
+      struct pvr_pds_upload pixel_event_code;
+
+      pdsc_program *pixel_event_eor;
+      struct pvr_pds_upload pixel_event_eor_code;
+
+      pdsc_program *pt_load;
+      struct pvr_pds_upload pt_load_code;
+
+      pdsc_program *pt_store;
+      struct pvr_pds_upload pt_store_code;
+
+      pdsc_program *set_view_index;
+      struct pvr_pds_upload set_view_index_code;
+      struct pvr_pds_upload set_view_index_data[PVR_MAX_MULTIVIEW];
+
+      pdsc_program *shared_storing;
+      struct pvr_pds_upload shared_storing_code;
+
+      pdsc_program *texture_uniform;
+      struct pvr_pds_upload texture_uniform_code;
+
+      pdsc_program *vertex_shader;
+      struct pvr_pds_upload vertex_shader_code;
+
+      pdsc_program *vertex_shader_sa;
+      struct pvr_pds_upload vertex_shader_sa_code;
+
       pdsc_program *xfb_init;
       pdsc_program *xfb_main;
       pdsc_program *xfb_end;
@@ -257,14 +291,6 @@ uint32_t PVR_PER_ARCH(calc_fscommon_size_and_tiles_in_flight)(
 
 #   define pvr_arch_calc_fscommon_size_and_tiles_in_flight \
       PVR_PER_ARCH(calc_fscommon_size_and_tiles_in_flight)
-
-VkResult PVR_PER_ARCH(pds_compute_shader_create_and_upload)(
-   struct pvr_device *device,
-   struct pvr_pds_compute_shader_program *program,
-   struct pvr_pds_upload *const pds_upload_out);
-
-#   define pvr_arch_pds_compute_shader_create_and_upload \
-      PVR_PER_ARCH(pds_compute_shader_create_and_upload)
 
 #endif /* PVR_PER_ARCH */
 

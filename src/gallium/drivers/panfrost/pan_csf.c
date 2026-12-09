@@ -1293,7 +1293,7 @@ GENX(csf_launch_grid)(struct panfrost_batch *batch,
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_OFFSET_Z), 0);
 
    unsigned threads_per_wg = info->block[0] * info->block[1] * info->block[2];
-   unsigned max_thread_cnt = pan_compute_max_thread_count(
+   unsigned max_thread_cnt = pan_compute_max_threads_per_core(
       &dev->kmod.dev->props, cs->info.work_reg_count);
 
    csf_select_endpoint_sb(batch, PANFROST_SB_COMPUTE);
@@ -1561,8 +1561,10 @@ csf_emit_draw_flags(struct panfrost_context *ctx, enum mesa_prim mode,
 
       if (fs_required) {
          /* See JM Valhall equivalent code */
-         flags_1->render_target_mask =
-            (fs->info.outputs_written >> FRAG_RESULT_DATA0) & ctx->fb_rt_mask;
+         /* if PLS is enabled we may write to any output to store data */
+         flags_1->render_target_mask = ctx->fb_rt_mask;
+         if (!ctx->pipe_framebuffer.pls_enabled)
+            flags_1->render_target_mask &= fs->info.outputs_written >> FRAG_RESULT_DATA0;
       }
    }
 }

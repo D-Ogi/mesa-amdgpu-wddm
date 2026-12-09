@@ -1212,7 +1212,7 @@ anv_image_init(struct anv_device *device, struct anv_image *image,
    if (image->vk.external_handle_types &
        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
       image->from_ahb = true;
-#if DETECT_OS_ANDROID
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
       image->vk.ahb_format = anv_ahb_format_for_vk_format(image->vk.format);
 #endif
       return VK_SUCCESS;
@@ -1389,7 +1389,7 @@ resolve_ahw_image(struct anv_device *device,
                   struct anv_image *image,
                   struct anv_device_memory *mem)
 {
-#if DETECT_OS_ANDROID && ANDROID_API_LEVEL >= 26
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
    assert(mem->ahw);
    AHardwareBuffer_Desc desc;
    AHardwareBuffer_describe(mem->ahw, &desc);
@@ -1801,7 +1801,7 @@ anv_get_image_subresource_layout(const struct anv_image *image,
                                           subresource->imageSubresource.mipLevel,
                                           subresource->imageSubresource.arrayLayer,
                                           0 /* logical_z_offset_px */,
-                                          &offset_B, NULL, NULL);
+                                          &offset_B, NULL, NULL, NULL);
 
       layout->subresourceLayout.offset += offset_B;
       layout->subresourceLayout.size =
@@ -2265,7 +2265,7 @@ anv_image_fill_surface_state(struct anv_device *device,
        */
       assert(aux_usage == ISL_AUX_USAGE_NONE);
       isl_buffer_fill_state(&device->isl_dev, state_inout->state.map,
-                            .address = anv_address_physical(address),
+                            .address = anv_address_physical(device->info, address),
                             .size_B = surface->isl.size_B,
                             .format = ISL_FORMAT_RAW,
                             .swizzle = ISL_SWIZZLE_IDENTITY,
@@ -2339,12 +2339,12 @@ anv_image_fill_surface_state(struct anv_device *device,
       isl_surf_fill_state(&device->isl_dev, state_inout->state.map,
                           .surf = isl_surf,
                           .view = &view,
-                          .address = anv_address_physical(state_inout->address),
+                          .address = anv_address_physical(device->info, state_inout->address),
                           .clear_color = *clear_color,
                           .aux_surf = &aux_surface->isl,
                           .aux_usage = aux_usage,
-                          .aux_address = anv_address_physical(aux_address),
-                          .clear_address = anv_address_physical(clear_address),
+                          .aux_address = anv_address_physical(device->info, aux_address),
+                          .clear_address = anv_address_physical(device->info, clear_address),
                           .use_clear_address = !anv_address_is_null(clear_address),
                           .mocs = anv_mocs(device, state_inout->address.bo,
                                            view_usage),

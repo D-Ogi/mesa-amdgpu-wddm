@@ -7,7 +7,6 @@
 #include "util/u_compile_stack.h"
 #include "nir/nir.h"
 #include "nir/nir_builder.h"
-#include "nir/nir_serialize.h"
 
 #include "ac_shader_util.h"
 
@@ -405,8 +404,7 @@ radv_rt_nir_to_asm(const struct radv_compiler_info *compiler_info, struct radv_r
    /* Gather shader info. */
    nir_shader_gather_info(stage->nir, nir_shader_get_entrypoint(stage->nir));
    radv_nir_shader_info_init(stage->stage, MESA_SHADER_NONE, &stage->info);
-   radv_nir_shader_info_pass(compiler_info, stage->nir, &stage->layout, &stage->key, NULL, RADV_PIPELINE_RAY_TRACING,
-                             false, &stage->info);
+   radv_nir_shader_info_pass(compiler_info, stage->nir, &stage->layout, &stage->key, NULL, false, &stage->info);
 
    /* Declare shader arguments. */
    radv_declare_shader_args(compiler_info, NULL, stage, MESA_SHADER_NONE, debug);
@@ -471,8 +469,7 @@ radv_rt_nir_to_asm(const struct radv_compiler_info *compiler_info, struct radv_r
       /* Info might be out-of-date after inlining in radv_nir_lower_rt_abi(). */
       nir_shader_gather_info(temp_stage.nir, radv_get_rt_shader_entrypoint(temp_stage.nir));
 
-      radv_nir_shader_info_pass(compiler_info, temp_stage.nir, &stage->layout, &stage->key, NULL,
-                                RADV_PIPELINE_RAY_TRACING, false, &stage->info);
+      radv_nir_shader_info_pass(compiler_info, temp_stage.nir, &stage->layout, &stage->key, NULL, false, &stage->info);
 
       radv_optimize_nir(temp_stage.nir, temp_stage.key.optimisations_disabled);
       radv_postprocess_nir(compiler_info, NULL, &temp_stage);
@@ -673,17 +670,10 @@ radv_rt_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv
 
    NIR_PASS(_, stage->nir, radv_nir_lower_hit_attrib_derefs);
 
-   nir_foreach_variable_with_modes (var, stage->nir, nir_var_shader_call_data) {
+   nir_foreach_variable_with_modes (var, stage->nir, nir_var_shader_call_data_in | nir_var_shader_call_data_out) {
       unsigned size, alignment;
       glsl_get_natural_size_align_bytes(var->type, &size, &alignment);
       *payload_size = MAX2(*payload_size, size);
-   }
-   nir_foreach_function_impl (impl, stage->nir) {
-      nir_foreach_variable_in_list (var, &impl->locals) {
-         unsigned size, alignment;
-         glsl_get_natural_size_align_bytes(var->type, &size, &alignment);
-         *payload_size = MAX2(*payload_size, size);
-      }
    }
 
    *info = radv_gather_ray_tracing_stage_info(stage->nir);
@@ -704,7 +694,10 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
 
    struct radv_ray_tracing_stage *rt_stages = pipeline->stages;
 
-   struct radv_shader_stage *stages = calloc(pCreateInfo->stageCount, sizeof(struct radv_shader_stage));
+   struct {
+      struct radv_shader_stage stage;
+      struct vk_pipeline_cache_object *nir_handle;
+   } *stages = calloc(pCreateInfo->stageCount, sizeof(*stages));
    if (!stages)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
@@ -729,12 +722,31 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
 
       int64_t stage_start = os_time_get_nano();
 
-      struct radv_shader_stage *stage = &stages[i];
+      struct radv_shader_stage *stage = &stages[i].stage;
       radv_pipeline_stage_init(pipeline->base.base.create_flags, &pCreateInfo->pStages[i], pipeline_layout,
                                &rt_stages[i].key, stage);
 
       /* precompile the shader */
       radv_rt_spirv_to_nir(&device->compiler_info, stage, &payload_size, &hit_attrib_size, &rt_stages[i].info);
+
+      /* Retain compact, uncached NIR until this stage is needed for compilation. */
+      /* On partial cache hits (when binaries are found but not NIR), the stack size is already
+       * restored from the cache but NIR must be recompiled in some cases. Do not overwrite it
+       * with the NIR scratch size which might be zero.
+       */
+      rt_stages[i].stack_size = MAX2(rt_stages[i].stack_size, stage->nir->scratch_size);
+      stages[i].nir_handle = radv_pipeline_cache_nir_to_handle(device, stage->nir, rt_stages[i].blake3);
+      if (!stages[i].nir_handle) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto cleanup;
+      }
+
+      /* Keep the original debug information, which cache serialization strips. */
+      if (!stage->key.keep_executable_info && !stage->nir->has_debug_info &&
+          !radv_can_dump_shader(&device->compiler_info, stage->nir)) {
+         ralloc_free(stage->nir);
+         stage->nir = NULL;
+      }
 
       stage->feedback.duration = os_time_get_nano() - stage_start;
    }
@@ -784,7 +796,7 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
 
       int64_t stage_start = os_time_get_nano();
 
-      struct radv_shader_stage *stage = &stages[idx];
+      struct radv_shader_stage *stage = &stages[idx].stage;
 
       /* Cases in which we need to keep around the NIR:
        *    - pipeline library: The final pipeline might be monolithic in which case it will need every NIR shader.
@@ -797,18 +809,12 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
       bool nir_always_needed = radv_ray_tracing_stage_nir_always_needed(&rt_stages[idx]);
       bool nir_needed =
          (library && !has_callable) || nir_always_needed || (monolithic && rt_stages[idx].stage != MESA_SHADER_RAYGEN);
-      nir_needed &= !rt_stages[idx].nir;
       if (nir_needed) {
          const bool cached = !stage->key.optimisations_disabled &&
                              !(pipeline->base.base.create_flags & VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR);
-
-         /* On partial cache hits (when binaries are found but not NIR), the stack size is already
-          * restored from the cache but NIR must be recompiled in some cases. Do not overwrite it
-          * with the NIR scratch size which might be zero.
-          */
-         rt_stages[idx].stack_size = MAX2(rt_stages[idx].stack_size, stage->nir->scratch_size);
-         rt_stages[idx].nir =
-            radv_pipeline_cache_nir_to_handle(device, cache, stage->nir, rt_stages[idx].blake3, cached);
+         rt_stages[idx].nir = vk_pipeline_cache_object_ref(stages[idx].nir_handle);
+         if (cached)
+            rt_stages[idx].nir = radv_pipeline_cache_insert_nir_handle(device, cache, rt_stages[idx].nir);
       }
 
       stage->feedback.duration += os_time_get_nano() - stage_start;
@@ -816,7 +822,7 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
 
    for (uint32_t idx = 0; idx < pCreateInfo->stageCount; idx++) {
       int64_t stage_start = os_time_get_nano();
-      struct radv_shader_stage *stage = &stages[idx];
+      struct radv_shader_stage *stage = &stages[idx].stage;
 
       /* Cases in which we need to compile the shader (raygen/callable/chit/miss):
        *    TODO: - monolithic: Extend the loop to cover imported stages and force compilation of imported raygen
@@ -827,6 +833,15 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
       bool shader_needed = !radv_ray_tracing_stage_nir_always_needed(&rt_stages[idx]) && !rt_stages[idx].shader;
       if (rt_stages[idx].stage != MESA_SHADER_RAYGEN)
          shader_needed &= raygen_lowering_mode != RADV_RT_LOWERING_MODE_MONOLITHIC || raygen_imported;
+
+      if (shader_needed && !stage->nir) {
+         /* De-serialize NIR from handle. */
+         stage->nir = radv_pipeline_cache_handle_to_nir(&device->compiler_info, stages[idx].nir_handle);
+         if (!stage->nir) {
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            goto cleanup;
+         }
+      }
 
       if (shader_needed) {
          uint32_t stack_size = 0;
@@ -853,6 +868,10 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
          stage->feedback.duration += os_time_get_nano() - stage_start;
          creation_feedback->pPipelineStageCreationFeedbacks[idx] = stage->feedback;
       }
+
+      /* Later stages use the serialized NIR in rt_stages, if needed. */
+      radv_pipeline_stage_finish(stage);
+      stage->nir = NULL;
    }
 
    if (!inline_any_hit_shaders) {
@@ -972,8 +991,11 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
    ralloc_free(traversal_nir);
 
 cleanup:
-   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++)
-      radv_pipeline_stage_finish(&stages[i]);
+   for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+      radv_pipeline_stage_finish(&stages[i].stage);
+      if (stages[i].nir_handle)
+         vk_pipeline_cache_object_unref(&device->vk, stages[i].nir_handle);
+   }
    free(stages);
    return result;
 }
@@ -1390,13 +1412,9 @@ radv_ray_tracing_pipeline_import_binary(struct radv_device *device, struct radv_
       if (header->has_nir) {
          uint32_t nir_size = blob_read_uint32(&blob);
          const void *nir_data = blob_read_bytes(&blob, nir_size);
-         struct blob_reader nir_blob;
-         blob_reader_init(&nir_blob, nir_data, nir_size);
-         nir_shader *nir = nir_deserialize(NULL, NULL, &nir_blob);
-
-         pipeline->stages[i].nir = radv_pipeline_cache_nir_to_handle(device, NULL, nir, header->stage_blake3, false);
-         ralloc_free(nir);
-
+         /* Pipeline binaries already contain the serialized NIR used by cache handles. */
+         pipeline->stages[i].nir =
+            radv_pipeline_cache_create_nir_handle(device, header->stage_blake3, nir_data, nir_size);
          if (!pipeline->stages[i].nir)
             return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
@@ -1415,7 +1433,6 @@ radv_rt_pipeline_create(VkDevice _device, VkPipelineCache _cache, const VkRayTra
 {
    VK_FROM_HANDLE(radv_device, device, _device);
    VK_FROM_HANDLE(vk_pipeline_cache, cache, _cache);
-   VK_FROM_HANDLE(radv_pipeline_layout, pipeline_layout, pCreateInfo->layout);
    struct radv_ray_tracing_state_key rt_state;
    VkResult result;
    const VkPipelineCreationFeedbackCreateInfo *creation_feedback =
@@ -1466,8 +1483,6 @@ radv_rt_pipeline_create(VkDevice _device, VkPipelineCache _cache, const VkRayTra
    if (!(pipeline->base.base.create_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
       compute_rt_stack_size(pCreateInfo, pipeline);
       compile_rt_prolog(device, pipeline);
-
-      radv_compute_pipeline_init(&pipeline->base, pipeline_layout, pipeline->prolog);
    }
 
    /* write shader VAs into group handles */

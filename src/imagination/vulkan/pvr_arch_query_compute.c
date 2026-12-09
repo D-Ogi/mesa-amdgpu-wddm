@@ -37,7 +37,6 @@
 #include "pvr_device.h"
 #include "pvr_formats.h"
 #include "pvr_macros.h"
-#include "pvr_pds.h"
 #include "pvr_physical_device.h"
 #include "pvr_pipeline.h"
 #include "pvr_query.h"
@@ -47,98 +46,8 @@
 #include "vk_command_pool.h"
 #include "vk_util.h"
 
-/* TODO: multicore support/awareness. */
-
-static inline void pvr_init_primary_compute_pds_program(
-   struct pvr_pds_compute_shader_program *program)
-{
-   pvr_pds_compute_shader_program_init(program);
-   program->local_input_regs[0] = 0;
-   /* Workgroup id is in reg0. */
-   program->work_group_input_regs[0] = 0;
-   program->flattened_work_groups = true;
-   program->kick_usc = true;
-}
-
-static VkResult
-pvr_create_compute_secondary_prog(struct pvr_device *device,
-                                  unsigned const_shared_regs,
-                                  struct pvr_compute_query_shader *query_prog)
-{
-   const size_t size = PVR_PDS_MAX_DESC_UPLOAD_BYTES;
-   struct pvr_pds_descriptor_program_input sec_pds_program;
-   struct pvr_pds_info *info = &query_prog->info;
-   uint32_t staging_buffer_size;
-   uint32_t *staging_buffer;
-   VkResult result;
-
-   info->entries =
-      vk_zalloc(&device->vk.alloc, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-   if (!info->entries)
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   info->entries_size_in_bytes = size;
-
-   sec_pds_program = (struct pvr_pds_descriptor_program_input){
-      .buffer_count = 1,
-      .buffers = {
-         [0] = {
-            .buffer_id = 0,
-            .source_offset = 0,
-            .type = PVR_BUFFER_TYPE_COMPILE_TIME,
-            .size_in_dwords = const_shared_regs,
-            .destination = 0,
-         }
-      },
-   };
-
-   pvr_pds_generate_descriptor_upload_program(&sec_pds_program, NULL, info);
-
-   staging_buffer_size = info->code_size_in_dwords;
-
-   staging_buffer = vk_alloc(&device->vk.alloc,
-                             PVR_DW_TO_BYTES(staging_buffer_size),
-                             8,
-                             VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
-   if (!staging_buffer) {
-      vk_free(&device->vk.alloc, info->entries);
-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   pvr_pds_generate_descriptor_upload_program(&sec_pds_program,
-                                              staging_buffer,
-                                              info);
-
-   assert(info->code_size_in_dwords <= staging_buffer_size);
-
-   /* FIXME: Figure out the define for alignment of 16. */
-   result = pvr_gpu_upload_pds(device,
-                               NULL,
-                               0,
-                               0,
-                               staging_buffer,
-                               info->code_size_in_dwords,
-                               16,
-                               16,
-                               &query_prog->pds_sec_code);
-   if (result != VK_SUCCESS) {
-      vk_free(&device->vk.alloc, staging_buffer);
-      vk_free(&device->vk.alloc, info->entries);
-      return result;
-   }
-
-   vk_free(&device->vk.alloc, staging_buffer);
-
-   return VK_SUCCESS;
-}
-
-static void
-pvr_destroy_compute_secondary_prog(struct pvr_device *device,
-                                   struct pvr_compute_query_shader *program)
-{
-   pvr_bo_suballoc_free(program->pds_sec_code.pvr_bo);
-   vk_free(&device->vk.alloc, program->info.entries);
-}
+#include "pdsc/programs/pdsc_compute.h"
+#include "pdsc/programs/pdsc_descriptor.h"
 
 static VkResult pvr_create_compute_query_precomp_program(
    struct pvr_device *device,
@@ -148,7 +57,6 @@ static VkResult pvr_create_compute_query_precomp_program(
 {
    const uint32_t cache_line_size =
       pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
-   struct pvr_pds_compute_shader_program pds_primary_prog = { 0 };
    const pco_precomp_data *precomp_data;
    VkResult result;
 
@@ -163,33 +71,36 @@ static VkResult pvr_create_compute_query_precomp_program(
    if (result != VK_SUCCESS)
       return result;
 
-   pvr_init_primary_compute_pds_program(&pds_primary_prog);
+   pdsc_program *p = device->pdsc_precomp_programs.compute_shader;
 
-   pvr_pds_setup_doutu(&pds_primary_prog.usc_task_control,
-                       query_prog->usc_bo->dev_addr.addr,
-                       precomp_data->temps,
-                       ROGUE_PDSINST_DOUTU_SAMPLE_RATE_INSTANCE,
-                       false);
+   result = pvr_gpu_upload_pds(device,
+                               pdsc_program_data(p),
+                               pdsc_program_data_size(p) / sizeof(uint32_t),
+                               16,
+                               NULL,
+                               0,
+                               0,
+                               16,
+                               &query_prog->pds_prim_code);
 
-   result =
-      pvr_arch_pds_compute_shader_create_and_upload(device,
-                                                    &pds_primary_prog,
-                                                    &query_prog->pds_prim_code);
    if (result != VK_SUCCESS)
       goto err_free_usc_bo;
 
-   query_prog->primary_data_size_dw = pds_primary_prog.data_size;
-   query_prog->primary_num_temps = pds_primary_prog.temps_used;
+   uint32_t *pds_data =
+      pvr_bo_suballoc_get_map_addr(query_prog->pds_prim_code.pvr_bo);
 
-   result =
-      pvr_create_compute_secondary_prog(device, const_shared_regs, query_prog);
-   if (result != VK_SUCCESS)
-      goto err_free_pds_prim_code_bo;
+   struct pdsc_compute_arguments args = {
+      .cs_lid_count = 1,
+      .wgid_count = 1,
+      .shader_addr = query_prog->usc_bo->dev_addr.addr,
+      .shader_temps = precomp_data->temps,
+   };
+   pdsc_patch_compute_shader(p, &args, pds_data);
+
+   query_prog->primary_data_size_dw = pdsc_program_data_size(p);
+   query_prog->primary_num_temps = pdsc_program_temps_used(p);
 
    return VK_SUCCESS;
-
-err_free_pds_prim_code_bo:
-   pvr_bo_suballoc_free(query_prog->pds_prim_code.pvr_bo);
 
 err_free_usc_bo:
    pvr_bo_suballoc_free(query_prog->usc_bo);
@@ -205,109 +116,28 @@ static VkResult pvr_write_compute_query_pds_data_section(
    const struct pvr_compute_query_shader *query_prog,
    struct pvr_private_compute_pipeline *pipeline)
 {
-   const struct pvr_pds_info *const info = &query_prog->info;
-   struct pvr_suballoc_bo *pvr_bo;
-   const uint8_t *entries;
-   uint32_t *dword_buffer;
-   uint64_t *qword_buffer;
    VkResult result;
 
-   result =
-      pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
-                                    cmd_buffer->device->heaps.pds_heap,
-                                    PVR_DW_TO_BYTES(info->data_size_in_dwords),
-                                    &pvr_bo);
+   pdsc_program *p = cmd_buffer->device->pdsc_precomp_programs.descriptor;
+   pipeline->pds_shared_update_data_size_dw =
+      pdsc_program_data_size(p) / sizeof(uint32_t);
+
+   struct pvr_suballoc_bo *pvr_bo;
+   result = pvr_arch_cmd_buffer_alloc_mem(cmd_buffer,
+                                          cmd_buffer->device->heaps.pds_heap,
+                                          pdsc_program_data_size(p),
+                                          &pvr_bo);
    if (result != VK_SUCCESS)
       return result;
 
-   dword_buffer = (uint32_t *)pvr_bo_suballoc_get_map_addr(pvr_bo);
-   qword_buffer = (uint64_t *)pvr_bo_suballoc_get_map_addr(pvr_bo);
-
-   entries = (uint8_t *)info->entries;
-
-   /* TODO: Remove this when we can test this path and make sure that this is
-    * not needed. If it's needed we should probably be using LITERAL entries for
-    * this instead.
-    */
-#if !defined(NDEBUG)
-   memset(dword_buffer, 0xFE, PVR_DW_TO_BYTES(info->data_size_in_dwords));
-#endif /* !defined(NDEBUG) */
-
-   pipeline->pds_shared_update_data_size_dw = info->data_size_in_dwords;
-
-   for (uint32_t i = 0; i < info->entry_count; i++) {
-      const struct pvr_const_map_entry *const entry_header =
-         (struct pvr_const_map_entry *)entries;
-
-      switch (entry_header->type) {
-      case PVR_PDS_CONST_MAP_ENTRY_TYPE_LITERAL32: {
-         const struct pvr_const_map_entry_literal32 *const literal =
-            (struct pvr_const_map_entry_literal32 *)entries;
-
-         PVR_WRITE(dword_buffer,
-                   literal->literal_value,
-                   literal->const_offset,
-                   info->data_size_in_dwords);
-
-         entries += sizeof(*literal);
-         break;
-      }
-      case PVR_PDS_CONST_MAP_ENTRY_TYPE_LITERAL64: {
-         const struct pvr_const_map_entry_literal64 *const literal =
-            (struct pvr_const_map_entry_literal64 *)entries;
-
-         PVR_WRITE(qword_buffer,
-                   literal->literal_value,
-                   literal->const_offset,
-                   info->data_size_in_dwords);
-
-         entries += sizeof(*literal);
-         break;
-      }
-      case PVR_PDS_CONST_MAP_ENTRY_TYPE_DOUTU_ADDRESS: {
-         const struct pvr_const_map_entry_doutu_address *const doutu_addr =
-            (struct pvr_const_map_entry_doutu_address *)entries;
-         const pvr_dev_addr_t exec_addr =
-            PVR_DEV_ADDR_OFFSET(query_prog->pds_sec_code.pvr_bo->dev_addr,
-                                query_prog->pds_sec_code.code_offset);
-         uint64_t addr = 0ULL;
-
-         pvr_set_usc_execution_address64(&addr, exec_addr.addr);
-
-         PVR_WRITE(qword_buffer,
-                   addr | doutu_addr->doutu_control,
-                   doutu_addr->const_offset,
-                   info->data_size_in_dwords);
-
-         entries += sizeof(*doutu_addr);
-         break;
-      }
-      case PVR_PDS_CONST_MAP_ENTRY_TYPE_SPECIAL_BUFFER: {
-         const struct pvr_const_map_entry_special_buffer *special_buff_entry =
-            (struct pvr_const_map_entry_special_buffer *)entries;
-
-         switch (special_buff_entry->buffer_type) {
-         case PVR_BUFFER_TYPE_COMPILE_TIME: {
-            uint64_t addr = pipeline->const_buffer_addr.addr;
-
-            PVR_WRITE(qword_buffer,
-                      addr,
-                      special_buff_entry->const_offset,
-                      info->data_size_in_dwords);
-            break;
-         }
-
-         default:
-            UNREACHABLE("Unsupported special buffer type.");
-         }
-
-         entries += sizeof(*special_buff_entry);
-         break;
-      }
-      default:
-         UNREACHABLE("Unsupported data section map");
-      }
-   }
+   uint32_t *pds_data = pvr_bo_suballoc_get_map_addr(pvr_bo);
+   struct pdsc_descriptor_arguments args = {
+      .buffer[0] = {
+         .addr = pipeline->const_buffer_addr.addr,
+         .count = pipeline->const_shared_regs_count,
+      },
+   };
+   pdsc_patch_descriptor(p, &args, pds_data);
 
    pipeline->pds_shared_update_data_offset =
       pvr_bo->dev_addr.addr -
@@ -344,7 +174,6 @@ static void
 pvr_destroy_compute_query_program(struct pvr_device *device,
                                   struct pvr_compute_query_shader *program)
 {
-   pvr_destroy_compute_secondary_prog(device, program);
    pvr_bo_suballoc_free(program->pds_prim_code.pvr_bo);
    pvr_bo_suballoc_free(program->usc_bo);
 }
@@ -448,11 +277,12 @@ VkResult pvr_arch_add_query_program(struct pvr_cmd_buffer *cmd_buffer,
       UNREACHABLE("Invalid query type");
    }
 
-   pipeline.pds_code_offset = query_prog->pds_prim_code.code_offset;
+   pipeline.pds_code_offset =
+      device->pdsc_precomp_programs.compute_shader_code.code_offset;
    pipeline.pds_data_offset = query_prog->pds_prim_code.data_offset;
 
    pipeline.pds_shared_update_code_offset =
-      query_prog->pds_sec_code.code_offset;
+      device->pdsc_precomp_programs.descriptor_code.code_offset;
    pipeline.pds_data_size_dw = query_prog->primary_data_size_dw;
    pipeline.pds_temps_used = query_prog->primary_num_temps;
 
