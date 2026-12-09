@@ -2153,7 +2153,6 @@ radv_GetMemoryWin32HandlePropertiesKHR(VkDevice _device,
                                        VkMemoryWin32HandlePropertiesKHR *pProperties)
 {
    VK_FROM_HANDLE(radv_device, device, _device);
-   struct radv_physical_device *pdev = radv_device_physical(device);
 
    /* BD-038: in hosted mode no Win32 handle can be imported (radv_host_import.h). */
    if (device->vk.bc250_host.dispatch)
@@ -2166,7 +2165,7 @@ radv_GetMemoryWin32HandlePropertiesKHR(VkDevice _device,
       if (!device->ws->buffer_get_flags_from_handle(device->ws, handle, &domains, &flags))
          return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
-      pProperties->memoryTypeBits = radv_compute_valid_memory_types(pdev, domains, flags);
+      pProperties->memoryTypeBits = radv_compute_valid_memory_types(device, domains, flags);
       return VK_SUCCESS;
    }
    default:

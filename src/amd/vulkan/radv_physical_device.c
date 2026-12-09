@@ -3143,6 +3143,8 @@ radv_get_physical_device_queue_family_properties(struct radv_physical_device *pd
        * use the universal queue (ie. GFX) that supports everything.
        */
       if (*pCount >= 1) {
+         VkQueueFlags gfx_flags =
+            VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT;
          *pQueueFamilyProperties[idx] = (VkQueueFamilyProperties){
             .queueFlags = gfx_flags | radv_queue_family_protected_flag(pdev, RADV_QUEUE_GENERAL),
             .queueCount = radv_general_queue_count(pdev),

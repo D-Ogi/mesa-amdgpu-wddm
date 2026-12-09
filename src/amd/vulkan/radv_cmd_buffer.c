@@ -7341,32 +7341,6 @@ radv_flush_dynamic_descriptors(struct radv_cmd_buffer *cmd_buffer, VkShaderStage
       radv_flush_dynamic_descriptors_offsets(cmd_buffer, stages, bind_point);
 }
 
-ALWAYS_INLINE static void
-radv_get_vbo_info_inline(const struct radv_cmd_buffer *cmd_buffer, uint32_t idx, struct radv_vbo_info *vbo_info)
-{
-   const struct radv_vertex_buffer_state *vertex_buffer = &cmd_buffer->state.vertex_buffer;
-   const struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
-   const uint32_t binding = d->vertex_input.bindings[idx];
-
-   vbo_info->binding = binding;
-   vbo_info->va = vertex_buffer->bindings[binding].addr;
-   vbo_info->size = vertex_buffer->bindings[binding].size;
-
-   vbo_info->stride = d->vk.vi_binding_strides[binding];
-
-   vbo_info->attrib_offset = d->vertex_input.offsets[idx];
-   vbo_info->attrib_format_size = d->vertex_input.format_sizes[idx];
-   vbo_info->non_trivial_format = d->vertex_input.non_trivial_format[idx];
-}
-
-/* The external definition for radv_dgc.c. clang-cl gives a non-static __forceinline function the C++ inline
- * linkage of MSVC mode and emits no copy for another translation unit. */
-void
-radv_get_vbo_info(const struct radv_cmd_buffer *cmd_buffer, uint32_t idx, struct radv_vbo_info *vbo_info)
-{
-   radv_get_vbo_info_inline(cmd_buffer, idx, vbo_info);
-}
-
 /* bc250: the vertex count of the per-attribute descriptors, (size - attrib_end) / stride + 1, divided once per
  * binding of an upload instead of once per attribute: with size = q * stride + r (0 <= r < stride), an attribute
  * that ends at most r bytes into a vertex has q + 1 vertices and one that ends within the next stride bytes has q.
@@ -7427,7 +7401,7 @@ radv_write_vertex_descriptor(const struct radv_cmd_buffer *cmd_buffer, const str
    }
 
    struct radv_vbo_info vbo_info;
-   radv_get_vbo_info_inline(cmd_buffer, i, &vbo_info);
+   radv_get_vbo_info(cmd_buffer, i, &vbo_info);
 
    uint32_t rsrc_word3 = 0;
 
@@ -9069,7 +9043,7 @@ radv_draw_stats_scope(VkPipelineStageFlags2 s, unsigned i, bool *app, bool *meta
       break;
    case 1:
       *app = (s & (radv_post_ps_stage_mask | radv_post_cb_stage_mask)) != 0;
-      *meta = (s & (radv_post_transfer_stage_mask | radv_post_transfer_ps_only_stage_mask)) != 0;
+      *meta = (s & radv_post_transfer_stage_mask) != 0;
       break;
    default:
       *app = (s & radv_post_cs_stage_mask) != 0;
@@ -9343,11 +9317,10 @@ radv_draw_stats_barrier_waits(struct radv_cmd_buffer *cmd_buffer, const VkDepend
       if (work_vs & app)
          need |= AC_BARRIER_SYNC_VS;
    }
-   if (s & (radv_post_ps_stage_mask | radv_post_cb_stage_mask | radv_post_transfer_stage_mask |
-            radv_post_transfer_ps_only_stage_mask)) {
+   if (s & (radv_post_ps_stage_mask | radv_post_cb_stage_mask | radv_post_transfer_stage_mask)) {
       req |= AC_BARRIER_SYNC_PS;
       if (((s & (radv_post_ps_stage_mask | radv_post_cb_stage_mask)) && (work_ps & app)) ||
-          ((s & (radv_post_transfer_stage_mask | radv_post_transfer_ps_only_stage_mask)) && (work_ps & meta)))
+          ((s & radv_post_transfer_stage_mask) && (work_ps & meta)))
          need |= AC_BARRIER_SYNC_PS;
    }
    if (s & (radv_post_cs_stage_mask | radv_post_transfer_stage_mask)) {
