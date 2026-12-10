@@ -10,8 +10,8 @@
 #include <vulkan/vulkan_core.h>
 
 /* The front face value that the fragment shader reads: the hardware input, or a constant. The values are those
- * of PS_STATE_FRONT_FACE_SELECT (radv_shader.h) and of the static selection (radv_nir_opt_fs_builtins.c), where
- * the input value means that the draw-time selection decides.
+ * of PS_STATE_FRONT_FACE_SELECT (radv_shader.h) and of ac_nir_lower_ps_early_options::force_front_face
+ * (radv_shader_graphics.c), where the input value means that the draw-time selection decides.
  */
 enum radv_ps_front_face {
    RADV_PS_FRONT_FACE_INPUT = 0,
