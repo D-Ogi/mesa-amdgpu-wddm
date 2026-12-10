@@ -2379,7 +2379,8 @@ retry:
          goto retry;
       }
    }
-   if (zink_format_is_emulated_alpha(pformat)) {
+   if (zink_format_is_emulated_alpha(pformat) &&
+       (pformat != PIPE_FORMAT_A8_UNORM || screen->driver_workarounds.missing_a8_unorm)) {
       VkFormatFeatureFlags2 blocked = VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
       screen->format_props[pformat].linearTilingFeatures &= ~blocked;
       screen->format_props[pformat].optimalTilingFeatures &= ~blocked;
@@ -3707,6 +3708,10 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       //screen->driconf.inline_uniforms = driQueryOptionb(config->options, "radeonsi_inline_uniforms");
       screen->driconf.emulate_point_smooth = driQueryOptionb(config->options, "zink_emulate_point_smooth");
       screen->driconf.zink_shader_object_enable = driQueryOptionb(config->options, "zink_shader_object_enable");
+   } else if (host) {
+      /* Hosted D3D10/DWM frontend emits dual-source color outputs as
+       * TGSI_SEMANTIC_COLOR index 0 and 1 (location 0 and 1 in tgsi_to_nir). */
+      screen->driconf.dual_color_blend_by_location = true;
    }
 
    if (screen->owned_instance) {

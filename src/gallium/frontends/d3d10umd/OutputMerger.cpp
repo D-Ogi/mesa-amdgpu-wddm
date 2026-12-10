@@ -174,6 +174,57 @@ DestroyRenderTargetView(D3D10DDI_HDEVICE hDevice,                       // IN
  * ----------------------------------------------------------------------
  */
 
+static void
+FillClearColor(enum pipe_format format,
+               const FLOAT pColorRGBA[4],
+               union pipe_color_union *clear_color)
+{
+   /*
+    * DX10 always uses float clear color but gallium does not.
+    * Conversion should just be ordinary conversion. Actual clamping will
+    * be done later but need to make sure values exceeding int/uint range
+    * are handled correctly.
+    */
+   if (util_format_is_pure_integer(format)) {
+      if (util_format_is_pure_sint(format)) {
+         unsigned i;
+         int min_int32 = 0x80000000;
+         int max_int32 = 0x7fffffff;
+         for (i = 0; i < 4; i++) {
+            float value = pColorRGBA[i];
+            if (util_is_nan(value)) {
+               clear_color->i[i] = 0;
+            } else if (value <= (float)min_int32) {
+               clear_color->i[i] = min_int32;
+            } else if (value >= (float)max_int32) {
+               clear_color->i[i] = max_int32;
+            } else {
+               clear_color->i[i] = value;
+            }
+         }
+      } else {
+         assert(util_format_is_pure_uint(format));
+         unsigned i;
+         unsigned max_uint32 = 0xffffffffU;
+         for (i = 0; i < 4; i++) {
+            float value = pColorRGBA[i];
+            if (!(value >= 0.0f)) {
+               clear_color->ui[i] = 0;
+            } else if (value >= (float)max_uint32) {
+               clear_color->ui[i] = max_uint32;
+            } else {
+               clear_color->ui[i] = value;
+            }
+         }
+      }
+   } else {
+      clear_color->f[0] = pColorRGBA[0];
+      clear_color->f[1] = pColorRGBA[1];
+      clear_color->f[2] = pColorRGBA[2];
+      clear_color->f[3] = pColorRGBA[3];
+   }
+}
+
 void APIENTRY
 ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
                       D3D10DDI_HRENDERTARGETVIEW hRenderTargetView,  // IN
@@ -185,56 +236,7 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
    struct pipe_surface *surface = CastPipeRenderTargetView(hRenderTargetView);
    union pipe_color_union clear_color;
 
-   /*
-    * DX10 always uses float clear color but gallium does not.
-    * Conversion should just be ordinary conversion. Actual clamping will
-    * be done later but need to make sure values exceeding int/uint range
-    * are handled correctly.
-    */
-   if (util_format_is_pure_integer(surface->format)) {
-      if (util_format_is_pure_sint(surface->format)) {
-         unsigned i;
-         /* If only MIN_INT/UINT32 in c++ code would work... */
-         int min_int32 = 0x80000000;
-         int max_int32 = 0x7fffffff;
-         for (i = 0; i < 4; i++) {
-            float value = pColorRGBA[i];
-            /* This is an expanded clamp to handle NaN and integer conversion. */
-            if (util_is_nan(value)) {
-               clear_color.i[i] = 0;
-            } else if (value <= (float)min_int32) {
-               clear_color.i[i] = min_int32;
-            } else if (value >= (float)max_int32) {
-               clear_color.i[i] = max_int32;
-            } else {
-               clear_color.i[i] = value;
-            }
-         }
-      }
-      else {
-         assert(util_format_is_pure_uint(surface->format));
-         unsigned i;
-         unsigned max_uint32 = 0xffffffffU;
-         for (i = 0; i < 4; i++) {
-            float value = pColorRGBA[i];
-            /* This is an expanded clamp to handle NaN and integer conversion. */
-            if (!(value >= 0.0f)) {
-               /* Handles NaN. */
-               clear_color.ui[i] = 0;
-            } else if (value >= (float)max_uint32) {
-               clear_color.ui[i] = max_uint32;
-            } else {
-               clear_color.ui[i] = value;
-            }
-         }
-      }
-   }
-   else {
-      clear_color.f[0] = pColorRGBA[0];
-      clear_color.f[1] = pColorRGBA[1];
-      clear_color.f[2] = pColorRGBA[2];
-      clear_color.f[3] = pColorRGBA[3];
-   }
+   FillClearColor(surface->format, pColorRGBA, &clear_color);
 
    pipe->clear_render_target(pipe,
                              surface,
@@ -243,6 +245,83 @@ ClearRenderTargetView(D3D10DDI_HDEVICE hDevice,                      // IN
                              pipe_surface_width(surface),
                              pipe_surface_height(surface),
                              true);
+}
+
+/*
+ * Bc250ClearView --
+ *    Scissored ClearView (D3D11.1 DDI) for the bc250-win router front.
+ *    Gallium's clear_render_target and clear_depth_stencil accept an explicit
+ *    destination rectangle, whereas D3D10.0 only clears the full view.
+ */
+extern "C" void APIENTRY
+Bc250ClearView(D3D10DDI_HDEVICE hDevice,
+               UINT viewType,
+               VOID *hView,
+               const FLOAT color[4],
+               const D3D10_DDI_RECT *rects,
+               UINT numRects)
+{
+   LOG_ENTRYPOINT();
+   if (!hDevice.pDrvPrivate || !hView || !color)
+      return;
+
+   struct pipe_context *pipe = CastPipeContext(hDevice);
+   if (!pipe)
+      return;
+
+   if (viewType == (UINT)D3D10DDI_HT_RENDERTARGETVIEW) {
+      D3D10DDI_HRENDERTARGETVIEW rtv;
+      rtv.pDrvPrivate = hView;
+      struct pipe_surface *surface = CastPipeRenderTargetView(rtv);
+      if (!surface || !surface->texture)
+         return;
+      union pipe_color_union clear_color;
+      FillClearColor(surface->format, color, &clear_color);
+      const unsigned surf_w = pipe_surface_width(surface);
+      const unsigned surf_h = pipe_surface_height(surface);
+      if (!numRects || !rects) {
+         pipe->clear_render_target(pipe, surface, &clear_color, 0, 0, surf_w, surf_h, true);
+         return;
+      }
+      for (UINT i = 0; i < numRects; ++i) {
+         LONG l = rects[i].left < 0 ? 0 : rects[i].left;
+         LONG t = rects[i].top < 0 ? 0 : rects[i].top;
+         LONG r = rects[i].right > (LONG)surf_w ? (LONG)surf_w : rects[i].right;
+         LONG b = rects[i].bottom > (LONG)surf_h ? (LONG)surf_h : rects[i].bottom;
+         if (r > l && b > t) {
+            pipe->clear_render_target(pipe, surface, &clear_color,
+                                      (unsigned)l, (unsigned)t,
+                                      (unsigned)(r - l), (unsigned)(b - t), true);
+         }
+      }
+      return;
+   }
+
+   if (viewType == (UINT)D3D10DDI_HT_DEPTHSTENCILVIEW) {
+      D3D10DDI_HDEPTHSTENCILVIEW dsv;
+      dsv.pDrvPrivate = hView;
+      struct pipe_surface *surface = CastPipeDepthStencilView(dsv);
+      if (!surface || !surface->texture)
+         return;
+      const unsigned surf_w = pipe_surface_width(surface);
+      const unsigned surf_h = pipe_surface_height(surface);
+      if (!numRects || !rects) {
+         pipe->clear_depth_stencil(pipe, surface, PIPE_CLEAR_DEPTH, color[0], 0,
+                                   0, 0, surf_w, surf_h, true);
+         return;
+      }
+      for (UINT i = 0; i < numRects; ++i) {
+         LONG l = rects[i].left < 0 ? 0 : rects[i].left;
+         LONG t = rects[i].top < 0 ? 0 : rects[i].top;
+         LONG r = rects[i].right > (LONG)surf_w ? (LONG)surf_w : rects[i].right;
+         LONG b = rects[i].bottom > (LONG)surf_h ? (LONG)surf_h : rects[i].bottom;
+         if (r > l && b > t) {
+            pipe->clear_depth_stencil(pipe, surface, PIPE_CLEAR_DEPTH, color[0], 0,
+                                      (unsigned)l, (unsigned)t,
+                                      (unsigned)(r - l), (unsigned)(b - t), true);
+         }
+      }
+   }
 }
 
 
@@ -562,6 +641,7 @@ CreateBlendState(D3D10DDI_HDEVICE hDevice,                     // IN
 
    struct pipe_blend_state state;
    memset(&state, 0, sizeof state);
+   state.max_rt = MIN2(PIPE_MAX_COLOR_BUFS, D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT) - 1;
 
    for (i = 0; i < MIN2(PIPE_MAX_COLOR_BUFS, D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT); ++i) {
       state.rt[i].blend_enable = pBlendDesc->BlendEnable[i];
@@ -637,6 +717,7 @@ CreateBlendState1(D3D10DDI_HDEVICE hDevice,                     // IN
 
    struct pipe_blend_state state;
    memset(&state, 0, sizeof state);
+   state.max_rt = MIN2(PIPE_MAX_COLOR_BUFS, D3D10_DDI_SIMULTANEOUS_RENDER_TARGET_COUNT) - 1;
 
    state.alpha_to_coverage = pBlendDesc->AlphaToCoverageEnable;
    state.independent_blend_enable = pBlendDesc->IndependentBlendEnable;

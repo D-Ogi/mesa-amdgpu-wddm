@@ -1384,7 +1384,25 @@ ttn_tex(struct ttn_compile *c, nir_def **src)
    nir_def_init(&instr->instr, &instr->def,
                 nir_tex_instr_dest_size(instr), 32);
    nir_builder_instr_insert(b, &instr->instr);
-   return nir_pad_vector_imm_int(b, &instr->def, 0, 4);
+   nir_def *res = nir_pad_vector_imm_int(b, &instr->def, 0, 4);
+   /* D3D10/11 SAMPLE* and SAMPLE_I carry the post-sample channel swizzle on
+    * Src[1] (the TGSI_FILE_SAMPLER_VIEW resource operand), matching llvmpipe
+    * lp_bld_tgsi_soa.c. Without this, single-channel mask reads like
+    * sample r0.xyzw, uv, t0.xxxx, s0 leave .w at 1.0 instead of .x. */
+   if (separate) {
+      const struct tgsi_src_register *sview_reg = &tgsi_inst->Src[1].Register;
+      unsigned swiz[4] = {
+         sview_reg->SwizzleX,
+         sview_reg->SwizzleY,
+         sview_reg->SwizzleZ,
+         sview_reg->SwizzleW,
+      };
+      if (swiz[0] != TGSI_SWIZZLE_X || swiz[1] != TGSI_SWIZZLE_Y ||
+          swiz[2] != TGSI_SWIZZLE_Z || swiz[3] != TGSI_SWIZZLE_W) {
+         res = nir_swizzle(b, res, swiz, 4);
+      }
+   }
+   return res;
 }
 
 /* TGSI_OPCODE_TXQ is actually two distinct operations:

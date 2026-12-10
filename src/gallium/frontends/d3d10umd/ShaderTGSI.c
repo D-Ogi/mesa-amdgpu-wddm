@@ -1066,7 +1066,7 @@ translate_src_operand(struct Shader_xlate *sx,
          reg = sx->imms;
          reg.Index += operand->base.index[0].imm;
          reg = ureg_src_indirect(
-            sx->imms,
+            reg,
             translate_relative_operand(sx, &operand->base.index[0].rel));
          break;
       default:
