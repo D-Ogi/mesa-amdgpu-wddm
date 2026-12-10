@@ -2158,14 +2158,13 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       }
 
       /* BD-431: the primitive class before polygon mode, so a triangle drawn as lines or points keeps its face. */
+      static_assert(RADV_PS_FRONT_FACE_INPUT == 0 && RADV_PS_FRONT_FACE_FRONT == 1 &&
+                    RADV_PS_FRONT_FACE_BACK == -1,
+                    "radv_ps_front_face must match ac_nir_lower_ps_early_options::force_front_face");
       const unsigned num_pre_raster_vertices_per_prim =
          radv_get_num_pre_raster_vertices_per_prim(compiler_info->ac->gfx_level, stages, gfx_state);
-      const unsigned front_face_select =
+      opts.force_front_face =
          radv_ps_front_face_select(num_pre_raster_vertices_per_prim, gfx_state->rs.cull_mode);
-      if (front_face_select == 1)
-         opts.force_front_face = -1;
-      else if (front_face_select == 2)
-         opts.force_front_face = 1;
       opts.has_front_face_select = true;
 
       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, ac_nir_lower_ps_early, &opts);
