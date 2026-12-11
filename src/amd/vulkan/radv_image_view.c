@@ -669,8 +669,9 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
        * block compatible format and the compressed format, so even if we take
        * the plain converted dimensions the physical layout is correct.
        */
-      if (pdev->info.gfx_level >= GFX9 && vk_format_is_block_compressed(plane->format) &&
-          !vk_format_is_block_compressed(iview->vk.format)) {
+      if (pdev->info.gfx_level >= GFX9 &&
+          ((vk_format_is_block_compressed(plane->format) && !vk_format_is_block_compressed(iview->vk.format)) ||
+           (vk_format_is_subsampled(plane->format) && !vk_format_is_subsampled(iview->vk.format)))) {
          /* If we have multiple levels in the view we should ideally take the last level,
           * but the mip calculation has a max(..., 1) so walking back to the base mip in an
           * useful way is hard. */
@@ -694,7 +695,7 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
              * changes the descriptor's base level, and adjusts the address and
              * extents accordingly.
              */
-            if (pdev->info.gfx_level >= GFX10 &&
+            if (pdev->info.gfx_level >= GFX10 && vk_format_is_block_compressed(plane->format) &&
                 (u_minify(iview->extent.width, iview->vk.base_mip_level) < lvl_width ||
                  u_minify(iview->extent.height, iview->vk.base_mip_level) < lvl_height) &&
                 iview->vk.layer_count == 1) {

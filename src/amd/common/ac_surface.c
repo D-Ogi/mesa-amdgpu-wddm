@@ -1257,7 +1257,7 @@ static unsigned bpe_to_format(const struct radeon_info *info, const struct radeo
          default:
             UNREACHABLE("invalid compressed bpe");
          }
-      } else if (surf->blk_w == 2 && surf->blk_h == 1 && surf->bpe == 4) {
+      } else if (info->gfx_level >= GFX10 && surf->blk_w == 2 && surf->blk_h == 1 && surf->bpe == 4) {
          return ADDR_FMT_GB_GR;
       } else if (is_astc_format(surf)) {
          if (info->gfx_level >= GFX9) {

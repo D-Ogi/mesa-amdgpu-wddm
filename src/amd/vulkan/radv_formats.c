@@ -336,7 +336,7 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
       uint64_t tiling = VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
                         VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
 
-      if (radv_is_filter_minmax_format_supported(pdev, format))
+      if (subsampled_422_native && radv_is_filter_minmax_format_supported(pdev, format))
          tiling |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
 
       if (vk_format_get_ycbcr_info(format)) {
