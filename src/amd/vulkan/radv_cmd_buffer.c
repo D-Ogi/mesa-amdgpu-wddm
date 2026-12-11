@@ -15848,11 +15848,13 @@ radv_emit_raster_state(struct radv_cmd_buffer *cmd_buffer)
 
    const uint32_t pa_su_line_cntl = S_028A08_WIDTH(CLAMP(d->vk.rs.line.width * 8, 0, 0xFFFF));
 
-   /* The DX10 diamond test is unnecessary with Vulkan and it decreases line rasterization
-    * performance.
+   /* Enable the DX10 diamond-exit rule for aliased/Bresenham and default lines, while keeping
+    * perpendicular endcaps for rectangular lines and leaving smooth lines without diamond exit.
     */
+   const bool perpendicular_endcap = line_rast_mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR;
+   const bool dx10_diamond = !perpendicular_endcap && line_rast_mode != VK_LINE_RASTERIZATION_MODE_RECTANGULAR_SMOOTH;
    const uint32_t pa_sc_line_cntl =
-      S_028BDC_PERPENDICULAR_ENDCAP_ENA(line_rast_mode == VK_LINE_RASTERIZATION_MODE_RECTANGULAR);
+      S_028BDC_PERPENDICULAR_ENDCAP_ENA(perpendicular_endcap) | S_028BDC_DX10_DIAMOND_TEST_ENA(dx10_diamond);
 
    radeon_begin(cmd_buffer->cs);
    if (pdev->info.gfx_level >= GFX12) {
