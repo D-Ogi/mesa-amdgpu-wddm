@@ -16042,7 +16042,7 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
                              tir ? ps->info.ps.tir_output_mask : 0;
    const uint16_t api_sample_mask = tir_dynamic ?
                                       (ps->info.ps.tir_forced_samples == 1 ? tir_mask : (tir_mask & 1 ? 0xffff : 0)) :
-                                   tir ? (ps->info.ps.tir_output_mask ? 0xffff : 0) :
+                                   tir ? ((ps->info.ps.tir_output_mask || ps->info.ps.writes_memory) ? 0xffff : 0) :
                                    no16 == RADV_NO16_DRAW_SPLIT16
                                        ? (d->vk.ms.sample_mask >> (8 * cmd_buffer->state.no16_pass)) & 0xff
                                        : d->vk.ms.sample_mask;
