@@ -47,7 +47,7 @@ def declare_options():
           "Disable TRUNC_COORD to use D3D10/11/12 point sampling behaviour. This has special behaviour for DXVK.",
           c_name="disable_trunc_coord"),
         B("radv_emulate_point_rounding", False,
-          "Experimental GFX10 D3D12 point-coordinate rounding emulation (incomplete opcode coverage).",
+          "Emulate D3D10/11/12 point-coordinate rounding for mixed point/linear samplers on GFX10/GFX10.3.",
           c_name="emulate_point_rounding", min_device_version=100, max_device_version=103),
         B("radv_enable_mrt_output_nan_fixup", False,
           "Replace NaN outputs from fragment shaders with zeroes for floating point render target",
