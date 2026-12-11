@@ -1659,3 +1659,71 @@ BEGIN_TEST(insert_waitcnt.barrier.acquire)
       finish_waitcnt_test();
    }
 END_TEST
+
+BEGIN_TEST(insert_waitcnt.barrier.coherent)
+   for (amd_gfx_level gfx : {GFX10, GFX10_3, GFX11, GFX12}) {
+      if (!setup_cs(NULL, gfx))
+         continue;
+
+      Definition dest1(PhysReg(261), v1);
+
+      /* Store-Store: coherent stores separated by invocation-scoped device memory barrier */
+      //>> p_unit_test 0
+      //! global_store_dword %0:v[0-1], s1: undef, %0:v[0] storage:buffer semantics:coherent
+      //~gfx(10|10_3|11)! s_waitcnt_vscnt %0:null imm:0
+      //~gfx12! s_wait_storecnt imm:0
+      //! global_store_dword %0:v[0-1], s1: undef, %0:v[0] storage:buffer semantics:coherent
+      bld.pseudo(aco_opcode::p_unit_test, Operand::c32(0));
+      store_global(semantic_coherent);
+      barrier(storage_buffer, semantic_acqrel, scope_device);
+      store_global(semantic_coherent);
+
+      /* Load-Load: coherent loads separated by invocation-scoped device memory barrier */
+      //>> p_unit_test 1
+      //! v1: %0:v[4] = global_load_dword %0:v[0-1], s1: undef storage:buffer semantics:coherent
+      //~gfx(10|10_3|11)! s_waitcnt vmcnt(0)
+      //~gfx12! s_wait_loadcnt imm:0
+      //! v1: %0:v[5] = global_load_dword %0:v[0-1], s1: undef storage:buffer semantics:coherent
+      bld.reset(program->create_and_insert_block());
+      bld.pseudo(aco_opcode::p_unit_test, Operand::c32(1));
+      load_global(semantic_coherent);
+      barrier(storage_buffer, semantic_acqrel, scope_device);
+      load_global(semantic_coherent) = dest1;
+
+      /* Store-Load: coherent store then load separated by invocation-scoped device memory barrier */
+      //>> p_unit_test 2
+      //! global_store_dword %0:v[0-1], s1: undef, %0:v[0] storage:buffer semantics:coherent
+      //~gfx(10|10_3|11)! s_waitcnt_vscnt %0:null imm:0
+      //~gfx12! s_wait_storecnt imm:0
+      //! v1: %0:v[4] = global_load_dword %0:v[0-1], s1: undef storage:buffer semantics:coherent
+      bld.reset(program->create_and_insert_block());
+      bld.pseudo(aco_opcode::p_unit_test, Operand::c32(2));
+      store_global(semantic_coherent);
+      barrier(storage_buffer, semantic_acqrel, scope_device);
+      load_global(semantic_coherent);
+
+      /* Load-Store: coherent load then store separated by invocation-scoped device memory barrier */
+      //>> p_unit_test 3
+      //! v1: %0:v[4] = global_load_dword %0:v[0-1], s1: undef storage:buffer semantics:coherent
+      //~gfx(10|10_3|11)! s_waitcnt vmcnt(0)
+      //~gfx12! s_wait_loadcnt imm:0
+      //! global_store_dword %0:v[0-1], s1: undef, %0:v[0] storage:buffer semantics:coherent
+      bld.reset(program->create_and_insert_block());
+      bld.pseudo(aco_opcode::p_unit_test, Operand::c32(3));
+      load_global(semantic_coherent);
+      barrier(storage_buffer, semantic_acqrel, scope_device);
+      store_global(semantic_coherent);
+
+      /* Negative control: non-coherent accesses around invocation-scoped barrier emit no waitcnt */
+      //>> p_unit_test 4
+      //! global_store_dword %0:v[0-1], s1: undef, %0:v[0] storage:buffer
+      //! global_store_dword %0:v[0-1], s1: undef, %0:v[0] storage:buffer
+      bld.reset(program->create_and_insert_block());
+      bld.pseudo(aco_opcode::p_unit_test, Operand::c32(4));
+      store_global();
+      barrier(storage_buffer, semantic_acqrel, scope_device);
+      store_global();
+
+      finish_waitcnt_test();
+   }
+END_TEST

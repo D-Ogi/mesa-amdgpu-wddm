@@ -1820,6 +1820,8 @@ get_memory_sync_info(nir_intrinsic_instr* instr, storage_class storage, unsigned
       semantics |= semantic_can_reorder | semantic_private;
    else if (access & ACCESS_ATOMIC)
       semantics |= semantic_atomic;
+   else if (!(semantics & semantic_can_reorder) && (access & (ACCESS_COHERENT | ACCESS_VOLATILE)))
+      semantics |= semantic_coherent;
 
    return memory_sync_info(storage, semantics);
 }

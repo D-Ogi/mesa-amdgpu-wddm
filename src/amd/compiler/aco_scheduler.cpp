@@ -638,7 +638,7 @@ add_memory_event(Program* program, memory_event_set* set, Instruction* instr,
       set->access_release |= sync->storage;
 
    if (!(sync->semantics & semantic_private)) {
-      if (sync->semantics & semantic_atomic)
+      if (sync->semantics & (semantic_atomic | semantic_coherent))
          set->access_atomic |= sync->storage;
       else
          set->access_relaxed |= sync->storage;

@@ -245,6 +245,9 @@ is_atomic_or_control_instr(Program* program, const Instruction* instr, memory_sy
       return ((is_release && is_store) || (is_acquire && is_load)) ? sync.storage : 0;
    }
 
+   if (sync.semantics & semantic_coherent)
+      return (is_release || is_acquire) ? sync.storage : 0;
+
    uint16_t cls = BITFIELD_MASK(storage_count);
    if (is_acquire) {
       if (is_wait_export_ready(program->gfx_level, instr) ||

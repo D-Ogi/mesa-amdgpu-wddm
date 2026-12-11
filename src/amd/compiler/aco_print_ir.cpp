@@ -222,6 +222,8 @@ print_semantics(memory_semantics sem, FILE* output)
       printed += fprintf(output, "%satomic", printed ? "," : "");
    if (sem & semantic_rmw)
       printed += fprintf(output, "%srmw", printed ? "," : "");
+   if (sem & semantic_coherent)
+      printed += fprintf(output, "%scoherent", printed ? "," : "");
 }
 
 static void

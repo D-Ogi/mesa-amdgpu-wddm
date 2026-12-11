@@ -89,6 +89,8 @@ enum memory_semantics : uint8_t {
    semantic_atomic = 0x20,
    /* this is instruction both reads and writes memory */
    semantic_rmw = 0x40,
+   /* this is a non-atomic coherent or volatile access */
+   semantic_coherent = 0x80,
 
    semantic_acqrel = semantic_acquire | semantic_release,
    semantic_atomicrmw = semantic_volatile | semantic_atomic | semantic_rmw,
