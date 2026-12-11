@@ -1671,6 +1671,7 @@ radv_device_init_compiler_info(struct radv_device *device)
             .ray_query_opacity_micromap = device->vk.enabled_extensions.EXT_opacity_micromap,
             .rt_cps = !!(instance->perftest_flags & RADV_PERFTEST_RT_CPS),
             .clear_lds = pdev->drirc.misc.clear_lds,
+            .d3d_sample_shading_semantics = pdev->drirc.debug.d3d_sample_shading_semantics,
             .disable_aniso_single_level = pdev->drirc.debug.disable_aniso_single_level,
             .disable_shrink_image_store = pdev->drirc.debug.disable_shrink_image_store,
             .disable_sinking_load_input_fs = pdev->drirc.debug.disable_sinking_load_input_fs,

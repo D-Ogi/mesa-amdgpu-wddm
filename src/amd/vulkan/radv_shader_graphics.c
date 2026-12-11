@@ -3100,6 +3100,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       opts.custom_sample_locations_disabled = !gfx_state->custom_sample_locs_may_be_enabled;
       opts.dynamic_rasterization_samples = gfx_state->dynamic_rasterization_samples;
       opts.sample_shading = max_sample_shading;
+      opts.preserve_pixel_centroid_interp = compiler_info->key.d3d_sample_shading_semantics;
       opts.alpha_func = COMPARE_FUNC_ALWAYS;
 
       opts.color_mask = 0xffffffff;
@@ -3144,9 +3145,9 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
 
       ac_nir_lower_sample_mask_in_options lower_sample_mask_in_options = {0};
 
-      if (max_sample_shading) {
+      if (!compiler_info->key.d3d_sample_shading_semantics && max_sample_shading) {
          lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_sample_shading_max;
-      } else if (gfx_state->ms.sample_shading_enable) {
+      } else if (!compiler_info->key.d3d_sample_shading_semantics && gfx_state->ms.sample_shading_enable) {
          lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_sample_shading_partial;
          lower_sample_mask_in_options.ps_iter_samples = gfx_state->ms.ps_iter_samples;
       } else if (!vrs_may_be_enabled && !gfx_state->dynamic_rasterization_samples &&

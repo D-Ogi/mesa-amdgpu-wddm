@@ -22,6 +22,9 @@ def declare_options():
     S = drirc_gen.DrircString
 
     debug_options = [
+        B("radv_d3d_sample_shading_semantics", False,
+          "Preserve pixel/centroid interpolation and full-pixel sample mask input in sample-frequency fragment shaders for D3D11/D3D12.",
+          c_name="d3d_sample_shading_semantics"),
         B("radv_disable_aniso_single_level", False,
           "Disable anisotropic filtering for single level images",
           c_name="disable_aniso_single_level"),

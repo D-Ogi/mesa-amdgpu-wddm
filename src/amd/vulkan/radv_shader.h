@@ -778,8 +778,9 @@ struct radv_compiler_info {
       /* VK_EXT_opacity_micromap is enabled: ray queries use opacity micromaps without an execution mode. */
       uint32_t ray_query_opacity_micromap : 1;
       uint32_t msrtss : 1;
+      uint32_t d3d_sample_shading_semantics : 1;
       /* Fill the third word: every byte is hashed and serialized. */
-      uint32_t padding : 26;
+      uint32_t padding : 25;
 
       int32_t force_aniso;
 

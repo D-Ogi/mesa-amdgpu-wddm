@@ -461,6 +461,7 @@ typedef struct {
    int force_front_face; /* 0 -> keep, 1 -> set to true, -1 -> set to false */
    bool has_front_face_select;
    bool sample_shading;
+   bool preserve_pixel_centroid_interp; /* keep pixel/centroid barycentrics under sample_shading (D3D11/D3D12) */
    bool lower_sample_pos;
 
    /* barycentrics:

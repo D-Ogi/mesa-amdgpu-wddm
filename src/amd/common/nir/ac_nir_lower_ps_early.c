@@ -49,22 +49,25 @@ static nir_variable *
 get_baryc_var(nir_builder *b, nir_intrinsic_op baryc_op, enum glsl_interp_mode mode,
               lower_ps_early_state *s)
 {
+   const bool collapse_to_sample =
+      s->options->sample_shading && !s->options->preserve_pixel_centroid_interp;
+
    switch (baryc_op) {
    case nir_intrinsic_load_barycentric_pixel:
       if (mode == INTERP_MODE_NOPERSPECTIVE) {
-         return get_baryc_var_common(b, s->options->sample_shading, &s->linear_center,
+         return get_baryc_var_common(b, collapse_to_sample, &s->linear_center,
                                      "linear_center");
       } else {
-         return get_baryc_var_common(b, s->options->sample_shading, &s->persp_center,
+         return get_baryc_var_common(b, collapse_to_sample, &s->persp_center,
                                      "persp_center");
       }
    case nir_intrinsic_load_barycentric_centroid:
       if (mode == INTERP_MODE_NOPERSPECTIVE) {
-         return get_baryc_var_common(b, s->options->sample_shading ||
+         return get_baryc_var_common(b, collapse_to_sample ||
                                      s->centroid_to_pixel, &s->linear_centroid,
                                      "linear_centroid");
       } else {
-         return get_baryc_var_common(b, s->options->sample_shading ||
+         return get_baryc_var_common(b, collapse_to_sample ||
                                      s->centroid_to_pixel, &s->persp_centroid,
                                      "persp_centroid");
       }
@@ -95,7 +98,7 @@ init_interp_param(nir_builder *b, lower_ps_early_state *s)
 {
    b->cursor = nir_before_cf_list(&b->impl->body);
 
-   if (s->options->sample_shading) {
+   if (s->options->sample_shading && !s->options->preserve_pixel_centroid_interp) {
       set_interp_vars(b, nir_load_barycentric_sample(b, 32, .interp_mode = INTERP_MODE_SMOOTH),
                       s->persp_center, s->persp_centroid);
       set_interp_vars(b, nir_load_barycentric_sample(b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE),
