@@ -14778,6 +14778,12 @@ radv_get_nggc_settings(struct radv_cmd_buffer *cmd_buffer)
 {
    const struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
 
+   /* Disable NGG culling while a pipeline-statistics query is active so hardware PA
+    * sees every primitive and counts clipping invocations accurately. */
+   if (radv_nggc_disabled_for_pipeline_queries(cmd_buffer->state.active_pipeline_queries,
+                                               cmd_buffer->state.inherited_pipeline_statistics))
+      return radv_nggc_none;
+
    /* When overestimated conservative rasterization is enabled, zero-area triangles are treated
     * as back faces with degenerateTrianglesRasterized and culled if back-face culling is enabled.
     * It's possible to enable NGG culling for that without changing the shader: if back face culling
@@ -14814,10 +14820,11 @@ radv_get_nggc_settings(struct radv_cmd_buffer *cmd_buffer)
 
    /* Cull every triangle when rasterizer discard is enabled. */
    if (d->vk.rs.rasterizer_discard_enable)
-      return radv_nggc_cull_face_negative_determinant | radv_nggc_cull_face_positive_determinant;
+      return radv_nggc_cull_face_negative_determinant | radv_nggc_cull_face_positive_determinant |
+             radv_nggc_clip_cull_distances;
 
    const radv_viewports_y_inversion vp_y_inversion = radv_get_viewport_y_inversion(cmd_buffer);
-   uint32_t nggc_settings = radv_nggc_none;
+   uint32_t nggc_settings = radv_nggc_clip_cull_distances;
 
    /* The culling code needs to know whether to cull positive or negative determinants in NDC space.
     * The front face state and viewports that invert the Y axis affect whether a positive determinant

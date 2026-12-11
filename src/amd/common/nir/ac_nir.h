@@ -252,6 +252,10 @@ typedef struct {
    /* Use the point-triangle intersection to cull small triangles. */
    bool use_point_tri_intersection;
    bool rasterizer_discard; /* export 0 primitives and vertices */
+   /* Keep exporting cull distances to hardware PA even when can_cull is true, so NGG culling
+    * can be dynamically disabled (e.g. during pipeline-statistics queries) without losing
+    * hardware cull-distance evaluation. */
+   bool export_cull_distances;
 
    /* VS */
    unsigned num_vertices_per_primitive;

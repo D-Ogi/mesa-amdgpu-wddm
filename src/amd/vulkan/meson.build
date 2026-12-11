@@ -554,6 +554,20 @@ if with_tests
     timeout : 3,
   )
   test(
+    'radv_nggc_clip_cull_test',
+    executable(
+      'radv_nggc_clip_cull_test',
+      files('tests/radv_nggc_clip_cull_test.c'),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,
+                             inc_compiler, inc_util, include_directories('.', 'nir', '../compiler')],
+      dependencies : [dep_thread, idep_nir, idep_mesautil, idep_vulkan_runtime_headers,
+                      idep_amd_generated_headers, idep_vulkan_util_headers, idep_vulkan_wsi_headers, radv_deps],
+    ),
+    suite : ['amd', 'bc250'],
+    timeout : 3,
+  )
+  test(
     'radv_ps_front_face_test',
     executable(
       'radv_ps_front_face_test',

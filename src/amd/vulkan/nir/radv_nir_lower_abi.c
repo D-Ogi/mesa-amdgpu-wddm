@@ -178,17 +178,23 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
        */
       nir_def *small_workgroup = nir_ieq_imm(b, nir_iand_imm(b, gs_tg_info, BITFIELD_RANGE(22 + 4, 9 - 4)), 0);
 
+      nir_def *settings = ac_nir_load_arg(b, &s->args->ac, s->args->nggc_settings);
+
       if (b->shader->info.cull_distance_array_size) {
-         /* If cull distances are present, always cull in the shader. We don't export them in order to increase
-          * primitive throughput.
+         /* If cull distances are present, cull in the shader whenever clip/cull culling is enabled.
+          * When disabled dynamically (e.g. during pipeline-statistics queries), exported cull
+          * distances are evaluated by hardware PA instead.
           */
-         replacement = nir_imm_true(b);
+         replacement = nir_test_mask(b, settings, radv_nggc_clip_cull_distances);
          break;
       }
 
       if (b->shader->info.clip_distance_array_size) {
-         /* If clip distances are present, cull in the shader only when the workgroup is large enough. */
-         replacement = nir_inot(b, small_workgroup);
+         /* If clip distances are present, cull in the shader only when the workgroup is large enough
+          * and clip/cull culling is enabled.
+          */
+         replacement = nir_iand(b, nir_inot(b, small_workgroup),
+                                nir_test_mask(b, settings, radv_nggc_clip_cull_distances));
          break;
       }
 
@@ -196,7 +202,6 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
          nir_bcsel(b, small_workgroup, nir_imm_int(b, radv_nggc_none),
                    nir_imm_int(b, radv_nggc_cull_face_negative_determinant | radv_nggc_cull_face_positive_determinant |
                                      radv_nggc_small_primitives));
-      nir_def *settings = ac_nir_load_arg(b, &s->args->ac, s->args->nggc_settings);
       replacement = nir_ine_imm(b, nir_iand(b, settings, mask), 0);
       break;
    }

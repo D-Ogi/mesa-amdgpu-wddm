@@ -616,6 +616,9 @@ radv_begin_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_q
 
    radeon_check_space(device->ws, cs->b, 4);
 
+   if (!cmd_buffer->state.active_pipeline_queries)
+      cmd_buffer->state.dirty |= RADV_CMD_DIRTY(NGGC_SETTINGS);
+
    ++cmd_buffer->state.active_pipeline_queries;
 
    radv_update_hw_pipelinestat(cmd_buffer);
@@ -701,6 +704,9 @@ radv_end_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_que
    radeon_check_space(device->ws, cs->b, 16);
 
    cmd_buffer->state.active_pipeline_queries--;
+
+   if (!cmd_buffer->state.active_pipeline_queries)
+      cmd_buffer->state.dirty |= RADV_CMD_DIRTY(NGGC_SETTINGS);
 
    radv_update_hw_pipelinestat(cmd_buffer);
 
@@ -1502,6 +1508,9 @@ radv_begin_ms_prim_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va)
    if (pdev->info.gfx_level >= GFX11) {
       radeon_check_space(device->ws, cs->b, 4);
 
+      if (!cmd_buffer->state.active_pipeline_queries)
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY(NGGC_SETTINGS);
+
       ++cmd_buffer->state.active_pipeline_queries;
 
       radv_update_hw_pipelinestat(cmd_buffer);
@@ -1534,6 +1543,9 @@ radv_end_ms_prim_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va, uint64_t
       radeon_check_space(device->ws, cs->b, 16);
 
       cmd_buffer->state.active_pipeline_queries--;
+
+      if (!cmd_buffer->state.active_pipeline_queries)
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY(NGGC_SETTINGS);
 
       radv_update_hw_pipelinestat(cmd_buffer);
 

@@ -321,7 +321,8 @@ emit_store_ngg_nogs_es_primitive_id(nir_builder *b, lower_ngg_nogs_state *s)
 static void
 add_clipdist_bit(nir_builder *b, nir_def *dist, unsigned index, nir_variable *mask)
 {
-   nir_def *is_neg = nir_flt_imm(b, dist, 0);
+   /* Match hardware PA clip/cull semantics: cull when !(dist >= 0.0), so NaN is culled too. */
+   nir_def *is_neg = nir_inot(b, nir_fge_imm(b, dist, 0.0));
    nir_def *neg_mask = nir_ishl_imm(b, nir_b2i32(b, is_neg), index);
    neg_mask = nir_ior(b, neg_mask, nir_load_var(b, mask));
    nir_store_var(b, mask, neg_mask, 1);
@@ -1741,7 +1742,8 @@ ac_nir_lower_ngg_nogs(nir_shader *shader, const ac_nir_lower_ngg_options *option
    }
 
    if (!options->rasterizer_discard) {
-      ac_nir_export_position(b, state.ac->gfx_level, options->export_clipdist_mask, options->can_cull,
+      ac_nir_export_position(b, state.ac->gfx_level, options->export_clipdist_mask,
+                             options->can_cull && !options->export_cull_distances,
                              options->write_pos_to_clipvertex, !options->has_param_exports,
                              options->force_vrs, export_outputs, &state.out, NULL);
    }

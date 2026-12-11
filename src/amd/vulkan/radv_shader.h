@@ -57,7 +57,16 @@ enum radv_nggc_settings {
    radv_nggc_cull_face_negative_determinant = 1 << 0,
    radv_nggc_cull_face_positive_determinant = 1 << 1,
    radv_nggc_small_primitives = 1 << 2,
+   radv_nggc_clip_cull_distances = 1 << 3,
 };
+
+static inline bool
+radv_nggc_disabled_for_pipeline_queries(unsigned active_pipeline_queries,
+                                        VkQueryPipelineStatisticFlags inherited_pipeline_statistics)
+{
+   return active_pipeline_queries > 0 ||
+          (inherited_pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT) != 0;
+}
 
 enum radv_shader_query_state {
    radv_shader_query_none = 0,

@@ -1586,7 +1586,8 @@ ms_autocull_accept(nir_builder *b, nir_def *prim, nir_def *old_vtx, lower_ngg_ms
          nir_def *negative = nir_imm_int(b, 0);
          u_foreach_bit(i, clipdist_mask) {
             nir_def *dist = ms_load_arrayed_output(b, vtx[v], zero, VARYING_SLOT_CLIP_DIST0 + i / 4, i % 4, 1, 32, s);
-            negative = nir_ior(b, negative, nir_ishl_imm(b, nir_b2i32(b, nir_flt_imm(b, dist, 0)), i));
+            nir_def *is_neg = nir_inot(b, nir_fge_imm(b, dist, 0.0));
+            negative = nir_ior(b, negative, nir_ishl_imm(b, nir_b2i32(b, is_neg), i));
          }
          all_negative = nir_iand(b, all_negative, negative);
       }

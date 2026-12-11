@@ -153,6 +153,7 @@ radv_lower_ngg(const struct radv_compiler_info *compiler_info, struct radv_shade
    options.vs_output_param_offset = info->outinfo.vs_output_param_offset;
    options.has_param_exports = info->outinfo.param_exports || info->outinfo.prim_param_exports;
    options.can_cull = info->has_ngg_culling;
+   options.export_cull_distances = true;
    options.disable_streamout = compiler_info->ac->gfx_level < GFX11;
    options.has_xfb_prim_query = info->has_xfb_query;
    options.has_gs_primitives_query = compiler_info->ac->gfx_level < GFX11;
@@ -355,9 +356,11 @@ radv_get_num_pos_exports(const struct radv_shader_info *info, unsigned *clip_dis
 
    /* Clip and cull distances are packed by ac_nir_export_position. */
    unsigned num_clip_dist_comps = util_bitcount(info->outinfo.clip_dist_mask);
-   /* Cull distances are not exported if the shader culls against them (VS NGG culling, and
-    * BC250 Mesh autocull with RADV_BC250_MESH_CULLDIST_CULL). */
-   unsigned num_cull_dist_comps = info->has_ngg_culling || info->ms.bc250_culldist_culled ?
+   /* Export VS/TES cull distances even when has_ngg_culling is true so hardware PA
+    * evaluates them whenever NGG culling is dynamically disabled (e.g. during active
+    * pipeline-statistics queries). BC250 Mesh autocull with RADV_BC250_MESH_CULLDIST_CULL
+    * still omits them when bc250_culldist_culled is set. */
+   unsigned num_cull_dist_comps = info->ms.bc250_culldist_culled ?
                                   0 : util_bitcount(info->outinfo.cull_dist_mask);
    unsigned clip_cull_mask = BITFIELD_MASK(num_clip_dist_comps + num_cull_dist_comps);
 
