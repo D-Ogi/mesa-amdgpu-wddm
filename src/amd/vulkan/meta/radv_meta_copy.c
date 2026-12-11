@@ -192,8 +192,10 @@ radv_meta_fixup_dst_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
       is_3d ? u_minify(image->vk.extent.depth, subresource->mipLevel) : 1,
    };
 
-   const bool is_partial_region = offset->x || offset->y || (is_3d && offset->z) || extent->width != mip_extent.width ||
-                                  extent->height != mip_extent.height || (is_3d && extent->depth != mip_extent.depth);
+   const bool is_partial_region = bc250_cond_render_copy_dst_needs_partial_fixup(
+      cmd_buffer->state.cond_render.enabled,
+      offset->x || offset->y || (is_3d && offset->z) || extent->width != mip_extent.width ||
+         extent->height != mip_extent.height || (is_3d && extent->depth != mip_extent.depth));
    const uint32_t queue_mask = radv_image_queue_family_mask(image, cmd_buffer->qf);
 
    if (vk_format_is_color(image->vk.format)) {
@@ -439,7 +441,7 @@ radv_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIm
 
    const VkAddressCopyFlagsKHR src_copy_flags = radv_get_copy_flags_from_bo(src_buffer->bo);
 
-   radv_suspend_conditional_rendering(cmd_buffer);
+   const bool suspend_cr = radv_suspend_conditional_rendering_for_transfer(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
 
@@ -507,7 +509,7 @@ radv_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIm
 
    radv_meta_end(cmd_buffer);
 
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_resume_conditional_rendering_for_transfer(cmd_buffer, suspend_cr);
    radv_cmd_buffer_image_transfer_done(cmd_buffer);
 }
 
@@ -522,7 +524,7 @@ radv_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMe
 
    RADV_DRAW_STATS_COMMAND(cmd_buffer, transfers, RADV_DRAW_STATS_TRANSFER);
 
-   radv_suspend_conditional_rendering(cmd_buffer);
+   const bool suspend_cr = radv_suspend_conditional_rendering_for_transfer(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
 
@@ -576,7 +578,7 @@ radv_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMe
 
    radv_meta_end(cmd_buffer);
 
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_resume_conditional_rendering_for_transfer(cmd_buffer, suspend_cr);
    radv_cmd_buffer_image_transfer_done(cmd_buffer);
 }
 
@@ -677,7 +679,7 @@ radv_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuf
 
    const VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_bo(dst_buffer->bo);
 
-   radv_suspend_conditional_rendering(cmd_buffer);
+   const bool suspend_cr = radv_suspend_conditional_rendering_for_transfer(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
 
@@ -717,7 +719,7 @@ radv_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuf
 
    radv_meta_end(cmd_buffer);
 
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_resume_conditional_rendering_for_transfer(cmd_buffer, suspend_cr);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -730,7 +732,7 @@ radv_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMe
 
    RADV_DRAW_STATS_COMMAND(cmd_buffer, transfers, RADV_DRAW_STATS_TRANSFER);
 
-   radv_suspend_conditional_rendering(cmd_buffer);
+   const bool suspend_cr = radv_suspend_conditional_rendering_for_transfer(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
 
@@ -758,7 +760,7 @@ radv_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMe
 
    radv_meta_end(cmd_buffer);
 
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_resume_conditional_rendering_for_transfer(cmd_buffer, suspend_cr);
 }
 
 static void
@@ -1157,7 +1159,7 @@ radv_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyI
 
    RADV_DRAW_STATS_COMMAND(cmd_buffer, transfers, RADV_DRAW_STATS_TRANSFER);
 
-   radv_suspend_conditional_rendering(cmd_buffer);
+   const bool suspend_cr = radv_suspend_conditional_rendering_for_transfer(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
 
@@ -1213,7 +1215,7 @@ radv_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyI
 
    radv_meta_end(cmd_buffer);
 
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_resume_conditional_rendering_for_transfer(cmd_buffer, suspend_cr);
    radv_cmd_buffer_image_transfer_done(cmd_buffer);
 }
 

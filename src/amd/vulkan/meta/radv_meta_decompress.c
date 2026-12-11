@@ -452,6 +452,9 @@ radv_decompress_depth_stencil(struct radv_cmd_buffer *cmd_buffer, struct radv_im
    if (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE && !use_gang)
       return;
 
+   /* Decompression is pixel-preserving and resets HTILE metadata; never predicate it off. */
+   radv_suspend_conditional_rendering(cmd_buffer);
+
    barrier.layout_transitions.depth_stencil_expand = 1;
    radv_describe_layout_transition(cmd_buffer, &barrier);
 
@@ -465,8 +468,10 @@ radv_decompress_depth_stencil(struct radv_cmd_buffer *cmd_buffer, struct radv_im
          AC_BARRIER_SYNC_AND_INV_DB | (pdev->info.gfx_level < GFX10 ? AC_BARRIER_SYNC_AND_INV_DB_META : 0);
    } else {
       /* Fallback to compute because HTILE decompression on SDMA isn't possible. */
-      if (use_gang && !radv_meta_gang_compute_begin(cmd_buffer))
+      if (use_gang && !radv_meta_gang_compute_begin(cmd_buffer)) {
+         radv_resume_conditional_rendering(cmd_buffer);
          return;
+      }
 
       u_foreach_bit (i, subresourceRange->aspectMask) {
          VkImageSubresourceRange range = *subresourceRange;
@@ -506,4 +511,6 @@ radv_decompress_depth_stencil(struct radv_cmd_buffer *cmd_buffer, struct radv_im
     * bits to uncompressed.
     */
    cmd_buffer->state.flush_bits |= radv_clear_htile_rmw_to_uncompressed(cmd_buffer, image, subresourceRange, preserve);
+
+   radv_resume_conditional_rendering(cmd_buffer);
 }

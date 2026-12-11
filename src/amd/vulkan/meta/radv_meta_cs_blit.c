@@ -768,9 +768,12 @@ dst_zs_needs_render_decompression(struct radv_cmd_buffer *cmd_buffer, const stru
       const struct radv_meta_cs_blit_region *region = &info->regions[r];
 
       /* Full regions don't need decompression since the subresource is fully overwritten and HTILE is just
-       * cleared to uncompressed if needed.
+       * cleared to uncompressed if needed. Predicated transfers may skip the overwrite.
        */
-      if (!is_region_partial_subresource(info->dst_image, region->dst_level, &region->dst_offset, &region->dst_extent))
+      if (!bc250_cond_render_copy_dst_needs_partial_fixup(
+             cmd_buffer->state.cond_render.enabled,
+             is_region_partial_subresource(info->dst_image, region->dst_level, &region->dst_offset,
+                                           &region->dst_extent)))
          continue;
 
       if ((region->dst_aspect & VK_IMAGE_ASPECT_DEPTH_BIT &&
@@ -1356,7 +1359,10 @@ radv_meta_cs_blit_execute(struct radv_cmd_buffer *cmd_buffer, const struct radv_
          assert(!has_cmask_fast_clear);
 
       if (cmd_buffer->qf == RADV_QUEUE_GENERAL &&
-          is_region_partial_subresource(info->dst_image, region->dst_level, &region->dst_offset, &region->dst_extent)) {
+          bc250_cond_render_copy_dst_needs_partial_fixup(
+             cmd_buffer->state.cond_render.enabled,
+             is_region_partial_subresource(info->dst_image, region->dst_level, &region->dst_offset,
+                                           &region->dst_extent))) {
          /* TODO: Expanding the Z range in HTILE for cleared tiles of TC-compatible HTILE can flip
           * the clear value between 0 and 1. One solution is to not expand the Z range in HTILE for tiles
           * that are not affected by this operation in radv_meta_fixup_dst_metadata, which means

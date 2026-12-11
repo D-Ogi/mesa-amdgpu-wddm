@@ -102,7 +102,7 @@ radv_clear_copy_buffer_options(const struct radv_cmd_buffer *const cmd_buffer)
        */
       .fail_if_slow =
          (pdev->drirc.performance.buffer_meta_path == RADV_BUFFER_META_PATH_AUTO && pdev->info.cp_dma_use_L2) &&
-         (!cmd_buffer->state.cond_render.enabled || cmd_buffer->state.cond_render.suspend_count),
+         radv_copy_buffer_may_use_cp_dma(cmd_buffer),
    };
 
    return options;
@@ -201,7 +201,7 @@ radv_prepare_cs_clear_copy_buffer(const struct radv_cmd_buffer *cmd_buffer,
    const bool use_compute = ac_prepare_cs_clear_copy_buffer(options, info, out);
 
    if (pdev->drirc.performance.buffer_meta_path == RADV_BUFFER_META_PATH_CP_DMA && out->cpdma_supported &&
-       (!cmd_buffer->state.cond_render.enabled || cmd_buffer->state.cond_render.suspend_count))
+       radv_copy_buffer_may_use_cp_dma(cmd_buffer))
       return false;
 
    assert(use_compute || !radv_buffer_meta_path_forces_compute(pdev->drirc.performance.buffer_meta_path));
@@ -350,9 +350,11 @@ radv_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uint64_t d
       /* bc250 (BD-290): the last thread of the compute copy can load past the end of the source range into a page
        * that is not mapped (radv_meta_copy_overread.h). Then copy the bytes of that thread with CP DMA, and the
        * rest with the same shader parameters, so that the compute part ends on a thread boundary.
+       * When conditional rendering is active, never split onto unpredicated CP DMA: the compute copy shader
+       * bounds-checks the last thread's load when addr_user_data is set.
        */
       const uint64_t tail =
-         dispatch.cpdma_supported
+         (dispatch.cpdma_supported && radv_copy_buffer_may_use_cp_dma(cmd_buffer))
             ? radv_copy_memory_overread_tail(src_va, size, dispatch.shader_key.dwords_per_thread * 4,
                                              dispatch.shader_key.dst_align_offset)
             : 0;
@@ -406,7 +408,7 @@ radv_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pCop
    const VkAddressCopyFlagsKHR src_copy_flags = radv_get_copy_flags_from_bo(src_buffer->bo);
    const VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_bo(dst_buffer->bo);
 
-   radv_suspend_conditional_rendering(cmd_buffer);
+   const bool suspend_cr = radv_suspend_conditional_rendering_for_transfer(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
 
@@ -423,7 +425,7 @@ radv_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pCop
 
    radv_meta_end(cmd_buffer);
 
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_resume_conditional_rendering_for_transfer(cmd_buffer, suspend_cr);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -433,7 +435,7 @@ radv_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMemoryInf
 
    RADV_DRAW_STATS_COMMAND(cmd_buffer, transfers, RADV_DRAW_STATS_TRANSFER);
 
-   radv_suspend_conditional_rendering(cmd_buffer);
+   const bool suspend_cr = radv_suspend_conditional_rendering_for_transfer(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
 
@@ -449,7 +451,7 @@ radv_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMemoryInf
 
    radv_meta_end(cmd_buffer);
 
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_resume_conditional_rendering_for_transfer(cmd_buffer, suspend_cr);
 }
 
 void

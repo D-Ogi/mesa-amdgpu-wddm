@@ -9052,6 +9052,7 @@ radv_init_default_state(struct radv_cmd_buffer *cmd_buffer)
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
    cmd_buffer->state.cond_render.type = -1;
+   cmd_buffer->state.cond_render.predicate_transfers = false;
 
    if (cmd_buffer->qf == RADV_QUEUE_GENERAL) {
       vk_dynamic_graphics_state_init(&cmd_buffer->state.dynamic.vk);
@@ -17966,7 +17967,7 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
 
    if (use_predication) {
       const uint64_t va = pGeneratedCommandsInfo->sequenceCountAddress;
-      radv_begin_conditional_rendering(cmd_buffer, va, true);
+      radv_begin_conditional_rendering(cmd_buffer, va, true, false);
    }
 
    if (!(layout->vk.usage & VK_INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT)) {
@@ -19795,7 +19796,8 @@ radv_emit_set_predication_state(struct radv_cmd_buffer *cmd_buffer, bool draw_vi
 }
 
 void
-radv_begin_conditional_rendering(struct radv_cmd_buffer *cmd_buffer, uint64_t va, bool draw_visible)
+radv_begin_conditional_rendering(struct radv_cmd_buffer *cmd_buffer, uint64_t va, bool draw_visible,
+                                 bool predicate_transfers)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
@@ -19862,6 +19864,7 @@ radv_begin_conditional_rendering(struct radv_cmd_buffer *cmd_buffer, uint64_t va
 
    /* Store conditional rendering user info. */
    cond_render->enabled = true;
+   cond_render->predicate_transfers = predicate_transfers;
    cond_render->type = draw_visible;
    cond_render->op = pred_op;
    cond_render->user_va = va;
@@ -19885,6 +19888,7 @@ radv_end_conditional_rendering(struct radv_cmd_buffer *cmd_buffer)
 
    /* Reset conditional rendering user info. */
    cond_render->enabled = false;
+   cond_render->predicate_transfers = false;
    cond_render->type = -1;
    cond_render->op = 0;
    cond_render->user_va = 0;
@@ -19906,6 +19910,7 @@ radv_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
 
    const VkConditionalRenderingBeginInfo2EXT begin_info = {
       .sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_2_EXT,
+      .pNext = pConditionalRenderingBegin->pNext,
       .addressRange = vk_device_address_range(&buffer->vk, pConditionalRenderingBegin->offset, VK_WHOLE_SIZE),
       .addressFlags = buffer->vk.address_flags,
       .flags = pConditionalRenderingBegin->flags,
@@ -19920,6 +19925,9 @@ radv_CmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    const uint64_t va = pConditionalRenderingBegin->addressRange.address;
+   const struct bc250_predicated_transfers_begin_info *pred_transfers =
+      __vk_find_struct((void *)pConditionalRenderingBegin->pNext, BC250_STRUCTURE_TYPE_PREDICATED_TRANSFERS);
+   const bool predicate_transfers = bc250_predicated_transfers_enabled(pred_transfers);
    bool draw_visible = true;
 
    /* By default, if the 32-bit value at offset in buffer memory is zero,
@@ -19931,7 +19939,7 @@ radv_CmdBeginConditionalRendering2EXT(VkCommandBuffer commandBuffer,
       draw_visible = false;
    }
 
-   radv_begin_conditional_rendering(cmd_buffer, va, draw_visible);
+   radv_begin_conditional_rendering(cmd_buffer, va, draw_visible, predicate_transfers);
 }
 
 VKAPI_ATTR void VKAPI_CALL

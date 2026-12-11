@@ -25,6 +25,7 @@
 #include "radv_wsi.h"
 #include "radv_physical_device.h"
 #include "radv_tir.h"
+#include "radv_predicated_transfers.h"
 #include "radv_pgp_view.h"
 #include "radv_pgp_so.h"
 #include "radv_bc250_memory.h"
@@ -652,6 +653,16 @@ radv_bc250_tir_query(VkPhysicalDevice physical_device, uint32_t revision, uint32
    return pdev->info.gfx_level >= GFX10 ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_predicated_transfers_query(VkPhysicalDevice physical_device, uint32_t revision, uint32_t structure_size)
+{
+   VK_FROM_HANDLE(radv_physical_device, pdev, physical_device);
+   if (!pdev || revision != BC250_PREDICATED_TRANSFERS_REVISION ||
+       structure_size != sizeof(struct bc250_predicated_transfers_begin_info))
+      return VK_ERROR_INITIALIZATION_FAILED;
+   return pdev->info.gfx_level >= GFX8 ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
 static VkResult VKAPI_CALL
 radv_bc250_pgp_view_query(VkPhysicalDevice physical_device, uint32_t revision, uint32_t size,
                           PFN_bc250_cmd_set_pgp_view *command)
@@ -714,6 +725,8 @@ radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_pgp_view_query;
    if (!_instance && pName && !strcmp(pName, BC250_TIR_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_tir_query;
+   if (!_instance && pName && !strcmp(pName, BC250_PREDICATED_TRANSFERS_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_predicated_transfers_query;
    if (!_instance && pName && !strcmp(pName, BC250_HOST_CONTRACT_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_host_contract;
    if (!_instance && pName && !strcmp(pName, BC250_SURFACE_EQUATIONS_QUERY_NAME))

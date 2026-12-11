@@ -543,6 +543,17 @@ if with_tests
     timeout : 3,
   )
   test(
+    'radv_predicated_transfers_test',
+    executable(
+      'radv_predicated_transfers_test',
+      files('tests/radv_predicated_transfers_test.c'),
+      c_args : [c_msvc_compat_args],
+      include_directories : [inc_include, include_directories('.')],
+    ),
+    suite : ['amd', 'bc250'],
+    timeout : 3,
+  )
+  test(
     'radv_ps_front_face_test',
     executable(
       'radv_ps_front_face_test',

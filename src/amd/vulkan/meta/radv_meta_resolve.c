@@ -191,7 +191,7 @@ radv_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *
       return;
    }
 
-   radv_suspend_conditional_rendering(cmd_buffer);
+   const bool suspend_cr = radv_suspend_conditional_rendering_for_transfer(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
 
@@ -290,7 +290,7 @@ radv_CmdResolveImage2(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *
 
    radv_meta_end(cmd_buffer);
 
-   radv_resume_conditional_rendering(cmd_buffer);
+   radv_resume_conditional_rendering_for_transfer(cmd_buffer, suspend_cr);
    radv_cmd_buffer_image_transfer_done(cmd_buffer);
 
    STACK_ARRAY_FINISH(regions);

@@ -22,6 +22,7 @@
 #include "radv_image_view.h"
 #include "radv_physical_device.h"
 #include "radv_pipeline_graphics.h"
+#include "radv_predicated_transfers.h"
 #include "radv_video.h"
 
 extern const struct vk_command_buffer_ops radv_cmd_buffer_ops;
@@ -314,6 +315,7 @@ struct radv_cond_render_state {
    uint8_t op;               /* 32-bit or 64-bit predicate value */
    bool enabled;
    bool enabled_save;
+   bool predicate_transfers;  /* Opt-in contract: predicate transfer/resolve commands. */
    bool mec_inv_pred_emitted; /* To ensure we don't have to repeat inverting the VA. */
    uint8_t suspend_count;     /* Suspend/resume can be nested (meta ops inside barriers). */
 };
@@ -1194,7 +1196,8 @@ void radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_al
 void radv_emit_set_predication_state(struct radv_cmd_buffer *cmd_buffer, bool draw_visible, unsigned pred_op,
                                      uint64_t va);
 
-void radv_begin_conditional_rendering(struct radv_cmd_buffer *cmd_buffer, uint64_t va, bool draw_visible);
+void radv_begin_conditional_rendering(struct radv_cmd_buffer *cmd_buffer, uint64_t va, bool draw_visible,
+                                      bool predicate_transfers);
 
 void radv_end_conditional_rendering(struct radv_cmd_buffer *cmd_buffer);
 
@@ -1257,6 +1260,38 @@ radv_resume_conditional_rendering(struct radv_cmd_buffer *cmd_buffer)
       return;
 
    cond_render->enabled = cond_render->enabled_save;
+}
+
+static inline bool
+radv_should_suspend_cond_render_for_transfer(const struct radv_cmd_buffer *cmd_buffer)
+{
+   return bc250_cond_render_should_suspend_transfer(cmd_buffer->state.cond_render.enabled,
+                                                    cmd_buffer->state.cond_render.predicate_transfers,
+                                                    cmd_buffer->qf == RADV_QUEUE_TRANSFER);
+}
+
+static inline bool
+radv_copy_buffer_may_use_cp_dma(const struct radv_cmd_buffer *cmd_buffer)
+{
+   return bc250_cond_render_copy_buffer_may_use_cp_dma(cmd_buffer->state.cond_render.enabled,
+                                                       cmd_buffer->state.cond_render.suspend_count);
+}
+
+static inline bool
+radv_suspend_conditional_rendering_for_transfer(struct radv_cmd_buffer *cmd_buffer)
+{
+   if (!radv_should_suspend_cond_render_for_transfer(cmd_buffer))
+      return false;
+
+   radv_suspend_conditional_rendering(cmd_buffer);
+   return true;
+}
+
+static inline void
+radv_resume_conditional_rendering_for_transfer(struct radv_cmd_buffer *cmd_buffer, bool suspended)
+{
+   if (suspended)
+      radv_resume_conditional_rendering(cmd_buffer);
 }
 
 /* The Mesh shader the next draw will use (radv_cmd_buffer.c). */
