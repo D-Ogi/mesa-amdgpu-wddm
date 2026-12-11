@@ -363,11 +363,13 @@ fixup_gfx9_cs_copy(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_bl
    if (gpu_info->gfx_level < GFX9 || gpu_info->gfx_level >= GFX12)
       return;
 
-   if (image->vk.mip_levels == 1 || !vk_format_is_block_compressed(image->vk.format))
+   if (image->vk.mip_levels == 1 ||
+       (!vk_format_is_block_compressed(image->vk.format) && !vk_format_is_subsampled(image->vk.format)))
       return;
 
-   /* GFX10 will use a different workaround unless this is not a 2D image */
-   if (gpu_info->gfx_level >= GFX10 && image->vk.image_type == VK_IMAGE_TYPE_2D)
+   /* GFX10 will use a different workaround unless this is not a 2D image (or subsampled). */
+   if (gpu_info->gfx_level >= GFX10 && image->vk.image_type == VK_IMAGE_TYPE_2D &&
+       !vk_format_is_subsampled(image->vk.format))
       return;
 
    /* The physical extent of the base mip */

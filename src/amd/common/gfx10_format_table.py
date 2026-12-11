@@ -38,9 +38,11 @@ HARDCODED = {
 
     'PIPE_FORMAT_R8G8_B8G8_422_UNORM': hardcoded_format('GB_GR_UNORM'),
     'PIPE_FORMAT_G8R8_B8R8_422_UNORM': hardcoded_format('GB_GR_UNORM'),
+    'PIPE_FORMAT_B8G8_R8G8_422_UNORM': hardcoded_format('GB_GR_UNORM'),
 
     'PIPE_FORMAT_R8G8_R8B8_422_UNORM': hardcoded_format('BG_RG_UNORM'),
     'PIPE_FORMAT_G8R8_G8B8_422_UNORM': hardcoded_format('BG_RG_UNORM'),
+    'PIPE_FORMAT_G8B8_G8R8_422_UNORM': hardcoded_format('BG_RG_UNORM'),
 
     # These mixed channel types are not supported natively
     'PIPE_FORMAT_R8SG8SB8UX8U_NORM': None,

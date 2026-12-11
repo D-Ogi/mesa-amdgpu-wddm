@@ -88,6 +88,23 @@ radv_set_mutable_tex_desc_fields(struct radv_device *device, struct radv_image *
    ac_set_mutable_tex_desc_fields(&pdev->info, &ac_state, state);
 }
 
+#define VK_STRUCTURE_TYPE_IMAGE_VIEW_SUBSAMPLED_RGB_BORDER_INFO_MESA ((VkStructureType)0x4D455302)
+typedef struct VkImageViewSubsampledRgbBorderInfoMESA {
+   VkStructureType sType;
+   const void *pNext;
+   VkBool32 rgbBorderOrder;
+} VkImageViewSubsampledRgbBorderInfoMESA;
+
+static const void *
+radv_find_pnext_const(const void *pNext, VkStructureType sType)
+{
+   for (const VkBaseInStructure *s = (const VkBaseInStructure *)pNext; s; s = s->pNext) {
+      if (s->sType == sType)
+         return s;
+   }
+   return NULL;
+}
+
 /**
  * Build the sampler view descriptor for a texture.
  */
@@ -98,7 +115,7 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
                              unsigned width, unsigned height, unsigned depth, float min_lod, uint32_t *state,
                              uint32_t *fmask_state, const struct ac_surf_nbc_view *nbc_view,
                              const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
-                             bool gfx6_bc_1d_workaround)
+                             bool gfx6_bc_1d_workaround, bool subsampled_rgb_border)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const bool create_2d_view_of_3d =
@@ -116,11 +133,27 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
       format = PIPE_FORMAT_R8G8B8X8_UNORM;
    } else if (image->vk.format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK && format == PIPE_FORMAT_R8G8B8A8_SRGB) {
       format = PIPE_FORMAT_R8G8B8X8_SRGB;
+   } else if (format == PIPE_FORMAT_B8G8_R8G8_UNORM) {
+      /* AMD GB_GR_UNORM reads [b0, b1, b2, b3] as (X=b0, Y=b1/b3, Z=b2). Vulkan B8G8R8G8_422
+       * stores [B, G0, R, G1], so use G8R8_B8R8 (swizzles [Z, Y, X, 1], BC_SWIZZLE_ZYXW). */
+      format = PIPE_FORMAT_G8R8_B8R8_UNORM;
+   } else if (format == PIPE_FORMAT_G8B8_G8R8_UNORM) {
+      /* AMD BG_RG_UNORM reads [b0, b1, b2, b3] as (X=b1, Y=b0/b2, Z=b3). Vulkan G8B8G8R8_422
+       * stores [G0, B, G1, R], so use R8G8_R8B8 (swizzles [Z, Y, X, 1], BC_SWIZZLE_ZYXW). */
+      format = PIPE_FORMAT_R8G8_R8B8_UNORM;
    }
 
    desc = util_format_description(format);
 
    radv_compose_swizzle(desc, mapping, swizzle);
+
+   if (subsampled_rgb_border) {
+      /* Preserve XYZW border color order after composing the R/B swap mapping for DXGI RGB 4:2:2. */
+      if (format == PIPE_FORMAT_G8R8_B8R8_UNORM)
+         format = PIPE_FORMAT_R8G8_B8G8_UNORM;
+      else if (format == PIPE_FORMAT_R8G8_R8B8_UNORM)
+         format = PIPE_FORMAT_G8R8_G8B8_UNORM;
+   }
 
    /* GFX6-8 supports 2D views of 3D images with 2D array. */
    if (pdev->info.gfx_level >= GFX9 && create_2d_view_of_3d) {
@@ -241,7 +274,7 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
                                 const VkComponentMapping *components, bool is_storage_image, bool disable_compression,
                                 bool enable_compression, unsigned plane_id, unsigned descriptor_plane_id,
                                 const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
-                                bool gfx6_bc_1d_workaround)
+                                bool gfx6_bc_1d_workaround, bool subsampled_rgb_border)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_image *image = iview->image;
@@ -331,7 +364,8 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
                                 vk_format_get_plane_height(image->vk.format, plane_id, extent.height), extent.depth,
                                 iview->vk.min_lod, descriptor->plane_descriptors[descriptor_plane_id],
                                 descriptor_plane_id || is_storage_image ? NULL : descriptor->fmask_descriptor,
-                                &iview->nbc_view, sliced_3d, fmask_as_storage_image, gfx6_bc_1d_workaround);
+                                &iview->nbc_view, sliced_3d, fmask_as_storage_image, gfx6_bc_1d_workaround,
+                                subsampled_rgb_border);
 
    if (fmask_as_storage_image)
       return; /* the FMASK descriptor is complete now */
@@ -531,6 +565,9 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
 
    const struct VkImageViewSlicedCreateInfoEXT *sliced_3d =
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_SLICED_CREATE_INFO_EXT);
+   const VkImageViewSubsampledRgbBorderInfoMESA *subsampled_rgb_border_info =
+      radv_find_pnext_const(pCreateInfo->pNext, VK_STRUCTURE_TYPE_IMAGE_VIEW_SUBSAMPLED_RGB_BORDER_INFO_MESA);
+   const bool subsampled_rgb_border = subsampled_rgb_border_info && subsampled_rgb_border_info->rgbBorderOrder;
 
    if (!extra_create_info || !extra_create_info->from_client)
       assert(pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
@@ -672,10 +709,11 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
    for (unsigned i = 0; i < plane_count; ++i) {
       VkFormat format = vk_format_get_plane_format(iview->vk.view_format, i);
       radv_image_view_make_descriptor(iview, device, format, &pCreateInfo->components, false, disable_compression,
-                                      enable_compression, iview->plane_id + i, i, NULL, false, false);
+                                      enable_compression, iview->plane_id + i, i, NULL, false, false,
+                                      subsampled_rgb_border);
       radv_image_view_make_descriptor(iview, device, format, &pCreateInfo->components, true, disable_compression,
                                       enable_compression, iview->plane_id + i, i, sliced_3d, fmask_as_storage_image,
-                                      gfx6_bc_1d_workaround);
+                                      gfx6_bc_1d_workaround, subsampled_rgb_border);
    }
 
    if (iview->vk.usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR)

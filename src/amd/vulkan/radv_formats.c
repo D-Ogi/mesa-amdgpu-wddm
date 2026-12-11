@@ -292,8 +292,12 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
    VkFormatFeatureFlags2 linear = 0, tiled = 0, buffer = 0;
    const struct util_format_description *desc = radv_format_description(format);
    bool scaled = false;
-   /* TODO: implement some software emulation of SUBSAMPLED formats. */
-   if (desc->format == PIPE_FORMAT_NONE || desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED) {
+   /* Native packed 4:2:2 formats are supported on GFX10+ (GB_GR_UNORM / BG_RG_UNORM). */
+   const bool subsampled_422_native =
+      pdev->info.gfx_level >= GFX10 &&
+      (format == VK_FORMAT_B8G8R8G8_422_UNORM || format == VK_FORMAT_G8B8G8R8_422_UNORM);
+   if (desc->format == PIPE_FORMAT_NONE ||
+       (desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED && !subsampled_422_native)) {
       out_properties->linearTilingFeatures = linear;
       out_properties->optimalTilingFeatures = tiled;
       out_properties->bufferFeatures = buffer;
@@ -331,6 +335,9 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
    if (multiplanar || desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED) {
       uint64_t tiling = VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
                         VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+
+      if (radv_is_filter_minmax_format_supported(pdev, format))
+         tiling |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
 
       if (vk_format_get_ycbcr_info(format)) {
          tiling |= VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT | VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT;
@@ -996,7 +1003,9 @@ radv_get_image_format_properties(struct radv_physical_device *pdev, const VkPhys
 
    maxMipLevels = util_logbase2(maxExtent.width) + 1;
 
-   if (desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED) {
+   if (desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED &&
+       !(pdev->info.gfx_level >= GFX10 &&
+         (format == VK_FORMAT_B8G8R8G8_422_UNORM || format == VK_FORMAT_G8B8G8R8_422_UNORM))) {
       /* Might be able to support but the entire format support is
        * messy, so taking the lazy way out. */
       maxArraySize = 1;

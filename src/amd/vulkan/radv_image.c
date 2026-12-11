@@ -672,6 +672,9 @@ radv_get_surface_flags(struct radv_device *device, struct radv_image *image, uns
        vk_format_get_blocksizebits(image_format) == 128 && vk_format_is_compressed(image_format))
       flags |= RADEON_SURF_NO_RENDER_TARGET;
 
+   if (vk_format_is_subsampled(image_format))
+      flags |= RADEON_SURF_NO_RENDER_TARGET | RADEON_SURF_DISABLE_DCC;
+
    if (pdev->info.gfx_level < GFX12 &&
        !radv_use_dcc_for_image_early(device, image, pCreateInfo, image_format, &image->dcc_sign_reinterpret))
       flags |= RADEON_SURF_DISABLE_DCC;
@@ -832,7 +835,8 @@ radv_image_get_metadata(struct radv_device *device, struct radv_image *image,
 
       radv_make_texture_descriptor(device, image, false, (VkImageViewType)image->vk.image_type, plane_format,
                                    &fixedmapping, 0, image->vk.mip_levels - 1, 0, image->vk.array_layers - 1, plane_width,
-                                   plane_height, image->vk.extent.depth, 0.0f, desc, NULL, NULL, NULL, false, false);
+                                   plane_height, image->vk.extent.depth, 0.0f, desc, NULL, NULL, NULL, false, false,
+                                   false);
 
       radv_set_mutable_tex_desc_fields(device, image, base_level_info, plane_id, 0, 0, surface->blk_w, false, false, false,
                                        false, desc, NULL, 0);
