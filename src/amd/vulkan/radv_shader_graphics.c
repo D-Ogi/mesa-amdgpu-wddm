@@ -356,7 +356,7 @@ radv_get_num_pos_exports(const struct radv_shader_info *info, unsigned *clip_dis
 
    /* Clip and cull distances are packed by ac_nir_export_position. */
    unsigned num_clip_dist_comps = util_bitcount(info->outinfo.clip_dist_mask);
-   /* Export VS/TES cull distances even when has_ngg_culling is true so hardware PA
+   /* Export VS/TES/GS cull distances even when has_ngg_culling is true so hardware PA
     * evaluates them whenever NGG culling is dynamically disabled (e.g. during active
     * pipeline-statistics queries). BC250 Mesh autocull with RADV_BC250_MESH_CULLDIST_CULL
     * still omits them when bc250_culldist_culled is set. */

@@ -62,6 +62,10 @@ main(int argc, char **argv)
               radv_nggc_disabled_for_pipeline_queries(
                  0, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT),
               true);
+   check_bool("inherited_clipping_primitives_disables_nggc",
+              radv_nggc_disabled_for_pipeline_queries(
+                 0, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT),
+              true);
    check_bool("inherited_unrelated_stat_keeps_nggc_enabled",
               radv_nggc_disabled_for_pipeline_queries(
                  0, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT),

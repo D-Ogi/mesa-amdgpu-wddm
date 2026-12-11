@@ -402,7 +402,8 @@ ngg_gs_emit_output(nir_builder *b, nir_def *max_num_out_vtx, nir_def *max_num_ou
    nir_if *if_export_vertex = nir_push_if(b, if_process_vertex->condition.ssa);
    {
       ac_nir_export_position(b, s->ac->gfx_level, s->options->export_clipdist_mask,
-                             s->options->can_cull, s->options->write_pos_to_clipvertex,
+                             s->options->can_cull && !s->options->export_cull_distances,
+                             s->options->write_pos_to_clipvertex,
                              !s->options->has_param_exports, s->options->force_vrs,
                              b->shader->info.outputs_written | VARYING_BIT_POS, &s->out, NULL);
 
@@ -568,11 +569,11 @@ ngg_gs_cull_primitive(nir_builder *b, nir_def *tid_in_tg, nir_def *max_vtxcnt,
             }
          }
 
-         /* Cull the primitive if all vertices have only negative clip distances in at least one slot. */
+         /* Cull the primitive if all vertices have !(dist >= 0.0) (negative or NaN) in at least one slot. */
          u_foreach_bit(c, s->options->cull_clipdist_mask) {
             nir_def *clipdist_is_neg = nir_imm_true(b);
             for (unsigned i = 0; i < s->num_vertices_per_primitive; i++)
-               clipdist_is_neg = nir_iand(b, clipdist_is_neg, nir_flt_imm(b, clipdist[i][c], 0));
+               clipdist_is_neg = nir_iand(b, clipdist_is_neg, nir_inot(b, nir_fge_imm(b, clipdist[i][c], 0.0)));
 
             accepted_by_clipdist = nir_iand(b, accepted_by_clipdist, nir_inot(b, clipdist_is_neg));
          }

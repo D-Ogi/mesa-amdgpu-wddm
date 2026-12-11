@@ -65,7 +65,9 @@ radv_nggc_disabled_for_pipeline_queries(unsigned active_pipeline_queries,
                                         VkQueryPipelineStatisticFlags inherited_pipeline_statistics)
 {
    return active_pipeline_queries > 0 ||
-          (inherited_pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT) != 0;
+          (inherited_pipeline_statistics &
+           (VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) != 0;
 }
 
 enum radv_shader_query_state {
