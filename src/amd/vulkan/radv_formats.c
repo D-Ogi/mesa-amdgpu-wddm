@@ -1011,11 +1011,8 @@ radv_get_image_format_properties(struct radv_physical_device *pdev, const VkPhys
       sampleCounts |= VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;
    }
 
-   if (tiling == VK_IMAGE_TILING_LINEAR && vk_format_is_96bit(format)) {
-      /* R32G32B32 is a weird format and the driver currently only
-       * supports the barely minimum.
-       * TODO: Implement more if we really need to.
-       */
+   if (tiling == VK_IMAGE_TILING_LINEAR && vk_format_is_96bit(format) && pdev->info.gfx_level < GFX9) {
+      /* Legacy GFX6-8 linear 96-bit image support is minimal. */
       if (info->type == VK_IMAGE_TYPE_3D)
          goto unsupported;
       maxArraySize = 1;

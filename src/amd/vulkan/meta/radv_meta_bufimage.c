@@ -187,6 +187,121 @@ get_btoi_pipeline(struct radv_device *device, const struct radv_image *image, Vk
    return result;
 }
 
+static VkResult
+get_copy_linear_2d_dw_pipeline(struct radv_device *device, VkPipeline *pipeline_out, VkPipelineLayout *layout_out)
+{
+   enum radv_meta_object_key_type key = RADV_META_OBJECT_KEY_COPY_LINEAR_2D_DW;
+   VkResult result;
+
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = 32,
+   };
+
+   result = vk_meta_get_pipeline_layout(&device->vk, &device->meta_state.device, NULL, &pc_range, &key, sizeof(key),
+                                        layout_out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   VkPipeline pipeline_from_cache = vk_meta_lookup_pipeline(&device->meta_state.device, &key, sizeof(key));
+   if (pipeline_from_cache != VK_NULL_HANDLE) {
+      *pipeline_out = pipeline_from_cache;
+      return VK_SUCCESS;
+   }
+
+   nir_shader *cs = radv_meta_nir_build_copy_linear_2d_dw_cs();
+
+   const VkPipelineShaderStageCreateInfo stage_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+      .module = vk_shader_module_handle_from_nir(cs),
+      .pName = "main",
+      .pSpecializationInfo = NULL,
+   };
+
+   const VkComputePipelineCreateInfo pipeline_info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = stage_info,
+      .flags = 0,
+      .layout = *layout_out,
+   };
+
+   result = vk_meta_create_compute_pipeline(&device->vk, &device->meta_state.device, &pipeline_info, &key, sizeof(key),
+                                            pipeline_out);
+
+   ralloc_free(cs);
+   return result;
+}
+
+/* 96-bit images are always linear. Copy them directly as strided 32-bit rows via 64-bit
+ * addresses so wide images (width * 3 > 16384 dwords) never overflow texture descriptor
+ * WIDTH limits and multi-slice copies never mutate caller surface state.
+ */
+static void
+radv_meta_copy_96bit_linear(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_blit2d_surf *img,
+                            const struct radv_meta_blit2d_buffer *buf, const VkOffset3D *offset,
+                            const VkExtent3D *extent, bool to_image)
+{
+   if (extent->width == 0 || extent->height == 0)
+      return;
+
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radv_image *image = img->image;
+   const struct radeon_surf *surf = &image->planes[0].surface;
+   VkPipelineLayout layout;
+   VkPipeline pipeline;
+   VkResult result;
+
+   assert(surf->is_linear);
+
+   result = get_copy_linear_2d_dw_pipeline(device, &pipeline, &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+      return;
+   }
+
+   uint64_t slice_va;
+   uint32_t img_pitch_dw;
+   if (pdev->info.gfx_level >= GFX9) {
+      slice_va = image->bindings[0].addr + surf->u.gfx9.surf_offset + surf->u.gfx9.offset[img->level] +
+                 (uint64_t)img->layer * surf->u.gfx9.surf_slice_size;
+      img_pitch_dw = surf->u.gfx9.pitch[img->level];
+   } else {
+      const struct legacy_surf_level *lvl = ac_surface_get_legacy_level(surf, img->level, false);
+      slice_va =
+         image->bindings[0].addr + (uint64_t)lvl->offset_256B * 256 + (uint64_t)img->layer * lvl->slice_size_dw * 4;
+      img_pitch_dw = lvl->nblk_x * 3;
+   }
+
+   const uint64_t img_va = slice_va + ((uint64_t)offset->y * img_pitch_dw + (uint64_t)offset->x * 3) * 4;
+   const uint64_t buf_va = buf->addr + buf->offset;
+   const uint32_t buf_pitch_dw = buf->pitch * 3;
+   const uint32_t width_dw = extent->width * 3;
+
+   struct {
+      uint64_t src_va;
+      uint64_t dst_va;
+      uint32_t width_dw;
+      uint32_t height;
+      uint32_t src_pitch_dw;
+      uint32_t dst_pitch_dw;
+   } push_constants = {
+      .src_va = to_image ? buf_va : img_va,
+      .dst_va = to_image ? img_va : buf_va,
+      .width_dw = width_dw,
+      .height = extent->height,
+      .src_pitch_dw = to_image ? buf_pitch_dw : img_pitch_dw,
+      .dst_pitch_dw = to_image ? img_pitch_dw : buf_pitch_dw,
+   };
+   static_assert(sizeof(push_constants) == 32, "unexpected push constant padding");
+
+   radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
+   radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants),
+                            &push_constants);
+   radv_unaligned_dispatch(cmd_buffer, width_dw, extent->height, 1);
+}
+
 static void
 create_iview(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_blit2d_surf *surf, struct radv_image_view *iview,
              VkFormat format, VkImageAspectFlagBits aspects, VkImageUsageFlags2KHR usage)
@@ -340,6 +455,11 @@ radv_meta_image_to_buffer(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_b
    VkPipeline pipeline;
    VkResult result;
 
+   if (vk_format_is_96bit(src->image->vk.format)) {
+      radv_meta_copy_96bit_linear(cmd_buffer, src, dst, offset, extent, false);
+      return;
+   }
+
    result = get_itob_pipeline(device, src->image, &pipeline, &layout);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd_buffer->vk, result);
@@ -390,15 +510,13 @@ radv_meta_buffer_to_image_cs(struct radv_cmd_buffer *cmd_buffer, struct radv_met
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_image_view dst_view;
-   uint32_t texel_scale = 1;
    VkPipelineLayout layout;
    VkPipeline pipeline;
    VkResult result;
 
    if (vk_format_is_96bit(dst->image->vk.format)) {
-      src->format = radv_meta_get_96bit_channel_format(src->format);
-      dst->format = src->format;
-      texel_scale = 3;
+      radv_meta_copy_96bit_linear(cmd_buffer, dst, src, offset, extent, true);
+      return;
    }
 
    result = get_btoi_pipeline(device, dst->image, &pipeline, &layout);
@@ -435,15 +553,15 @@ radv_meta_buffer_to_image_cs(struct radv_cmd_buffer *cmd_buffer, struct radv_met
    radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
 
    unsigned push_constants[4] = {
-      offset->x * texel_scale,
+      offset->x,
       offset->y,
       dst->layer,
-      src->pitch * texel_scale,
+      src->pitch,
    };
 
    radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants), push_constants);
 
-   radv_unaligned_dispatch(cmd_buffer, extent->width * texel_scale, extent->height, 1);
+   radv_unaligned_dispatch(cmd_buffer, extent->width, extent->height, 1);
    fixup_gfx9_cs_copy(cmd_buffer, src, dst, offset, extent, true);
 
    radv_image_view_finish(&dst_view);

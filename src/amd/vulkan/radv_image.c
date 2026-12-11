@@ -2064,7 +2064,8 @@ radv_GetImageSubresourceLayout2(VkDevice _device, VkImage _image, const VkImageS
           * the pitch is actually the number of components per
           * row.
           */
-         pLayout->subresourceLayout.rowPitch = surface->u.gfx9.surf_pitch * surface->bpe / 3;
+         uint32_t pitch = surface->is_linear ? surface->u.gfx9.pitch[level] : surface->u.gfx9.surf_pitch;
+         pLayout->subresourceLayout.rowPitch = (uint64_t)pitch * (surface->bpe / 3);
       } else {
          uint32_t pitch = surface->is_linear ? surface->u.gfx9.pitch[level] : surface->u.gfx9.surf_pitch;
 

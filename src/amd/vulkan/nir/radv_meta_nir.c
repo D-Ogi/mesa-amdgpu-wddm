@@ -552,6 +552,42 @@ radv_meta_nir_build_btoi_compute_shader(bool is_3d)
    return b.shader;
 }
 
+nir_shader *
+radv_meta_nir_build_copy_linear_2d_dw_cs(void)
+{
+   nir_builder b = radv_meta_nir_init_shader(MESA_SHADER_COMPUTE, "meta_copy_linear_2d_dw_cs");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+
+   nir_def *global_id = radv_meta_nir_get_global_ids(&b, 2);
+   nir_def *x = nir_channel(&b, global_id, 0);
+   nir_def *y = nir_channel(&b, global_id, 1);
+
+   nir_def *src_va = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .base = 0, .range = 8);
+   nir_def *dst_va = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .base = 8, .range = 8);
+   nir_def *params = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0), .base = 16, .range = 16);
+   nir_def *width_dw = nir_channel(&b, params, 0);
+   nir_def *height = nir_channel(&b, params, 1);
+   nir_def *src_pitch_dw = nir_channel(&b, params, 2);
+   nir_def *dst_pitch_dw = nir_channel(&b, params, 3);
+
+   nir_def *in_bounds = nir_iand(&b, nir_ult(&b, x, width_dw), nir_ult(&b, y, height));
+   nir_push_if(&b, in_bounds);
+   {
+      nir_def *x64 = nir_u2u64(&b, x);
+      nir_def *y64 = nir_u2u64(&b, y);
+      nir_def *src_off = nir_ishl_imm(&b, nir_iadd(&b, nir_imul(&b, y64, nir_u2u64(&b, src_pitch_dw)), x64), 2);
+      nir_def *dst_off = nir_ishl_imm(&b, nir_iadd(&b, nir_imul(&b, y64, nir_u2u64(&b, dst_pitch_dw)), x64), 2);
+
+      nir_def *data = nir_load_global(&b, 1, 32, nir_iadd(&b, src_va, src_off),
+                                      .access = ACCESS_NON_WRITEABLE | ACCESS_RESTRICT, .align_mul = 4);
+      nir_store_global(&b, data, nir_iadd(&b, dst_va, dst_off), .access = ACCESS_NON_READABLE, .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   return b.shader;
+}
+
 void
 radv_meta_nir_build_clear_color_shaders(struct nir_shader **out_vs, struct nir_shader **out_fs, uint32_t frag_output,
                                         bool multiview)
