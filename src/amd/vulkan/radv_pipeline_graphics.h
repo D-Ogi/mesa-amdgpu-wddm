@@ -105,6 +105,9 @@ struct radv_graphics_pipeline {
    /* Whether the pipeline uses out-of-order rasterization. */
    bool uses_out_of_order_rast;
 
+   /* Rasterization stream from VkPipelineRasterizationStateStreamCreateInfoEXT. */
+   uint8_t rasterization_stream;
+
    /* Whether the pipeline uses a VRS attachment. */
    bool uses_vrs_attachment;
 

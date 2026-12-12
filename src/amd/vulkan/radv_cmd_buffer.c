@@ -11581,6 +11581,10 @@ radv_bind_graphics_pipeline(struct radv_cmd_buffer *cmd_buffer, struct radv_grap
    if (graphics_pipeline->bc250_pgp_so_table ||
        (cmd_buffer->state.graphics_pipeline && cmd_buffer->state.graphics_pipeline->bc250_pgp_so_table))
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY(STREAMOUT_BUFFER) | RADV_CMD_DIRTY(STREAMOUT_ENABLE);
+   else if (pdev->info.gfx_level < GFX11 &&
+            graphics_pipeline->rasterization_stream !=
+               (cmd_buffer->state.graphics_pipeline ? cmd_buffer->state.graphics_pipeline->rasterization_stream : 0))
+      cmd_buffer->state.dirty |= RADV_CMD_DIRTY(STREAMOUT_ENABLE);
    if (graphics_pipeline->tir_pgp_forced_samples ||
        (cmd_buffer->state.graphics_pipeline && cmd_buffer->state.graphics_pipeline->tir_pgp_forced_samples))
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY(RAST_SAMPLES_STATE) | RADV_CMD_DIRTY(MSAA_STATE);
@@ -15655,9 +15659,13 @@ radv_emit_streamout_enable_state(struct radv_cmd_buffer *cmd_buffer)
       }
    }
 
+   const uint32_t rast_stream =
+      table ? (table->rasterized_stream < 4 ? table->rasterized_stream : 0)
+            : (cmd_buffer->state.graphics_pipeline ? cmd_buffer->state.graphics_pipeline->rasterization_stream : 0);
+
    radeon_opt_set_context_reg2(R_028B94_VGT_STRMOUT_CONFIG, AC_TRACKED_VGT_STRMOUT_CONFIG,
                                S_028B94_STREAMOUT_0_EN(streamout_enabled) |
-                                  S_028B94_RAST_STREAM(table && table->rasterized_stream < 4 ? table->rasterized_stream : 0) |
+                                  S_028B94_RAST_STREAM(rast_stream) |
                                   S_028B94_STREAMOUT_1_EN(streamout_enabled) |
                                   S_028B94_STREAMOUT_2_EN(streamout_enabled) |
                                   S_028B94_STREAMOUT_3_EN(streamout_enabled),

@@ -292,7 +292,7 @@ radv_pipeline_needed_dynamic_state(const struct radv_device *device, const struc
       states &= ~(RADV_DYNAMIC(STENCIL_COMPARE_MASK) | RADV_DYNAMIC(STENCIL_WRITE_MASK) |
                   RADV_DYNAMIC(STENCIL_REFERENCE) | RADV_DYNAMIC(STENCIL_OP));
 
-   if (!(pipeline->dynamic_states & RADV_DYNAMIC(DISCARD_RECTANGLE_ENABLE)) && !state->dr->rectangle_count)
+   if (!(pipeline->dynamic_states & RADV_DYNAMIC(DISCARD_RECTANGLE_ENABLE)) && (!state->dr || !state->dr->rectangle_count))
       states &= ~RADV_DYNAMIC(DISCARD_RECTANGLE);
 
    if (!(pipeline->dynamic_states & RADV_DYNAMIC(SAMPLE_LOCATIONS_ENABLE)) &&
@@ -523,37 +523,39 @@ radv_pipeline_init_dynamic_state(const struct radv_device *device, struct radv_g
    }
 
    /* Viewport. */
-   if (states & RADV_DYNAMIC(VIEWPORT)) {
-      typed_memcpy(dynamic->vk.vp.viewports, state->vp->viewports, state->vp->viewport_count);
-      for (unsigned i = 0; i < state->vp->viewport_count; i++)
-         radv_get_viewport_xform(&dynamic->vk.vp.viewports[i], dynamic->vp_xform[i].scale,
-                                 dynamic->vp_xform[i].translate);
-   }
+   if (state->vp) {
+      if (states & RADV_DYNAMIC(VIEWPORT)) {
+         typed_memcpy(dynamic->vk.vp.viewports, state->vp->viewports, state->vp->viewport_count);
+         for (unsigned i = 0; i < state->vp->viewport_count; i++)
+            radv_get_viewport_xform(&dynamic->vk.vp.viewports[i], dynamic->vp_xform[i].scale,
+                                    dynamic->vp_xform[i].translate);
+      }
 
-   if (states & RADV_DYNAMIC(VIEWPORT_WITH_COUNT)) {
-      dynamic->vk.vp.viewport_count = state->vp->viewport_count;
-   }
+      if (states & RADV_DYNAMIC(VIEWPORT_WITH_COUNT)) {
+         dynamic->vk.vp.viewport_count = state->vp->viewport_count;
+      }
 
-   /* Scissor. */
-   if (states & RADV_DYNAMIC(SCISSOR)) {
-      typed_memcpy(dynamic->vk.vp.scissors, state->vp->scissors, state->vp->scissor_count);
-   }
+      /* Scissor. */
+      if (states & RADV_DYNAMIC(SCISSOR)) {
+         typed_memcpy(dynamic->vk.vp.scissors, state->vp->scissors, state->vp->scissor_count);
+      }
 
-   if (states & RADV_DYNAMIC(SCISSOR_WITH_COUNT)) {
-      dynamic->vk.vp.scissor_count = state->vp->scissor_count;
-   }
+      if (states & RADV_DYNAMIC(SCISSOR_WITH_COUNT)) {
+         dynamic->vk.vp.scissor_count = state->vp->scissor_count;
+      }
 
-   if (states & RADV_DYNAMIC(DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
-      dynamic->vk.vp.depth_clip_negative_one_to_one = state->vp->depth_clip_negative_one_to_one;
-   }
+      if (states & RADV_DYNAMIC(DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
+         dynamic->vk.vp.depth_clip_negative_one_to_one = state->vp->depth_clip_negative_one_to_one;
+      }
 
-   if (states & RADV_DYNAMIC(DEPTH_CLAMP_RANGE)) {
-      dynamic->vk.vp.depth_clamp_mode = state->vp->depth_clamp_mode;
-      dynamic->vk.vp.depth_clamp_range = state->vp->depth_clamp_range;
+      if (states & RADV_DYNAMIC(DEPTH_CLAMP_RANGE)) {
+         dynamic->vk.vp.depth_clamp_mode = state->vp->depth_clamp_mode;
+         dynamic->vk.vp.depth_clamp_range = state->vp->depth_clamp_range;
+      }
    }
 
    /* Discard rectangles. */
-   if (needed_states & RADV_DYNAMIC(DISCARD_RECTANGLE)) {
+   if (state->dr && (needed_states & RADV_DYNAMIC(DISCARD_RECTANGLE))) {
       dynamic->vk.dr.rectangle_count = state->dr->rectangle_count;
       if (states & RADV_DYNAMIC(DISCARD_RECTANGLE)) {
          typed_memcpy(dynamic->vk.dr.rectangles, state->dr->rectangles, state->dr->rectangle_count);
@@ -1498,7 +1500,7 @@ radv_generate_graphics_pipeline_state(struct radv_device *device, const VkGraphi
       _mesa_blake3_final(&so_hash, gfx_state->bc250_pgp_so_link_hash);
       if (gfx_state->vk.rs) {
          gfx_state->bc250_pgp_so_rs = *gfx_state->vk.rs;
-         gfx_state->bc250_pgp_so_rs.rasterizer_discard_enable =
+         gfx_state->bc250_pgp_so_rs.rasterizer_discard_enable |=
             pgp_so->table->rasterized_stream == BC250_PGP_SO_END;
          gfx_state->vk.rs = &gfx_state->bc250_pgp_so_rs;
       }
@@ -2434,6 +2436,8 @@ radv_graphics_pipeline_init(struct radv_device *device, struct vk_pipeline_cache
       }
    }
    pipeline->uses_out_of_order_rast = gfx_state.vk.rs->rasterization_order_amd == VK_RASTERIZATION_ORDER_RELAXED_AMD;
+   pipeline->rasterization_stream =
+      gfx_state.vk.rs && gfx_state.vk.rs->rasterization_stream < 4 ? gfx_state.vk.rs->rasterization_stream : 0;
    pipeline->uses_vrs_attachment = radv_pipeline_uses_vrs_attachment(pipeline, &gfx_state.vk);
    pipeline->ignore_ds_state = gfx_state.vk.rp && !radv_pipeline_has_ds_attachments(gfx_state.vk.rp);
 
