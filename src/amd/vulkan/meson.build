@@ -101,6 +101,7 @@ libradv_files = files(
   'nir/radv_nir_lower_call_abi.c',
   'nir/radv_nir_lower_cooperative_matrix.c',
   'nir/radv_nir_lower_descriptors.c',
+  'nir/radv_nir_lower_null_shadow_tex.c',
   'nir/radv_nir_lower_point_rounding.c',
   'nir/radv_nir_lower_fs_barycentric.c',
   'nir/radv_nir_lower_fs_intrinsics.c',
@@ -703,6 +704,20 @@ if with_tests
     ),
     suite : ['compiler', 'amd'],
     timeout : 10,
+  )
+  test(
+    'radv_nir_null_shadow_tex_test',
+    executable(
+      'radv_nir_null_shadow_tex_test',
+      files('nir/radv_nir_lower_null_shadow_tex.c', 'tests/radv_nir_null_shadow_tex_test.c'),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common,
+                             inc_compiler, include_directories('.', 'nir')],
+      link_with : [libamd_common],
+      dependencies : [dep_thread, idep_nir, idep_mesautil, idep_amd_generated_headers],
+    ),
+    suite : ['compiler', 'nir', 'amd'],
+    timeout : 5,
   )
   # The CPU NIR interpreter reports unsupported operations with exceptions.
   bc250_test_cpp_args = cpp_msvc_compat_args

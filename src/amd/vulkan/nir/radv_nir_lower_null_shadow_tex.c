@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: MIT */
+/* Lower shadow texture sampling (sample_c / gather4_c) so that a NULL image descriptor
+ * evaluates SQ_IMG_SAMP_WORD0.DEPTH_COMPARE_FUNC(dref, 0.0f) instead of returning raw 0.0f.
+ *
+ * On AMD GPUs (GFX6-GFX12), a NULL image descriptor (all-zero SQ_IMG_RSRC) causes
+ * image_sample_c* / image_gather4_c* to return 0.0 directly without running the sampler's
+ * depth comparison function against 0.0. Direct3D 11/12 requires NULL SRVs (including SRVs
+ * whose ResourceMinLODClamp exceeds the texture's mip range) to read 0.0 and still evaluate
+ * ComparisonFunc(dref, 0.0) (e.g. ALWAYS -> 1.0, EQUAL(0, 0) -> 1.0, GREATER(ref > 0) -> 1.0).
+ */
+
+#include "amdgfxregs.h"
+#include "nir_builder.h"
+#include "radv_nir.h"
+
+static bool
+is_shadow_sampling_op(nir_texop op)
+{
+   switch (op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd:
+   case nir_texop_tg4:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+lower_null_shadow_tex_instr(nir_builder *b, nir_instr *instr, void *unused)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (!tex->is_shadow || !is_shadow_sampling_op(tex->op))
+      return false;
+
+   nir_def *img_desc = nir_get_tex_src(tex, nir_tex_src_texture_handle);
+   nir_def *samp_desc = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
+   nir_def *dref = nir_get_tex_src(tex, nir_tex_src_comparator);
+   if (!img_desc || !samp_desc || !dref)
+      return false;
+
+   /* Expect lowered raw descriptors (uvec8 image resource, uvec4 sampler state). */
+   if (img_desc->bit_size != 32 || img_desc->num_components < 4 || samp_desc->bit_size != 32)
+      return false;
+
+   b->cursor = nir_after_instr(instr);
+
+   /* Every valid SQ_IMG_RSRC descriptor has non-zero format in word 1 and non-zero base
+    * address in word 0; NULL descriptors are zero-filled.
+    */
+   nir_def *is_null = nir_ieq_imm(b, nir_ior(b, nir_channel(b, img_desc, 0), nir_channel(b, img_desc, 1)), 0);
+
+   /* SQ_IMG_SAMP_WORD0.DEPTH_COMPARE_FUNC is bits [14:12] across GFX6-GFX12:
+    *   0 = NEVER        (000)   4 = GREATER      (100)
+    *   1 = LESS         (001)   5 = NOTEQUAL     (101)
+    *   2 = EQUAL        (010)   6 = GREATEREQUAL (110)
+    *   3 = LESSEQUAL    (011)   7 = ALWAYS       (111)
+    * Bit 0 = (dref < 0), Bit 1 = (dref == 0), Bit 2 = (dref > 0).
+    * For NaN (unordered), only NOTEQUAL (5) and ALWAYS (7) return true: (func & 5) == 5.
+    */
+   static_assert(S_008F30_DEPTH_COMPARE_FUNC(1) == (1u << 12) &&
+                 V_008F30_SQ_TEX_DEPTH_COMPARE_NEVER == 0 &&
+                 V_008F30_SQ_TEX_DEPTH_COMPARE_LESS == 1 &&
+                 V_008F30_SQ_TEX_DEPTH_COMPARE_EQUAL == 2 &&
+                 V_008F30_SQ_TEX_DEPTH_COMPARE_LESSEQUAL == 3 &&
+                 V_008F30_SQ_TEX_DEPTH_COMPARE_GREATER == 4 &&
+                 V_008F30_SQ_TEX_DEPTH_COMPARE_NOTEQUAL == 5 &&
+                 V_008F30_SQ_TEX_DEPTH_COMPARE_GREATEREQUAL == 6 &&
+                 V_008F30_SQ_TEX_DEPTH_COMPARE_ALWAYS == 7,
+                 "SQ_IMG_SAMP_WORD0.DEPTH_COMPARE_FUNC encoding mismatch");
+
+   nir_def *func = nir_ubfe_imm(b, nir_channel(b, samp_desc, 0), 12, 3);
+   nir_def *ref = dref->bit_size == 32 ? dref : nir_f2f32(b, dref);
+   nir_def *zero = nir_imm_float(b, 0.0f);
+
+   nir_def *is_lt = nir_flt(b, ref, zero);
+   nir_def *is_eq = nir_feq(b, ref, zero);
+   nir_def *is_gt = nir_flt(b, zero, ref);
+   nir_def *is_unord = nir_fneu(b, ref, ref);
+
+   nir_def *bit0 = nir_i2b(b, nir_iand_imm(b, func, 1));
+   nir_def *bit1 = nir_i2b(b, nir_iand_imm(b, func, 2));
+   nir_def *bit2 = nir_i2b(b, nir_iand_imm(b, func, 4));
+
+   nir_def *cmp_ord = nir_ior(b, nir_ior(b, nir_iand(b, bit0, is_lt), nir_iand(b, bit1, is_eq)),
+                              nir_iand(b, bit2, is_gt));
+   nir_def *cmp_unord = nir_iand(b, is_unord, nir_iand(b, bit0, bit2));
+   nir_def *cmp = nir_ior(b, cmp_ord, cmp_unord);
+
+   nir_def *fallback_scalar = nir_b2fN(b, cmp, tex->def.bit_size);
+   const unsigned total_comps = tex->def.num_components;
+   const unsigned data_comps = tex->is_sparse ? total_comps - 1 : total_comps;
+
+   nir_def *fallback;
+   if (total_comps == 1) {
+      fallback = fallback_scalar;
+   } else {
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < data_comps; i++)
+         comps[i] = fallback_scalar;
+      if (tex->is_sparse)
+         comps[data_comps] = nir_channel(b, &tex->def, data_comps);
+      fallback = nir_vec(b, comps, total_comps);
+   }
+
+   nir_def *res = nir_bcsel(b, is_null, fallback, &tex->def);
+   nir_def_rewrite_uses_after(&tex->def, res);
+   return true;
+}
+
+bool
+radv_nir_lower_null_shadow_tex(nir_shader *shader)
+{
+   return nir_shader_instructions_pass(shader, lower_null_shadow_tex_instr,
+                                       nir_metadata_control_flow, NULL);
+}
