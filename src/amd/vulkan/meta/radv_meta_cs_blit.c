@@ -913,7 +913,7 @@ execute_cs_blit(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_cs_bl
    blit->dst.level = region->dst_level;
    blit->dst.box.x = region->dst_offset.x;
    blit->dst.box.y = region->dst_offset.y;
-   blit->dst.box.z = dst_nbc_workaround ? 0 : region->dst_offset.z;
+   blit->dst.box.z = (dst_nbc_workaround || blit->format_is_96bit) ? 0 : region->dst_offset.z;
    blit->dst.box.width = region->dst_extent.x;
    blit->dst.box.height = region->dst_extent.y;
    blit->dst.box.depth = region->dst_extent.z;
@@ -921,7 +921,7 @@ execute_cs_blit(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_cs_bl
    blit->src.level = region->src_level;
    blit->src.box.x = region->src_offset.x;
    blit->src.box.y = region->src_offset.y;
-   blit->src.box.z = src_nbc_workaround ? 0 : region->src_offset.z;
+   blit->src.box.z = (src_nbc_workaround || blit->format_is_96bit) ? 0 : region->src_offset.z;
    blit->src.box.width = region->src_extent.x;
    blit->src.box.height = region->src_extent.y;
    blit->src.box.depth = region->src_extent.z;
@@ -964,12 +964,19 @@ execute_cs_blit(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_cs_bl
       images[dst_fmask_binding] = info->dst_image;
 
    if (format_is_96bit) {
-      for (unsigned i = 0; i < num_desc; i++) {
+      const enum amd_gfx_level gfx_level = radv_device_physical(device)->info.gfx_level;
+
+      for (int i = 0; i < num_desc; i++) {
+         const bool is_src = i == src_binding;
+         const unsigned level = is_src ? region->src_level : region->dst_level;
+         const unsigned layer = is_src ? region->src_offset.z : region->dst_offset.z;
+
          assert(images[i]->plane_count == 1);
 
          desc_buf_info[i] = (VkDescriptorAddressInfoEXT){
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
-            .address = images[i]->bindings[0].addr,
+            .address = radv_meta_get_96bit_slice_va(gfx_level, images[i]->bindings[0].addr,
+                                                    &images[i]->planes[0].surface, level, layer),
             .range = 4, /* unused by the shader */
          };
 
@@ -1544,17 +1551,20 @@ radv_meta_cs_blit_execute(struct radv_cmd_buffer *cmd_buffer, const struct radv_
                                          vk_format_is_block_compressed(info->dst_image->vk.format) &&
                                          !vk_format_is_block_compressed(dst_format);
 
-         if (src_nbc_workaround || dst_nbc_workaround) {
+         if (src_nbc_workaround || dst_nbc_workaround || blit.format_is_96bit) {
             const unsigned num_layers = region->dst_extent.z;
 
             /* No Z scaling/flipping. */
-            assert(region->dst_extent.z == region->src_extent.z);
+            assert(!info->src_image || region->dst_extent.z == region->src_extent.z);
 
             for (unsigned layer = 0; layer < num_layers; layer++) {
                struct radv_meta_cs_blit_region layer_region = *region;
-               layer_region.src_offset.z += layer;
+               if (info->src_image) {
+                  layer_region.src_offset.z += layer;
+                  layer_region.src_extent.z = 1;
+               }
                layer_region.dst_offset.z += layer;
-               layer_region.src_extent.z = layer_region.dst_extent.z = 1;
+               layer_region.dst_extent.z = 1;
 
                execute_cs_blit(cmd_buffer, info, &options, &blit, &layer_region, &flags[r], src_format, dst_format,
                                src_aspect, 1 << dst_aspect_index, src_nbc_workaround, dst_nbc_workaround);

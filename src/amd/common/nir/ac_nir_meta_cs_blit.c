@@ -1935,9 +1935,9 @@ ac_prepare_compute_blit(const ac_cs_blit_options *options,
    unsigned wg_dim = set_work_size(dispatch, wave_dim.x, wave_dim.y, wave_dim.z, width, height, depth);
 
    const unsigned dst_dword_stride =
-      ac_surface_get_plane_stride(options->info->gfx_level, blit->dst.surf, 0, 0) / 4;
+      ac_surface_get_plane_stride(options->info->gfx_level, blit->dst.surf, 0, blit->dst.level) / 4;
    const unsigned src_dword_stride =
-      d.is_clear ? 0 : ac_surface_get_plane_stride(options->info->gfx_level, blit->src.surf, 0, 0) / 4;
+      d.is_clear ? 0 : ac_surface_get_plane_stride(options->info->gfx_level, blit->src.surf, 0, blit->src.level) / 4;
 
    /* Get the shader key. */
    ac_cs_blit_key key;

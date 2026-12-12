@@ -261,16 +261,13 @@ radv_meta_copy_96bit_linear(struct radv_cmd_buffer *cmd_buffer, const struct rad
       return;
    }
 
-   uint64_t slice_va;
+   const uint64_t slice_va =
+      radv_meta_get_96bit_slice_va(pdev->info.gfx_level, image->bindings[0].addr, surf, img->level, img->layer);
    uint32_t img_pitch_dw;
    if (pdev->info.gfx_level >= GFX9) {
-      slice_va = image->bindings[0].addr + surf->u.gfx9.surf_offset + surf->u.gfx9.offset[img->level] +
-                 (uint64_t)img->layer * surf->u.gfx9.surf_slice_size;
       img_pitch_dw = surf->u.gfx9.pitch[img->level];
    } else {
       const struct legacy_surf_level *lvl = ac_surface_get_legacy_level(surf, img->level, false);
-      slice_va =
-         image->bindings[0].addr + (uint64_t)lvl->offset_256B * 256 + (uint64_t)img->layer * lvl->slice_size_dw * 4;
       img_pitch_dw = lvl->nblk_x * 3;
    }
 

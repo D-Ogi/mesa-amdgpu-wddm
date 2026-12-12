@@ -293,6 +293,19 @@ radv_meta_get_96bit_channel_format(VkFormat format)
    }
 }
 
+static inline uint64_t
+radv_meta_get_96bit_slice_va(enum amd_gfx_level gfx_level, uint64_t base_addr,
+                             const struct radeon_surf *surf, unsigned level, unsigned layer)
+{
+   assert(surf->is_linear);
+   if (gfx_level >= GFX9) {
+      return base_addr + surf->u.gfx9.surf_offset + surf->u.gfx9.offset[level] +
+             (uint64_t)layer * surf->u.gfx9.surf_slice_size;
+   }
+   const struct legacy_surf_level *lvl = ac_surface_get_legacy_level(surf, level, false);
+   return base_addr + (uint64_t)lvl->offset_256B * 256 + (uint64_t)layer * lvl->slice_size_dw * 4;
+}
+
 struct radv_meta_blit2d_surf {
    /** The size of an element in bytes. */
    uint8_t bs;
