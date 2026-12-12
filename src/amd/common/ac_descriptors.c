@@ -145,9 +145,14 @@ ac_build_sampler_descriptor(const enum amd_gfx_level gfx_level, const struct ac_
    if (gfx_level >= GFX10) {
       desc[2] |= S_008F38_LOD_BIAS(util_signed_fixed(CLAMP(state->lod_bias, -32, 31), 8)) |
                  S_008F38_ANISO_OVERRIDE_GFX10(!state->aniso_single_level);
+      if (gfx_level >= GFX11 && gfx_level < GFX12)
+         desc[2] |= S_008F38_BLEND_PRT(1);
+      else if (gfx_level < GFX11)
+         desc[2] |= S_008F38_BLEND_ZERO_PRT_GFX10(1);
    } else {
       desc[2] |= S_008F38_LOD_BIAS(util_signed_fixed(CLAMP(state->lod_bias, -16, 16), 8)) |
                  S_008F38_DISABLE_LSB_CEIL(gfx_level <= GFX8) |
+                 S_008F38_BLEND_ZERO_PRT_GFX9(gfx_level == GFX9) |
                  S_008F38_FILTER_PREC_FIX(1) |
                  S_008F38_ANISO_OVERRIDE_GFX8(gfx_level >= GFX8 && !state->aniso_single_level);
    }
