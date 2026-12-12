@@ -2236,7 +2236,8 @@ radv_pgp_so_pipeline_init(struct radv_graphics_pipeline *pipeline, struct radv_d
    const struct bc250_pgp_so_pipeline *so = __vk_find_struct((void *)pCreateInfo->pNext, BC250_STRUCTURE_TYPE_PGP_SO);
    if (so) {
       const bool library = vk_graphics_pipeline_create_flags(pCreateInfo) & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR;
-      if (so->revision != BC250_PGP_SO_REVISION || radv_device_physical(device)->info.gfx_level != GFX10 ||
+      const enum amd_gfx_level gfx_level = radv_device_physical(device)->info.gfx_level;
+      if (so->revision != BC250_PGP_SO_REVISION || gfx_level < GFX10 || gfx_level > GFX10_3 ||
           (so->mode != BC250_PGP_SO_CAPTURE && so->mode != BC250_PGP_SO_LINK && so->mode != BC250_PGP_SO_FULL) ||
           (so->mode == BC250_PGP_SO_CAPTURE && !library) ||
           ((so->mode == BC250_PGP_SO_LINK || so->mode == BC250_PGP_SO_FULL) && library) ||

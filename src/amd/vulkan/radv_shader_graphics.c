@@ -1723,7 +1723,7 @@ radv_fill_shader_info_ngg(const struct radv_compiler_info *compiler_info, struct
          }
       }
 
-      if ((last_vgt_stage && last_vgt_stage->nir->xfb_info) ||
+      if ((last_vgt_stage && (last_vgt_stage->nir->xfb_info || last_vgt_stage->nir->info.bc250_pgp_so_capture)) ||
           (compiler_info->key.no_ngg_gs && stages[MESA_SHADER_GEOMETRY].nir)) {
          /* NGG needs to be disabled on GFX10/GFX10.3 when:
           * - streamout is used because NGG streamout isn't supported
@@ -2965,6 +2965,10 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
                   return VK_ERROR_FEATURE_NOT_PRESENT;
                }
             }
+            stages[s].nir->info.bc250_pgp_so_capture = true;
+         } else if (radv_is_last_vgt_stage(&stages[s]) && s != MESA_SHADER_MESH) {
+            /* Gap-only or dead/unwritten XFB outputs still require the legacy
+             * capture producer contract when pgp_so is active. */
             stages[s].nir->info.bc250_pgp_so_capture = true;
          }
       }

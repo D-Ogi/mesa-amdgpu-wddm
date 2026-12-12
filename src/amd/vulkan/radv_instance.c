@@ -685,7 +685,8 @@ radv_bc250_pgp_so_query(VkPhysicalDevice physical_device, uint32_t revision,
    if (!pdev || revision != BC250_PGP_SO_REVISION || size != sizeof(struct bc250_pgp_so_pipeline) ||
        table_size != sizeof(struct bc250_pgp_so_table))
       return VK_ERROR_INITIALIZATION_FAILED;
-   return pdev->info.gfx_level == GFX10 ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
+   return (pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level <= GFX10_3) ?
+      VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
 /* BD-309 (radv_bc250_memory.h): the kernel allocation behind a VkDeviceMemory, for the D3D11 shell's

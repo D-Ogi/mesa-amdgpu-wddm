@@ -608,6 +608,18 @@ if with_tests
     suite : ['amd'],
     timeout : 3,
   )
+  test(
+    'radv_pgp_so_table_test',
+    executable(
+      'radv_pgp_so_table_test',
+      files('tests/radv_pgp_so_table_test.c'),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common],
+      dependencies : [idep_mesautil],
+    ),
+    suite : ['amd'],
+    timeout : 3,
+  )
   # The CPU NIR interpreter reports unsupported operations with exceptions.
   bc250_test_cpp_args = cpp_msvc_compat_args
   if cc.get_argument_syntax() == 'msvc'

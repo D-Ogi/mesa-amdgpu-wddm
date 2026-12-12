@@ -16,31 +16,33 @@ static void
 ac_nir_export_gs_raster_parameters(nir_builder *b, unsigned stream,
                                     const nir_xfb_info *info, ac_nir_prerast_out *out)
 {
-   nir_def *table = nir_load_streamout_buffer_amd(b, .base = 4);
+   nir_def *table = info ? nir_load_streamout_buffer_amd(b, .base = 4) : NULL;
    nir_def *zero = nir_imm_int(b, 0);
    for (unsigned reg = 0; reg < 32; reg++) {
       nir_def *values[4];
       for (unsigned component = 0; component < 4; component++) {
-         nir_def *source = nir_load_buffer_amd(b, 1, 32, table, zero, zero, zero,
-            .base = offsetof(struct bc250_pgp_so_table, raster_source) + 4 * (reg * 4 + component),
-            .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE, .align_mul = 4);
          nir_def *value = zero;
-         for (unsigned i = 0; i < info->output_count; i++) {
-            const nir_xfb_output_info *o = &info->outputs[i];
-            if (info->buffer_to_stream[o->buffer] != stream)
-               continue;
-            u_foreach_bit(c, o->component_mask) {
-               nir_def *candidate = out->outputs[o->location][c];
-               if (!candidate)
+         if (info) {
+            nir_def *source = nir_load_buffer_amd(b, 1, 32, table, zero, zero, zero,
+               .base = offsetof(struct bc250_pgp_so_table, raster_source) + 4 * (reg * 4 + component),
+               .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE, .align_mul = 4);
+            for (unsigned i = 0; i < info->output_count; i++) {
+               const nir_xfb_output_info *o = &info->outputs[i];
+               if (info->buffer_to_stream[o->buffer] != stream)
                   continue;
-               if (o->data_is_16bit) {
-                  candidate = o->high_16bits ? nir_unpack_32_2x16_split_y(b, candidate)
-                                            : nir_unpack_32_2x16_split_x(b, candidate);
-                  if (o->mediump)
-                     candidate = nir_convert_to_bit_size(b, candidate, o->mediump_upconvert_type, 32);
+               u_foreach_bit(c, o->component_mask) {
+                  nir_def *candidate = out->outputs[o->location][c];
+                  if (!candidate)
+                     continue;
+                  if (o->data_is_16bit) {
+                     candidate = o->high_16bits ? nir_unpack_32_2x16_split_y(b, candidate)
+                                                : nir_unpack_32_2x16_split_x(b, candidate);
+                     if (o->mediump)
+                        candidate = nir_convert_to_bit_size(b, candidate, o->mediump_upconvert_type, 32);
+                  }
+                  unsigned index = o->buffer * 128 + o->offset / 4 + c - o->component_offset;
+                  value = nir_bcsel(b, nir_ieq_imm(b, source, index), candidate, value);
                }
-               unsigned index = o->buffer * 128 + o->offset / 4 + c - o->component_offset;
-               value = nir_bcsel(b, nir_ieq_imm(b, source, index), candidate, value);
             }
          }
          values[component] = value;
@@ -131,14 +133,17 @@ ac_nir_create_gs_copy_shader(const nir_shader *gs_nir, ac_nir_lower_legacy_gs_op
 
    nir_xfb_info *info = ac_nir_get_sorted_xfb_info(gs_nir);
    nir_def *stream_id = NULL;
-   if (!options->disable_streamout && info)
+   if (!options->disable_streamout && (info || b.shader->info.bc250_pgp_so_capture))
       stream_id = nir_ubfe_imm(&b, nir_load_streamout_config_amd(&b), 24, 2);
 
    nir_def *vtx_offset = nir_imul_imm(&b, nir_load_vertex_id_zero_base(&b), 4);
    nir_def *zero = nir_imm_zero(&b, 1, 32);
 
    for (unsigned stream = 0; stream < 4; stream++) {
-      if (stream > 0 && (!stream_id || !(info->streams_written & BITFIELD_BIT(stream))))
+      if (stream > 0 &&
+          (!stream_id || !((info && (info->streams_written & BITFIELD_BIT(stream))) ||
+                           (b.shader->info.bc250_pgp_so_capture &&
+                            (gs_nir->info.gs.active_stream_mask & BITFIELD_BIT(stream))))))
          continue;
 
       if (stream_id)
@@ -177,7 +182,7 @@ ac_nir_create_gs_copy_shader(const nir_shader *gs_nir, ac_nir_lower_legacy_gs_op
          }
       }
 
-      if (stream_id)
+      if (stream_id && info)
          ac_nir_emit_legacy_streamout(&b, stream, info, out);
 
       /* This should be after streamout and before exports. */
@@ -235,7 +240,7 @@ ac_nir_create_gs_copy_shader(const nir_shader *gs_nir, ac_nir_lower_legacy_gs_op
             }
          }
 
-         if (b.shader->info.bc250_pgp_so_capture && info) {
+         if (b.shader->info.bc250_pgp_so_capture) {
             ac_nir_export_gs_raster_parameters(&b, stream, info, out);
          } else if (options->has_param_exports) {
             ac_nir_export_parameters(&b, options->param_offsets,

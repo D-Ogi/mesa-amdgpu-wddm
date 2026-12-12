@@ -85,14 +85,14 @@ bc250_pgp_so_table_valid(const struct bc250_pgp_so_table *t)
          const struct bc250_pgp_so_destination *d = &t->destinations[index];
          if (d->buffer >= 4 || !(t->buffer_mask & (1u << d->buffer)) ||
              t->buffer_stream[d->buffer] != source / 128 || (d->offset & 3) ||
-             d->offset > 508 || d->offset + 4 > t->stride[d->buffer] ||
+             d->offset > 2044 || d->offset + 4 > t->stride[d->buffer] ||
              (d->next != BC250_PGP_SO_END && d->next <= index))
             return false;
          used |= 1u << d->buffer;
          index = d->next;
       }
    }
-   return count == t->destination_count && used == t->buffer_mask;
+   return count == t->destination_count && (used & ~t->buffer_mask) == 0;
 }
 
 

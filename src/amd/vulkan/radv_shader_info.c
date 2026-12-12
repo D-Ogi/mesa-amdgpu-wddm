@@ -404,11 +404,6 @@ gather_xfb_info(const nir_shader *nir, struct radv_shader_info *info)
 {
    struct radv_streamout_info *so = &info->so;
 
-   if (!nir->xfb_info)
-      return;
-
-   const nir_xfb_info *xfb = nir->xfb_info;
-
    if (nir->info.bc250_pgp_so_capture) {
       /* Final declarations can target any buffer. Reserve every hardware
        * write-offset argument before native compilation. Final metadata,
@@ -417,6 +412,11 @@ gather_xfb_info(const nir_shader *nir, struct radv_shader_info *info)
       for (unsigned b = 0; b < 4; b++) so->strides[b] = 1;
       return;
    }
+
+   if (!nir->xfb_info)
+      return;
+
+   const nir_xfb_info *xfb = nir->xfb_info;
 
    u_foreach_bit (output_buffer, xfb->buffers_written) {
       unsigned stream = xfb->buffer_to_stream[output_buffer];
