@@ -18,6 +18,18 @@ static const uint32_t tools_decode_spv[] = {
 #include "bvh/tools_decode.spv.h"
 };
 
+static const uint32_t radv_leaf_spv[] = {
+#include "bvh/radv_leaf.spv.h"
+};
+
+static const uint32_t encode_spv[] = {
+#include "bvh/encode.spv.h"
+};
+
+static const uint32_t encode_gfx12_spv[] = {
+#include "bvh/encode_gfx12.spv.h"
+};
+
 static unsigned checks;
 
 #define CHECK(condition)                                                                                               \
@@ -109,14 +121,16 @@ test_layouts_and_sizes(void)
 }
 
 static void
-test_spirv_parse(uint32_t build_flags)
+test_spirv_parse_shader(const uint32_t *words, size_t word_count, uint32_t build_flags, const char *name)
 {
-   CHECK(ARRAY_SIZE(tools_decode_spv) > 5);
-   CHECK(tools_decode_spv[0] == 0x07230203u);
+   CHECK(word_count > 5);
+   CHECK(words[0] == 0x07230203u);
 
-   struct nir_spirv_specialization *spec = vtn_alloc_specialization(1);
+   struct nir_spirv_specialization *spec = vtn_alloc_specialization(2);
    CHECK(spec != NULL);
-   CHECK(vtn_add_specialization_entry(spec, 0, BUILD_FLAGS_ID, sizeof(build_flags), &build_flags, false));
+   uint32_t subgroup_size = 64u;
+   CHECK(vtn_add_specialization_entry(spec, 0, SUBGROUP_SIZE_ID, sizeof(subgroup_size), &subgroup_size, false));
+   CHECK(vtn_add_specialization_entry(spec, 1, BUILD_FLAGS_ID, sizeof(build_flags), &build_flags, false));
 
    const struct spirv_capabilities caps = {
       .Shader = true,
@@ -128,7 +142,14 @@ test_spirv_parse(uint32_t build_flags)
       .PhysicalStorageBufferAddresses = true,
       .WorkgroupMemoryExplicitLayoutKHR = true,
       .GroupNonUniform = true,
+      .GroupNonUniformVote = true,
+      .GroupNonUniformArithmetic = true,
       .GroupNonUniformBallot = true,
+      .GroupNonUniformShuffle = true,
+      .GroupNonUniformClustered = true,
+      .SignedZeroInfNanPreserve = true,
+      .VulkanMemoryModel = true,
+      .VulkanMemoryModelDeviceScope = true,
    };
 
    const struct spirv_to_nir_options spirv_opts = {
@@ -143,12 +164,250 @@ test_spirv_parse(uint32_t build_flags)
 
    const struct nir_shader_compiler_options nir_opts = {0};
 
-   nir_shader *nir = spirv_to_nir(tools_decode_spv, ARRAY_SIZE(tools_decode_spv), spec, MESA_SHADER_COMPUTE, "main",
-                                  &spirv_opts, &nir_opts);
+   nir_shader *nir = spirv_to_nir(words, word_count, spec, MESA_SHADER_COMPUTE, "main", &spirv_opts, &nir_opts);
    vtn_free_specialization(spec);
    CHECK(nir != NULL);
-   nir_validate_shader(nir, "tools_decode.spv.h");
+   nir_validate_shader(nir, name);
    ralloc_free(nir);
+}
+
+static uint64_t
+sim_addr_to_node(uint64_t addr)
+{
+   return (addr >> 3) & ((1ull << 45) - 1ull);
+}
+
+static uint64_t
+sim_node_to_addr(uint64_t node)
+{
+   node &= ~7ull;
+   node <<= 19;
+   return (uint64_t)((int64_t)node >> 16);
+}
+
+struct dxr_inst_desc_64 {
+   float transform[3][4];
+   uint32_t instance_id_and_mask;
+   uint32_t sbt_offset_and_flags;
+   uint64_t acceleration_structure;
+};
+
+static void
+sim_leaf_build_instance(const struct dxr_inst_desc_64 *src_ptr, bool blas_empty_nan, uint32_t global_id,
+                        struct vk_ir_instance_node *ir, bool *is_active)
+{
+   memset(ir, 0xcd, sizeof(*ir));
+   if (!src_ptr) {
+      float qnan = NAN;
+      ir->base.aabb.min = (vec3){qnan, qnan, qnan};
+      ir->base.aabb.max = (vec3){qnan, qnan, qnan};
+      ir->base_ptr = 0;
+      memset(&ir->otw_matrix, 0, sizeof(ir->otw_matrix));
+      ir->custom_instance_and_mask = 0;
+      ir->sbt_offset_and_flags = 0;
+      ir->instance_id = VK_BVH_INVALID_NODE;
+      ir->root_flags = 0;
+      *is_active = false;
+      return;
+   }
+
+   ir->base_ptr = src_ptr->acceleration_structure;
+   memcpy(&ir->otw_matrix, src_ptr->transform, sizeof(ir->otw_matrix));
+   ir->custom_instance_and_mask = src_ptr->instance_id_and_mask;
+   ir->sbt_offset_and_flags = src_ptr->sbt_offset_and_flags;
+
+   if (src_ptr->acceleration_structure == 0 || src_ptr->instance_id_and_mask < (1u << 24u) || blas_empty_nan) {
+      float qnan = NAN;
+      ir->base.aabb.min = (vec3){qnan, qnan, qnan};
+      ir->base.aabb.max = (vec3){qnan, qnan, qnan};
+      ir->instance_id = VK_BVH_INVALID_NODE;
+      ir->root_flags = 0;
+      *is_active = false;
+      return;
+   }
+
+   ir->base.aabb.min = (vec3){-1.0f, -1.0f, -1.0f};
+   ir->base.aabb.max = (vec3){1.0f, 1.0f, 1.0f};
+   ir->instance_id = global_id;
+   ir->root_flags = 0;
+   *is_active = true;
+}
+
+static void
+sim_bvh4_encode_decode(const struct vk_ir_instance_node *ir, uint32_t blas_bvh_offset, struct dxr_inst_desc_64 *out)
+{
+   struct radv_bvh_instance_node hw;
+   memset(&hw, 0, sizeof(hw));
+
+   if (ir->instance_id == VK_BVH_INVALID_NODE) {
+      hw.bvh_ptr = ir->base_ptr ? sim_addr_to_node(ir->base_ptr) : 0ull;
+      hw.custom_instance_and_mask = ir->custom_instance_and_mask;
+      hw.sbt_offset_and_flags = ir->sbt_offset_and_flags & 0xffffffu;
+      hw.instance_id = VK_BVH_INVALID_NODE;
+      hw.bvh_offset = 0u;
+      hw.reserved[0] = ir->sbt_offset_and_flags >> 24;
+      hw.reserved[1] = (uint32_t)(ir->base_ptr & 0x3full) | ((uint32_t)((ir->base_ptr >> 48) & 0xffffull) << 8u);
+      hw.otw_matrix = ir->otw_matrix;
+   } else {
+      hw.bvh_ptr = sim_addr_to_node(ir->base_ptr + blas_bvh_offset) | (1ull << 54);
+      hw.custom_instance_and_mask = ir->custom_instance_and_mask;
+      hw.sbt_offset_and_flags = (ir->sbt_offset_and_flags & 0xffffffu) | RADV_INSTANCE_FORCE_OPAQUE;
+      hw.instance_id = ir->instance_id;
+      hw.bvh_offset = blas_bvh_offset;
+      hw.reserved[0] = ir->sbt_offset_and_flags >> 24;
+      hw.reserved[1] = 0u;
+      hw.otw_matrix = ir->otw_matrix;
+   }
+
+   /* Mirror tools_decode.comp BVH4 path */
+   memcpy(out->transform, &hw.otw_matrix, sizeof(out->transform));
+   out->instance_id_and_mask = hw.custom_instance_and_mask;
+   out->sbt_offset_and_flags = (hw.sbt_offset_and_flags & 0xffffffu) | ((hw.reserved[0] & 0xffu) << 24u);
+   if (hw.instance_id == VK_BVH_INVALID_NODE) {
+      uint64_t mid = sim_node_to_addr(hw.bvh_ptr) & 0x0000ffffffffffc0ull;
+      uint64_t low = (uint64_t)(hw.reserved[1] & 0x3fu);
+      uint64_t high = (uint64_t)((hw.reserved[1] >> 8u) & 0xffffu) << 48ull;
+      out->acceleration_structure = high | mid | low;
+   } else {
+      out->acceleration_structure = sim_node_to_addr(hw.bvh_ptr) - hw.bvh_offset;
+   }
+}
+
+static void
+sim_bvh8_encode_decode(const struct vk_ir_instance_node *ir, uint32_t blas_bvh_offset, struct dxr_inst_desc_64 *out)
+{
+   struct radv_gfx12_instance_node hw;
+   struct radv_gfx12_instance_node_user_data ud;
+   memset(&hw, 0, sizeof(hw));
+   memset(&ud, 0, sizeof(ud));
+
+   if (ir->instance_id == VK_BVH_INVALID_NODE) {
+      hw.pointer_flags_bvh_addr = ir->base_ptr ? sim_addr_to_node(ir->base_ptr) : 0ull;
+      hw.parent_id = RADV_BVH_INVALID_NODE;
+      hw.cull_mask_user_data = (ir->sbt_offset_and_flags & 0xffffffu) | (ir->custom_instance_and_mask & 0xff000000u);
+      ud.otw_matrix = ir->otw_matrix;
+      ud.custom_instance = ir->custom_instance_and_mask & 0xffffffu;
+      ud.instance_index = VK_BVH_INVALID_NODE;
+      ud.bvh_offset = 0u;
+      ud.unused[0] = ir->sbt_offset_and_flags >> 24;
+      ud.unused[1] = (uint32_t)(ir->base_ptr & 0x3full) | ((uint32_t)((ir->base_ptr >> 48) & 0xffffull) << 8u);
+   } else {
+      hw.pointer_flags_bvh_addr = sim_addr_to_node(ir->base_ptr + blas_bvh_offset) | (1ull << 54);
+      hw.cull_mask_user_data = (ir->sbt_offset_and_flags & 0xffffffu) | (ir->custom_instance_and_mask & 0xff000000u);
+      ud.otw_matrix = ir->otw_matrix;
+      ud.custom_instance = ir->custom_instance_and_mask & 0xffffffu;
+      ud.instance_index = ir->instance_id;
+      ud.bvh_offset = blas_bvh_offset;
+      ud.unused[0] = ir->sbt_offset_and_flags >> 24;
+      ud.unused[1] = 0u;
+   }
+
+   /* Mirror tools_decode.comp BVH8 path */
+   memcpy(out->transform, &ud.otw_matrix, sizeof(out->transform));
+   out->instance_id_and_mask = (ud.custom_instance & 0xffffffu) | (hw.cull_mask_user_data & 0xff000000u);
+   out->sbt_offset_and_flags = (hw.cull_mask_user_data & 0xffffffu) | ((ud.unused[0] & 0xffu) << 24u);
+   if (ud.instance_index == VK_BVH_INVALID_NODE) {
+      uint64_t mid = sim_node_to_addr(hw.pointer_flags_bvh_addr) & 0x0000ffffffffffc0ull;
+      uint64_t low = (uint64_t)(ud.unused[1] & 0x3fu);
+      uint64_t high = (uint64_t)((ud.unused[1] >> 8u) & 0xffffu) << 48ull;
+      out->acceleration_structure = high | mid | low;
+   } else {
+      out->acceleration_structure = sim_node_to_addr(hw.pointer_flags_bvh_addr) - ud.bvh_offset;
+   }
+}
+
+static void
+test_tlas_inactive_instances_bvh4_and_bvh8(void)
+{
+   CHECK(sizeof(struct dxr_inst_desc_64) == 64);
+
+   const struct dxr_inst_desc_64 cases[5] = {
+      /* 0: active instance */
+      {
+         .transform = {{1.0f, 0.0f, 0.0f, 10.0f}, {0.0f, 1.0f, 0.0f, -20.0f}, {0.0f, 0.0f, 1.0f, 30.0f}},
+         .instance_id_and_mask = 0x123456u | (0xffu << 24),
+         .sbt_offset_and_flags = 0x000abcdu | (0x05u << 24),
+         .acceleration_structure = 0x0000001234567800ull,
+      },
+      /* 1: mask == 0 with non-zero BLAS VA, matrix (including -0.0f), ID, SBT, flags */
+      {
+         .transform = {{2.0f, -0.0f, 0.5f, 4.0f}, {0.0f, 3.0f, 0.0f, 5.0f}, {-1.0f, 0.0f, 4.0f, 6.0f}},
+         .instance_id_and_mask = 0x654321u | (0x00u << 24),
+         .sbt_offset_and_flags = 0x00deadbu | (0x0bu << 24),
+         .acceleration_structure = 0x0000002345678900ull,
+      },
+      /* 2: AccelerationStructure == 0 with non-zero matrix, mask, ID, SBT, flags */
+      {
+         .transform = {{0.5f, 0.25f, 0.0f, -1.0f}, {0.0f, 0.5f, 0.0f, -2.0f}, {0.0f, 0.0f, 0.5f, -3.0f}},
+         .instance_id_and_mask = 0x00cafe0u | (0x5au << 24),
+         .sbt_offset_and_flags = 0x0011223u | (0x07u << 24),
+         .acceleration_structure = 0ull,
+      },
+      /* 3: empty BLAS (NaN bounds) with non-zero BLAS VA, matrix, mask, ID, SBT, flags */
+      {
+         .transform = {{1.0f, 2.0f, 3.0f, 4.0f}, {5.0f, 6.0f, 7.0f, 8.0f}, {9.0f, 10.0f, 11.0f, 12.0f}},
+         .instance_id_and_mask = 0x00beef1u | (0x80u << 24),
+         .sbt_offset_and_flags = 0x0044556u | (0x03u << 24),
+         .acceleration_structure = 0x0000003456789a00ull,
+      },
+      /* 4: mask == 0 with arbitrary unaligned full 64-bit sentinel VA */
+      {
+         .transform = {{-1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, -1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f, 0.0f}},
+         .instance_id_and_mask = 0x0000007u | (0x00u << 24),
+         .sbt_offset_and_flags = 0x0000009u | (0x0fu << 24),
+         .acceleration_structure = 0xdeadbeefcafebabeull,
+      },
+   };
+   const bool expect_active[5] = {true, false, false, false, false};
+   const bool empty_blas[5] = {false, false, false, true, false};
+
+   for (uint32_t i = 0; i < 5; i++) {
+      struct vk_ir_instance_node ir;
+      bool is_active = false;
+      sim_leaf_build_instance(&cases[i], empty_blas[i], i, &ir, &is_active);
+      CHECK(is_active == expect_active[i]);
+      if (!expect_active[i]) {
+         CHECK(isnan(ir.base.aabb.min.x));
+         CHECK(isnan(ir.base.aabb.max.z));
+         CHECK(ir.instance_id == VK_BVH_INVALID_NODE);
+      } else {
+         CHECK(ir.instance_id == i);
+      }
+
+      struct dxr_inst_desc_64 out4, out8;
+      sim_bvh4_encode_decode(&ir, 256u, &out4);
+      sim_bvh8_encode_decode(&ir, 384u, &out8);
+      CHECK(memcmp(&out4, &cases[i], sizeof(out4)) == 0);
+      CHECK(memcmp(&out8, &cases[i], sizeof(out8)) == 0);
+   }
+
+   /* ARRAY_OF_POINTERS NULL entry (src_ptr == 0): must decode to 64 zero bytes without dereference. */
+   struct vk_ir_instance_node null_ir;
+   bool null_active = true;
+   sim_leaf_build_instance(NULL, false, 5, &null_ir, &null_active);
+   CHECK(!null_active);
+   CHECK(isnan(null_ir.base.aabb.min.x));
+   CHECK(null_ir.instance_id == VK_BVH_INVALID_NODE);
+
+   struct dxr_inst_desc_64 zero_ref, null_out4, null_out8;
+   memset(&zero_ref, 0, sizeof(zero_ref));
+   sim_bvh4_encode_decode(&null_ir, 256u, &null_out4);
+   sim_bvh8_encode_decode(&null_ir, 384u, &null_out8);
+   CHECK(memcmp(&null_out4, &zero_ref, sizeof(zero_ref)) == 0);
+   CHECK(memcmp(&null_out8, &zero_ref, sizeof(zero_ref)) == 0);
+
+   /* Verify GFX12 TLAS encode dispatch coverage and leaf buffer sizing for all leaf_node_count values. */
+   const uint32_t counts[] = {0, 1, 2, 3, 4, 7, 8, 63, 64, 65, 1000};
+   for (uint32_t c = 0; c < ARRAY_SIZE(counts); c++) {
+      uint32_t leaf_count = counts[c];
+      uint32_t internal_count = (leaf_count > 2u ? leaf_count : 2u) - 1u;
+      uint32_t dispatch_threads = ((internal_count * 8u + 63u) / 64u) * 64u;
+      CHECK(dispatch_threads >= leaf_count);
+      /* Leaf region holds leaf_count * 256B on BVH8 (all active + inactive fit exactly). */
+      uint64_t bvh8_leaf_bytes = (uint64_t)leaf_count * (sizeof(struct radv_gfx12_instance_node) +
+                                                         sizeof(struct radv_gfx12_instance_node_user_data));
+      CHECK(bvh8_leaf_bytes == (uint64_t)leaf_count * 256ull);
+   }
 }
 
 static void
@@ -334,9 +593,14 @@ main(void)
 {
    glsl_type_singleton_init_or_ref();
    test_layouts_and_sizes();
-   test_spirv_parse(0u);
-   test_spirv_parse(RADV_BUILD_FLAG_BVH8);
+   test_spirv_parse_shader(tools_decode_spv, ARRAY_SIZE(tools_decode_spv), 0u, "tools_decode_bvh4");
+   test_spirv_parse_shader(tools_decode_spv, ARRAY_SIZE(tools_decode_spv), RADV_BUILD_FLAG_BVH8, "tools_decode_bvh8");
+   test_spirv_parse_shader(radv_leaf_spv, ARRAY_SIZE(radv_leaf_spv), 0u, "radv_leaf");
+   test_spirv_parse_shader(encode_spv, ARRAY_SIZE(encode_spv), 0u, "encode_bvh4");
+   test_spirv_parse_shader(encode_gfx12_spv, ARRAY_SIZE(encode_gfx12_spv),
+                           RADV_BUILD_FLAG_WRITE_LEAF_NODE_OFFSETS, "encode_bvh8");
    test_gfx12_prim_node_bit_roundtrip();
+   test_tlas_inactive_instances_bvh4_and_bvh8();
    test_private_hook_abi();
    glsl_type_singleton_decref();
 

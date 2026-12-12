@@ -204,30 +204,49 @@ bool
 build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_t global_id)
 {
    REF(vk_ir_instance_node) node = REF(vk_ir_instance_node)(dst_ptr);
+   float qnan = uintBitsToFloat(0x7fc00000u);
+
+   /* In ARRAY_OF_POINTERS mode a NULL instance pointer is an inactive instance with zeroed descriptor bytes. */
+   if (src_ptr == 0ul) {
+      DEREF(node).base.aabb = vk_aabb(vec3(qnan), vec3(qnan));
+      DEREF(node).base_ptr = 0ul;
+      DEREF(node).otw_matrix = mat3x4(0.0);
+      DEREF(node).custom_instance_and_mask = 0u;
+      DEREF(node).sbt_offset_and_flags = 0u;
+      DEREF(node).instance_id = VK_BVH_INVALID_NODE;
+      DEREF(node).root_flags = 0u;
+      return false;
+   }
 
    AccelerationStructureInstance instance = DEREF(REF(AccelerationStructureInstance)(src_ptr));
+
+   /* Preserve all 64-byte instance descriptor fields even for inactive instances so
+    * TOOLS_VISUALIZATION decode reproduces the exact input descriptors while HW traversal
+    * continues to exclude them via args.ids[i] = VK_BVH_INVALID_NODE and NaN bounds.
+    */
+   DEREF(node).base_ptr = instance.accelerationStructureReference;
+   DEREF(node).otw_matrix = instance.transform;
+   DEREF(node).custom_instance_and_mask = instance.custom_instance_and_mask;
+   DEREF(node).sbt_offset_and_flags = instance.sbt_offset_and_flags;
 
    /* An inactive instance is one whose acceleration structure handle is VK_NULL_HANDLE. Since the active terminology is
     * only relevant for BVH updates, which we do not implement, we can also skip instances with mask == 0.
     */
    if (instance.accelerationStructureReference == 0 || instance.custom_instance_and_mask < (1u << 24u)) {
-      DEREF(node).base_ptr = 0ul;
+      DEREF(node).base.aabb = vk_aabb(vec3(qnan), vec3(qnan));
+      DEREF(node).instance_id = VK_BVH_INVALID_NODE;
+      DEREF(node).root_flags = 0u;
       return false;
    }
 
-   DEREF(node).base_ptr = instance.accelerationStructureReference;
-
-   mat4 transform = mat4(instance.transform);
-   DEREF(node).otw_matrix = mat3x4(transform);
-
    vk_aabb blas_aabb = DEREF(REF(vk_aabb)(instance.accelerationStructureReference + BVH_BOUNDS_OFFSET));
 
-   bounds = calculate_instance_node_bounds(blas_aabb, mat3x4(transform));
+   bounds = calculate_instance_node_bounds(blas_aabb, instance.transform);
 
 #ifdef CALCULATE_FINE_INSTANCE_NODE_BOUNDS
    vec3 blas_aabb_extent = blas_aabb.max - blas_aabb.min;
    float blas_aabb_volume = blas_aabb_extent.x * blas_aabb_extent.y * blas_aabb_extent.z;
-   blas_aabb_volume *= abs(determinant(mat3(transform)));
+   blas_aabb_volume *= abs(determinant(mat3(instance.transform)));
 
    vec3 bounds_extent = bounds.max - bounds.min;
    float bounds_volume = bounds_extent.x * bounds_extent.y * bounds_extent.z;
@@ -238,11 +257,13 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
     * wouldn't be worth it.
     */
    if (bounds_volume > 1.4f * blas_aabb_volume)
-      bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(instance.accelerationStructureReference, mat3x4(transform));
+      bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(instance.accelerationStructureReference, instance.transform);
 #endif
 
    if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
-      DEREF(node).base_ptr = 0ul;
+      DEREF(node).base.aabb = vk_aabb(vec3(qnan), vec3(qnan));
+      DEREF(node).instance_id = VK_BVH_INVALID_NODE;
+      DEREF(node).root_flags = 0u;
       return false;
    }
 
@@ -252,7 +273,6 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
       sbt_offset_and_flags |= (VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR << 24);
 
    DEREF(node).base.aabb = bounds;
-   DEREF(node).custom_instance_and_mask = instance.custom_instance_and_mask;
    DEREF(node).sbt_offset_and_flags = sbt_offset_and_flags;
    DEREF(node).instance_id = global_id;
 

@@ -161,21 +161,30 @@ run_init_pass(uint64_t as_addr, uint64_t dst_addr, radv_accel_struct_header head
                   (ud.custom_instance & 0xffffffu) | (inst.cull_mask_user_data & 0xff000000u);
                DEREF(out_inst).sbt_offset_and_flags =
                   (inst.cull_mask_user_data & 0xffffffu) | ((ud.unused[0] & 0xffu) << 24u);
-               DEREF(out_inst).acceleration_structure =
-                  node_to_addr(inst.pointer_flags_bvh_addr) - uint64_t(ud.bvh_offset);
+               if (ud.instance_index == VK_BVH_INVALID_NODE) {
+                  uint64_t mid = node_to_addr(inst.pointer_flags_bvh_addr) & 0x0000ffffffffffc0ul;
+                  uint64_t low = uint64_t(ud.unused[1] & 0x3fu);
+                  uint64_t high = uint64_t((ud.unused[1] >> 8u) & 0xffffu) << 48ul;
+                  DEREF(out_inst).acceleration_structure = high | mid | low;
+               } else {
+                  DEREF(out_inst).acceleration_structure =
+                     node_to_addr(inst.pointer_flags_bvh_addr) - uint64_t(ud.bvh_offset);
+               }
             }
          } else {
             radv_bvh_instance_node inst =
                DEREF(INDEX(radv_bvh_instance_node, as_addr + header.leaf_nodes_offset, i));
-            if (inst.bvh_ptr == 0ul) {
-               for (uint32_t dw = 0u; dw < 16u; ++dw)
-                  DEREF(INDEX(uint32_t, dst_inst_addr, dw)) = 0u;
+            REF(dxr_instance_desc) out_inst = REF(dxr_instance_desc)(dst_inst_addr);
+            DEREF(out_inst).transform = inst.otw_matrix;
+            DEREF(out_inst).instance_id_and_mask = inst.custom_instance_and_mask;
+            DEREF(out_inst).sbt_offset_and_flags =
+               (inst.sbt_offset_and_flags & 0xffffffu) | ((inst.reserved[0] & 0xffu) << 24u);
+            if (inst.instance_id == VK_BVH_INVALID_NODE) {
+               uint64_t mid = node_to_addr(inst.bvh_ptr) & 0x0000ffffffffffc0ul;
+               uint64_t low = uint64_t(inst.reserved[1] & 0x3fu);
+               uint64_t high = uint64_t((inst.reserved[1] >> 8u) & 0xffffu) << 48ul;
+               DEREF(out_inst).acceleration_structure = high | mid | low;
             } else {
-               REF(dxr_instance_desc) out_inst = REF(dxr_instance_desc)(dst_inst_addr);
-               DEREF(out_inst).transform = inst.otw_matrix;
-               DEREF(out_inst).instance_id_and_mask = inst.custom_instance_and_mask;
-               DEREF(out_inst).sbt_offset_and_flags =
-                  (inst.sbt_offset_and_flags & 0xffffffu) | ((inst.reserved[0] & 0xffu) << 24u);
                DEREF(out_inst).acceleration_structure =
                   node_to_addr(inst.bvh_ptr) - uint64_t(inst.bvh_offset);
             }

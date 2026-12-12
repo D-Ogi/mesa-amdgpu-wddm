@@ -86,15 +86,14 @@ main()
          /* instances */
          output_leaf_node_size = SIZEOF(radv_bvh_instance_node);
          /* Active instance nodes are emitted inside the internal-node loop since encoding them
-          * dereferences src.base_ptr. Zero inactive slots here so TOOLS_VISUALIZATION decode sees
-          * clean zeroed D3D12_RAYTRACING_INSTANCE_DESC records.
+          * dereferences src.base_ptr. Encode inactive instances here without dereferencing
+          * src.base_ptr so TOOLS_VISUALIZATION decode reproduces their exact 64-byte descriptors.
           */
-         REF(vk_ir_instance_node) src_node =
-            REF(vk_ir_instance_node)(OFFSET(args.intermediate_bvh, gl_GlobalInvocationID.x * ir_leaf_node_size));
-         if (DEREF(src_node).base_ptr == 0ul) {
+         vk_ir_instance_node src_node =
+            DEREF(REF(vk_ir_instance_node)(OFFSET(args.intermediate_bvh, gl_GlobalInvocationID.x * ir_leaf_node_size)));
+         if (src_node.instance_id == VK_BVH_INVALID_NODE) {
             VOID_REF dst_node = OFFSET(args.output_bvh, dst_leaf_offset + gl_GlobalInvocationID.x * output_leaf_node_size);
-            for (uint32_t dw = 0u; dw < SIZEOF(radv_bvh_instance_node) / 4u; ++dw)
-               DEREF(INDEX(uint32_t, dst_node, dw)) = 0u;
+            radv_encode_inactive_instance_gfx10_3(dst_node, src_node);
          }
          break;
       }

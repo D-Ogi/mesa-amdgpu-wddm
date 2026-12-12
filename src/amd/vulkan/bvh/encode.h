@@ -86,12 +86,29 @@ radv_encode_instance_gfx10_3(VOID_REF dst_addr, vk_ir_instance_node src)
    mat4 transform = mat4(src.otw_matrix);
    mat4 inv_transform = transpose(inverse(transpose(transform)));
    DEREF(dst).wto_matrix = mat3x4(inv_transform);
-   DEREF(dst).otw_matrix = mat3x4(transform);
+   DEREF(dst).otw_matrix = src.otw_matrix;
 
    DEREF(dst).custom_instance_and_mask = src.custom_instance_and_mask;
    DEREF(dst).sbt_offset_and_flags = radv_encode_sbt_offset_and_flags(hw_sbt_offset_and_flags);
    DEREF(dst).instance_id = src.instance_id;
    DEREF(dst).reserved[0] = raw_flags;
+   DEREF(dst).reserved[1] = 0u;
+}
+
+void
+radv_encode_inactive_instance_gfx10_3(VOID_REF dst_addr, vk_ir_instance_node src)
+{
+   REF(radv_bvh_instance_node) dst = REF(radv_bvh_instance_node)(dst_addr);
+
+   DEREF(dst).bvh_ptr = (src.base_ptr == 0ul) ? 0ul : addr_to_node(src.base_ptr);
+   DEREF(dst).custom_instance_and_mask = src.custom_instance_and_mask;
+   DEREF(dst).sbt_offset_and_flags = src.sbt_offset_and_flags & 0xffffffu;
+   DEREF(dst).wto_matrix = mat3x4(0.0);
+   DEREF(dst).instance_id = VK_BVH_INVALID_NODE;
+   DEREF(dst).bvh_offset = 0u;
+   DEREF(dst).reserved[0] = src.sbt_offset_and_flags >> 24;
+   DEREF(dst).reserved[1] = uint32_t(src.base_ptr & 0x3ful) | (uint32_t((src.base_ptr >> 48) & 0xfffful) << 8u);
+   DEREF(dst).otw_matrix = src.otw_matrix;
 }
 
 #if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_HAS_MICROMAPS) != 0)
@@ -482,6 +499,35 @@ radv_encode_instance_gfx12(VOID_REF dst_addr, vk_ir_instance_node src, uint32_t 
    DEREF(user_data).bvh_offset = blas_header.base.bvh_offset;
    DEREF(user_data).leaf_node_offsets_offset = blas_header.base.leaf_node_offsets_offset;
    DEREF(user_data).unused[0] = raw_flags;
+   DEREF(user_data).unused[1] = 0u;
+}
+
+void
+radv_encode_inactive_instance_gfx12(VOID_REF dst_addr, vk_ir_instance_node src)
+{
+   REF(radv_gfx12_instance_node) dst = REF(radv_gfx12_instance_node)(dst_addr);
+   DEREF(dst).wto_matrix = mat3x4(0.0);
+   DEREF(dst).pointer_flags_bvh_addr = (src.base_ptr == 0ul) ? 0ul : addr_to_node(src.base_ptr);
+   DEREF(dst).parent_id = RADV_BVH_INVALID_NODE;
+   DEREF(dst).cull_mask_user_data =
+      (src.sbt_offset_and_flags & 0xffffffu) | (src.custom_instance_and_mask & 0xff000000u);
+   DEREF(dst).origin = vec3(0.0);
+   DEREF(dst).child_count_exponents = 0u;
+   for (uint32_t i = 0u; i < 4u; ++i) {
+      DEREF(dst).children[i].dword0 = 0xffffffffu;
+      DEREF(dst).children[i].dword1 = 0xfffu;
+      DEREF(dst).children[i].dword2 = 0u;
+   }
+
+   REF(radv_gfx12_instance_node_user_data) user_data =
+      REF(radv_gfx12_instance_node_user_data)(dst_addr + RADV_GFX12_BVH_NODE_SIZE);
+   DEREF(user_data).otw_matrix = src.otw_matrix;
+   DEREF(user_data).custom_instance = src.custom_instance_and_mask & 0xffffffu;
+   DEREF(user_data).instance_index = VK_BVH_INVALID_NODE;
+   DEREF(user_data).bvh_offset = 0u;
+   DEREF(user_data).leaf_node_offsets_offset = 0u;
+   DEREF(user_data).unused[0] = src.sbt_offset_and_flags >> 24;
+   DEREF(user_data).unused[1] = uint32_t(src.base_ptr & 0x3ful) | (uint32_t((src.base_ptr >> 48) & 0xfffful) << 8u);
 }
 
 #endif
