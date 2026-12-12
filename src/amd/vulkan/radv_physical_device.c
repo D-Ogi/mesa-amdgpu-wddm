@@ -2363,7 +2363,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .maxTransformFeedbackBufferDataStride = 512,
       .transformFeedbackQueries = true,
       .transformFeedbackStreamsLinesTriangles = true,
-      .transformFeedbackRasterizationStreamSelect = false,
+      .transformFeedbackRasterizationStreamSelect = pdev->info.gfx_level >= GFX10,
       .transformFeedbackDraw = true,
 
       /* VK_EXT_sample_locations */

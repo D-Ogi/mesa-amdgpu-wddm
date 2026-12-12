@@ -1036,6 +1036,7 @@ radv_generate_graphics_state_key(const struct radv_compiler_info *compiler_info,
 
       key.rs.rasterizer_discard = !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE) &&
                                   state->rs->rasterizer_discard_enable;
+      key.rs.rasterized_stream = state->rs->rasterization_stream < 4 ? state->rs->rasterization_stream : 0;
    }
 
    if (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&

@@ -501,6 +501,17 @@ radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage 
    radv_get_output_masks(stage->nir, &stage->key, mesh_layer_per_vertex, stage->info.ms.bc250_pp_direct != 0,
                          &per_vtx_mask, &per_prim_mask);
 
+   if (stage->nir->info.stage == MESA_SHADER_GEOMETRY && !stage->nir->info.bc250_pgp_so_capture &&
+       gfx_state && gfx_state->rs.rasterized_stream > 0) {
+      const unsigned rs = gfx_state->rs.rasterized_stream;
+      if (outinfo->writes_layer)
+         per_vtx_mask |= VARYING_BIT_LAYER;
+      if (outinfo->writes_viewport_index)
+         per_vtx_mask |= VARYING_BIT_VIEWPORT;
+      if (stage->nir->info.outputs_written & BITFIELD64_BIT(AC_NIR_GS_STREAM_MISC_SLOT(rs)))
+         per_vtx_mask |= VARYING_BIT_PRIMITIVE_ID;
+   }
+
    /* Implicit primitive ID for VS and TES is added by ac_nir_lower_legacy_vs / ac_nir_lower_ngg,
     * it can be configured as either a per-vertex or per-primitive output depending on the GPU.
     */
@@ -524,9 +535,10 @@ radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage 
    }
 
    if (export_clip_cull_dists) {
-      if (stage->nir->info.outputs_written & VARYING_BIT_CLIP_DIST0)
+      const unsigned clip_cull_mask = outinfo->clip_dist_mask | outinfo->cull_dist_mask;
+      if ((stage->nir->info.outputs_written & VARYING_BIT_CLIP_DIST0) || (clip_cull_mask & 0xf))
          outinfo->vs_output_param_offset[VARYING_SLOT_CLIP_DIST0] = total_param_exports++;
-      if (stage->nir->info.outputs_written & VARYING_BIT_CLIP_DIST1)
+      if ((stage->nir->info.outputs_written & VARYING_BIT_CLIP_DIST1) || (clip_cull_mask & 0xf0))
          outinfo->vs_output_param_offset[VARYING_SLOT_CLIP_DIST1] = total_param_exports++;
    }
 
@@ -1353,6 +1365,17 @@ radv_nir_shader_info_pass(const struct radv_compiler_info *compiler_info, const 
             }
             outinfo->clip_dist_mask = BITFIELD_MASK(max_clip);
             outinfo->cull_dist_mask = BITFIELD_RANGE(max_clip, max_cull);
+         }
+      } else if (nir->info.stage == MESA_SHADER_GEOMETRY && gfx_state && gfx_state->rs.rasterized_stream > 0) {
+         const unsigned rs = gfx_state->rs.rasterized_stream;
+         const uint8_t size = nir->info.gs.stream_clip_cull[rs];
+         outinfo->writes_layer = (nir->info.gs.stream_layer_mask & BITFIELD_BIT(rs)) != 0;
+         outinfo->writes_viewport_index = (nir->info.gs.stream_viewport_mask & BITFIELD_BIT(rs)) != 0;
+         if (size) {
+            const unsigned clip = size & 15;
+            const unsigned cull = size >> 4;
+            outinfo->clip_dist_mask = BITFIELD_MASK(clip);
+            outinfo->cull_dist_mask = BITFIELD_RANGE(clip, cull);
          }
       }
    }

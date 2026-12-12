@@ -160,6 +160,7 @@ radv_lower_ngg(const struct radv_compiler_info *compiler_info, struct radv_shade
    options.force_vrs = info->force_vrs_per_vertex;
    options.skip_face_culling = gfx_state->rs.skip_ngg_cull_face;
    options.rasterizer_discard = gfx_state->rs.rasterizer_discard;
+   options.rasterized_stream = gfx_state->rs.rasterized_stream;
 
    if (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_TESS_EVAL) {
       assert(info->is_ngg);
@@ -1393,7 +1394,8 @@ radv_graphics_shaders_fill_linked_io_info(struct radv_shader_stage *producer_sta
  * than running the same optimizations on I/O derefs.
  */
 static void
-radv_graphics_shaders_link_varyings(struct radv_shader_stage *stages, enum amd_gfx_level gfx_level)
+radv_graphics_shaders_link_varyings(struct radv_shader_stage *stages, enum amd_gfx_level gfx_level,
+                                    const struct radv_graphics_state_key *gfx_state)
 {
    bool fs_layer_lowered_to_input = false;
 
@@ -1438,6 +1440,9 @@ radv_graphics_shaders_link_varyings(struct radv_shader_stage *stages, enum amd_g
       nir_shader *producer = stages[s].nir;
       nir_shader *consumer = stages[next].nir;
 
+      if (s == MESA_SHADER_GEOMETRY && next == MESA_SHADER_FRAGMENT && gfx_state && gfx_state->rs.rasterized_stream != 0)
+         continue;
+
       const nir_opt_varyings_progress p = ac_nir_opt_varyings_preserving_gs_raster_map(producer, consumer);
 
       /* Run algebraic optimizations on shaders that changed. */
@@ -1465,6 +1470,9 @@ radv_graphics_shaders_link_varyings(struct radv_shader_stage *stages, enum amd_g
 
       nir_shader *producer = stages[s].nir;
       nir_shader *consumer = stages[next].nir;
+
+      if (s == MESA_SHADER_GEOMETRY && next == MESA_SHADER_FRAGMENT && gfx_state && gfx_state->rs.rasterized_stream != 0)
+         continue;
 
       const nir_opt_varyings_progress p = ac_nir_opt_varyings_preserving_gs_raster_map(producer, consumer);
 
@@ -3215,7 +3223,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
    }
 
    /* Optimize varyings on lowered shader I/O (more efficient than optimizing I/O derefs). */
-   radv_graphics_shaders_link_varyings(stages, compiler_info->ac->gfx_level);
+   radv_graphics_shaders_link_varyings(stages, compiler_info->ac->gfx_level, gfx_state);
    if (stages[MESA_SHADER_MESH].nir && stages[MESA_SHADER_MESH].bc250_pp_direct && stages[MESA_SHADER_FRAGMENT].nir)
       radv_bc250_pp_direct_fs_inputs(stages[MESA_SHADER_FRAGMENT].nir);
 

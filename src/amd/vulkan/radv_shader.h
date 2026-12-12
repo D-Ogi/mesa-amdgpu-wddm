@@ -198,6 +198,7 @@ struct radv_graphics_state_key {
       bool rasterizer_discard : 1;
       bool polygon_mode_unknown : 1;
       uint8_t polygon_mode : 2; /* VK_POLYGON_MODE_FILL/LINE_POINT */
+      uint8_t rasterized_stream : 2;
    } rs;
 
    struct {

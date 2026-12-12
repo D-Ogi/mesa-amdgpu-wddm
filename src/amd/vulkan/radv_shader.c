@@ -624,6 +624,30 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
          return NULL;
       }
 
+      /* Defense-in-depth: reject GS outputs outside valid varying slots before they can
+       * overflow per-stream prerast output tables (BD-483). */
+      if (nir->info.stage == MESA_SHADER_GEOMETRY) {
+         nir_foreach_shader_out_variable (var, nir) {
+            const int loc = var->data.location;
+            const unsigned count = var->data.compact
+               ? DIV_ROUND_UP(var->data.location_frac +
+                                 (glsl_type_is_array(var->type) ? glsl_get_length(var->type) : 1),
+                              4)
+               : glsl_count_attribute_slots(var->type, false);
+            const bool valid_32 =
+               loc >= 0 && loc < VARYING_SLOT_PATCH0 && count <= (unsigned)(VARYING_SLOT_PATCH0 - loc);
+            const bool valid_16 = loc >= VARYING_SLOT_VAR0_16BIT && loc < NUM_TOTAL_VARYING_SLOTS &&
+                                  count <= (unsigned)(NUM_TOTAL_VARYING_SLOTS - loc);
+            if (!valid_32 && !valid_16) {
+               amdgpu_wddm_log("radv: geometry shader output location %d (slots %u) out of valid range\n",
+                               loc, count);
+               vtn_free_specialization(spec);
+               ralloc_free(nir);
+               return NULL;
+            }
+         }
+      }
+
       vtn_free_specialization(spec);
 
       const struct nir_lower_sysvals_to_varyings_options sysvals_to_varyings = {
@@ -3299,6 +3323,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
             .param_offsets = stage->info.outinfo.vs_output_param_offset,
             .has_param_exports = stage->info.outinfo.param_exports,
             .force_vrs = stage->info.force_vrs_per_vertex,
+            .rasterized_stream = gfx_state ? gfx_state->rs.rasterized_stream : 0,
          };
          ac_nir_legacy_gs_info info = {0};
 
