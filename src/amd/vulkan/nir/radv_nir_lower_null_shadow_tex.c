@@ -75,13 +75,22 @@ lower_null_shadow_tex_instr(nir_builder *b, nir_instr *instr, void *unused)
                  "SQ_IMG_SAMP_WORD0.DEPTH_COMPARE_FUNC encoding mismatch");
 
    nir_def *func = nir_ubfe_imm(b, nir_channel(b, samp_desc, 0), 12, 3);
+
+   const unsigned old_fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_exact | nir_fp_preserve_nan | nir_fp_preserve_inf;
+
    nir_def *ref = dref->bit_size == 32 ? dref : nir_f2f32(b, dref);
    nir_def *zero = nir_imm_float(b, 0.0f);
 
    nir_def *is_lt = nir_flt(b, ref, zero);
    nir_def *is_eq = nir_feq(b, ref, zero);
    nir_def *is_gt = nir_flt(b, zero, ref);
-   nir_def *is_unord = nir_fneu(b, ref, ref);
+   /* Bit-pattern NaN test (exp == 0xff && mantissa != 0) catches qNaN and sNaN even if
+    * upstream producers lack preserve_nan or nir_opt_algebraic runs afterwards.
+    */
+   nir_def *is_unord = nir_ult(b, nir_imm_int(b, 0x7f800000u), nir_iand_imm(b, ref, 0x7fffffffu));
+
+   b->fp_math_ctrl = old_fp_math_ctrl;
 
    nir_def *bit0 = nir_i2b(b, nir_iand_imm(b, func, 1));
    nir_def *bit1 = nir_i2b(b, nir_iand_imm(b, func, 2));

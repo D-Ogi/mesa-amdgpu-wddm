@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "amdgfxregs.h"
 #include "nir.h"
 #include "nir_builder.h"
@@ -119,15 +121,36 @@ find_store_ssbo(nir_shader *shader)
    return NULL;
 }
 
+static float
+u2f(uint32_t u)
+{
+   float f;
+   memcpy(&f, &u, sizeof(f));
+   return f;
+}
+
 static void
 test_null_shadow_eval(nir_texop op, bool is_sparse)
 {
-   const float drefs[] = {-1.0f, -0.0f, +0.0f, 0.5f, 1.0f, NAN};
+   const uint32_t dref_bits[] = {
+      0xff800000u, /* -INF */
+      0xbf800000u, /* -1.0f */
+      0x80000000u, /* -0.0f */
+      0x00000000u, /* +0.0f */
+      0x3f000000u, /* +0.5f */
+      0x3f800000u, /* +1.0f */
+      0x7f800000u, /* +INF */
+      0x7f800001u, /* +sNaN */
+      0xff800001u, /* -sNaN */
+      0x7fc00000u, /* +qNaN */
+      0xffc00000u, /* -qNaN */
+   };
    const unsigned data_comps = (op == nir_texop_tg4) ? 4 : 1;
 
    for (unsigned func = 0; func < 8; func++) {
-      for (unsigned d = 0; d < ARRAY_SIZE(drefs); d++) {
-         nir_shader *shader = build_shadow_shader(op, is_sparse, true, true, func, drefs[d]);
+      for (unsigned d = 0; d < ARRAY_SIZE(dref_bits); d++) {
+         float dref = u2f(dref_bits[d]);
+         nir_shader *shader = build_shadow_shader(op, is_sparse, true, true, func, dref);
          CHECK(radv_nir_lower_null_shadow_tex(shader));
          nir_validate_shader(shader, "after radv_nir_lower_null_shadow_tex");
          optimize(shader);
@@ -135,7 +158,7 @@ test_null_shadow_eval(nir_texop op, bool is_sparse)
          nir_intrinsic_instr *store = find_store_ssbo(shader);
          CHECK(store != NULL);
 
-         float exp = expected_compare(func, drefs[d]) ? 1.0f : 0.0f;
+         float exp = expected_compare(func, dref) ? 1.0f : 0.0f;
          if (!is_sparse) {
             /* With constant NULL descriptor and constant dref, the entire bcsel folds to constant exp! */
             CHECK(nir_src_is_const(store->src[0]));
@@ -187,6 +210,96 @@ test_non_shadow_untouched(void)
    ralloc_free(shader);
 }
 
+static void
+test_dynamic_dref_preserves_nan(void)
+{
+   /* Regression test for BD-489: nir_opt_algebraic must NOT fold is_unord to false when dref
+    * is a dynamic SSA value (e.g., load_push_constant) and later evaluates with sNaN/qNaN.
+    */
+   const uint32_t dref_bits[] = {
+      0x7f800001u, /* +sNaN */
+      0xff800001u, /* -sNaN */
+      0x7fc00000u, /* +qNaN */
+      0xffc00000u, /* -qNaN */
+      0x7f800000u, /* +INF */
+      0xff800000u, /* -INF */
+      0x80000000u, /* -0.0f */
+      0x00000000u, /* +0.0f */
+      0xbf800000u, /* -1.0f */
+      0x3f000000u, /* +0.5f */
+   };
+
+   for (unsigned op_idx = 0; op_idx < 2; op_idx++) {
+      nir_texop op = op_idx == 0 ? nir_texop_tex : nir_texop_tg4;
+      unsigned data_comps = op == nir_texop_tg4 ? 4 : 1;
+
+      for (unsigned func = 0; func < 8; func++) {
+         nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "dyn_dref_nan");
+         nir_def *dyn_dref = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0, .range = 4);
+
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = op;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->is_shadow = true;
+
+         nir_def *img_words[8];
+         for (unsigned i = 0; i < 8; i++)
+            img_words[i] = nir_imm_int(&b, 0u);
+         nir_def *img = nir_vec(&b, img_words, 8);
+         nir_def *samp = nir_imm_ivec4(&b, S_008F30_DEPTH_COMPARE_FUNC(func), 0, 0, 0);
+
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.5f, 0.5f));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator, dyn_dref);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, img);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+         nir_def_init(&tex->instr, &tex->def, data_comps, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+
+         nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 4,
+                        .write_mask = (1u << data_comps) - 1u);
+
+         CHECK(radv_nir_lower_null_shadow_tex(b.shader));
+         /* Run full algebraic + constant folding while dref is STILL dynamic! */
+         optimize(b.shader);
+
+         /* Now clone the post-algebraic shader for each concrete dref bit pattern and substitute
+          * the dynamic load_push_constant with the constant bit pattern to verify exact evaluation.
+          */
+         for (unsigned d = 0; d < ARRAY_SIZE(dref_bits); d++) {
+            nir_shader *clone = nir_shader_clone(NULL, b.shader);
+            nir_function_impl *impl = nir_shader_get_entrypoint(clone);
+            nir_builder cb = nir_builder_create(impl);
+            nir_foreach_block (block, impl) {
+               nir_foreach_instr_safe (instr, block) {
+                  if (instr->type == nir_instr_type_intrinsic) {
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic == nir_intrinsic_load_push_constant) {
+                        cb.cursor = nir_before_instr(instr);
+                        nir_def *imm = nir_imm_int(&cb, dref_bits[d]);
+                        nir_def_replace(&intr->def, imm);
+                     }
+                  }
+               }
+            }
+            optimize(clone);
+
+            nir_intrinsic_instr *store = find_store_ssbo(clone);
+            CHECK(store != NULL);
+            CHECK(nir_src_is_const(store->src[0]));
+            float exp = expected_compare(func, u2f(dref_bits[d])) ? 1.0f : 0.0f;
+            for (unsigned c = 0; c < data_comps; c++)
+               CHECK(nir_src_comp_as_float(store->src[0], c) == exp);
+
+            ralloc_free(clone);
+         }
+
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -195,6 +308,7 @@ main(void)
    test_null_shadow_eval(nir_texop_tg4, false);
    test_null_shadow_eval(nir_texop_tex, true);
    test_null_shadow_eval(nir_texop_tg4, true);
+   test_dynamic_dref_preserves_nan();
    test_non_null_passthrough();
    test_non_shadow_untouched();
 
