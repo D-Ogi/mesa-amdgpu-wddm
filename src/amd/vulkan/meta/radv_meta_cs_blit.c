@@ -725,6 +725,21 @@ struct radv_cs_blit_region_flags {
    bool disable_dst_dcc;
 };
 
+static bool
+info_needs_bit_exact_depth_copy(const struct radv_meta_cs_blit_info *info)
+{
+   if (!info->is_copy || !info->src_image || !info->dst_image)
+      return false;
+
+   for (unsigned r = 0; r < info->num_regions; r++) {
+      if (radv_meta_cs_blit_needs_bit_exact_depth_copy(info->is_copy, info->src_image->vk.samples,
+                                                       info->dst_image->vk.format, info->dst_image->vk.samples,
+                                                       info->regions[r].dst_aspect))
+         return true;
+   }
+   return false;
+}
+
 static void
 meta_fixup_dst_metadata(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_cs_blit_info *info,
                         const struct radv_meta_cs_blit_region *region, bool before)
@@ -750,7 +765,8 @@ meta_fixup_dst_metadata(struct radv_cmd_buffer *cmd_buffer, const struct radv_me
 
    radv_meta_fixup_dst_metadata(
       cmd_buffer, info->dst_image, info->dst_layout, info->dst_stencil_layout, &dst_subresource, &dst_offset,
-      &dst_extent, info->check_dcc_format_compatibility ? region->dst_format : info->dst_image->vk.format, before);
+      &dst_extent, info->check_dcc_format_compatibility ? region->dst_format : info->dst_image->vk.format, before,
+      info_needs_bit_exact_depth_copy(info));
 }
 
 static bool
@@ -1292,6 +1308,9 @@ static bool
 should_use_compute(const struct radv_physical_device *pdev, const struct radv_meta_cs_blit_info *info,
                    const ac_cs_blit_description *blit, const struct radv_meta_cs_blit_region *region)
 {
+   if (info_needs_bit_exact_depth_copy(info))
+      return true;
+
    /* TODO: Return true in cases where this is faster. We can only get here if a draw-based option exists. */
    return false;
 }
@@ -1329,6 +1348,8 @@ radv_meta_cs_blit_execute(struct radv_cmd_buffer *cmd_buffer, const struct radv_
    if (pdev->info.gfx_level <= GFX10_3 && info->dst_image->vk.samples > 1 &&
        vk_format_is_depth_or_stencil(info->dst_image->vk.format))
       return false;
+
+   const bool needs_bit_exact_depth_copy = info_needs_bit_exact_depth_copy(info);
 
    for (unsigned r = 0; r < info->num_regions; r++) {
       const struct radv_meta_cs_blit_region *region = &info->regions[r];
@@ -1370,8 +1391,11 @@ radv_meta_cs_blit_execute(struct radv_cmd_buffer *cmd_buffer, const struct radv_
           *
           * CTS only reproduces this issue with m10_resolve depth resolve tests. Compute queues have no CTS
           * tests that reproduce it.
+          *
+          * Bit-exact depth copies force pre-copy HTILE decompression in radv_meta_fixup_dst_metadata,
+          * so cleared tiles are already expanded and compute stays safe on partial subresource copies.
           */
-         if (radv_image_is_tc_compat_htile(info->dst_image))
+         if (radv_image_is_tc_compat_htile(info->dst_image) && !needs_bit_exact_depth_copy)
             return false;
 
          /* GFX12: The HiZ image is cleared by the cs_blit shader for full subresource clears. For partial

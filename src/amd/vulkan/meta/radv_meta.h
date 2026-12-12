@@ -345,6 +345,9 @@ struct radv_meta_cs_blit_info {
 
    bool linear_filter;
 
+   /* True for vkCmdCopyImage2 (exact copy, not scaled blit, clear, or resolve). */
+   bool is_copy;
+
    /* If false, DCC decompression and disablement won't be done if DCC formats are incompatible. */
    bool check_dcc_format_compatibility;
 
@@ -369,10 +372,32 @@ VkFormat vk_format_for_size(int bs);
 struct radv_meta_blit2d_surf radv_blit_surf_for_image_level_layer(struct radv_image *image, VkImageLayout layout,
                                                                   const VkImageSubresourceLayers *subres);
 
+/* Graphics-path depth copies write through FRAG_RESULT_DEPTH and the hardware DB, which
+ * clamps or canonicalizes arbitrary IEEE-754 bit patterns (out-of-[0,1], denorms, NaN payloads)
+ * and can alter D16_UNORM rounding on raw byte transfers. Vulkan copy commands and D3D12
+ * CopyTextureRegion require bit-exact transfers, so route depth-aspect copies through the compute
+ * path (which also fixes up HTILE/HiZ metadata).
+ */
+static inline bool
+radv_copy_needs_bit_exact_depth_compute(VkFormat format, VkImageAspectFlags aspect_mask)
+{
+   return (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+          (format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+           format == VK_FORMAT_D16_UNORM);
+}
+
+static inline bool
+radv_meta_cs_blit_needs_bit_exact_depth_copy(bool is_copy, uint32_t src_samples, VkFormat dst_format,
+                                             uint32_t dst_samples, VkImageAspectFlags dst_aspect)
+{
+   return is_copy && src_samples == 1 && dst_samples == 1 &&
+          radv_copy_needs_bit_exact_depth_compute(dst_format, dst_aspect);
+}
+
 void radv_meta_fixup_dst_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout layout,
                                   VkImageLayout stencil_layout, const VkImageSubresourceLayers *subresource,
                                   const VkOffset3D *offset, const VkExtent3D *extent, VkFormat view_format,
-                                  bool before);
+                                  bool before, bool force_htile_decompress);
 
 void radv_gfx_copy_image(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_blit2d_surf *src,
                          struct radv_meta_blit2d_surf *dst, const VkOffset3D *src_offset, const VkOffset3D *dst_offset,
