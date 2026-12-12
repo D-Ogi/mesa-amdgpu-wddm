@@ -159,11 +159,12 @@ ac_nir_lower_gs_stream_positions(nir_shader *nir)
       }
    }
 
-   /* The copy shader gives every rasterized stream max_clip clip distances,
-    * then max_cull cull distances. When they do not fit, the streams 1-3
-    * keep their own values for stream output only, and a rasterized stream
-    * 1-3 then applies no clip or cull distance. */
-   if (max_clip + max_cull > 8)
+   /* The PGP capture copy shader gives every rasterized stream max_clip clip
+    * distances, then max_cull cull distances. When they do not fit, streams 1-3
+    * keep their own values for stream output only, and a rasterized stream 1-3
+    * then applies no clip or cull distance. For standard non-PGP pipelines each
+    * stream independently obeys clip_size + cull_size <= 8. */
+   if (nir->info.bc250_pgp_so_capture && max_clip + max_cull > 8)
       sizes[1] = sizes[2] = sizes[3] = 0;
    memcpy(nir->info.gs.stream_clip_cull, sizes, sizeof(sizes));
    return 1;

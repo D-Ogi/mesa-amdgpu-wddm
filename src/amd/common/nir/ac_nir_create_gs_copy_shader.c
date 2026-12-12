@@ -72,15 +72,16 @@ ac_nir_create_gs_copy_shader(const nir_shader *gs_nir, ac_nir_lower_legacy_gs_op
    nir_xfb_info *info = ac_nir_get_sorted_xfb_info(gs_nir);
    const unsigned raster_stream = options->rasterized_stream < 4 ? options->rasterized_stream : 0;
    nir_def *stream_id = NULL;
-   if (!options->disable_streamout &&
-       (info || b.shader->info.bc250_pgp_so_capture || raster_stream > 0))
+   if ((!options->disable_streamout && (info || b.shader->info.bc250_pgp_so_capture)) ||
+       raster_stream > 0)
       stream_id = nir_ubfe_imm(&b, nir_load_streamout_config_amd(&b), 24, 2);
 
    nir_def *vtx_offset = nir_imul_imm(&b, nir_load_vertex_id_zero_base(&b), 4);
    nir_def *zero = nir_imm_zero(&b, 1, 32);
 
    for (unsigned stream = 0; stream < 4; stream++) {
-      const bool has_xfb_stream = info && (info->streams_written & BITFIELD_BIT(stream));
+      const bool has_xfb_stream =
+         !options->disable_streamout && info && (info->streams_written & BITFIELD_BIT(stream));
       const bool has_pgp_stream = b.shader->info.bc250_pgp_so_capture &&
                                   (gs_nir->info.gs.active_stream_mask & BITFIELD_BIT(stream));
       const bool is_raster_stream = !b.shader->info.bc250_pgp_so_capture && stream == raster_stream;
@@ -124,7 +125,7 @@ ac_nir_create_gs_copy_shader(const nir_shader *gs_nir, ac_nir_lower_legacy_gs_op
          }
       }
 
-      if (stream_id && info)
+      if (!options->disable_streamout && stream_id && info)
          ac_nir_emit_legacy_streamout(&b, stream, info, stream_out);
 
       /* This should be after streamout and before exports. */

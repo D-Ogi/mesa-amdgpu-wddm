@@ -501,9 +501,12 @@ radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage 
    radv_get_output_masks(stage->nir, &stage->key, mesh_layer_per_vertex, stage->info.ms.bc250_pp_direct != 0,
                          &per_vtx_mask, &per_prim_mask);
 
-   if (stage->nir->info.stage == MESA_SHADER_GEOMETRY && !stage->nir->info.bc250_pgp_so_capture &&
-       gfx_state && gfx_state->rs.rasterized_stream > 0) {
+   const bool non_zero_gs_raster_stream =
+      stage->nir->info.stage == MESA_SHADER_GEOMETRY && !stage->nir->info.bc250_pgp_so_capture &&
+      gfx_state && gfx_state->rs.rasterized_stream > 0;
+   if (non_zero_gs_raster_stream) {
       const unsigned rs = gfx_state->rs.rasterized_stream;
+      per_vtx_mask &= ~(VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_ID);
       if (outinfo->writes_layer)
          per_vtx_mask |= VARYING_BIT_LAYER;
       if (outinfo->writes_viewport_index)
@@ -536,9 +539,11 @@ radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage 
 
    if (export_clip_cull_dists) {
       const unsigned clip_cull_mask = outinfo->clip_dist_mask | outinfo->cull_dist_mask;
-      if ((stage->nir->info.outputs_written & VARYING_BIT_CLIP_DIST0) || (clip_cull_mask & 0xf))
+      if ((!non_zero_gs_raster_stream && (stage->nir->info.outputs_written & VARYING_BIT_CLIP_DIST0)) ||
+          (clip_cull_mask & 0xf))
          outinfo->vs_output_param_offset[VARYING_SLOT_CLIP_DIST0] = total_param_exports++;
-      if ((stage->nir->info.outputs_written & VARYING_BIT_CLIP_DIST1) || (clip_cull_mask & 0xf0))
+      if ((!non_zero_gs_raster_stream && (stage->nir->info.outputs_written & VARYING_BIT_CLIP_DIST1)) ||
+          (clip_cull_mask & 0xf0))
          outinfo->vs_output_param_offset[VARYING_SLOT_CLIP_DIST1] = total_param_exports++;
    }
 
@@ -1369,14 +1374,14 @@ radv_nir_shader_info_pass(const struct radv_compiler_info *compiler_info, const 
       } else if (nir->info.stage == MESA_SHADER_GEOMETRY && gfx_state && gfx_state->rs.rasterized_stream > 0) {
          const unsigned rs = gfx_state->rs.rasterized_stream;
          const uint8_t size = nir->info.gs.stream_clip_cull[rs];
+         const unsigned clip = size & 15;
+         const unsigned cull = size >> 4;
          outinfo->writes_layer = (nir->info.gs.stream_layer_mask & BITFIELD_BIT(rs)) != 0;
          outinfo->writes_viewport_index = (nir->info.gs.stream_viewport_mask & BITFIELD_BIT(rs)) != 0;
-         if (size) {
-            const unsigned clip = size & 15;
-            const unsigned cull = size >> 4;
-            outinfo->clip_dist_mask = BITFIELD_MASK(clip);
-            outinfo->cull_dist_mask = BITFIELD_RANGE(clip, cull);
-         }
+         outinfo->clip_dist_mask = (uint8_t)BITFIELD_MASK(clip);
+         outinfo->cull_dist_mask = (uint8_t)BITFIELD_RANGE(clip, cull);
+         outinfo->writes_pointsize = false;
+         outinfo->writes_primitive_shading_rate = info->force_vrs_per_vertex;
       }
    }
 
