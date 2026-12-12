@@ -462,6 +462,9 @@ radv_shader_object_init_compute(struct radv_shader_object *shader_obj, struct ra
 
    ralloc_free(stage.nir);
 
+   if (!cs_shader)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
    shader_obj->shader = cs_shader;
 
    return VK_SUCCESS;

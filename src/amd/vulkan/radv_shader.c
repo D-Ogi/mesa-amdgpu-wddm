@@ -22,6 +22,7 @@
 #include "spirv/nir_spirv.h"
 #include "tools/radv_debug_hang.h"
 #include "tools/radv_debug_nir.h"
+#include "util/amdgpu_wddm_stdio.h"
 #include "util/memstream.h"
 #include "util/mesa-blake3.h"
 #include "util/streaming-load-memcpy.h"
@@ -368,7 +369,11 @@ radv_spirv_nir_debug(void *private_data, enum nir_spirv_debug_level level, size_
 
    snprintf(buffer, sizeof(buffer), "SPIR-V offset %lu: %s", (unsigned long)spirv_offset, message);
 
-   vk_debug_report(debug_data->debug_report, vk_flags[level], debug_data->object, 0, 0, "radv", buffer);
+   if (level == NIR_SPIRV_DEBUG_LEVEL_ERROR)
+      amdgpu_wddm_log("radv: spirv_to_nir error: SPIR-V offset %lu: %s\n", (unsigned long)spirv_offset, message);
+
+   if (debug_data && debug_data->debug_report)
+      vk_debug_report(debug_data->debug_report, vk_flags[level], debug_data->object, 0, 0, "radv", buffer);
 }
 
 static void
@@ -534,6 +539,8 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
        * and just use the NIR shader.  We don't want to alter meta and RT
        * shaders IR directly, so clone it first. */
       nir = nir_shader_clone(NULL, stage->internal_nir);
+      if (!nir)
+         return NULL;
       nir_validate_shader(nir, "in internal shader");
 
       assert(exec_list_length(&nir->functions) == 1);
@@ -592,6 +599,10 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
       };
       nir = spirv_to_nir(spirv, stage->spirv.size / 4, spec, stage->stage, stage->entrypoint, &spirv_options,
                          &compiler_info->nir_options[stage->stage]);
+      if (!nir) {
+         vtn_free_specialization(spec);
+         return NULL;
+      }
       nir->info.internal |= is_internal;
       assert(nir->info.stage == stage->stage);
 

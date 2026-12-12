@@ -662,11 +662,13 @@ radv_ray_tracing_stage_nir_always_needed(struct radv_ray_tracing_stage *stage)
    return stage->stage == MESA_SHADER_ANY_HIT || stage->stage == MESA_SHADER_INTERSECTION;
 }
 
-static void
+static VkResult
 radv_rt_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
                      uint32_t *payload_size, uint32_t *hit_attrib_size, struct radv_ray_tracing_stage_info *info)
 {
    stage->nir = radv_shader_spirv_to_nir(compiler_info, stage, NULL, false);
+   if (!stage->nir)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    NIR_PASS(_, stage->nir, ac_nir_lower_indirect_derefs);
    NIR_PASS(_, stage->nir, nir_lower_vars_to_ssa);
@@ -687,6 +689,7 @@ radv_rt_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv
    }
 
    *info = radv_gather_ray_tracing_stage_info(stage->nir);
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -737,7 +740,9 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
                                &rt_stages[i].key, stage);
 
       /* precompile the shader */
-      radv_rt_spirv_to_nir(&device->compiler_info, stage, &payload_size, &hit_attrib_size, &rt_stages[i].info);
+      result = radv_rt_spirv_to_nir(&device->compiler_info, stage, &payload_size, &hit_attrib_size, &rt_stages[i].info);
+      if (result != VK_SUCCESS)
+         goto cleanup;
 
       /* Retain compact, uncached NIR until this stage is needed for compilation. */
       /* On partial cache hits (when binaries are found but not NIR), the stack size is already

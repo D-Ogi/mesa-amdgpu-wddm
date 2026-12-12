@@ -4317,14 +4317,14 @@ bc250_refused_create_flags(const struct radv_device *device)
  * also varyings; it is translated here if the Mesh shader writes distances (the graphics
  * compile reuses that NIR, with its own options). A graphics pipeline without a fragment
  * stage has no consumer. */
-static void
+static VkResult
 bc250_prepare_clip_cull_const(struct radv_device *device, struct radv_graphics_pipeline *pipeline,
                               const struct radv_graphics_pipeline_state *gfx_state, struct radv_shader_stage *stages)
 {
    nir_shader *mesh = stages[MESA_SHADER_MESH].nir;
    if (!device->compiler_info.hw.bc250_mesh_cc_const || !mesh ||
        !(mesh->info.outputs_written & RADV_BC250_CLIPCULL_OUTPUTS))
-      return;
+      return VK_SUCCESS;
    struct radv_shader_stage *fs = &stages[MESA_SHADER_FRAGMENT];
    if (fs->stage != MESA_SHADER_NONE && !fs->nir && !fs->layout.mapping) {
       struct radv_spirv_to_nir_options options = {
@@ -4332,10 +4332,13 @@ bc250_prepare_clip_cull_const(struct radv_device *device, struct radv_graphics_p
          .lower_view_index_to_device_index = fs->key.view_index_from_device_index,
       };
       fs->nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, fs, &options, false);
+      if (!fs->nir)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    const bool no_fs = fs->stage == MESA_SHADER_NONE && pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
                       !(pipeline->active_stages & VK_SHADER_STAGE_FRAGMENT_BIT);
    radv_bc250_mesh_clip_cull_const(mesh, fs->nir, fs->nir || no_fs);
+   return VK_SUCCESS;
 }
 
 bool
@@ -5609,6 +5612,8 @@ radv_bc250_prepare_task(struct radv_device *device,
          if (!stages[st].nir) {
             struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
             stages[st].nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &stages[st], &options, false);
+            if (!stages[st].nir)
+               return VK_ERROR_OUT_OF_HOST_MEMORY;
          }
       }
       if (bc250_prepare_safe_pieces(device, pipeline, gfx_state))
@@ -5628,6 +5633,8 @@ radv_bc250_prepare_task(struct radv_device *device,
          if (!stages[st].nir) {
             struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
             stages[st].nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &stages[st], &options, false);
+            if (!stages[st].nir)
+               return VK_ERROR_OUT_OF_HOST_MEMORY;
          }
       }
       nir_shader *fast_mesh = stages[MESA_SHADER_MESH].nir;
@@ -5726,6 +5733,8 @@ radv_bc250_prepare_task(struct radv_device *device,
          if (!stages[stage].nir) {
             struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
             stages[stage].nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &stages[stage], &options, false);
+            if (!stages[stage].nir)
+               return VK_ERROR_OUT_OF_HOST_MEMORY;
          }
       }
       if (bc250_ordered_eligible(stages[MESA_SHADER_MESH].nir, stages[MESA_SHADER_FRAGMENT].nir))
@@ -5781,15 +5790,18 @@ radv_bc250_prepare_task(struct radv_device *device,
       }
       nir_shader *mesh_only = ms->nir;
       if (!mesh_only)
-         return VK_ERROR_FEATURE_NOT_PRESENT;
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
       /* RADV_BC250_MESH_CLIPCULL_CONST before the route decision and the split. With
        * RADV_BC250_MESH_REFERENCE (CULLDIST=keep) a Mesh shader the raw route admits keeps its
        * clip/cull distances (POS1), as in the reference driver. */
       const bool reference_keep_cd = device->compiler_info.hw.bc250_mesh_reference_keep_cd;
       if (!reference_keep_cd ||
           !radv_bc250_mesh_amd_route(true, false, false, mesh_only, false,
-                                     ms->key.multiview, true))
-         bc250_prepare_clip_cull_const(device, pipeline, gfx_state, stages);
+                                     ms->key.multiview, true)) {
+         VkResult cc_result = bc250_prepare_clip_cull_const(device, pipeline, gfx_state, stages);
+         if (cc_result != VK_SUCCESS)
+            return cc_result;
+      }
       if (radv_bc250_mesh_amd_route(device->compiler_info.key.bc250_mesh_amd,
                                     device->compiler_info.key.bc250_mesh_fast, false, mesh_only, false,
                                     ms->key.multiview,
@@ -5828,6 +5840,8 @@ radv_bc250_prepare_task(struct radv_device *device,
          if (!fs->nir) {
             struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
             fs->nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, fs, &options, false);
+            if (!fs->nir)
+               return VK_ERROR_OUT_OF_HOST_MEMORY;
          }
          if (device->compiler_info.key.bc250_single_piece && ms->bc250_fit_min_pieces <= 1 &&
              bc250_primitive_count_bound(mesh_only) <= 63) {
@@ -5957,6 +5971,8 @@ radv_bc250_prepare_task(struct radv_device *device,
             .lower_view_index_to_zero = !stages[s].key.multiview,
          };
          stages[s].nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &stages[s], &options, false);
+         if (!stages[s].nir)
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
       /* The SPIR-V conversion above has already applied this stage's descriptor-heap mapping.
        * Redirect its generated application push-data loads along with explicit push constants,
@@ -5990,7 +6006,9 @@ radv_bc250_prepare_task(struct radv_device *device,
    }
 
    /* RADV_BC250_MESH_CLIPCULL_CONST before the split (a mesh-only shader already had it). */
-   bc250_prepare_clip_cull_const(device, pipeline, gfx_state, stages);
+   VkResult cc_result = bc250_prepare_clip_cull_const(device, pipeline, gfx_state, stages);
+   if (cc_result != VK_SUCCESS)
+      return cc_result;
    nir_shader *task = stages[MESA_SHADER_TASK].nir;
    nir_shader *mesh = stages[MESA_SHADER_MESH].nir;
    /* RADV_BC250_MESH_SPLIT_ANY refused-pipeline retry: the >85 primitive split exists for

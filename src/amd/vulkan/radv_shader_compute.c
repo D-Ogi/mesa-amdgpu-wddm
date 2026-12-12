@@ -69,6 +69,8 @@ radv_compute_shader_compile(const struct radv_compiler_info *compiler_info, stru
 
    /* Compile SPIR-V shader to NIR. */
    cs_stage->nir = radv_shader_spirv_to_nir(compiler_info, cs_stage, NULL, is_internal);
+   if (!cs_stage->nir)
+      return NULL;
 
    NIR_PASS(_, cs_stage->nir, ac_nir_lower_indirect_derefs);
    NIR_PASS(_, cs_stage->nir, nir_lower_vars_to_ssa);
