@@ -62,4 +62,41 @@ main(void)
    DEREF(data.dst).build_flags = data.build_flags;
    DEREF(data.dst).type = data.type;
    DEREF(data.dst).has_micromaps = data.has_micromaps;
+
+   uint64_t tools_vis_size = 0ul;
+   uint32_t prim_nodes_offset = data.prim_nodes_offset;
+   uint32_t prim_nodes_count = 0u;
+   if (data.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
+      tools_vis_size = 8ul + uint64_t(data.primitive_count) * 64ul;
+   } else if (data.type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR) {
+      uint64_t prim_stride = (data.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) ? 24ul : 36ul;
+      tools_vis_size = 8ul + uint64_t(data.geometry_count) * 56ul + uint64_t(data.primitive_count) * prim_stride;
+
+      if (RADV_TEST_BUILD_FLAG_BVH8) {
+         if (data.batch_compress != 0u) {
+            uint32_t prim_start = DEREF(data.src).dst_leaf_node_offset;
+            uint32_t prim_end = DEREF(data.src).dst_node_offset;
+            prim_nodes_offset = data.bvh_offset + prim_start;
+            prim_nodes_count =
+               (prim_end > prim_start) ? ((prim_end - prim_start) / SIZEOF(radv_gfx12_primitive_node)) : 0u;
+         } else {
+            uint32_t prim_start = data.prim_nodes_offset - data.bvh_offset;
+            uint32_t prim_end = DEREF(data.src).dst_leaf_node_offset;
+            prim_nodes_offset = data.prim_nodes_offset;
+            prim_nodes_count =
+               (prim_end > prim_start) ? ((prim_end - prim_start) / SIZEOF(radv_gfx12_primitive_node)) : 0u;
+         }
+      } else {
+         prim_nodes_offset = data.prim_nodes_offset;
+         prim_nodes_count = data.primitive_count;
+      }
+   }
+
+   DEREF(data.dst).tools_visualization_size = tools_vis_size;
+   DEREF(data.dst).geometry_info_offset = data.geometry_info_offset;
+   DEREF(data.dst).prim_nodes_offset = prim_nodes_offset;
+   DEREF(data.dst).prim_nodes_count = prim_nodes_count;
+   DEREF(data.dst).tools_prim_dispatch_size[0] = DIV_ROUND_UP(prim_nodes_count, 64u);
+   DEREF(data.dst).tools_prim_dispatch_size[1] = 1u;
+   DEREF(data.dst).tools_prim_dispatch_size[2] = 1u;
 }

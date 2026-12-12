@@ -50,6 +50,10 @@ bvh_shaders = [
     'leaf.comp',
     'radv_leaf',
   ],
+  [
+    'tools_decode.comp',
+    'tools_decode',
+  ],
 ]
 
 bvh_include_dir = dir_source_root + '/src/amd/vulkan/bvh'

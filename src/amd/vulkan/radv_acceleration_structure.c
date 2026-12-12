@@ -7,8 +7,11 @@
 #include "meta/radv_meta.h"
 #include "nir/radv_meta_nir.h"
 #include "radv_buffer.h"
+#include "radv_cs.h"
 #include "radv_entrypoints.h"
+#include "radv_rtas_tools_vis.h"
 #include "radv_tracepoints.h"
+#include "ac_cmdbuf_cp.h"
 
 #include "bvh/bvh_defines.h"
 
@@ -64,6 +67,10 @@ static const uint32_t micromap_local_prefix_sum_spv[] = {
 
 static const uint32_t micromap_transcode_spv[] = {
 #include "bvh/micromap_transcode.spv.h"
+};
+
+static const uint32_t tools_decode_spv[] = {
+#include "bvh/tools_decode.spv.h"
 };
 
 struct micromap_layout {
@@ -149,6 +156,8 @@ radv_get_acceleration_structure_layout(struct radv_device *device,
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
+   memset(accel_struct, 0, sizeof(*accel_struct));
+
    uint32_t internal_node_max_child_count = radv_use_bvh8(pdev) ? 8 : 4;
    /* There are no internal nodes with only one child node except the root node which does't matter here. */
    uint32_t last_internal_node_min_child_count = 2;
@@ -210,7 +219,8 @@ radv_get_acceleration_structure_layout(struct radv_device *device,
    else
       offset += sizeof(struct radv_accel_struct_header);
 
-   if (device->rra_trace.accel_structs) {
+   if (device->rra_trace.accel_structs ||
+       state->build_info->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
       accel_struct->geometry_info_offset = offset;
       offset += sizeof(struct radv_accel_struct_geometry_info) * state->build_info->geometryCount;
    }
@@ -288,6 +298,12 @@ radv_GetAccelerationStructureBuildSizesKHR(VkDevice _device, VkAccelerationStruc
    STATIC_ASSERT(sizeof(struct radv_gfx12_primitive_node) == RADV_GFX12_BVH_NODE_SIZE);
    STATIC_ASSERT(sizeof(struct radv_gfx12_instance_node) == RADV_GFX12_BVH_NODE_SIZE);
    STATIC_ASSERT(sizeof(struct radv_gfx12_instance_node_user_data) == RADV_GFX12_BVH_NODE_SIZE);
+   STATIC_ASSERT(sizeof(struct radv_accel_struct_geometry_info) == 16);
+   STATIC_ASSERT(sizeof(struct radv_accel_struct_header) == 152);
+   STATIC_ASSERT(sizeof(struct radv_accel_struct_header_gfx12) == 216);
+   STATIC_ASSERT(offsetof(struct radv_accel_struct_header, tools_visualization_size) == 120);
+   STATIC_ASSERT(sizeof(struct radv_header_init_data) == 64);
+   STATIC_ASSERT(sizeof(struct tools_decode_args) == 24);
 
    if (pBuildInfo->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
       struct micromap_layout layout = get_micromap_layout(pBuildInfo);
@@ -679,6 +695,7 @@ radv_init_scratch(VkCommandBuffer commandBuffer, const struct vk_acceleration_st
       }
    }
 
+   uint32_t fill_flush_bits = 0;
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
       if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
@@ -697,6 +714,18 @@ radv_init_scratch(VkCommandBuffer commandBuffer, const struct vk_acceleration_st
             header.driver_internal[RADV_IR_HEADER_ENCODE_TRIANGLES_RETRY_INVOCATIONS_X] = 0;
             header.driver_internal[RADV_IR_HEADER_ENCODE_TRIANGLES_RETRY_INVOCATIONS_Y] = 1;
             header.driver_internal[RADV_IR_HEADER_ENCODE_TRIANGLES_RETRY_INVOCATIONS_Z] = 1;
+
+            /* Pre-fill TLAS leaf_node_offsets with 0xffffffff so inactive instances are distinguishable
+             * during TOOLS_VISUALIZATION decode and serialization.
+             */
+            if ((state->config.build_flags & RADV_BUILD_FLAG_WRITE_LEAF_NODE_OFFSETS) &&
+                state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
+                state->leaf_node_count > 0) {
+               VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
+               fill_flush_bits |= radv_fill_memory(
+                  cmd_buffer, vk_acceleration_structure_get_va(dst) + layout.leaf_node_offsets_offset,
+                  state->leaf_node_count * sizeof(uint32_t), 0xffffffffu, VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR, false);
+            }
          }
 
          radv_update_memory_batch_add(&header_batch, cmd_buffer,
@@ -708,13 +737,13 @@ radv_init_scratch(VkCommandBuffer commandBuffer, const struct vk_acceleration_st
    radv_update_memory_batch_finish(&geometry_batch, cmd_buffer);
    radv_update_memory_batch_finish(&header_batch, cmd_buffer);
 
-   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
+   cmd_buffer->state.flush_bits |= fill_flush_bits | AC_BARRIER_SYNC_CP_DMA;
 
    if (pdev->info.cp_sdma_ge_use_system_memory_scope)
       cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
 
    /* Only wait for header init since updates always sync compute. */
-   if (!header_batch.use_cpdma)
+   if (!header_batch.use_cpdma || fill_flush_bits)
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 }
 
@@ -1147,6 +1176,9 @@ radv_init_header(VkCommandBuffer commandBuffer, struct vk_device *vk_device, str
          .leaf_node_offsets_offset = layout.leaf_node_offsets_offset,
          .build_flags = state->build_info->flags,
          .has_micromaps = !!(state->config.build_flags & VK_BUILD_FLAG_HAS_MICROMAPS),
+         .geometry_info_offset = layout.geometry_info_offset,
+         .prim_nodes_offset = layout.leaf_nodes_offset,
+         .batch_compress = !!(state->config.build_flags & RADV_BUILD_FLAG_BATCH_COMPRESS_TRIANGLES),
       };
       invocation_count++;
    }
@@ -1175,6 +1207,9 @@ radv_init_geometry_infos(VkCommandBuffer commandBuffer, const struct vk_accelera
    VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
 
+   if (state->build_info->geometryCount == 0)
+      return;
+
    struct acceleration_structure_layout layout;
    radv_get_acceleration_structure_layout(device, state, &layout);
 
@@ -1184,12 +1219,15 @@ radv_init_geometry_infos(VkCommandBuffer commandBuffer, const struct vk_accelera
    if (!geometry_infos)
       return;
 
+   uint32_t first_primitive = 0;
    for (uint32_t i = 0; i < state->build_info->geometryCount; i++) {
       const VkAccelerationStructureGeometryKHR *geometry =
          state->build_info->pGeometries ? &state->build_info->pGeometries[i] : state->build_info->ppGeometries[i];
       geometry_infos[i].type = geometry->geometryType;
       geometry_infos[i].flags = geometry->flags;
       geometry_infos[i].primitive_count = state->build_range_infos[i].primitiveCount;
+      geometry_infos[i].first_primitive = first_primitive;
+      first_primitive += state->build_range_infos[i].primitiveCount;
    }
 
    radv_update_memory(cmd_buffer, vk_acceleration_structure_get_va(dst) + layout.geometry_info_offset,
@@ -1278,6 +1316,34 @@ radv_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struct v
       /* Wait for internal encoding to finish. */
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, true);
 
+      /* Capture dst_node_offset (start of batch-compressed primitive nodes) into dst_leaf_node_offset
+       * before triangle encoding advances dst_node_offset, so header.comp records [prim_nodes_offset, count).
+       */
+      cmd_buffer->state.flush_bits |=
+         radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, 0,
+                               NULL, NULL) |
+         radv_dst_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, 0, NULL, NULL);
+      radv_emit_cache_flush(cmd_buffer, false);
+
+      struct radv_cmd_stream *cs = cmd_buffer->cs;
+      for (uint32_t i = 0; i < build_count; i++) {
+         struct vk_acceleration_structure_build_state *state = &states[i];
+         if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+            continue;
+         if (!(state->config.build_flags & RADV_BUILD_FLAG_BATCH_COMPRESS_TRIANGLES))
+            continue;
+
+         uint64_t hdr_va = state->build_info->scratchData.deviceAddress + state->scratch.header_offset;
+         ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6);
+         ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM,
+                              hdr_va + offsetof(struct vk_ir_header, dst_node_offset),
+                              hdr_va + offsetof(struct vk_ir_header, dst_leaf_node_offset),
+                              AC_CP_COPY_DATA_WR_CONFIRM, false);
+         assert(cs->b->cdw <= cdw_max);
+      }
+      if (pdev->info.cp_sdma_ge_use_system_memory_scope)
+         cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
+
       vk_build_stage(radv_encode_triangles_gfx12, commandBuffer, vk_device, meta, args, states, build_count,
                      RADV_ENCODE_TRIANGLES_GFX12_BUILD_FLAGS, false);
 
@@ -1294,14 +1360,15 @@ radv_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struct v
    vk_build_stage(radv_init_header, commandBuffer, vk_device, meta, args, states, build_count, RADV_HEADER_BUILD_FLAGS,
                   false);
 
-   if (device->rra_trace.accel_structs) {
-      for (uint32_t i = 0; i < build_count; i++) {
-         struct vk_acceleration_structure_build_state *state = &states[i];
-         if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
-            continue;
+   for (uint32_t i = 0; i < build_count; i++) {
+      struct vk_acceleration_structure_build_state *state = &states[i];
+      if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+         continue;
+      if (!device->rra_trace.accel_structs &&
+          state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+         continue;
 
-         radv_init_geometry_infos(commandBuffer, state);
-      }
+      radv_init_geometry_infos(commandBuffer, state);
    }
 }
 
@@ -1640,7 +1707,8 @@ radv_device_init_accel_struct_build_state(struct radv_device *device)
    build_args->subgroup_size = 64;
    build_args->bvh_bounds_offset = offsetof(struct radv_accel_struct_header, aabb);
    build_args->root_flags_offset = offsetof(struct radv_accel_struct_header, root_flags);
-   build_args->has_micromaps_offset = offsetof(struct radv_accel_struct_header, has_micromaps);
+   /* encode.h applies BLAS has_micromaps directly so raw instance flags remain intact in IR. */
+   build_args->has_micromaps_offset = UINT32_MAX;
    build_args->propagate_cull_flags = pdev->info.gfx_level >= GFX11;
    build_args->emit_markers = device->sqtt.bo || device->utrace.context;
    build_args->has_update = true;
@@ -1827,4 +1895,93 @@ radv_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    radv_update_memory_cp(cmd_buffer, pInfo->dst.deviceAddress, header_data, sizeof(header_data));
 
    radv_resume_conditional_rendering(cmd_buffer);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+radv_bc250_cmd_write_rtas_tools_visualization_size(VkCommandBuffer commandBuffer,
+                                                   VkAccelerationStructureKHR accelerationStructure,
+                                                   VkDeviceAddress dstAddress)
+{
+   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, accelerationStructure);
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+   if (!accel_struct || !dstAddress)
+      return;
+
+   radv_emit_cache_flush(cmd_buffer, false);
+
+   ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6);
+   uint64_t src_va = vk_acceleration_structure_get_va(accel_struct) +
+                     offsetof(struct radv_accel_struct_header, tools_visualization_size);
+
+   ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM, src_va, dstAddress,
+                        AC_CP_COPY_DATA_WR_CONFIRM | AC_CP_COPY_DATA_COUNT_SEL, false);
+   assert(cs->b->cdw <= cdw_max);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+radv_bc250_cmd_copy_rtas_tools_visualization(VkCommandBuffer commandBuffer,
+                                             VkAccelerationStructureKHR accelerationStructure,
+                                             VkDeviceAddress dstAddress)
+{
+   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+   VK_FROM_HANDLE(vk_acceleration_structure, src, accelerationStructure);
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   if (!src || !dstAddress)
+      return;
+
+   radv_suspend_conditional_rendering(cmd_buffer);
+
+   radv_meta_begin(cmd_buffer);
+   radv_meta_save(cmd_buffer, RADV_META_SAVE_COMPUTE_PIPELINE | RADV_META_SAVE_CONSTANTS);
+
+   radv_bvh_build_bind_pipeline(commandBuffer, RADV_META_OBJECT_KEY_BVH_TOOLS_DECODE, tools_decode_spv,
+                                sizeof(tools_decode_spv), sizeof(struct tools_decode_args),
+                                radv_default_build_flags(pdev) & RADV_TOOLS_DECODE_BUILD_FLAGS);
+
+   const uint64_t src_va = vk_acceleration_structure_get_va(src);
+
+   /* Pass 1: header + TLAS instances OR BLAS geometry descs + NaN payload pre-fill. */
+   struct tools_decode_args consts = {
+      .src_addr = src_va,
+      .dst_addr = dstAddress,
+      .mode = RADV_TOOLS_DECODE_MODE_INIT,
+   };
+   radv_bvh_build_set_args(commandBuffer, &consts, sizeof(consts));
+   radv_CmdDispatchBase(commandBuffer, 0, 0, 0, 256, 1, 1);
+
+   /* Wait for NaN payload pre-fill before scattering active BLAS primitives. */
+   vk_bvh_build_barrier_compute_to_compute(commandBuffer, true);
+
+   /* Pass 2: scatter active BLAS triangles/AABBs (indirect; 0 workgroups for TLAS or empty BLAS). */
+   consts.mode = RADV_TOOLS_DECODE_MODE_PRIMS;
+   radv_bvh_build_set_args(commandBuffer, &consts, sizeof(consts));
+
+   const VkDispatchIndirect2InfoKHR dispatch_info = {
+      .sType = VK_STRUCTURE_TYPE_DISPATCH_INDIRECT_2_INFO_KHR,
+      .addressRange.address = src_va + offsetof(struct radv_accel_struct_header, tools_prim_dispatch_size),
+      .addressRange.size = 12,
+      .addressFlags = src->buffer ? src->buffer->address_flags : 0,
+   };
+   radv_CmdDispatchIndirect2KHR(commandBuffer, &dispatch_info);
+
+   radv_meta_end(cmd_buffer);
+
+   radv_resume_conditional_rendering(cmd_buffer);
+}
+
+VKAPI_ATTR VkBool32 VKAPI_CALL
+radv_bc250_get_rtas_tools_visualization_procs(VkDevice _device, Bc250RtasToolsVisualizationProcs *out_procs)
+{
+   if (!_device || !out_procs || out_procs->abi_version != BC250_RTAS_TOOLS_VISUALIZATION_ABI_VERSION)
+      return VK_FALSE;
+
+   out_procs->reserved = 0;
+   out_procs->cmd_write_size = radv_bc250_cmd_write_rtas_tools_visualization_size;
+   out_procs->cmd_copy = radv_bc250_cmd_copy_rtas_tools_visualization;
+   return VK_TRUE;
 }

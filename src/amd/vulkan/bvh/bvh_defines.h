@@ -111,6 +111,7 @@ struct radv_accel_struct_geometry_info {
    uint32_t primitive_count;
    uint32_t flags;
    uint32_t type;
+   uint32_t first_primitive;
 };
 
 struct radv_bvh_triangle_node {
@@ -274,6 +275,11 @@ struct radv_accel_struct_header {
     * is nested.
     */
    uint32_t has_micromaps;
+   uint64_t tools_visualization_size;
+   uint32_t geometry_info_offset;
+   uint32_t prim_nodes_offset;
+   uint32_t prim_nodes_count;
+   uint32_t tools_prim_dispatch_size[3];
 };
 
 struct radv_accel_struct_header_gfx12 {
@@ -307,6 +313,7 @@ TYPE(radv_blas_serialization_header, 8);
 TYPE(radv_tlas_serialization_header, 8);
 TYPE(radv_accel_struct_header, 8);
 TYPE(radv_accel_struct_header_gfx12, 8);
+TYPE(radv_accel_struct_geometry_info, 4);
 TYPE(radv_micromap_addr, 4);
 TYPE(radv_bvh_triangle_node, 4);
 TYPE(radv_bvh_aabb_node, 4);
@@ -334,7 +341,9 @@ struct radv_header_init_data {
    uint32_t leaf_node_offsets_offset;
    uint32_t build_flags;
    uint32_t has_micromaps;
-   uint32_t padding;
+   uint32_t geometry_info_offset;
+   uint32_t prim_nodes_offset;
+   uint32_t batch_compress;
 };
 
 #ifdef VULKAN
@@ -351,6 +360,18 @@ struct copy_args {
    VOID_REF src_addr;
    VOID_REF dst_addr;
    uint32_t mode;
+};
+
+#define RADV_TOOLS_DECODE_MODE_INIT  0
+#define RADV_TOOLS_DECODE_MODE_PRIMS 1
+
+#define RADV_TOOLS_DECODE_BUILD_FLAGS (RADV_BUILD_FLAG_BVH8)
+
+struct tools_decode_args {
+   VOID_REF src_addr;
+   VOID_REF dst_addr;
+   uint32_t mode;
+   uint32_t reserved;
 };
 
 #define RADV_ENCODE_BUILD_FLAGS                                                                                        \

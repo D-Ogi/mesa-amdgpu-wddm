@@ -63,6 +63,14 @@ build_triangle(inout vk_aabb bounds, VOID_REF dst_ptr, vk_bvh_geometry_data geom
 
    if (any(isnan(vertices.vertex[0])) || any(isnan(vertices.vertex[1])) || any(isnan(vertices.vertex[2]))) {
       if (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE) {
+         /* Mark inactive IR triangle with quiet NaN coords and valid ids for tools decode. */
+         float qnan = uintBitsToFloat(0x7fc00000u);
+         for (uint32_t coord = 0; coord < 3; coord++)
+            for (uint32_t comp = 0; comp < 3; comp++)
+               DEREF(node).coords[coord][comp] = qnan;
+         DEREF(node).triangle_id = global_id;
+         DEREF(node).geometry_id_and_flags = geom_data.geometry_id;
+
          /* The encoder also reads the micromap of inactive triangles. */
          if (VK_TEST_BUILD_FLAG_HAS_MICROMAPS) {
             REF(vk_ir_triangle_node_micromap) micromap = vk_ir_triangle_node_get_micromap_ref(node);
@@ -149,8 +157,14 @@ build_aabb(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_t ge
     * to filter out NaNs.
     */
    if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
-      if (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE)
+      if (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE) {
+         float qnan = uintBitsToFloat(0x7fc00000u);
+         DEREF(node).base.aabb.min = vec3(qnan);
+         DEREF(node).base.aabb.max = vec3(qnan);
+         DEREF(node).primitive_id = global_id;
+         DEREF(node).geometry_id_and_flags = geometry_id;
          return false;
+      }
 
       is_valid = false;
       bounds.min = vec3(0);
@@ -196,8 +210,10 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
    /* An inactive instance is one whose acceleration structure handle is VK_NULL_HANDLE. Since the active terminology is
     * only relevant for BVH updates, which we do not implement, we can also skip instances with mask == 0.
     */
-   if (instance.accelerationStructureReference == 0 || instance.custom_instance_and_mask < (1u << 24u))
+   if (instance.accelerationStructureReference == 0 || instance.custom_instance_and_mask < (1u << 24u)) {
+      DEREF(node).base_ptr = 0ul;
       return false;
+   }
 
    DEREF(node).base_ptr = instance.accelerationStructureReference;
 
@@ -225,8 +241,10 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
       bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(instance.accelerationStructureReference, mat3x4(transform));
 #endif
 
-   if (any(isnan(bounds.min)) || any(isnan(bounds.max)))
+   if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
+      DEREF(node).base_ptr = 0ul;
       return false;
+   }
 
    uint32_t sbt_offset_and_flags = instance.sbt_offset_and_flags;
    /* Explicitly disable micromaps if the BLAS does not use micromaps. */

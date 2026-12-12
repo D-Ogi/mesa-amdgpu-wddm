@@ -692,6 +692,20 @@ if with_tests
     timeout : 5,
   )
   test(
+    'radv_nir_null_shadow_tex_test',
+    executable(
+      'radv_nir_null_shadow_tex_test',
+      files('nir/radv_nir_lower_null_shadow_tex.c', 'tests/radv_nir_null_shadow_tex_test.c'),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common,
+                             inc_compiler, include_directories('.', 'nir')],
+      link_with : [libamd_common],
+      dependencies : [dep_thread, idep_nir, idep_mesautil, idep_amd_generated_headers],
+    ),
+    suite : ['compiler', 'nir', 'amd'],
+    timeout : 5,
+  )
+  test(
     'radv_aco_fdiv64_test',
     executable(
       'radv_aco_fdiv64_test',
@@ -706,17 +720,17 @@ if with_tests
     timeout : 10,
   )
   test(
-    'radv_nir_null_shadow_tex_test',
+    'radv_rtas_tools_vis_test',
     executable(
-      'radv_nir_null_shadow_tex_test',
-      files('nir/radv_nir_lower_null_shadow_tex.c', 'tests/radv_nir_null_shadow_tex_test.c'),
+      'radv_rtas_tools_vis_test',
+      [files('tests/radv_rtas_tools_vis_test.c'), bvh_spv],
       c_args : [radv_flags, c_msvc_compat_args],
       include_directories : [inc_include, inc_src, inc_amd, inc_amd_common,
-                             inc_compiler, include_directories('.', 'nir')],
-      link_with : [libamd_common],
-      dependencies : [dep_thread, idep_nir, idep_mesautil, idep_amd_generated_headers],
+                             inc_compiler, inc_util, include_directories('.', 'bvh')],
+      link_with : [libvulkan_radeon],
+      dependencies : [dep_thread, idep_vtn, idep_nir, idep_mesautil, idep_vulkan_runtime_headers],
     ),
-    suite : ['compiler', 'nir', 'amd'],
+    suite : ['amd'],
     timeout : 5,
   )
   # The CPU NIR interpreter reports unsupported operations with exceptions.

@@ -40,8 +40,13 @@ main(void)
       for (uint32_t i = global_id; i < header.primitive_count; i += total_invocations) {
          if (RADV_TEST_BUILD_FLAG_BVH8) {
             uint64_t instance_offset_addr = accel_struct_addr + (header.leaf_node_offsets_offset + i * 4);
-            uint64_t instance_addr =
-               accel_struct_addr + (header.bvh_offset + DEREF(REF(uint32_t)(instance_offset_addr)));
+            uint32_t instance_offset = DEREF(REF(uint32_t)(instance_offset_addr));
+            if (instance_offset == 0xffffffffu) {
+               if (args.mode == RADV_COPY_MODE_SERIALIZE)
+                  DEREF(INDEX(uint64_t, blas_addrs, i)) = 0ul;
+               continue;
+            }
+            uint64_t instance_addr = accel_struct_addr + (header.bvh_offset + instance_offset);
             REF(radv_gfx12_instance_node) instance_node = REF(radv_gfx12_instance_node)(instance_addr);
             REF(radv_gfx12_instance_node_user_data) instance_data =
                REF(radv_gfx12_instance_node_user_data)(instance_addr + SIZEOF(radv_gfx12_instance_node));

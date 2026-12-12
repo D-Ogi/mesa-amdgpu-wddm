@@ -1,0 +1,390 @@
+/*
+ * Copyright 2026 D-Ogi
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "bvh_defines.h"
+#define VK_USED_BUILD_FLAGS RADV_TOOLS_DECODE_BUILD_FLAGS
+#include "bvh_helpers.h"
+
+layout(push_constant) uniform CONSTS
+{
+   tools_decode_args args;
+};
+
+#define DXGI_FORMAT_UNKNOWN           0u
+#define DXGI_FORMAT_R32G32B32_FLOAT   6u
+#define DXR_TOOLS_QUIET_NAN_U32       0x7fc00000u
+
+struct dxr_tools_header {
+   uint32_t type;
+   uint32_t num_descs;
+};
+TYPE(dxr_tools_header, 4);
+
+struct dxr_instance_desc {
+   mat3x4 transform;
+   uint32_t instance_id_and_mask;
+   uint32_t sbt_offset_and_flags;
+   uint64_t acceleration_structure;
+};
+TYPE(dxr_instance_desc, 8);
+
+struct dxr_geometry_desc {
+   uint32_t type;
+   uint32_t flags;
+   uint64_t f0;
+   uint64_t f1;
+   uint64_t f2;
+   uint64_t f3;
+   uint64_t f4;
+   uint64_t f5;
+};
+TYPE(dxr_geometry_desc, 8);
+
+uint32_t
+read_bits(in uint32_t dwords[32], uint32_t bit_pos, uint32_t bit_count)
+{
+   if (bit_count == 0u)
+      return 0u;
+   uint32_t dw = bit_pos >> 5u;
+   uint32_t shift = bit_pos & 31u;
+   uint32_t val = dwords[dw] >> shift;
+   if (shift + bit_count > 32u)
+      val |= dwords[dw + 1u] << (32u - shift);
+   if (bit_count < 32u)
+      val &= (1u << bit_count) - 1u;
+   return val;
+}
+
+void
+write_triangle_payload(uint64_t as_addr, radv_accel_struct_header header, uint64_t payload_base,
+                       uint32_t geom_id, uint32_t prim_id, vec3 v0, vec3 v1, vec3 v2)
+{
+   if (geom_id >= header.geometry_count)
+      return;
+
+   radv_accel_struct_geometry_info ginfo =
+      DEREF(INDEX(radv_accel_struct_geometry_info, as_addr + header.geometry_info_offset, geom_id));
+   if (prim_id >= ginfo.primitive_count)
+      return;
+
+   uint64_t global_prim = uint64_t(ginfo.first_primitive) + uint64_t(prim_id);
+   uint64_t dst = payload_base + global_prim * 36ul;
+
+   DEREF(INDEX(float, dst, 0)) = v0.x;
+   DEREF(INDEX(float, dst, 1)) = v0.y;
+   DEREF(INDEX(float, dst, 2)) = v0.z;
+   DEREF(INDEX(float, dst, 3)) = v1.x;
+   DEREF(INDEX(float, dst, 4)) = v1.y;
+   DEREF(INDEX(float, dst, 5)) = v1.z;
+   DEREF(INDEX(float, dst, 6)) = v2.x;
+   DEREF(INDEX(float, dst, 7)) = v2.y;
+   DEREF(INDEX(float, dst, 8)) = v2.z;
+}
+
+void
+write_aabb_payload(uint64_t as_addr, radv_accel_struct_header header, uint64_t payload_base,
+                   uint32_t geom_id, uint32_t prim_id, uint32_t min_x, uint32_t min_y, uint32_t min_z,
+                   uint32_t max_x, uint32_t max_y, uint32_t max_z)
+{
+   if (geom_id >= header.geometry_count)
+      return;
+
+   radv_accel_struct_geometry_info ginfo =
+      DEREF(INDEX(radv_accel_struct_geometry_info, as_addr + header.geometry_info_offset, geom_id));
+   if (prim_id >= ginfo.primitive_count)
+      return;
+
+   uint64_t global_prim = uint64_t(ginfo.first_primitive) + uint64_t(prim_id);
+   uint64_t dst = payload_base + global_prim * 24ul;
+
+   DEREF(INDEX(uint32_t, dst, 0)) = min_x;
+   DEREF(INDEX(uint32_t, dst, 1)) = min_y;
+   DEREF(INDEX(uint32_t, dst, 2)) = min_z;
+   DEREF(INDEX(uint32_t, dst, 3)) = max_x;
+   DEREF(INDEX(uint32_t, dst, 4)) = max_y;
+   DEREF(INDEX(uint32_t, dst, 5)) = max_z;
+}
+
+vec3
+decode_gfx12_vertex(in uint32_t dw[32], uint32_t vert_array_pos, uint32_t v_idx,
+                    uvec3 v_bits, uint32_t tz, uvec3 v_prefix)
+{
+   uint32_t vp = vert_array_pos + v_idx * (v_bits.x + v_bits.y + v_bits.z);
+   uint32_t vx = v_prefix.x | (read_bits(dw, vp, v_bits.x) << tz);
+   vp += v_bits.x;
+   uint32_t vy = v_prefix.y | (read_bits(dw, vp, v_bits.y) << tz);
+   vp += v_bits.y;
+   uint32_t vz = v_prefix.z | (read_bits(dw, vp, v_bits.z) << tz);
+   return vec3(uintBitsToFloat(vx), uintBitsToFloat(vy), uintBitsToFloat(vz));
+}
+
+void
+run_init_pass(uint64_t as_addr, uint64_t dst_addr, radv_accel_struct_header header)
+{
+   uint32_t global_id = gl_GlobalInvocationID.x;
+   uint32_t total_invocations = gl_NumWorkGroups.x * 64u;
+
+   bool is_tlas = header.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+   uint32_t num_descs = is_tlas ? uint32_t(header.instance_count) : header.geometry_count;
+
+   if (global_id == 0u) {
+      REF(dxr_tools_header) out_hdr = REF(dxr_tools_header)(dst_addr);
+      DEREF(out_hdr).type = is_tlas ? 0u : 1u;
+      DEREF(out_hdr).num_descs = num_descs;
+   }
+
+   if (is_tlas) {
+      uint64_t out_instances = dst_addr + 8ul;
+      for (uint32_t i = global_id; i < num_descs; i += total_invocations) {
+         uint64_t dst_inst_addr = out_instances + uint64_t(i) * 64ul;
+         if (RADV_TEST_BUILD_FLAG_BVH8) {
+            uint32_t inst_off = DEREF(INDEX(uint32_t, as_addr + header.leaf_node_offsets_offset, i));
+            if (inst_off == 0xffffffffu) {
+               for (uint32_t dw = 0u; dw < 16u; ++dw)
+                  DEREF(INDEX(uint32_t, dst_inst_addr, dw)) = 0u;
+            } else {
+               uint64_t inst_addr = as_addr + header.bvh_offset + uint64_t(inst_off);
+               radv_gfx12_instance_node inst = DEREF(REF(radv_gfx12_instance_node)(inst_addr));
+               radv_gfx12_instance_node_user_data ud =
+                  DEREF(REF(radv_gfx12_instance_node_user_data)(inst_addr + SIZEOF(radv_gfx12_instance_node)));
+
+               REF(dxr_instance_desc) out_inst = REF(dxr_instance_desc)(dst_inst_addr);
+               DEREF(out_inst).transform = ud.otw_matrix;
+               DEREF(out_inst).instance_id_and_mask =
+                  (ud.custom_instance & 0xffffffu) | (inst.cull_mask_user_data & 0xff000000u);
+               DEREF(out_inst).sbt_offset_and_flags =
+                  (inst.cull_mask_user_data & 0xffffffu) | ((ud.unused[0] & 0xffu) << 24u);
+               DEREF(out_inst).acceleration_structure =
+                  node_to_addr(inst.pointer_flags_bvh_addr) - uint64_t(ud.bvh_offset);
+            }
+         } else {
+            radv_bvh_instance_node inst =
+               DEREF(INDEX(radv_bvh_instance_node, as_addr + header.leaf_nodes_offset, i));
+            if (inst.bvh_ptr == 0ul) {
+               for (uint32_t dw = 0u; dw < 16u; ++dw)
+                  DEREF(INDEX(uint32_t, dst_inst_addr, dw)) = 0u;
+            } else {
+               REF(dxr_instance_desc) out_inst = REF(dxr_instance_desc)(dst_inst_addr);
+               DEREF(out_inst).transform = inst.otw_matrix;
+               DEREF(out_inst).instance_id_and_mask = inst.custom_instance_and_mask;
+               DEREF(out_inst).sbt_offset_and_flags =
+                  (inst.sbt_offset_and_flags & 0xffffffu) | ((inst.reserved[0] & 0xffu) << 24u);
+               DEREF(out_inst).acceleration_structure =
+                  node_to_addr(inst.bvh_ptr) - uint64_t(inst.bvh_offset);
+            }
+         }
+      }
+      return;
+   }
+
+   /* BLAS: write D3D12_RAYTRACING_GEOMETRY_DESC[geometry_count] and pre-fill payload with quiet NaN. */
+   uint64_t out_geoms = dst_addr + 8ul;
+   uint64_t payload_base = dst_addr + 8ul + uint64_t(num_descs) * 56ul;
+
+   for (uint32_t g = global_id; g < num_descs; g += total_invocations) {
+      radv_accel_struct_geometry_info ginfo =
+         DEREF(INDEX(radv_accel_struct_geometry_info, as_addr + header.geometry_info_offset, g));
+      REF(dxr_geometry_desc) out_g = REF(dxr_geometry_desc)(out_geoms + uint64_t(g) * 56ul);
+
+      bool is_aabb = ginfo.type == VK_GEOMETRY_TYPE_AABBS_KHR;
+      DEREF(out_g).type = is_aabb ? 1u : 0u;
+      DEREF(out_g).flags = ginfo.flags & 0x3u;
+
+      if (is_aabb) {
+         uint64_t aabb_addr =
+            ginfo.primitive_count > 0u ? (payload_base + uint64_t(ginfo.first_primitive) * 24ul) : 0ul;
+         uint64_t aabb_stride = ginfo.primitive_count > 0u ? 24ul : 0ul;
+         DEREF(out_g).f0 = uint64_t(ginfo.primitive_count);
+         DEREF(out_g).f1 = aabb_addr;
+         DEREF(out_g).f2 = aabb_stride;
+         DEREF(out_g).f3 = 0ul;
+         DEREF(out_g).f4 = 0ul;
+         DEREF(out_g).f5 = 0ul;
+      } else {
+         uint64_t vb_addr =
+            ginfo.primitive_count > 0u ? (payload_base + uint64_t(ginfo.first_primitive) * 36ul) : 0ul;
+         uint64_t vb_stride = ginfo.primitive_count > 0u ? 12ul : 0ul;
+         /* f0: Transform3x4 = 0
+          * f1: IndexFormat (lo32 = 0) | VertexFormat (hi32 = DXGI_FORMAT_R32G32B32_FLOAT = 6)
+          * f2: IndexCount  (lo32 = 0) | VertexCount  (hi32 = 3 * primitive_count)
+          * f3: IndexBuffer = 0
+          * f4: VertexBuffer.StartAddress
+          * f5: VertexBuffer.StrideInBytes
+          */
+         DEREF(out_g).f0 = 0ul;
+         DEREF(out_g).f1 = uint64_t(DXGI_FORMAT_UNKNOWN) | (uint64_t(DXGI_FORMAT_R32G32B32_FLOAT) << 32ul);
+         DEREF(out_g).f2 = uint64_t(ginfo.primitive_count * 3u) << 32ul;
+         DEREF(out_g).f3 = 0ul;
+         DEREF(out_g).f4 = vb_addr;
+         DEREF(out_g).f5 = vb_stride;
+      }
+   }
+
+   uint64_t dwords_per_prim = (header.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) ? 6ul : 9ul;
+   uint64_t total_payload_dwords = header.primitive_count * dwords_per_prim;
+   for (uint64_t dw = uint64_t(global_id); dw < total_payload_dwords; dw += uint64_t(total_invocations))
+      DEREF(REF(uint32_t)(payload_base + dw * 4ul)) = DXR_TOOLS_QUIET_NAN_U32;
+}
+
+void
+run_prims_pass(uint64_t as_addr, uint64_t dst_addr, radv_accel_struct_header header)
+{
+   if (header.type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+      return;
+
+   uint32_t node_idx = gl_GlobalInvocationID.x;
+   if (node_idx >= header.prim_nodes_count)
+      return;
+
+   uint64_t payload_base = dst_addr + 8ul + uint64_t(header.geometry_count) * 56ul;
+   bool is_aabb = header.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR;
+
+   if (!RADV_TEST_BUILD_FLAG_BVH8) {
+      if (is_aabb) {
+         radv_bvh_aabb_node node =
+            DEREF(INDEX(radv_bvh_aabb_node, as_addr + header.prim_nodes_offset, node_idx));
+         if (isnan(uintBitsToFloat(node.reserved[0])))
+            return;
+         uint32_t geom_id = node.geometry_id_and_flags & 0x0fffffffu;
+         write_aabb_payload(as_addr, header, payload_base, geom_id, node.primitive_id,
+                            node.reserved[0], node.reserved[1], node.reserved[2],
+                            node.reserved[3], node.reserved[4], node.reserved[5]);
+      } else {
+         radv_bvh_triangle_node node =
+            DEREF(INDEX(radv_bvh_triangle_node, as_addr + header.prim_nodes_offset, node_idx));
+         if (isnan(node.coords[0][0]))
+            return;
+         uint32_t geom_id = node.geometry_id_and_flags & 0x0fffffffu;
+         vec3 v0 = vec3(node.coords[0][0], node.coords[0][1], node.coords[0][2]);
+         vec3 v1 = vec3(node.coords[1][0], node.coords[1][1], node.coords[1][2]);
+         vec3 v2 = vec3(node.coords[2][0], node.coords[2][1], node.coords[2][2]);
+         write_triangle_payload(as_addr, header, payload_base, geom_id, node.triangle_id, v0, v1, v2);
+      }
+      return;
+   }
+
+   /* GFX12 (BVH8): decode 128-byte radv_gfx12_primitive_node. */
+   radv_gfx12_primitive_node pnode =
+      DEREF(INDEX(radv_gfx12_primitive_node, as_addr + header.prim_nodes_offset, node_idx));
+
+   uint32_t indices_midpoint = read_bits(pnode.dwords, 42u, 10u);
+
+   if (is_aabb) {
+      uint32_t min_x = read_bits(pnode.dwords, 52u + 0u * 32u, 32u);
+      uint32_t min_y = read_bits(pnode.dwords, 52u + 1u * 32u, 32u);
+      uint32_t min_z = read_bits(pnode.dwords, 52u + 2u * 32u, 32u);
+      uint32_t max_x = read_bits(pnode.dwords, 52u + 3u * 32u, 32u);
+      uint32_t max_y = read_bits(pnode.dwords, 52u + 4u * 32u, 32u);
+      uint32_t max_z = read_bits(pnode.dwords, 52u + 5u * 32u, 32u);
+      uint32_t geom_id = read_bits(pnode.dwords, indices_midpoint - 28u, 28u);
+      uint32_t prim_id = read_bits(pnode.dwords, indices_midpoint, 28u);
+      write_aabb_payload(as_addr, header, payload_base, geom_id, prim_id,
+                         min_x, min_y, min_z, max_x, max_y, max_z);
+      return;
+   }
+
+   uvec3 v_bits = uvec3(read_bits(pnode.dwords, 0u, 5u) + 1u,
+                        read_bits(pnode.dwords, 5u, 5u) + 1u,
+                        read_bits(pnode.dwords, 10u, 5u) + 1u);
+   uint32_t tz = read_bits(pnode.dwords, 15u, 5u);
+   uint32_t gid_base_bits = read_bits(pnode.dwords, 20u, 4u) * 2u;
+   uint32_t gid_payload_bits = read_bits(pnode.dwords, 24u, 4u) * 2u;
+   uint32_t pair_count = read_bits(pnode.dwords, 28u, 3u) + 1u;
+   uint32_t pid_base_bits = read_bits(pnode.dwords, 32u, 5u);
+   uint32_t pid_payload_bits = read_bits(pnode.dwords, 37u, 5u);
+
+   uvec3 v_base_bits = uvec3(32u - tz) - v_bits;
+   uint32_t pos = RADV_GFX12_PRIMITIVE_NODE_HEADER_SIZE;
+   uvec3 v_prefix = uvec3(0u);
+   if (v_base_bits.x > 0u) {
+      v_prefix.x = read_bits(pnode.dwords, pos, v_base_bits.x) << (tz + v_bits.x);
+      pos += v_base_bits.x;
+   }
+   if (v_base_bits.y > 0u) {
+      v_prefix.y = read_bits(pnode.dwords, pos, v_base_bits.y) << (tz + v_bits.y);
+      pos += v_base_bits.y;
+   }
+   if (v_base_bits.z > 0u) {
+      v_prefix.z = read_bits(pnode.dwords, pos, v_base_bits.z) << (tz + v_bits.z);
+      pos += v_base_bits.z;
+   }
+   uint32_t vert_array_pos = pos;
+
+   uint32_t gid_base = read_bits(pnode.dwords, indices_midpoint - gid_base_bits, gid_base_bits);
+   uint32_t pid_base = read_bits(pnode.dwords, indices_midpoint, pid_base_bits);
+   uint32_t gid_payload_mask = (gid_payload_bits == 32u) ? 0xffffffffu : ((1u << gid_payload_bits) - 1u);
+   uint32_t pid_payload_mask = (pid_payload_bits == 32u) ? 0xffffffffu : ((1u << pid_payload_bits) - 1u);
+
+   for (uint32_t p = 0u; p < pair_count; ++p) {
+      uint32_t pair_desc_bit = 1024u - (p + 1u) * RADV_GFX12_PRIMITIVE_NODE_PAIR_DESC_SIZE;
+      uint32_t pair_desc = read_bits(pnode.dwords, pair_desc_bit, RADV_GFX12_PRIMITIVE_NODE_PAIR_DESC_SIZE);
+
+      /* Triangle 0 in pair p (linear slot s0 = p * 2). */
+      uint32_t s0 = p * 2u;
+      uint32_t gid0 = gid_base;
+      uint32_t pid0 = pid_base;
+      if (s0 > 0u) {
+         if (gid_payload_bits > 0u) {
+            uint32_t gl0 = read_bits(pnode.dwords, indices_midpoint - gid_base_bits - s0 * gid_payload_bits,
+                                     gid_payload_bits);
+            gid0 = (gid_base & ~gid_payload_mask) | gl0;
+         }
+         if (pid_payload_bits > 0u) {
+            uint32_t pl0 = read_bits(pnode.dwords, indices_midpoint + pid_base_bits + (s0 - 1u) * pid_payload_bits,
+                                     pid_payload_bits);
+            pid0 = (pid_base & ~pid_payload_mask) | pl0;
+         }
+      }
+
+      uint32_t t0_v0 = (pair_desc >> 17u) & 0xfu;
+      uint32_t t0_v1 = (pair_desc >> 21u) & 0xfu;
+      uint32_t t0_v2 = (pair_desc >> 25u) & 0xfu;
+      vec3 v0 = decode_gfx12_vertex(pnode.dwords, vert_array_pos, t0_v0, v_bits, tz, v_prefix);
+      vec3 v1 = decode_gfx12_vertex(pnode.dwords, vert_array_pos, t0_v1, v_bits, tz, v_prefix);
+      vec3 v2 = decode_gfx12_vertex(pnode.dwords, vert_array_pos, t0_v2, v_bits, tz, v_prefix);
+      write_triangle_payload(as_addr, header, payload_base, gid0, pid0, v0, v1, v2);
+
+      /* Triangle 1 in pair p (linear slot s1 = p * 2 + 1), if present. */
+      if (((pair_desc >> 3u) & 0xfffu) != 0u) {
+         uint32_t s1 = s0 + 1u;
+         uint32_t gid1 = gid_base;
+         uint32_t pid1 = pid_base;
+         if (gid_payload_bits > 0u) {
+            uint32_t gl1 = read_bits(pnode.dwords, indices_midpoint - gid_base_bits - s1 * gid_payload_bits,
+                                     gid_payload_bits);
+            gid1 = (gid_base & ~gid_payload_mask) | gl1;
+         }
+         if (pid_payload_bits > 0u) {
+            uint32_t pl1 = read_bits(pnode.dwords, indices_midpoint + pid_base_bits + (s1 - 1u) * pid_payload_bits,
+                                     pid_payload_bits);
+            pid1 = (pid_base & ~pid_payload_mask) | pl1;
+         }
+
+         uint32_t t1_v0 = (pair_desc >> 3u) & 0xfu;
+         uint32_t t1_v1 = (pair_desc >> 7u) & 0xfu;
+         uint32_t t1_v2 = (pair_desc >> 11u) & 0xfu;
+         vec3 u0 = decode_gfx12_vertex(pnode.dwords, vert_array_pos, t1_v0, v_bits, tz, v_prefix);
+         vec3 u1 = decode_gfx12_vertex(pnode.dwords, vert_array_pos, t1_v1, v_bits, tz, v_prefix);
+         vec3 u2 = decode_gfx12_vertex(pnode.dwords, vert_array_pos, t1_v2, v_bits, tz, v_prefix);
+         write_triangle_payload(as_addr, header, payload_base, gid1, pid1, u0, u1, u2);
+      }
+   }
+}
+
+void
+main(void)
+{
+   radv_accel_struct_header header = DEREF(REF(radv_accel_struct_header)(args.src_addr));
+
+   if (args.mode == RADV_TOOLS_DECODE_MODE_INIT)
+      run_init_pass(args.src_addr, args.dst_addr, header);
+   else
+      run_prims_pass(args.src_addr, args.dst_addr, header);
+}

@@ -55,6 +55,12 @@ radv_encode_aabb_gfx10_3(VOID_REF dst_addr, vk_ir_aabb_node src)
 
    DEREF(dst).primitive_id = src.primitive_id;
    DEREF(dst).geometry_id_and_flags = src.geometry_id_and_flags;
+   DEREF(dst).reserved[0] = floatBitsToUint(src.base.aabb.min.x);
+   DEREF(dst).reserved[1] = floatBitsToUint(src.base.aabb.min.y);
+   DEREF(dst).reserved[2] = floatBitsToUint(src.base.aabb.min.z);
+   DEREF(dst).reserved[3] = floatBitsToUint(src.base.aabb.max.x);
+   DEREF(dst).reserved[4] = floatBitsToUint(src.base.aabb.max.y);
+   DEREF(dst).reserved[5] = floatBitsToUint(src.base.aabb.max.z);
 }
 
 #if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS) != 0)
@@ -65,9 +71,14 @@ radv_encode_instance_gfx10_3(VOID_REF dst_addr, vk_ir_instance_node src)
 
    radv_accel_struct_header blas_header = DEREF(REF(radv_accel_struct_header)(src.base_ptr));
 
+   uint32_t raw_flags = src.sbt_offset_and_flags >> 24;
+   uint32_t hw_sbt_offset_and_flags = src.sbt_offset_and_flags;
+   if (blas_header.has_micromaps == 0)
+      hw_sbt_offset_and_flags |= (VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR << 24);
+
    uint64_t ptr = addr_to_node(src.base_ptr + blas_header.bvh_offset);
    if (VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
-      ptr |= radv_encode_blas_pointer_flags(src.sbt_offset_and_flags >> 24, blas_header.geometry_type);
+      ptr |= radv_encode_blas_pointer_flags(hw_sbt_offset_and_flags >> 24, blas_header.geometry_type);
 
    DEREF(dst).bvh_ptr = ptr;
    DEREF(dst).bvh_offset = blas_header.bvh_offset;
@@ -78,8 +89,9 @@ radv_encode_instance_gfx10_3(VOID_REF dst_addr, vk_ir_instance_node src)
    DEREF(dst).otw_matrix = mat3x4(transform);
 
    DEREF(dst).custom_instance_and_mask = src.custom_instance_and_mask;
-   DEREF(dst).sbt_offset_and_flags = radv_encode_sbt_offset_and_flags(src.sbt_offset_and_flags);
+   DEREF(dst).sbt_offset_and_flags = radv_encode_sbt_offset_and_flags(hw_sbt_offset_and_flags);
    DEREF(dst).instance_id = src.instance_id;
+   DEREF(dst).reserved[0] = raw_flags;
 }
 
 #if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_HAS_MICROMAPS) != 0)
@@ -445,7 +457,10 @@ radv_encode_instance_gfx12(VOID_REF dst_addr, vk_ir_instance_node src, uint32_t 
    REF(radv_gfx12_instance_node) dst = REF(radv_gfx12_instance_node)(dst_addr);
    DEREF(dst).wto_matrix = mat3x4(wto_matrix);
 
-   uint32_t flags = src.sbt_offset_and_flags >> 24;
+   uint32_t raw_flags = src.sbt_offset_and_flags >> 24;
+   uint32_t flags = raw_flags;
+   if (blas_header.base.has_micromaps == 0)
+      flags |= VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR;
    uint32_t instance_pointer_flags = 0;
 
    uint64_t bvh_addr = addr_to_node(src.base_ptr + blas_header.base.bvh_offset);
@@ -466,6 +481,7 @@ radv_encode_instance_gfx12(VOID_REF dst_addr, vk_ir_instance_node src, uint32_t 
    DEREF(user_data).instance_index = src.instance_id;
    DEREF(user_data).bvh_offset = blas_header.base.bvh_offset;
    DEREF(user_data).leaf_node_offsets_offset = blas_header.base.leaf_node_offsets_offset;
+   DEREF(user_data).unused[0] = raw_flags;
 }
 
 #endif

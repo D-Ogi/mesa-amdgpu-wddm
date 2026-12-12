@@ -82,13 +82,22 @@ main()
 
          break;
       }
-      default:
+      default: {
          /* instances */
          output_leaf_node_size = SIZEOF(radv_bvh_instance_node);
-         /* Instance nodes have to be emitted inside the loop since encoding them
-          * loads an address from the IR node which is uninitialized for inactive nodes.
+         /* Active instance nodes are emitted inside the internal-node loop since encoding them
+          * dereferences src.base_ptr. Zero inactive slots here so TOOLS_VISUALIZATION decode sees
+          * clean zeroed D3D12_RAYTRACING_INSTANCE_DESC records.
           */
+         REF(vk_ir_instance_node) src_node =
+            REF(vk_ir_instance_node)(OFFSET(args.intermediate_bvh, gl_GlobalInvocationID.x * ir_leaf_node_size));
+         if (DEREF(src_node).base_ptr == 0ul) {
+            VOID_REF dst_node = OFFSET(args.output_bvh, dst_leaf_offset + gl_GlobalInvocationID.x * output_leaf_node_size);
+            for (uint32_t dw = 0u; dw < SIZEOF(radv_bvh_instance_node) / 4u; ++dw)
+               DEREF(INDEX(uint32_t, dst_node, dw)) = 0u;
+         }
          break;
+      }
       }
    }
 
