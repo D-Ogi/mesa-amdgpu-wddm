@@ -635,7 +635,7 @@ formats = [("pseudo", [Format.PSEUDO], list(itertools.product(range(5), range(7)
            ("vop2_sdwa", [Format.VOP2, Format.SDWA], itertools.product([1, 2], [2, 3])),
            ("vopc", [Format.VOPC], itertools.product([1, 2], [2])),
            ("vopc_sdwa", [Format.VOPC, Format.SDWA], itertools.product([1, 2], [2])),
-           ("vop3", [Format.VOP3], [(1, 3), (1, 2), (1, 1), (2, 2)]),
+           ("vop3", [Format.VOP3], [(1, 4), (1, 3), (1, 2), (1, 1), (2, 2), (2, 3)]),
            ("vop3p", [Format.VOP3P], [(1, 2), (1, 3)]),
            ("vopd", [Format.VOPD], [(2, 2), (2, 3), (2, 4), (2, 5), (2, 6)]),
            ("vinterp_inreg", [Format.VINTERP_INREG], [(1, 3)]),

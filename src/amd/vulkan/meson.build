@@ -690,6 +690,20 @@ if with_tests
     suite : ['amd'],
     timeout : 5,
   )
+  test(
+    'radv_aco_fdiv64_test',
+    executable(
+      'radv_aco_fdiv64_test',
+      files('tests/radv_aco_fdiv64_test.cpp'),
+      cpp_args : [radv_flags, cpp_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common,
+                             inc_compiler, inc_util, include_directories('.', '../compiler')],
+      link_with : [libamd_common],
+      dependencies : [dep_thread, idep_aco, idep_nir, idep_mesautil, idep_amd_generated_headers],
+    ),
+    suite : ['compiler', 'amd'],
+    timeout : 10,
+  )
   # The CPU NIR interpreter reports unsupported operations with exceptions.
   bc250_test_cpp_args = cpp_msvc_compat_args
   if cc.get_argument_syntax() == 'msvc'

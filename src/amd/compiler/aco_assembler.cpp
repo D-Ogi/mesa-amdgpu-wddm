@@ -1127,6 +1127,9 @@ emit_vop3_instruction(asm_context& ctx, std::vector<uint32_t>& out, const Instru
       num_ops = 2;
    else if (instr->opcode == aco_opcode::v_swap_b16)
       num_ops = 1;
+   else if (instr->opcode == aco_opcode::v_div_fmas_f32 ||
+            instr->opcode == aco_opcode::v_div_fmas_f64)
+      num_ops = 3;
 
    /* RDNA: Set unused operands to inline constant 0. */
    unsigned encoded_ops = ctx.gfx_level >= GFX10 ? 3 : num_ops;

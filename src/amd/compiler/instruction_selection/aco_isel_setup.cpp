@@ -447,6 +447,7 @@ init_context(isel_context* ctx, nir_shader* shader)
                case nir_op_e5m22f:
                case nir_op_fmulz:
                case nir_op_ffmaz:
+               case nir_op_fdiv:
                case nir_op_f2f64:
                case nir_op_u2f64:
                case nir_op_i2f64:

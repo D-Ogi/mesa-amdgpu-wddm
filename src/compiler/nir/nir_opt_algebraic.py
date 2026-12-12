@@ -2084,7 +2084,9 @@ optimizations.extend([
    (('fmulz(contract)', ('fsqrt', a), ('fsqrt', a)), ('fabs', a)),
    # Division and reciprocal
    (('fdiv(contract)', 1.0, a), ('frcp', a)),
-   (('fdiv', a, b), ('fmul', a, ('frcp', b)), 'options->lower_fdiv'),
+   (('fdiv@16', a, b), ('fmul', a, ('frcp', b)), 'options->lower_fdiv'),
+   (('fdiv@32', a, b), ('fmul', a, ('frcp', b)), 'options->lower_fdiv'),
+   (('fdiv@64', a, b), ('fmul', a, ('frcp', b)), 'options->lower_fdiv && !options->has_fdiv64'),
    (('frcp(contract)', ('frcp', a)), ('fcanonicalize', a)),
    (('frcp(contract)', ('fsqrt', a)), ('frsq', a)),
    (('fsqrt', a), ('frcp', ('frsq', a)), 'options->lower_fsqrt'),

@@ -1346,8 +1346,8 @@ VOP3 = {
    ("v_mul_hi_u32",            dst(U32), src(U32, U32), op(0x16a, gfx8=0x286, gfx10=0x16a, gfx11=0x32d), InstrClass.ValuQuarterRate32),
    ("v_mul_lo_i32",            dst(U32), src(U32, U32), op(0x16b, gfx8=0x285, gfx10=0x16b, gfx11=0x32c), InstrClass.ValuQuarterRate32), # identical to v_mul_lo_u32
    ("v_mul_hi_i32",            dst(U32), src(U32, U32), op(0x16c, gfx8=0x287, gfx10=0x16c, gfx11=0x32e), InstrClass.ValuQuarterRate32),
-   ("v_div_scale_f32",         dst(F32, VCC), src(F32, F32, F32), op(0x16d, gfx8=0x1e0, gfx10=0x16d, gfx11=0x2fc)),
-   ("v_div_scale_f64",         dst(F64, VCC), src(F64, F64, F64), op(0x16e, gfx8=0x1e1, gfx10=0x16e, gfx11=0x2fd), InstrClass.ValuDouble),
+   ("v_div_scale_f32",         dst(noMods(F32), VCC), src(noMods(F32), noMods(F32), noMods(F32)), op(0x16d, gfx8=0x1e0, gfx10=0x16d, gfx11=0x2fc)),
+   ("v_div_scale_f64",         dst(noMods(F64), VCC), src(noMods(F64), noMods(F64), noMods(F64)), op(0x16e, gfx8=0x1e1, gfx10=0x16e, gfx11=0x2fd), InstrClass.ValuDouble),
    ("v_div_fmas_f32",          dst(F32), src(F32, F32, F32, VCC), op(0x16f, gfx8=0x1e2, gfx10=0x16f, gfx11=0x237)),
    ("v_div_fmas_f64",          dst(F64), src(F64, F64, F64, VCC), op(0x170, gfx8=0x1e3, gfx10=0x170, gfx11=0x238), InstrClass.ValuDouble),
    ("v_msad_u8",               dst(U32), src(U32, U32, U32), op(0x171, gfx8=0x1e4, gfx10=0x171, gfx11=0x239)),

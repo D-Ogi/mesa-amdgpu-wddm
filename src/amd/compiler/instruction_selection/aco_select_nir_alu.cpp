@@ -790,6 +790,53 @@ usub32_sat(Builder& bld, Definition dst, Temp src0, Temp src1)
 } // namespace
 
 void
+emit_fdiv_f64(isel_context* ctx, Builder& bld, Definition dst, Temp num, Temp den)
+{
+   num = as_vgpr(ctx, num);
+   den = as_vgpr(ctx, den);
+
+   /* IEEE-754 0.5-ULP double-precision division using AMD native hardware instructions.
+    * v_div_scale_f64 scales den and num by 2^+/-64 when needed to prevent intermediate
+    * overflow/underflow and outputs the scaling flag to sdst (passed as VCC to v_div_fmas_f64).
+    */
+   Temp dummy_vcc = bld.tmp(bld.lm);
+   Temp scaled_den = bld.vop3(aco_opcode::v_div_scale_f64, bld.def(v2), Definition(dummy_vcc), den,
+                              den, num);
+   Temp scale_vcc = bld.tmp(bld.lm);
+   Temp scaled_num = bld.vop3(aco_opcode::v_div_scale_f64, bld.def(v2), Definition(scale_vcc), num,
+                              den, num);
+
+   Temp y = bld.vop1(aco_opcode::v_rcp_f64, bld.def(v2), scaled_den);
+
+   Operand one = Operand::c64(0x3ff0000000000000ull);
+
+   /* Newton-Raphson iteration 1 (~48-bit accuracy). */
+   Temp e0 = bld.tmp(v2);
+   bld.vop3(aco_opcode::v_fma_f64, Definition(e0), scaled_den, y, one)->valu().neg[0] = true;
+   Temp y1 = bld.vop3(aco_opcode::v_fma_f64, bld.def(v2), e0, y, y);
+
+   /* Newton-Raphson iteration 2 (full 53-bit+ accuracy). */
+   Temp e1 = bld.tmp(v2);
+   bld.vop3(aco_opcode::v_fma_f64, Definition(e1), scaled_den, y1, one)->valu().neg[0] = true;
+   Temp y2 = bld.vop3(aco_opcode::v_fma_f64, bld.def(v2), e1, y1, y1);
+
+   /* Approximate quotient and two-stage FMA remainder refinement for strict 0.5-ULP IEEE-754 rounding. */
+   Temp q0 = ctx->options->gfx_level >= GFX12
+                ? bld.vop2(aco_opcode::v_mul_f64, bld.def(v2), scaled_num, y2)
+                : bld.vop3(aco_opcode::v_mul_f64_e64, bld.def(v2), scaled_num, y2);
+   Temp r0 = bld.tmp(v2);
+   bld.vop3(aco_opcode::v_fma_f64, Definition(r0), scaled_den, q0, scaled_num)->valu().neg[0] = true;
+   Temp q1 = bld.vop3(aco_opcode::v_fma_f64, bld.def(v2), r0, y2, q0);
+   Temp r1 = bld.tmp(v2);
+   bld.vop3(aco_opcode::v_fma_f64, Definition(r1), scaled_den, q1, scaled_num)->valu().neg[0] = true;
+
+   /* Correctly rounded scaled FMA (reads VCC) and IEEE-754 special-case fixup. */
+   Temp q_fmas =
+      bld.vop3(aco_opcode::v_div_fmas_f64, bld.def(v2), r1, y2, q1, bld.vcc(scale_vcc));
+   bld.vop3(aco_opcode::v_div_fixup_f64, dst, q_fmas, den, num);
+}
+
+void
 visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
 {
    Builder bld = create_alu_builder(ctx, instr);
@@ -2432,8 +2479,17 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
       } else if (instr->def.bit_size == 32) {
          emit_rcp(ctx, bld, Definition(dst), get_alu_src(ctx, instr->src[0]));
       } else if (instr->def.bit_size == 64) {
-         /* Lowered at NIR level for precision reasons. */
-         emit_vop1_instruction(ctx, instr, aco_opcode::v_rcp_f64, dst);
+         Temp one = bld.copy(bld.def(v2), Operand::c64(0x3ff0000000000000ull));
+         emit_fdiv_f64(ctx, bld, Definition(dst), one, get_alu_src(ctx, instr->src[0]));
+      } else {
+         isel_err(&instr->instr, "Unimplemented NIR instr bit size");
+      }
+      break;
+   }
+   case nir_op_fdiv: {
+      if (instr->def.bit_size == 64) {
+         emit_fdiv_f64(ctx, bld, Definition(dst), get_alu_src(ctx, instr->src[0]),
+                       get_alu_src(ctx, instr->src[1]));
       } else {
          isel_err(&instr->instr, "Unimplemented NIR instr bit size");
       }
