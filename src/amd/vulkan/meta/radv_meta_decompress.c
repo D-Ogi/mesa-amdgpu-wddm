@@ -225,7 +225,7 @@ radv_process_depth_stencil(struct radv_cmd_buffer *cmd_buffer, struct radv_image
 
    radv_meta_bind_graphics_pipeline(cmd_buffer, pipeline);
 
-   if (sample_locs) {
+   if (sample_locs && sample_locs->sampleLocationsCount) {
       assert(image->vk.create_flags & VK_IMAGE_CREATE_2_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT);
 
       /* Set the sample locations specified during explicit or
