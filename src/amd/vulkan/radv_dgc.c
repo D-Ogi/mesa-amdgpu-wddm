@@ -261,6 +261,8 @@ radv_dgc_get_pc_layout_info(const struct radv_indirect_command_layout *layout,
          pc_info->stages |= mesa_to_vk_shader_stage(i);
       }
    }
+
+   pc_info->size = align(pc_info->size, 4);
 }
 
 static void
@@ -1807,17 +1809,21 @@ dgc_alloc_push_constant(struct dgc_cmdbuf *cs, nir_def *stream_addr, nir_def *se
 
    /* Store push constants set by DGC tokens. */
    u_foreach_bit64 (i, layout->push_constant_mask) {
-      nir_def *data;
+      nir_push_if(b, nir_ult(b, nir_imm_int(b, i), load_param8(b, push_constant_size)));
+      {
+         nir_def *data;
 
-      if (layout->sequence_index_mask & (1ull << i)) {
-         data = sequence_id;
-      } else {
-         data = nir_load_global(b, 1, 32, nir_iadd_imm(b, stream_addr, layout->push_constant_offsets[i]),
-                                .access = ACCESS_NON_WRITEABLE);
+         if (layout->sequence_index_mask & (1ull << i)) {
+            data = sequence_id;
+         } else {
+            data = nir_load_global(b, 1, 32, nir_iadd_imm(b, stream_addr, layout->push_constant_offsets[i]),
+                                   .access = ACCESS_NON_WRITEABLE);
+         }
+
+         nir_def *offset = nir_iadd_imm(b, upload_offset_pc, i * 4);
+         nir_store_global(b, data, nir_iadd(b, cs->va, nir_u2u64(b, offset)), .access = ACCESS_NON_READABLE);
       }
-
-      nir_def *offset = nir_iadd_imm(b, upload_offset_pc, i * 4);
-      nir_store_global(b, data, nir_iadd(b, cs->va, nir_u2u64(b, offset)), .access = ACCESS_NON_READABLE);
+      nir_pop_if(b, NULL);
    }
 
    nir_def *pc_size = nir_imul_imm(b, load_param8(b, push_constant_size), 4);
@@ -3215,6 +3221,8 @@ static void
 radv_prepare_dgc_rt(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedCommandsInfoEXT *pGeneratedCommandsInfo,
                     unsigned *upload_size, uint64_t *out_va, void **upload_data, struct radv_dgc_params *params)
 {
+   *upload_size = MAX2(*upload_size, 16);
+
    if (!radv_cmd_buffer_upload_alloc(cmd_buffer, *upload_size, 4, out_va, upload_data)) {
       vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
