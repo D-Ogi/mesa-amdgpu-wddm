@@ -20158,8 +20158,14 @@ radv_CmdBeginTransformFeedback2EXT(VkCommandBuffer commandBuffer, uint32_t first
          cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
          radv_emit_cache_flush(cmd_buffer, false);
       }
-   } else if (pdev->info.gfx_level < GFX11) {
-      radv_flush_vgt_streamout(cmd_buffer);
+   } else {
+      /* Flush pending barriers (e.g. CS/transfer/CP DMA/EOP writes to counter buffers)
+       * before CP ME reads them via STRMOUT_BUFFER_UPDATE (GFX6-10) or COPY_DATA (GFX11).
+       */
+      radv_emit_cache_flush(cmd_buffer, false);
+
+      if (pdev->info.gfx_level < GFX11)
+         radv_flush_vgt_streamout(cmd_buffer);
    }
 
    ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, MAX_SO_BUFFERS * 10);
