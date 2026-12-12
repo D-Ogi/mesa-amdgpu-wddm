@@ -633,6 +633,18 @@ if with_tests
     suite : ['amd'],
     timeout : 3,
   )
+  test(
+    'radv_spirv_fail_test',
+    executable(
+      'radv_spirv_fail_test',
+      files('tests/radv_spirv_fail_test.c'),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_compiler, inc_util],
+      dependencies : [dep_thread, idep_vtn, idep_nir, idep_mesautil],
+    ),
+    suite : ['amd'],
+    timeout : 3,
+  )
   # The CPU NIR interpreter reports unsupported operations with exceptions.
   bc250_test_cpp_args = cpp_msvc_compat_args
   if cc.get_argument_syntax() == 'msvc'
