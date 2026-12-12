@@ -27,8 +27,12 @@ typedef struct
    unsigned lds_scratch_size;
    bool output_compile_time_known;
    bool streamout_enabled;
-   /* Outputs */
-   ac_nir_prerast_out out;
+   uint8_t raster_stream;
+   uint8_t compact_vtx_idx_offset;
+   /* Per-stream outputs (heap-allocated array of 4). */
+   ac_nir_prerast_out *out;
+   uint64_t outputs_written[4];
+   uint16_t outputs_written_16bit[4];
    /* Count per stream. */
    nir_def *vertex_count[4];
    nir_def *primitive_count[4];
@@ -122,7 +126,7 @@ ngg_gs_clear_primflags(nir_builder *b, nir_def *num_vertices, unsigned stream, l
 static bool
 lower_ngg_gs_store_output(nir_builder *b, nir_intrinsic_instr *intrin, lower_ngg_gs_state *s)
 {
-   ac_nir_gather_prerast_store_output_info(b, intrin, &s->out, true);
+   ac_nir_gather_gs_store_output_info(b, intrin, s->out, s->outputs_written, s->outputs_written_16bit, true);
    nir_instr_remove(&intrin->instr);
    return true;
 }
@@ -133,11 +137,12 @@ lower_ngg_gs_emit_vertex_with_counter(nir_builder *b, nir_intrinsic_instr *intri
    b->cursor = nir_before_instr(&intrin->instr);
 
    unsigned stream = nir_intrinsic_stream_id(intrin);
-   if (!(b->shader->info.gs.active_stream_mask & (1 << stream))) {
+   if (stream >= 4 || !(b->shader->info.gs.active_stream_mask & (1 << stream))) {
       nir_instr_remove(&intrin->instr);
       return true;
    }
 
+   ac_nir_prerast_out *stream_out = &s->out[stream];
    nir_def *gs_emit_vtx_idx = intrin->src[0].ssa;
    nir_def *current_vtx_per_prim = intrin->src[1].ssa;
    nir_def *gs_emit_vtx_addr = ngg_gs_emit_vertex_addr(b, gs_emit_vtx_idx, s);
@@ -145,21 +150,21 @@ lower_ngg_gs_emit_vertex_with_counter(nir_builder *b, nir_intrinsic_instr *intri
    /* Store generic 32-bit outputs to LDS.
     * In case of packed 16-bit, we assume that has been already packed into 32 bit slots by now.
     */
-   u_foreach_bit64_two_masks(slot, b->shader->info.outputs_written,
-                             VARYING_SLOT_VAR0_16BIT, b->shader->info.outputs_written_16bit) {
-      unsigned mask = ac_nir_gs_output_component_mask_with_stream(&s->out.infos[slot], stream);
-      nir_def **output = s->out.outputs[slot];
+   u_foreach_bit64_two_masks(slot, s->outputs_written[stream],
+                             VARYING_SLOT_VAR0_16BIT, s->outputs_written_16bit[stream]) {
+      unsigned mask = stream_out->infos[slot].components_mask;
+      nir_def **output = stream_out->outputs[slot];
 
       u_foreach_bit(c, mask) {
          /* The shader hasn't written this output yet. */
          if (!output[c])
             continue;
 
-         ac_nir_store_shared_gs_out(b, output[c], gs_emit_vtx_addr, &s->out, slot, c);
+         ac_nir_store_shared_gs_out(b, output[c], gs_emit_vtx_addr, stream_out, slot, c);
       }
 
-      /* Clear all outputs (they are undefined after emit_vertex) */
-      memset(s->out.outputs[slot], 0, sizeof(s->out.outputs[slot]));
+      /* Clear only this stream's outputs (they are undefined after emit_vertex) */
+      memset(stream_out->outputs[slot], 0, sizeof(stream_out->outputs[slot]));
    }
 
    /* Calculate and store per-vertex primitive flags based on vertex counts:
@@ -170,7 +175,7 @@ lower_ngg_gs_emit_vertex_with_counter(nir_builder *b, nir_intrinsic_instr *intri
     */
 
    nir_def *vertex_live_flag =
-      !stream && s->options->can_cull
+      stream == s->raster_stream && s->options->can_cull
          ? nir_ishl_imm(b, nir_b2i32(b, nir_inot(b, nir_load_cull_any_enabled_amd(b))), 2)
          : nir_imm_int(b, 0b100);
 
@@ -208,7 +213,7 @@ lower_ngg_gs_set_vertex_and_primitive_count(nir_builder *b, nir_intrinsic_instr 
    b->cursor = nir_before_instr(&intrin->instr);
 
    unsigned stream = nir_intrinsic_stream_id(intrin);
-   if (stream > 0 && !(b->shader->info.gs.active_stream_mask & (1 << stream))) {
+   if (stream != s->raster_stream && !(b->shader->info.gs.active_stream_mask & (1 << stream))) {
       nir_instr_remove(&intrin->instr);
       return true;
    }
@@ -230,7 +235,7 @@ gather_output_store_intrinsic(nir_builder *b, nir_intrinsic_instr *intrin, void 
    lower_ngg_gs_state *s = (lower_ngg_gs_state *) state;
 
    if (intrin->intrinsic == nir_intrinsic_store_output) {
-      ac_nir_gather_prerast_store_output_info(b, intrin, &s->out, false);
+      ac_nir_gather_gs_store_output_info(b, intrin, s->out, s->outputs_written, s->outputs_written_16bit, false);
       return true;
    }
 
@@ -304,9 +309,11 @@ ngg_gs_process_out_primitive(nir_builder *b,
                                        s->ac->gfx_level);
 }
 
-static void
+static uint64_t
 ngg_gs_process_out_vertex(nir_builder *b, nir_def *out_vtx_lds_addr, lower_ngg_gs_state *s)
 {
+   const unsigned rs = s->raster_stream;
+   ac_nir_prerast_out *raster_out = &s->out[rs];
    nir_def *exported_out_vtx_lds_addr = out_vtx_lds_addr;
 
    if (!s->output_compile_time_known) {
@@ -314,22 +321,30 @@ ngg_gs_process_out_vertex(nir_builder *b, nir_def *out_vtx_lds_addr, lower_ngg_g
        * The current thread will export a vertex that was live in another invocation.
        * Load the index of the vertex that the current thread will have to export.
        */
-      nir_def *exported_vtx_idx = nir_load_shared(b, 1, 8, out_vtx_lds_addr, .base = s->lds_offs_primflags + 1);
+      nir_def *exported_vtx_idx =
+         nir_load_shared(b, 1, 8, out_vtx_lds_addr, .base = s->lds_offs_primflags + s->compact_vtx_idx_offset);
       exported_out_vtx_lds_addr = ngg_gs_out_vertex_addr(b, nir_u2u32(b, exported_vtx_idx), s);
    }
 
-   u_foreach_bit64_two_masks(slot, b->shader->info.outputs_written,
-                             VARYING_SLOT_VAR0_16BIT, b->shader->info.outputs_written_16bit) {
-      unsigned mask = ac_nir_gs_output_component_mask_with_stream(&s->out.infos[slot], 0);
+   memset(raster_out->outputs, 0, sizeof(raster_out->outputs));
+
+   u_foreach_bit64_two_masks(slot, s->outputs_written[rs],
+                             VARYING_SLOT_VAR0_16BIT, s->outputs_written_16bit[rs]) {
+      unsigned mask = raster_out->infos[slot].components_mask;
 
       u_foreach_bit(c, mask) {
-         s->out.outputs[slot][c] = ac_nir_load_shared_gs_out(b, exported_out_vtx_lds_addr,
-                                                             &s->out, slot, c);
+         raster_out->outputs[slot][c] = ac_nir_load_shared_gs_out(b, exported_out_vtx_lds_addr,
+                                                                  raster_out, slot, c);
       }
    }
 
+   uint64_t aliased_slots = 0;
+   if (rs > 0)
+      aliased_slots = ac_nir_gs_alias_raster_builtins(b, b->shader, rs, false, raster_out);
+
    /* This should be after streamout and before exports. */
-   ac_nir_clamp_vertex_color_outputs(b, &s->out);
+   ac_nir_clamp_vertex_color_outputs(b, raster_out);
+   return aliased_slots;
 }
 
 /**
@@ -385,13 +400,18 @@ ngg_gs_emit_output(nir_builder *b, nir_def *max_num_out_vtx, nir_def *max_num_ou
    nir_pop_if(b, if_process_primitive);
    prim_exp_arg = nir_if_phi(b, prim_exp_arg, undef);
 
+   const unsigned rs = s->raster_stream;
+   ac_nir_prerast_out *raster_out = &s->out[rs];
+
    /* Vertex processing */
+   uint64_t aliased_slots = 0;
    nir_if *if_process_vertex = nir_push_if(b, nir_ilt(b, tid_in_tg, max_num_out_vtx));
    {
-      ngg_gs_process_out_vertex(b, out_vtx_lds_addr, s);
+      aliased_slots = ngg_gs_process_out_vertex(b, out_vtx_lds_addr, s);
    }
    nir_pop_if(b, if_process_vertex);
-   ac_nir_create_output_phis(b, b->shader->info.outputs_written, b->shader->info.outputs_written_16bit, &s->out);
+   const uint64_t raster_outputs = s->outputs_written[rs] | aliased_slots;
+   ac_nir_create_output_phis(b, raster_outputs, s->outputs_written_16bit[rs], raster_out);
 
    nir_if *if_export_primitive = nir_push_if(b, if_process_primitive->condition.ssa);
    {
@@ -405,13 +425,13 @@ ngg_gs_emit_output(nir_builder *b, nir_def *max_num_out_vtx, nir_def *max_num_ou
                              s->options->can_cull && !s->options->export_cull_distances,
                              s->options->write_pos_to_clipvertex,
                              !s->options->has_param_exports, s->options->force_vrs,
-                             b->shader->info.outputs_written | VARYING_BIT_POS, &s->out, NULL);
+                             raster_outputs | VARYING_BIT_POS, raster_out, NULL);
 
       if (s->options->has_param_exports && !s->ac->has_attr_ring)
          ac_nir_export_parameters(b, s->options->vs_output_param_offset,
-                                  b->shader->info.outputs_written,
-                                  b->shader->info.outputs_written_16bit,
-                                  &s->out);
+                                  raster_outputs,
+                                  s->outputs_written_16bit[rs],
+                                  raster_out);
    }
    nir_pop_if(b, if_export_vertex);
 
@@ -422,9 +442,9 @@ ngg_gs_emit_output(nir_builder *b, nir_def *max_num_out_vtx, nir_def *max_num_ou
       nir_def *vertices_in_wave = nir_bit_count(b, nir_ballot(b, 1, s->options->wave_size, if_process_vertex->condition.ssa));
 
       ac_nir_store_parameters_to_attr_ring(b, s->options->vs_output_param_offset,
-                                           b->shader->info.outputs_written,
-                                           b->shader->info.outputs_written_16bit,
-                                           &s->out, vertices_in_wave);
+                                           raster_outputs,
+                                           s->outputs_written_16bit[rs],
+                                           raster_out, vertices_in_wave);
 
       if (s->ac->has_attr_ring_wait_bug) {
          /* Wait for attribute ring stores to finish. */
@@ -445,12 +465,13 @@ ngg_gs_setup_vertex_compaction(nir_builder *b, nir_def *vertex_live, nir_def *ti
    {
       /* Setup the vertex compaction.
        * Save the current thread's id for the thread which will export the current vertex.
-       * We reuse stream 1 of the primitive flag of the other thread's vertex for storing this.
+       * Reuse an adjacent stream's primitive flag byte (never the rasterized stream's).
        */
 
       nir_def *exporter_lds_addr = ngg_gs_out_vertex_addr(b, exporter_tid_in_tg, s);
       nir_def *tid_in_tg_u8 = nir_u2u8(b, tid_in_tg);
-      nir_store_shared(b, tid_in_tg_u8, exporter_lds_addr, .base = s->lds_offs_primflags + 1);
+      nir_store_shared(b, tid_in_tg_u8, exporter_lds_addr,
+                       .base = s->lds_offs_primflags + s->compact_vtx_idx_offset);
    }
    nir_pop_if(b, if_vertex_live);
 }
@@ -519,16 +540,26 @@ ngg_gs_cull_primitive(nir_builder *b, nir_def *tid_in_tg, nir_def *max_vtxcnt,
       nir_def *vtxptr[3];
       ngg_gs_out_prim_all_vtxptr(b, tid_in_tg, out_vtx_lds_addr, out_vtx_primflag_0, s, vtxptr);
 
+      const unsigned rs = s->raster_stream;
+      ac_nir_prerast_out *raster_out = &s->out[rs];
+      const unsigned pos_slot =
+         (rs && (s->outputs_written[rs] & BITFIELD64_BIT(AC_NIR_GS_STREAM_POS_SLOT(rs))))
+            ? AC_NIR_GS_STREAM_POS_SLOT(rs)
+            : VARYING_SLOT_POS;
+      const bool moved_clipdist = rs && b->shader->info.gs.stream_clip_cull[rs] != 0;
+      const unsigned clip_slot = moved_clipdist ? AC_NIR_GS_STREAM_CLIP_SLOT(rs) : VARYING_SLOT_CLIP_DIST0;
+      const bool has_clipdist =
+         moved_clipdist || !!(s->outputs_written[rs] & BITFIELD64_RANGE(VARYING_SLOT_CLIP_DIST0, 2));
+      const bool has_clipvertex = !!(s->outputs_written[rs] & BITFIELD64_BIT(VARYING_SLOT_CLIP_VERTEX));
+
       /* Load the positions from LDS. */
-      bool clip_against_pos = s->options->cull_clipdist_mask &&
-                              !(b->shader->info.outputs_written & BITFIELD64_RANGE(VARYING_SLOT_CLIP_DIST0, 2)) &&
-                              !(b->shader->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_CLIP_VERTEX));
+      bool clip_against_pos = s->options->cull_clipdist_mask && !has_clipdist && !has_clipvertex;
       nir_def *pos[3][4];
 
       for (unsigned i = 0; i < s->num_vertices_per_primitive; i++) {
          /* Load X, Y, W position components. Z is loaded only if we clip against POS. */
          for (unsigned c = 0; c < 4; c == 1 && !clip_against_pos ? c += 2 : c++)
-            pos[i][c] = ac_nir_load_shared_gs_out(b, vtxptr[i], &s->out, VARYING_SLOT_POS, c);
+            pos[i][c] = ac_nir_load_shared_gs_out(b, vtxptr[i], raster_out, pos_slot, c);
       }
 
       nir_def *accepted_by_clipdist = nir_imm_true(b);
@@ -536,7 +567,7 @@ ngg_gs_cull_primitive(nir_builder *b, nir_def *tid_in_tg, nir_def *max_vtxcnt,
       if (s->options->cull_clipdist_mask) {
          nir_def *clipdist[3][8];
 
-         if (!(b->shader->info.outputs_written & BITFIELD64_RANGE(VARYING_SLOT_CLIP_DIST0, 2))) {
+         if (!has_clipdist) {
             /* Lower Pos or ClipVertex to clip distances. */
             nir_def *clipvertex[3][4];
 
@@ -544,7 +575,7 @@ ngg_gs_cull_primitive(nir_builder *b, nir_def *tid_in_tg, nir_def *max_vtxcnt,
             if (!clip_against_pos) {
                for (unsigned i = 0; i < s->num_vertices_per_primitive; i++) {
                   for (unsigned c = 0; c < 4; c++) {
-                     clipvertex[i][c] = ac_nir_load_shared_gs_out(b, vtxptr[i], &s->out,
+                     clipvertex[i][c] = ac_nir_load_shared_gs_out(b, vtxptr[i], raster_out,
                                                                   VARYING_SLOT_CLIP_VERTEX, c);
                   }
                }
@@ -563,8 +594,8 @@ ngg_gs_cull_primitive(nir_builder *b, nir_def *tid_in_tg, nir_def *max_vtxcnt,
             /* Load clip distances. */
             u_foreach_bit(c, s->options->cull_clipdist_mask) {
                for (unsigned i = 0; i < s->num_vertices_per_primitive; i++) {
-                  clipdist[i][c] = ac_nir_load_shared_gs_out(b, vtxptr[i], &s->out,
-                                                             VARYING_SLOT_CLIP_DIST0 + c / 4, c % 4);
+                  clipdist[i][c] = ac_nir_load_shared_gs_out(b, vtxptr[i], raster_out,
+                                                             clip_slot + c / 4, c % 4);
                }
             }
          }
@@ -595,7 +626,7 @@ ngg_gs_cull_primitive(nir_builder *b, nir_def *tid_in_tg, nir_def *max_vtxcnt,
       {
          /* clear the primflag if rejected */
          nir_store_shared(b, nir_imm_zero(b, 1, 8), out_vtx_lds_addr,
-                          .base = s->lds_offs_primflags);
+                          .base = s->lds_offs_primflags + rs);
 
          nir_store_var(b, primflag_var, nir_imm_int(b, 0), 1);
       }
@@ -622,7 +653,7 @@ ngg_gs_cull_primitive(nir_builder *b, nir_def *tid_in_tg, nir_def *max_vtxcnt,
          {
             nir_def *vtxptr = ngg_gs_out_vertex_addr(b, vtxidx, s);
             nir_def *vtx_primflag =
-               nir_load_shared(b, 1, 8, vtxptr, .base = s->lds_offs_primflags);
+               nir_load_shared(b, 1, 8, vtxptr, .base = s->lds_offs_primflags + s->raster_stream);
             vtx_primflag = nir_u2u32(b, vtx_primflag);
 
             /* if succeeding vertex is alive end of primitive vertex, need to set current
@@ -735,7 +766,7 @@ ngg_gs_build_streamout(nir_builder *b, lower_ngg_gs_state *s)
             ac_nir_ngg_build_streamout_vertex(b, info, stream, so_buffer,
                                        stream_buffer_offsets, i,
                                        exported_vtx_lds_addr[i],
-                                       &s->out);
+                                       &s->out[stream]);
          }
       }
       nir_pop_if(b, if_emit);
@@ -750,10 +781,9 @@ ngg_gs_finale(nir_builder *b, lower_ngg_gs_state *s)
    nir_def *max_prmcnt = max_vtxcnt; /* They are currently practically the same; both RADV and RadeonSI do this. */
    nir_def *out_vtx_lds_addr = ngg_gs_out_vertex_addr(b, tid_in_tg, s);
 
-   if (s->options->rasterizer_discard) {
-      /* Export nothing for rasterizer discard. There should be only XFB outputs in LDS after
-       * nir_remove_outputs.
-       */
+   if (s->options->rasterizer_discard ||
+       !(b->shader->info.gs.active_stream_mask & BITFIELD_BIT(s->raster_stream))) {
+      /* Export nothing for rasterizer discard or an inactive rasterized stream. */
       nir_if *if_wave_0 = nir_push_if(b, nir_ieq_imm(b, nir_load_subgroup_id(b), 0));
       {
          ac_nir_ngg_alloc_vertices_and_primitives(b, nir_imm_int(b, 0), nir_imm_int(b, 0),
@@ -782,7 +812,8 @@ ngg_gs_finale(nir_builder *b, lower_ngg_gs_state *s)
 
    /* Workgroup barrier already emitted, we can assume all GS output stores are done by now. */
 
-   nir_def *out_vtx_primflag_0 = ngg_gs_load_out_vtx_primflag(b, 0, tid_in_tg, out_vtx_lds_addr, max_vtxcnt, s);
+   nir_def *out_vtx_primflag_0 =
+      ngg_gs_load_out_vtx_primflag(b, s->raster_stream, tid_in_tg, out_vtx_lds_addr, max_vtxcnt, s);
 
    if (s->output_compile_time_known && b->shader->info.gs.vertices_out) {
       ngg_gs_emit_output(b, max_vtxcnt, max_prmcnt, tid_in_tg, out_vtx_lds_addr, tid_in_tg, out_vtx_primflag_0, s);
@@ -847,23 +878,29 @@ ac_nir_lower_ngg_gs(nir_shader *shader, const ac_nir_lower_ngg_options *options,
    assert(impl);
    bool streamout_enabled = shader->xfb_info && !options->disable_streamout;
 
+   const uint8_t raster_stream = options->rasterized_stream < 4 ? options->rasterized_stream : 0;
    lower_ngg_gs_state state = {
       .options = options,
       .ac = options->compiler_info,
       .impl = impl,
       .max_num_waves = DIV_ROUND_UP(options->max_workgroup_size, options->wave_size),
       .streamout_enabled = streamout_enabled,
+      .raster_stream = raster_stream,
+      .compact_vtx_idx_offset = (raster_stream + 1) & 3,
+      .out = calloc(4, sizeof(*state.out)),
       .lds_scratch_size = ac_ngg_get_scratch_lds_size(
          shader->info.stage, options->max_workgroup_size, options->wave_size, streamout_enabled,
          options->can_cull, options->compact_primitives),
    };
+   if (!state.out)
+      return false;
 
    if (!options->can_cull) {
       nir_gs_count_vertices_and_primitives(shader, state.const_out_vtxcnt,
                                            state.const_out_prmcnt, NULL, 4u);
       state.output_compile_time_known =
-         state.const_out_vtxcnt[0] == shader->info.gs.vertices_out &&
-         state.const_out_prmcnt[0] != -1 &&
+         state.const_out_vtxcnt[state.raster_stream] == shader->info.gs.vertices_out &&
+         state.const_out_prmcnt[state.raster_stream] != -1 &&
          shader->info.gs.vertices_out > 0;
    }
 
@@ -906,18 +943,25 @@ ac_nir_lower_ngg_gs(nir_shader *shader, const ac_nir_lower_ngg_options *options,
     * gathers output values, which must be done while lowering GS intrinsics and not before.
     */
    gather_output_stores(shader, &state);
-   ac_nir_compute_prerast_packed_output_info(&state.out);
-   state.lds_offs_primflags = state.out.total_packed_gs_out_size;
+   unsigned gs_out_offset = 0;
+   unsigned xfb_lds_offset = 0;
+   for (unsigned stream = 0; stream < 4; stream++) {
+      ac_nir_compute_prerast_packed_output_info_with_base(&state.out[stream], &gs_out_offset, &xfb_lds_offset);
+   }
+   state.lds_offs_primflags = gs_out_offset;
    /* Make the vertex size in LDS be an odd number of dwords (| 0x4) to reduce LDS bank conflicts. */
-   state.lds_bytes_per_gs_out_vertex = (state.out.total_packed_gs_out_size + 4 /*primflags*/) | 0x4;
+   state.lds_bytes_per_gs_out_vertex = (gs_out_offset + 4 /*primflags*/) | 0x4;
 
    lower_ngg_gs_intrinsics(shader, &state);
 
    if (state.streamout_enabled)
       ngg_gs_build_streamout(b, &state);
 
-   if (!state.vertex_count[0]) {
-      fprintf(stderr, "Could not find set_vertex_and_primitive_count for stream 0. This would hang your GPU.");
+   if ((shader->info.gs.active_stream_mask & BITFIELD_BIT(state.raster_stream)) &&
+       !state.vertex_count[state.raster_stream]) {
+      fprintf(stderr, "Could not find set_vertex_and_primitive_count for stream %u. This would hang your GPU.",
+              state.raster_stream);
+      free(state.out);
       abort();
    }
 
@@ -949,5 +993,6 @@ ac_nir_lower_ngg_gs(nir_shader *shader, const ac_nir_lower_ngg_options *options,
 
    *out_lds_vertex_size = state.lds_bytes_per_gs_out_vertex;
    *out_lds_scratch_size = state.lds_scratch_size;
+   free(state.out);
    return nir_progress(true, impl, nir_metadata_none);
 }

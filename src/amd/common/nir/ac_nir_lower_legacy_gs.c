@@ -11,7 +11,9 @@
 
 typedef struct {
    ac_nir_legacy_gs_info *out_info;
-   ac_nir_prerast_out out;
+   ac_nir_prerast_out *out; /* heap-allocated array of 4 streams */
+   uint64_t outputs_written[4];
+   uint16_t outputs_written_16bit[4];
 
    nir_def *vertex_count[4];
    nir_def *primitive_count[4];
@@ -21,7 +23,7 @@ static bool
 lower_legacy_gs_store_output(nir_builder *b, nir_intrinsic_instr *intrin,
                              lower_legacy_gs_state *s)
 {
-   ac_nir_gather_prerast_store_output_info(b, intrin, &s->out, true);
+   ac_nir_gather_gs_store_output_info(b, intrin, s->out, s->outputs_written, s->outputs_written_16bit, true);
    nir_instr_remove(&intrin->instr);
    return true;
 }
@@ -33,6 +35,11 @@ lower_legacy_gs_emit_vertex_with_counter(nir_builder *b, nir_intrinsic_instr *in
    b->cursor = nir_before_instr(&intrin->instr);
 
    unsigned stream = nir_intrinsic_stream_id(intrin);
+   if (stream >= 4 || !(b->shader->info.gs.active_stream_mask & (1 << stream))) {
+      nir_instr_remove(&intrin->instr);
+      return true;
+   }
+   ac_nir_prerast_out *stream_out = &s->out[stream];
    nir_def *vtxidx = intrin->src[0].ssa;
 
    nir_def *gsvs_ring = nir_load_ring_gsvs_amd(b, .stream_id = stream);
@@ -40,14 +47,14 @@ lower_legacy_gs_emit_vertex_with_counter(nir_builder *b, nir_intrinsic_instr *in
 
    unsigned offset = 0;
 
-   u_foreach_bit64_two_masks(slot, b->shader->info.outputs_written,
-                             VARYING_SLOT_VAR0_16BIT, b->shader->info.outputs_written_16bit) {
-      unsigned mask = ac_nir_gs_output_component_mask_with_stream(&s->out.infos[slot], stream);
-      nir_def **output = s->out.outputs[slot];
+   u_foreach_bit64_two_masks(slot, s->outputs_written[stream],
+                             VARYING_SLOT_VAR0_16BIT, s->outputs_written_16bit[stream]) {
+      unsigned mask = stream_out->infos[slot].components_mask;
+      nir_def **output = stream_out->outputs[slot];
 
       u_foreach_bit(c, mask) {
          /* The shader hasn't written this output yet. */
-         if (!output[c] || ac_nir_is_const_output(&s->out, slot, c))
+         if (!output[c] || ac_nir_is_const_output(stream_out, slot, c))
             continue;
 
          unsigned base = offset * b->shader->info.gs.vertices_out;
@@ -74,12 +81,13 @@ lower_legacy_gs_emit_vertex_with_counter(nir_builder *b, nir_intrinsic_instr *in
          offset += 4;
       }
 
-      /* Clear all outputs (they are undefined after emit_vertex) */
-      memset(s->out.outputs[slot], 0, sizeof(s->out.outputs[slot]));
+      /* Clear only this stream's outputs (they are undefined after emit_vertex) */
+      memset(stream_out->outputs[slot], 0, sizeof(stream_out->outputs[slot]));
    }
 
    assert(offset / 4 < 256);
-   s->out_info->num_components_per_stream[stream] = offset / 4;
+   s->out_info->num_components_per_stream[stream] =
+      MAX2(s->out_info->num_components_per_stream[stream], offset / 4);
 
    /* Signal vertex emission. */
    nir_sendmsg_amd(b, nir_load_gs_wave_id_amd(b),
@@ -142,7 +150,7 @@ gather_output_store_intrinsic(nir_builder *b, nir_intrinsic_instr *intrin, void 
    lower_legacy_gs_state *s = (lower_legacy_gs_state *) state;
 
    if (intrin->intrinsic == nir_intrinsic_store_output) {
-      ac_nir_gather_prerast_store_output_info(b, intrin, &s->out, false);
+      ac_nir_gather_gs_store_output_info(b, intrin, s->out, s->outputs_written, s->outputs_written_16bit, false);
       return true;
    }
 
@@ -159,10 +167,16 @@ bool
 ac_nir_lower_legacy_gs(nir_shader *nir, ac_nir_lower_legacy_gs_options *options,
                        nir_shader **gs_copy_shader, ac_nir_legacy_gs_info *out_info)
 {
-   lower_legacy_gs_state s = {out_info};
+   lower_legacy_gs_state s = {
+      .out_info = out_info,
+      .out = calloc(4, sizeof(*s.out)),
+   };
+   if (!s.out)
+      return false;
 
    gather_output_stores(nir, &s);
-   ac_nir_compute_prerast_packed_output_info(&s.out);
+   for (unsigned stream = 0; stream < 4; stream++)
+      ac_nir_compute_prerast_packed_output_info(&s.out[stream]);
 
    unsigned num_vertices_per_primitive = 0;
    switch (nir->info.gs.output_primitive) {
@@ -211,6 +225,7 @@ ac_nir_lower_legacy_gs(nir_shader *nir, ac_nir_lower_legacy_gs_options *options,
 
    nir_progress(progress, impl, nir_metadata_none);
 
-   *gs_copy_shader = ac_nir_create_gs_copy_shader(nir, options, &s.out);
+   *gs_copy_shader = ac_nir_create_gs_copy_shader(nir, options, s.out, s.outputs_written, s.outputs_written_16bit);
+   free(s.out);
    return true;
 }

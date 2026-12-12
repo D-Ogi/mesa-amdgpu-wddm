@@ -119,6 +119,15 @@ ac_nir_gather_prerast_store_output_info(nir_builder *b, nir_intrinsic_instr *int
                                         ac_nir_prerast_out *out, bool gather_values);
 
 void
+ac_nir_gather_gs_store_output_info(nir_builder *b, nir_intrinsic_instr *intrin,
+                                   ac_nir_prerast_out out[4], uint64_t outputs_written[4],
+                                   uint16_t outputs_written_16bit[4], bool gather_values);
+
+uint64_t
+ac_nir_gs_alias_raster_builtins(nir_builder *b, const nir_shader *gs_nir, unsigned stream,
+                                bool all_streams, ac_nir_prerast_out *out);
+
+void
 ac_nir_export_primitive(nir_builder *b, nir_def *prim, nir_def *row);
 
 void
@@ -287,12 +296,18 @@ ac_nir_repack_invocations_in_workgroup(nir_builder *b, nir_def **input_bool,
 void
 ac_nir_compute_prerast_packed_output_info(ac_nir_prerast_out *pr_out);
 
+void
+ac_nir_compute_prerast_packed_output_info_with_base(ac_nir_prerast_out *pr_out,
+                                                    unsigned *gs_out_offset,
+                                                    unsigned *xfb_lds_offset);
+
 unsigned
 ac_nir_gs_output_component_mask_with_stream(ac_nir_prerast_per_output_info *info, unsigned stream);
 
 nir_shader *
 ac_nir_create_gs_copy_shader(const nir_shader *gs_nir, ac_nir_lower_legacy_gs_options *options,
-                             ac_nir_prerast_out *out);
+                             ac_nir_prerast_out out[4], const uint64_t outputs_written[4],
+                             const uint16_t outputs_written_16bit[4]);
 
 #ifdef __cplusplus
 }

@@ -18,9 +18,11 @@ ac_nir_opt_varyings_preserving_gs_raster_map(nir_shader *producer, nir_shader *c
    /* The final immutable map, not stream zero's signature, chooses which GS
     * components feed the pixel shader. Inter-stage propagation/compaction would
     * bake in that wrong signature and relocate the reserved stream positions.
-    * Native Vulkan and all other stage pairs retain ordinary optimization. */
-   if (producer->info.stage == MESA_SHADER_GEOMETRY && producer->info.bc250_pgp_so_capture &&
-       consumer->info.stage == MESA_SHADER_FRAGMENT)
+    * Likewise, multi-stream GS stages reuse generic VARYING_SLOT_VAR* locations
+    * across streams and must not be compacted against stream 0 alone. */
+   if (producer->info.stage == MESA_SHADER_GEOMETRY &&
+       consumer->info.stage == MESA_SHADER_FRAGMENT &&
+       (producer->info.bc250_pgp_so_capture || (producer->info.gs.active_stream_mask & ~1u)))
       return 0;
    return nir_opt_varyings(producer, consumer, true, 0, 0, false);
 }
@@ -250,6 +252,9 @@ void ac_nir_gather_prerast_store_output_info(nir_builder *b, nir_intrinsic_instr
 
    const nir_io_semantics io_sem = nir_intrinsic_io_semantics(intrin);
    const unsigned slot = io_sem.location;
+   assert(slot < NUM_TOTAL_VARYING_SLOTS);
+   if (unlikely(slot >= NUM_TOTAL_VARYING_SLOTS))
+      return;
 
    nir_def *store_val = intrin->src[0].ssa;
    assert(store_val->bit_size == 16 || store_val->bit_size == 32);
@@ -365,6 +370,210 @@ void ac_nir_gather_prerast_store_output_info(nir_builder *b, nir_intrinsic_instr
          info->xfb_lds_components_mask |= write_mask;
       }
    }
+}
+
+void
+ac_nir_gather_gs_store_output_info(nir_builder *b, nir_intrinsic_instr *intrin,
+                                   ac_nir_prerast_out out[4], uint64_t outputs_written[4],
+                                   uint16_t outputs_written_16bit[4], bool gather_values)
+{
+   assert(intrin->intrinsic == nir_intrinsic_store_output);
+   assert(nir_src_is_const(intrin->src[1]) && !nir_src_as_uint(intrin->src[1]));
+
+   const nir_io_semantics io_sem = nir_intrinsic_io_semantics(intrin);
+   const unsigned slot = io_sem.location;
+   assert(slot < NUM_TOTAL_VARYING_SLOTS);
+   if (unlikely(slot >= NUM_TOTAL_VARYING_SLOTS))
+      return;
+
+   nir_def *store_val = intrin->src[0].ssa;
+   assert(store_val->bit_size == 16 || store_val->bit_size == 32);
+
+   unsigned component_offset = nir_intrinsic_component(intrin);
+   unsigned write_mask = nir_intrinsic_write_mask(intrin);
+   nir_alu_type src_type = nir_intrinsic_src_type(intrin);
+   assert(nir_alu_type_get_type_size(src_type) == store_val->bit_size);
+
+   b->cursor = nir_before_instr(&intrin->instr);
+
+   u_foreach_bit (i, write_mask) {
+      const unsigned stream = (io_sem.gs_streams >> (i * 2)) & 0x3;
+
+      if (!(b->shader->info.gs.active_stream_mask & (1 << stream)))
+         continue;
+
+      const unsigned c = component_offset + i;
+      ac_nir_prerast_out *stream_out = &out[stream];
+      nir_def **output = stream_out->outputs[slot];
+      nir_alu_type *type = stream_out->types[slot];
+      ac_nir_prerast_per_output_info *info = &stream_out->infos[slot];
+
+      if (slot >= VARYING_SLOT_VAR0_16BIT) {
+         if (outputs_written_16bit)
+            outputs_written_16bit[stream] |= BITFIELD_BIT(slot - VARYING_SLOT_VAR0_16BIT);
+      } else if (slot < 64) {
+         if (outputs_written)
+            outputs_written[stream] |= BITFIELD64_BIT(slot);
+      }
+
+      info->stream |= stream << (c * 2);
+      info->components_mask |= BITFIELD_BIT(c);
+      info->xfb_lds_components_mask |= BITFIELD_BIT(c);
+      if (io_sem.clamp)
+         info->clamp_components_mask |= BITFIELD_BIT(c);
+      if (!io_sem.no_varying)
+         info->as_varying_mask |= BITFIELD_BIT(c);
+      if (!io_sem.no_sysval_output)
+         info->as_sysval_mask |= BITFIELD_BIT(c);
+
+      nir_def *store_component = nir_channel(b, intrin->src[0].ssa, i);
+
+      if (!gather_values && !(info->nonconst_mask & BITFIELD_BIT(c))) {
+         nir_scalar s = nir_scalar_resolved(store_component, 0);
+
+         if (nir_scalar_is_const(s)) {
+            nir_const_value value = nir_scalar_as_const_value(s);
+            uint32_t *saved_value = &stream_out->const_values[slot][c];
+            uint32_t new_value;
+
+            if (store_component->bit_size == 16) {
+               if (io_sem.high_16bits)
+                  new_value = (*saved_value & 0xffff) | ((uint32_t)value.u16 << 16);
+               else
+                  new_value = (*saved_value & 0xffff0000) | value.u16;
+            } else {
+               new_value = value.u32;
+            }
+
+            if (!(info->const_mask & BITFIELD_BIT(c))) {
+               *saved_value = new_value;
+               info->const_mask |= BITFIELD_BIT(c);
+            } else if (*saved_value != new_value) {
+               info->const_mask &= ~BITFIELD_BIT(c);
+               info->nonconst_mask |= BITFIELD_BIT(c);
+            }
+         } else {
+            info->const_mask &= ~BITFIELD_BIT(c);
+            info->nonconst_mask |= BITFIELD_BIT(c);
+         }
+      }
+
+      if (store_val->bit_size == 16) {
+         if (gather_values) {
+            if (io_sem.high_16bits) {
+               nir_def *lo = output[c] ? nir_unpack_32_2x16_split_x(b, output[c]) : nir_imm_intN_t(b, 0, 16);
+               output[c] = nir_pack_32_2x16_split(b, lo, store_component);
+            } else {
+               nir_def *hi = output[c] ? nir_unpack_32_2x16_split_y(b, output[c]) : nir_imm_intN_t(b, 0, 16);
+               output[c] = nir_pack_32_2x16_split(b, store_component, hi);
+            }
+         }
+         type[c] = nir_type_uint32;
+      } else {
+         if (gather_values)
+            output[c] = store_component;
+         type[c] = src_type;
+      }
+   }
+}
+
+/* Alias builtins of streams 1-3 moved by ac_nir_lower_gs_stream_positions back onto
+ * their canonical raster slots (VARYING_SLOT_POS, LAYER, VIEWPORT, PRIMITIVE_ID,
+ * CLIP_DIST0..1). When all_streams is true (PGP capture copy shader), every stream
+ * exports the union of Layer/Viewport and max clip/cull counts across all streams.
+ * Otherwise, only stream's own moved builtins are aliased. */
+uint64_t
+ac_nir_gs_alias_raster_builtins(nir_builder *b, const nir_shader *gs_nir, unsigned stream,
+                                bool all_streams, ac_nir_prerast_out *out)
+{
+   const struct shader_info *info = &gs_nir->info;
+   uint64_t slots = 0;
+
+   if (stream > 0) {
+      const unsigned pos_slot = AC_NIR_GS_STREAM_POS_SLOT(stream);
+      if (out->infos[pos_slot].components_mask) {
+         memcpy(out->outputs[VARYING_SLOT_POS], out->outputs[pos_slot], sizeof(out->outputs[VARYING_SLOT_POS]));
+         out->infos[VARYING_SLOT_POS].as_sysval_mask |= out->infos[pos_slot].as_sysval_mask;
+         slots |= VARYING_BIT_POS;
+      }
+   }
+
+   const struct {
+      unsigned slot, component, mask;
+   } misc[] = {
+      {VARYING_SLOT_LAYER, 0, info->gs.stream_layer_mask},
+      {VARYING_SLOT_VIEWPORT, 1, info->gs.stream_viewport_mask},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(misc); i++) {
+      if (all_streams) {
+         if (!(info->outputs_written & BITFIELD64_BIT(misc[i].slot)) && !misc[i].mask)
+            continue;
+         nir_def *value = out->outputs[misc[i].slot][0];
+         if (stream) {
+            value = (misc[i].mask & BITFIELD_BIT(stream)) ?
+               out->outputs[AC_NIR_GS_STREAM_MISC_SLOT(stream)][misc[i].component] : NULL;
+         }
+         out->outputs[misc[i].slot][0] = value ? value : nir_imm_int(b, 0);
+         out->infos[misc[i].slot].as_sysval_mask |= 1;
+         slots |= BITFIELD64_BIT(misc[i].slot);
+      } else if (stream > 0 && (misc[i].mask & BITFIELD_BIT(stream))) {
+         nir_def *value = out->outputs[AC_NIR_GS_STREAM_MISC_SLOT(stream)][misc[i].component];
+         if (value) {
+            out->outputs[misc[i].slot][0] = value;
+            out->infos[misc[i].slot].as_sysval_mask |= 1;
+            out->infos[misc[i].slot].as_varying_mask |= 1;
+            slots |= BITFIELD64_BIT(misc[i].slot);
+         }
+      }
+   }
+
+   if (!all_streams && stream > 0) {
+      nir_def *prim_id = out->outputs[AC_NIR_GS_STREAM_MISC_SLOT(stream)][2];
+      if (prim_id) {
+         out->outputs[VARYING_SLOT_PRIMITIVE_ID][0] = prim_id;
+         out->infos[VARYING_SLOT_PRIMITIVE_ID].as_varying_mask |= 1;
+         slots |= VARYING_BIT_PRIMITIVE_ID;
+      }
+   }
+
+   const uint8_t *sizes = info->gs.stream_clip_cull;
+   if (all_streams) {
+      if (!sizes[1] && !sizes[2] && !sizes[3])
+         return slots;
+      unsigned max_clip = 0, max_cull = 0;
+      for (unsigned s = 0; s < 4; s++) {
+         max_clip = MAX2(max_clip, sizes[s] & 15);
+         max_cull = MAX2(max_cull, sizes[s] >> 4);
+      }
+      const unsigned clip = sizes[stream] & 15, cull = sizes[stream] >> 4;
+      const unsigned source = stream ? AC_NIR_GS_STREAM_CLIP_SLOT(stream) : VARYING_SLOT_CLIP_DIST0;
+      nir_def *values[8] = {0};
+      for (unsigned i = 0; i < max_clip + max_cull; i++) {
+         const bool is_clip = i < max_clip;
+         const unsigned index = is_clip ? i : clip + i - max_clip;
+         const bool written = is_clip ? i < clip : i - max_clip < cull;
+         nir_def *value = written ? out->outputs[source + index / 4][index % 4] : NULL;
+         values[i] = value ? value : nir_imm_float(b, 0);
+      }
+      for (unsigned i = 0; i < 8; i++) {
+         out->outputs[VARYING_SLOT_CLIP_DIST0 + i / 4][i % 4] = values[i];
+         if (values[i]) {
+            out->infos[VARYING_SLOT_CLIP_DIST0 + i / 4].as_sysval_mask |= BITFIELD_BIT(i % 4);
+            slots |= BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + i / 4);
+         }
+      }
+   } else if (stream > 0 && sizes[stream]) {
+      const unsigned clip = sizes[stream] & 15, cull = sizes[stream] >> 4;
+      const unsigned source = AC_NIR_GS_STREAM_CLIP_SLOT(stream);
+      for (unsigned i = 0; i < clip + cull && i < 8; i++) {
+         nir_def *value = out->outputs[source + i / 4][i % 4];
+         out->outputs[VARYING_SLOT_CLIP_DIST0 + i / 4][i % 4] = value ? value : nir_imm_float(b, 0);
+         out->infos[VARYING_SLOT_CLIP_DIST0 + i / 4].as_sysval_mask |= BITFIELD_BIT(i % 4);
+         out->infos[VARYING_SLOT_CLIP_DIST0 + i / 4].as_varying_mask |= BITFIELD_BIT(i % 4);
+         slots |= BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0 + i / 4);
+      }
+   }
+   return slots;
 }
 
 static nir_intrinsic_instr *
@@ -1650,33 +1859,48 @@ ac_nir_ngg_build_streamout_vertex(nir_builder *b, nir_xfb_info *info,
    }
 }
 
+/* Determine optimal output packing based on component masks, and set packed offsets
+ * starting from (*gs_out_offset, *xfb_lds_offset). Used sequentially across streams 0..3
+ * by NGG GS so each stream occupies disjoint LDS offsets within a vertex slot. */
+void
+ac_nir_compute_prerast_packed_output_info_with_base(ac_nir_prerast_out *pr_out,
+                                                    unsigned *gs_out_offset,
+                                                    unsigned *xfb_lds_offset)
+{
+   unsigned gs_off = *gs_out_offset;
+   unsigned xfb_off = *xfb_lds_offset;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(pr_out->infos); i++) {
+      assert(gs_off < BITFIELD_BIT(12));
+      assert(xfb_off < BITFIELD_BIT(12));
+      pr_out->infos[i].packed_slot_gs_out_offset = gs_off;
+      pr_out->infos[i].packed_slot_xfb_lds_offset = xfb_off;
+
+      if (pr_out->infos[i].components_mask & ~pr_out->infos[i].const_mask) {
+         gs_off += util_bitcount(pr_out->infos[i].components_mask &
+                                 ~pr_out->infos[i].const_mask) * 4;
+      }
+      if (pr_out->infos[i].xfb_lds_components_mask & ~pr_out->infos[i].const_mask) {
+         xfb_off += util_bitcount(pr_out->infos[i].xfb_lds_components_mask &
+                                  ~pr_out->infos[i].const_mask) * 4;
+      }
+   }
+
+   assert(gs_off < BITFIELD_BIT(16));
+   assert(xfb_off < BITFIELD_BIT(16));
+   pr_out->total_packed_gs_out_size = gs_off - *gs_out_offset;
+   pr_out->total_packed_xfb_lds_size = xfb_off - *xfb_lds_offset;
+   *gs_out_offset = gs_off;
+   *xfb_lds_offset = xfb_off;
+}
+
 /* Determine optimal output packing based on component masks, and set packed offsets. */
 void
 ac_nir_compute_prerast_packed_output_info(ac_nir_prerast_out *pr_out)
 {
    unsigned gs_out_offset = 0;
    unsigned xfb_lds_offset = 0;
-
-   for (unsigned i = 0; i < ARRAY_SIZE(pr_out->infos); i++) {
-      assert(gs_out_offset < BITFIELD_BIT(12));
-      assert(xfb_lds_offset < BITFIELD_BIT(12));
-      pr_out->infos[i].packed_slot_gs_out_offset = gs_out_offset;
-      pr_out->infos[i].packed_slot_xfb_lds_offset = xfb_lds_offset;
-
-      if (pr_out->infos[i].components_mask & ~pr_out->infos[i].const_mask) {
-         gs_out_offset += util_bitcount(pr_out->infos[i].components_mask &
-                                        ~pr_out->infos[i].const_mask) * 4;
-      }
-      if (pr_out->infos[i].xfb_lds_components_mask & ~pr_out->infos[i].const_mask) {
-         xfb_lds_offset += util_bitcount(pr_out->infos[i].xfb_lds_components_mask &
-                                         ~pr_out->infos[i].const_mask) * 4;
-      }
-   }
-
-   assert(gs_out_offset < BITFIELD_BIT(16));
-   assert(xfb_lds_offset < BITFIELD_BIT(16));
-   pr_out->total_packed_gs_out_size = gs_out_offset;
-   pr_out->total_packed_xfb_lds_size = xfb_lds_offset;
+   ac_nir_compute_prerast_packed_output_info_with_base(pr_out, &gs_out_offset, &xfb_lds_offset);
 }
 
 unsigned

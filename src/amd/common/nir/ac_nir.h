@@ -256,6 +256,7 @@ typedef struct {
     * can be dynamically disabled (e.g. during pipeline-statistics queries) without losing
     * hardware cull-distance evaluation. */
    bool export_cull_distances;
+   uint8_t rasterized_stream;
 
    /* VS */
    unsigned num_vertices_per_primitive;
@@ -437,6 +438,7 @@ typedef struct {
    bool has_param_exports;
    bool disable_streamout;
    bool force_vrs;
+   uint8_t rasterized_stream;
 } ac_nir_lower_legacy_gs_options;
 
 typedef struct {
