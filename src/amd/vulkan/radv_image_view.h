@@ -100,9 +100,9 @@ void radv_set_mutable_tex_desc_fields(struct radv_device *device, struct radv_im
 
 void radv_make_texture_descriptor(struct radv_device *device, struct radv_image *image, bool is_storage_image,
                                   VkImageViewType view_type, VkFormat vk_format, const VkComponentMapping *mapping,
-                                  unsigned first_level, unsigned last_level, unsigned first_layer, unsigned last_layer,
-                                  unsigned width, unsigned height, unsigned depth, float min_lod, uint32_t *state,
-                                  uint32_t *fmask_state, const struct ac_surf_nbc_view *nbc_view,
+                                  unsigned plane_id, unsigned first_level, unsigned last_level, unsigned first_layer,
+                                  unsigned last_layer, unsigned width, unsigned height, unsigned depth, float min_lod,
+                                  uint32_t *state, uint32_t *fmask_state, const struct ac_surf_nbc_view *nbc_view,
                                   const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
                                   bool gfx6_bc_1d_workaround, bool subsampled_rgb_border, bool upgraded_depth);
 

@@ -118,9 +118,9 @@ radv_find_pnext_const(const void *pNext, VkStructureType sType)
 void
 radv_make_texture_descriptor(struct radv_device *device, struct radv_image *image, bool is_storage_image,
                              VkImageViewType view_type, VkFormat vk_format, const VkComponentMapping *mapping,
-                             unsigned first_level, unsigned last_level, unsigned first_layer, unsigned last_layer,
-                             unsigned width, unsigned height, unsigned depth, float min_lod, uint32_t *state,
-                             uint32_t *fmask_state, const struct ac_surf_nbc_view *nbc_view,
+                             unsigned plane_id, unsigned first_level, unsigned last_level, unsigned first_layer,
+                             unsigned last_layer, unsigned width, unsigned height, unsigned depth, float min_lod,
+                             uint32_t *state, uint32_t *fmask_state, const struct ac_surf_nbc_view *nbc_view,
                              const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
                              bool gfx6_bc_1d_workaround, bool subsampled_rgb_border, bool upgraded_depth)
 {
@@ -199,8 +199,10 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
       array_pitch = 1;
    }
 
+   assert(plane_id < image->plane_count);
+
    const struct ac_texture_state tex_state = {
-      .surf = &image->planes[0].surface,
+      .surf = &image->planes[plane_id].surface,
       .format = format,
       .img_format = radv_format_to_pipe_format(image->vk.format),
       .width = width,
@@ -368,8 +370,8 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
    const bool upgraded_depth = unorm_depth_clamp && !is_storage_image && pdev->info.gfx_level >= GFX10 &&
                                vk_format == VK_FORMAT_D32_SFLOAT;
 
-   radv_make_texture_descriptor(device, image, is_storage_image, iview->vk.view_type, vk_format, components, hw_level,
-                                hw_level + iview->vk.level_count - 1, first_layer,
+   radv_make_texture_descriptor(device, image, is_storage_image, iview->vk.view_type, vk_format, components, plane_id,
+                                hw_level, hw_level + iview->vk.level_count - 1, first_layer,
                                 iview->vk.base_array_layer + iview->vk.layer_count - 1,
                                 vk_format_get_plane_width(image->vk.format, plane_id, extent.width),
                                 vk_format_get_plane_height(image->vk.format, plane_id, extent.height), extent.depth,
