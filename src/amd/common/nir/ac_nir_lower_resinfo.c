@@ -35,6 +35,26 @@ static nir_def *query_samples(nir_builder *b, nir_def *desc, enum glsl_sampler_d
       else
          samples = get_field(b, desc, 3, ~C_00A00C_LAST_LEVEL_GFX10);
       samples = nir_ishl(b, nir_imm_int(b, 1), samples);
+
+      /* Bit 0 of the unused MSAA MIN_LOD field encodes center sample locations. */
+      if (gfx_level >= GFX10) {
+         unsigned word, bit;
+         if (gfx_level >= GFX13) {
+            word = 5;
+            bit = ffs(~C_00A014_MIN_LOD_LO_GFX13) - 1;
+         } else if (gfx_level >= GFX12) {
+            word = 5;
+            bit = ffs(~C_00A014_MIN_LOD_LO_GFX12) - 1;
+         } else if (gfx_level >= GFX11) {
+            word = 5;
+            bit = ffs(~C_00A014_MIN_LOD_LO_GFX11) - 1;
+         } else {
+            word = 1;
+            bit = ffs(~C_00A004_MIN_LOD) - 1;
+         }
+         nir_def *center_flag = nir_ubfe_imm(b, nir_channel(b, desc, word), bit, 1);
+         samples = nir_ior(b, samples, nir_ishl_imm(b, center_flag, 16));
+      }
    } else {
       samples = nir_imm_int(b, 1);
    }

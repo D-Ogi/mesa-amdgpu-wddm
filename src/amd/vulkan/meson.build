@@ -677,6 +677,21 @@ if with_tests
     timeout : 5,
   )
   test(
+    'radv_msaa_center_sample_locs_test',
+    executable(
+      'radv_msaa_center_sample_locs_test',
+      files('tests/radv_msaa_center_sample_locs_test.c', 'radv_image_view.c'),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,
+                             inc_compiler, inc_util, include_directories('.', 'nir', '../compiler')],
+      link_with : [libamd_common],
+      dependencies : [dep_thread, idep_nir, idep_mesautil, idep_vulkan_runtime,
+                      idep_amd_generated_headers, idep_vulkan_util, idep_vulkan_wsi_headers, radv_deps],
+    ),
+    suite : ['compiler', 'nir', 'amd'],
+    timeout : 5,
+  )
+  test(
     'radv_96bit_cs_blit_test',
     executable(
       'radv_96bit_cs_blit_test',

@@ -424,6 +424,7 @@ struct ac_texture_state {
       const struct ac_surf_nbc_view *nbc_view;
       uint32_t uav3d : 1;
       uint32_t upgraded_depth : 1;
+      uint32_t center_sample_locations : 1;
    } gfx10;
 
    uint32_t dcc_enabled : 1;

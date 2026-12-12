@@ -149,6 +149,7 @@ void ac_nir_set_options(const struct ac_compiler_info *info, bool use_llvm,
    options->max_workgroup_count[1] = UINT16_MAX;
    options->max_workgroup_count[2] = UINT16_MAX;
    options->max_samples = 8;
+   options->texture_samples_has_extra_bits = info->gfx_level >= GFX10;
 
    /* Workaround for LLVM bug that crashes when using legacy fma on GFX12. */
 #if AMD_LLVM_AVAILABLE

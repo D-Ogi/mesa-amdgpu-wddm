@@ -884,6 +884,13 @@ typedef struct nir_shader_compiler_options {
    uint8_t max_samples;
 
    /**
+    * If set, texture_samples/image_samples may encode driver metadata in upper
+    * bits (above max_samples), so range analysis must not clamp their unsigned
+    * upper bound to max_samples before resinfo lowering.
+    */
+   bool texture_samples_has_extra_bits;
+
+   /**
     * Lower fmulz to `min(abs(a), abs(b)) == 0.0 ? 0.0 : a * b`.
     */
    bool lower_fmulz_with_abs_min;

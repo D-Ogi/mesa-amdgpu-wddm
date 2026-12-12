@@ -102,6 +102,13 @@ typedef struct VkImageViewSubsampledRgbBorderInfoMESA {
    VkBool32 rgbBorderOrder;
 } VkImageViewSubsampledRgbBorderInfoMESA;
 
+#define VK_STRUCTURE_TYPE_IMAGE_VIEW_CENTER_SAMPLE_LOCATIONS_INFO_MESA ((VkStructureType)0x4D455303)
+typedef struct VkImageViewCenterSampleLocationsInfoMESA {
+   VkStructureType sType;
+   const void *pNext;
+   VkBool32 centerSampleLocations;
+} VkImageViewCenterSampleLocationsInfoMESA;
+
 static const void *
 radv_find_pnext_const(const void *pNext, VkStructureType sType)
 {
@@ -122,7 +129,8 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
                              unsigned last_layer, unsigned width, unsigned height, unsigned depth, float min_lod,
                              uint32_t *state, uint32_t *fmask_state, const struct ac_surf_nbc_view *nbc_view,
                              const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
-                             bool gfx6_bc_1d_workaround, bool subsampled_rgb_border, bool upgraded_depth)
+                             bool gfx6_bc_1d_workaround, bool subsampled_rgb_border, bool upgraded_depth,
+                             bool center_sample_locations)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const bool create_2d_view_of_3d =
@@ -229,6 +237,7 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
             .nbc_view = nbc_view,
             .uav3d = array_pitch,
             .upgraded_depth = upgraded_depth,
+            .center_sample_locations = center_sample_locations && !is_storage_image && image->vk.samples > 1,
          },
       .dcc_enabled = radv_dcc_enabled(image, first_level),
       .tc_compat_htile_enabled = radv_tc_compat_htile_enabled(image, first_level),
@@ -284,7 +293,8 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
                                 const VkComponentMapping *components, bool is_storage_image, bool disable_compression,
                                 bool enable_compression, unsigned plane_id, unsigned descriptor_plane_id,
                                 const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
-                                bool gfx6_bc_1d_workaround, bool subsampled_rgb_border, bool unorm_depth_clamp)
+                                bool gfx6_bc_1d_workaround, bool subsampled_rgb_border, bool unorm_depth_clamp,
+                                bool center_sample_locations)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_image *image = iview->image;
@@ -369,6 +379,8 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
 
    const bool upgraded_depth = unorm_depth_clamp && !is_storage_image && pdev->info.gfx_level >= GFX10 &&
                                vk_format == VK_FORMAT_D32_SFLOAT;
+   const bool center_sample_locs = center_sample_locations && !is_storage_image && pdev->info.gfx_level >= GFX10 &&
+                                   image->vk.samples > 1;
 
    radv_make_texture_descriptor(device, image, is_storage_image, iview->vk.view_type, vk_format, components, plane_id,
                                 hw_level, hw_level + iview->vk.level_count - 1, first_layer,
@@ -378,7 +390,7 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
                                 iview->vk.min_lod, descriptor->plane_descriptors[descriptor_plane_id],
                                 descriptor_plane_id || is_storage_image ? NULL : descriptor->fmask_descriptor,
                                 &iview->nbc_view, sliced_3d, fmask_as_storage_image, gfx6_bc_1d_workaround,
-                                subsampled_rgb_border, upgraded_depth);
+                                subsampled_rgb_border, upgraded_depth, center_sample_locs);
 
    if (fmask_as_storage_image)
       return; /* the FMASK descriptor is complete now */
@@ -584,6 +596,10 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
    const VkImageViewUnormDepthClampInfoMESA *unorm_depth_clamp_info =
       radv_find_pnext_const(pCreateInfo->pNext, VK_STRUCTURE_TYPE_IMAGE_VIEW_UNORM_DEPTH_CLAMP_INFO_MESA);
    const bool unorm_depth_clamp = unorm_depth_clamp_info && unorm_depth_clamp_info->clampToUnorm;
+   const VkImageViewCenterSampleLocationsInfoMESA *center_sample_locations_info =
+      radv_find_pnext_const(pCreateInfo->pNext, VK_STRUCTURE_TYPE_IMAGE_VIEW_CENTER_SAMPLE_LOCATIONS_INFO_MESA);
+   const bool center_sample_locations =
+      center_sample_locations_info && center_sample_locations_info->centerSampleLocations;
 
    if (!extra_create_info || !extra_create_info->from_client)
       assert(pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
@@ -727,10 +743,10 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
       VkFormat format = vk_format_get_plane_format(iview->vk.view_format, i);
       radv_image_view_make_descriptor(iview, device, format, &pCreateInfo->components, false, disable_compression,
                                       enable_compression, iview->plane_id + i, i, NULL, false, false,
-                                      subsampled_rgb_border, unorm_depth_clamp);
+                                      subsampled_rgb_border, unorm_depth_clamp, center_sample_locations);
       radv_image_view_make_descriptor(iview, device, format, &pCreateInfo->components, true, disable_compression,
                                       enable_compression, iview->plane_id + i, i, sliced_3d, fmask_as_storage_image,
-                                      gfx6_bc_1d_workaround, subsampled_rgb_border, false);
+                                      gfx6_bc_1d_workaround, subsampled_rgb_border, false, false);
    }
 
    if (iview->vk.usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR)

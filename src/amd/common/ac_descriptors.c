@@ -626,7 +626,12 @@ ac_build_gfx10_texture_descriptor(const struct radeon_info *info, const struct a
    if (nbc_view && nbc_view->valid)
       max_mip = nbc_view->num_levels - 1;
 
-   const uint32_t min_lod_clamped = util_unsigned_fixed(CLAMP(state->min_lod, 0, 15), 8);
+   /* MSAA images have a single mip level and never use MIN_LOD. Bit 0 of MIN_LOD
+    * carries the center_sample_locations flag for ac_nir_lower_resinfo query_samples().
+    */
+   const uint32_t min_lod_clamped =
+      num_samples > 1 ? (state->gfx10.center_sample_locations ? 1u : 0u)
+                      : util_unsigned_fixed(CLAMP(state->min_lod, 0, 15), 8);
    if (info->gfx_level >= GFX11) {
       desc[1] |= S_00A004_MAX_MIP_GFX11(max_mip);
       desc[5] |= S_00A014_MIN_LOD_LO_GFX11(min_lod_clamped);
@@ -653,7 +658,9 @@ ac_build_gfx12_texture_descriptor(const struct radeon_info *info, const struct a
    const bool no_edge_clamp = state->num_levels > 1 &&
                               ((util_format_is_compressed(state->img_format) && !util_format_is_compressed(state->format)) ||
                                (util_format_is_subsampled_422(state->img_format) && !util_format_is_subsampled_422(state->format)));
-   const uint32_t min_lod_clamped = util_unsigned_fixed(CLAMP(state->min_lod, 0, 15), 8);
+   const uint32_t min_lod_clamped =
+      state->num_samples > 1 ? (state->gfx10.center_sample_locations ? 1u : 0u)
+                             : util_unsigned_fixed(CLAMP(state->min_lod, 0, 15), 8);
    const struct ac_surf_nbc_view *nbc_view = state->gfx10.nbc_view;
 
    uint32_t max_mip = state->num_samples > 1 ? util_logbase2(state->num_samples) : state->num_levels - 1;

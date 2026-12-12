@@ -1887,7 +1887,8 @@ get_intrinsic_uub(struct analysis_state *state, struct scalar_query q, uint32_t 
    }
 
    case nir_intrinsic_image_samples:
-      if (state->shader->options->max_samples > 0)
+      if (state->shader->options->max_samples > 0 &&
+          !state->shader->options->texture_samples_has_extra_bits)
          *result = state->shader->options->max_samples;
       break;
 
@@ -2246,7 +2247,9 @@ get_tex_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
 {
    nir_tex_instr *tex = nir_scalar_as_tex(q.scalar);
 
-   if (tex->op == nir_texop_texture_samples && state->shader->options->max_samples > 0)
+   if (tex->op == nir_texop_texture_samples &&
+       state->shader->options->max_samples > 0 &&
+       !state->shader->options->texture_samples_has_extra_bits)
       *result = state->shader->options->max_samples;
 }
 
