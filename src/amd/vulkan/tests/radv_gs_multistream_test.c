@@ -743,6 +743,107 @@ test_asymmetric_stream_builtins(const nir_shader_compiler_options *options)
    printf("ok  test_asymmetric_stream_builtins\n");
 }
 
+static void
+check_gs_max_vertices_case(const nir_shader_compiler_options *options, unsigned stream_mask,
+                           unsigned vertices_out, unsigned loop_iters,
+                           const unsigned expected[4], bool expect_total_var)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY, options, "gs_max_verts");
+   nir_shader *nir = b.shader;
+   nir->info.gs.input_primitive = MESA_PRIM_POINTS;
+   nir->info.gs.output_primitive = MESA_PRIM_POINTS;
+   nir->info.gs.vertices_in = 1;
+   nir->info.gs.vertices_out = vertices_out;
+   nir->info.gs.invocations = 1;
+   nir->info.gs.active_stream_mask = stream_mask;
+
+   for (unsigned iter = 0; iter < loop_iters; iter++) {
+      u_foreach_bit (s, stream_mask) {
+         nir_emit_vertex(&b, .stream_id = s);
+      }
+   }
+
+   CHECK(nir_lower_gs_intrinsics(nir, nir_lower_gs_intrinsics_per_stream));
+   nir_validate_shader(nir, "after nir_lower_gs_intrinsics (max_verts)");
+
+   bool saw_total_var = false;
+   nir_foreach_function_temp_variable (var, nir_shader_get_entrypoint(nir)) {
+      if (var->name && strcmp(var->name, "total_vertex_count") == 0)
+         saw_total_var = true;
+   }
+   CHECK(saw_total_var == expect_total_var);
+
+   /* Fold counters, phis, and dead control flow to fixed point. */
+   nir_lower_vars_to_ssa(nir);
+   bool progress;
+   do {
+      progress = false;
+      progress |= nir_opt_constant_folding(nir);
+      progress |= nir_opt_dead_cf(nir);
+      progress |= nir_opt_remove_phis(nir);
+      progress |= nir_opt_dce(nir);
+   } while (progress);
+   nir_validate_shader(nir, "after folding nir_lower_gs_intrinsics (max_verts)");
+
+   bool saw_set_count[4] = {false};
+   unsigned got_vtx[4] = {0};
+   unsigned got_prim[4] = {0};
+   unsigned emit_counts[4] = {0};
+   nir_foreach_block (block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_set_vertex_and_primitive_count) {
+            unsigned s = nir_intrinsic_stream_id(intr);
+            CHECK(s < 4);
+            if (s < 4) {
+               saw_set_count[s] = true;
+               CHECK(nir_src_is_const(intr->src[0]));
+               CHECK(nir_src_is_const(intr->src[1]));
+               got_vtx[s] = nir_src_as_uint(intr->src[0]);
+               got_prim[s] = nir_src_as_uint(intr->src[1]);
+            }
+         } else if (intr->intrinsic == nir_intrinsic_emit_vertex_with_counter) {
+            unsigned s = nir_intrinsic_stream_id(intr);
+            CHECK(s < 4);
+            if (s < 4) {
+               CHECK(nir_src_is_const(intr->src[0]));
+               CHECK(nir_src_as_uint(intr->src[0]) == emit_counts[s]);
+               emit_counts[s]++;
+            }
+         }
+      }
+   }
+
+   for (unsigned s = 0; s < 4; s++) {
+      CHECK(saw_set_count[s]);
+      CHECK(got_vtx[s] == expected[s]);
+      CHECK(got_prim[s] == expected[s]);
+      CHECK(emit_counts[s] == expected[s]);
+   }
+
+   ralloc_free(nir);
+}
+
+static void
+test_gs_max_vertices_across_streams(const nir_shader_compiler_options *options)
+{
+   /* ThreeStreamFourBuffer: loop=4, maxvertexcount=8 -> streams 0,1,2 get 3,3,2 (sum = 8). */
+   const unsigned exp_3stream[4] = { 3, 3, 2, 0 };
+   check_gs_max_vertices_case(options, 0x7, 8, 4, exp_3stream, true);
+
+   /* TwoStreamTwoBuffer: loop=10, maxvertexcount=6 -> streams 0,1 get 3,3 (sum = 6). */
+   const unsigned exp_2stream[4] = { 3, 3, 0, 0 };
+   check_gs_max_vertices_case(options, 0x3, 6, 10, exp_2stream, true);
+
+   /* Single-stream GS: no total_vertex_count variable, stream 0 capped at vertices_out. */
+   const unsigned exp_1stream[4] = { 5, 0, 0, 0 };
+   check_gs_max_vertices_case(options, 0x1, 5, 7, exp_1stream, false);
+
+   printf("ok  test_gs_max_vertices_across_streams\n");
+}
+
 int
 main(void)
 {
@@ -755,6 +856,7 @@ main(void)
    test_nir_xfb_and_vectorize_4stream(&nir_opts);
    test_xfb_vectorized_offset_distinct_streams(&nir_opts);
    test_asymmetric_stream_builtins(&nir_opts);
+   test_gs_max_vertices_across_streams(&nir_opts);
 
    const unsigned masks[] = { 0x3, 0x7, 0xf }; /* 2, 3, and 4 streams */
    for (unsigned m = 0; m < ARRAY_SIZE(masks); m++) {

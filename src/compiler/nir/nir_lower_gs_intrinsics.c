@@ -57,6 +57,7 @@
 struct state {
    nir_builder *builder;
    nir_variable *vertex_count_vars[NIR_MAX_XFB_STREAMS];
+   nir_variable *total_vertex_count_var;
    nir_variable *vtxcnt_per_prim_vars[NIR_MAX_XFB_STREAMS];
    nir_variable *primitive_count_vars[NIR_MAX_XFB_STREAMS];
    bool per_stream;
@@ -86,6 +87,8 @@ rewrite_emit_vertex(nir_intrinsic_instr *intrin, struct state *state)
    b->cursor = nir_before_instr(&intrin->instr);
    assert(state->vertex_count_vars[stream] != NULL);
    nir_def *count = nir_load_var(b, state->vertex_count_vars[stream]);
+   nir_def *total_count =
+      state->total_vertex_count_var ? nir_load_var(b, state->total_vertex_count_var) : count;
    nir_def *count_per_primitive;
 
    if (state->count_vtx_per_prim)
@@ -95,12 +98,14 @@ rewrite_emit_vertex(nir_intrinsic_instr *intrin, struct state *state)
    else
       count_per_primitive = nir_undef(b, 1, 32);
 
-   /* Create: if (vertex_count < max_vertices) and insert it.
+   /* Create: if (total_vertex_count < max_vertices) and insert it.
+    * Both SPIR-V OutputVertices and HLSL [maxvertexcount(N)] cap the sum of
+    * emitted vertices across all streams.
     *
     * The new if statement needs to be hooked up to the control flow graph
     * before we start inserting instructions into it.
     */
-   nir_push_if(b, nir_ilt_imm(b, count, b->shader->info.gs.vertices_out));
+   nir_push_if(b, nir_ilt_imm(b, total_count, b->shader->info.gs.vertices_out));
 
    nir_emit_vertex_with_counter(b, count, count_per_primitive, stream);
 
@@ -108,6 +113,12 @@ rewrite_emit_vertex(nir_intrinsic_instr *intrin, struct state *state)
    nir_store_var(b, state->vertex_count_vars[stream],
                  nir_iadd_imm(b, count, 1),
                  0x1); /* .x */
+
+   if (state->total_vertex_count_var) {
+      nir_store_var(b, state->total_vertex_count_var,
+                    nir_iadd_imm(b, total_count, 1),
+                    0x1); /* .x */
+   }
 
    if (state->count_vtx_per_prim) {
       /* Increment the per-primitive vertex count by 1 */
@@ -168,6 +179,13 @@ overwrite_incomplete_primitives(struct state *state, unsigned stream)
    nir_store_var(b, state->vertex_count_vars[stream],
                  nir_isub(b, vtxcnt_total, num_inc_vtx),
                  0x1); /* .x */
+
+   if (state->total_vertex_count_var) {
+      nir_def *total_all = nir_load_var(b, state->total_vertex_count_var);
+      nir_store_var(b, state->total_vertex_count_var,
+                    nir_isub(b, total_all, num_inc_vtx),
+                    0x1); /* .x */
+   }
 
    if (state->count_prims) {
       /* Number of incomplete primitives (0 or 1) */
@@ -420,6 +438,13 @@ nir_lower_gs_intrinsics(nir_shader *shader, nir_lower_gs_intrinsics_flags option
          if (count_vtx_per_prim)
             state.vtxcnt_per_prim_vars[i] = state.vtxcnt_per_prim_vars[0];
       }
+   }
+
+   if (per_stream &&
+       util_bitcount(shader->info.gs.active_stream_mask & BITFIELD_MASK(NIR_MAX_XFB_STREAMS)) > 1) {
+      state.total_vertex_count_var =
+         nir_local_variable_create(impl, glsl_uint_type(), "total_vertex_count");
+      nir_store_var(&b, state.total_vertex_count_var, nir_imm_int(&b, 0), 0x1);
    }
 
    nir_foreach_block_safe(block, impl)
