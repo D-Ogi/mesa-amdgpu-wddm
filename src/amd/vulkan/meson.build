@@ -645,6 +645,19 @@ if with_tests
     suite : ['amd'],
     timeout : 3,
   )
+  test(
+    'radv_gs_multistream_test',
+    executable(
+      'radv_gs_multistream_test',
+      files('tests/radv_gs_multistream_test.c'),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_compiler, inc_util],
+      link_with : [libamd_common],
+      dependencies : [dep_thread, idep_nir, idep_mesautil, idep_amd_generated_headers],
+    ),
+    suite : ['amd'],
+    timeout : 5,
+  )
   # The CPU NIR interpreter reports unsupported operations with exceptions.
   bc250_test_cpp_args = cpp_msvc_compat_args
   if cc.get_argument_syntax() == 'msvc'
