@@ -66,6 +66,10 @@ compare_is_not_vectorizable(nir_intrinsic_instr *a, nir_intrinsic_instr *b)
    if (sem0.medium_precision != sem1.medium_precision)
       return sem0.medium_precision > sem1.medium_precision ? 1 : -1;
 
+   /* Don't merge or DCE GS output stores belonging to different streams. */
+   if (sem0.gs_streams != sem1.gs_streams)
+      return sem0.gs_streams > sem1.gs_streams ? 1 : -1;
+
    /* Don't merge per-view attributes with non-per-view attributes. */
    if (sem0.per_view != sem1.per_view)
       return sem0.per_view > sem1.per_view ? 1 : -1;

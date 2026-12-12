@@ -37,7 +37,8 @@ nir_io_add_intrinsic_xfb_info(nir_shader *nir)
             continue;
 
          nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-         unsigned writemask = nir_intrinsic_write_mask(intr) << nir_intrinsic_component(intr);
+         unsigned component_offset = nir_intrinsic_component(intr);
+         unsigned writemask = nir_intrinsic_write_mask(intr) << component_offset;
 
          nir_io_xfb xfb;
          memset(&xfb, 0, sizeof(xfb));
@@ -46,6 +47,15 @@ nir_io_add_intrinsic_xfb_info(nir_shader *nir)
             nir_xfb_output_info *out = &nir->xfb_info->outputs[i];
             if (out->location == sem.location) {
                unsigned xfb_mask = writemask & out->component_mask;
+               if (nir->info.stage == MESA_SHADER_GEOMETRY) {
+                  const unsigned stream = nir->xfb_info->buffer_to_stream[out->buffer];
+                  unsigned stream_mask = 0;
+                  u_foreach_bit (comp, xfb_mask) {
+                     if (((sem.gs_streams >> ((comp - component_offset) * 2)) & 0x3) == stream)
+                        stream_mask |= BITFIELD_BIT(comp);
+                  }
+                  xfb_mask = stream_mask;
+               }
 
                /*fprintf(stdout, "output%u: buffer=%u, offset=%u, location=%u, "
                            "component_offset=%u, component_mask=0x%x, xfb_mask=0x%x, slots=%u\n",
