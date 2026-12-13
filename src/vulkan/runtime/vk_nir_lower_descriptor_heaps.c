@@ -684,6 +684,9 @@ lower_heaps_tex_deref(nir_builder *b, nir_tex_instr *tex, unsigned src_idx,
    bool non_uniform = false;
    bool is_sampler = new_type == nir_tex_src_sampler_heap_offset;
    nir_deref_instr *deref = nir_src_as_deref(tex->src[src_idx].src);
+   if (deref == NULL)
+      return false;
+
    nir_def *heap_offset = build_deref_heap_offset(b, deref, is_sampler, ctx,
                                                   &non_uniform);
    if (heap_offset != NULL) {
@@ -704,6 +707,8 @@ lower_heaps_samp_deref(nir_builder *b, nir_tex_instr *tex, unsigned src_idx,
                        struct heap_mapping_ctx *ctx)
 {
    nir_deref_instr *sampler = nir_src_as_deref(tex->src[src_idx].src);
+   if (sampler == NULL)
+      return false;
 
    const VkSamplerCreateInfo *embedded_sampler =
       get_deref_embedded_sampler(sampler, ctx);
@@ -729,12 +734,14 @@ lower_heaps_tex(nir_builder *b, nir_tex_instr *tex,
       nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
    bool progress = false;
 
-   progress |=
-      lower_heaps_tex_deref(b, tex, texture_src_idx,
-                           nir_tex_src_texture_heap_offset,
-                           &tex->texture_non_uniform, ctx);
+   if (texture_src_idx >= 0) {
+      progress |=
+         lower_heaps_tex_deref(b, tex, texture_src_idx,
+                               nir_tex_src_texture_heap_offset,
+                               &tex->texture_non_uniform, ctx);
+   }
 
-   if (nir_tex_instr_need_sampler(tex)) {
+   if (nir_tex_instr_need_sampler(tex) && sampler_src_idx >= 0) {
       progress |=
          lower_heaps_samp_deref(b, tex, sampler_src_idx,
                                 nir_tex_src_sampler_heap_offset,
@@ -746,27 +753,35 @@ lower_heaps_tex(nir_builder *b, nir_tex_instr *tex,
    if (nir_tex_instr_need_texture_2(tex)) {
       const int texture_2_src_idx =
          nir_tex_instr_src_index(tex, nir_tex_src_texture_2_deref);
+      if (texture_2_src_idx >= 0) {
+         progress |=
+            lower_heaps_tex_deref(b, tex, texture_2_src_idx,
+                                  nir_tex_src_texture_2_heap_offset,
+                                  &tex->texture_2_non_uniform, ctx);
+      }
+
       const int sampler_2_src_idx =
          nir_tex_instr_src_index(tex, nir_tex_src_sampler_2_deref);
-
-      progress |=
-         lower_heaps_tex_deref(b, tex, texture_2_src_idx,
-                              nir_tex_src_texture_2_heap_offset,
-                              &tex->texture_2_non_uniform, ctx);
-      progress |=
-         lower_heaps_samp_deref(b, tex, sampler_2_src_idx,
-                                nir_tex_src_sampler_2_heap_offset,
-                                &tex->sampler_2_non_uniform,
-                                &tex->embedded_sampler_2,
-                                &tex->sampler_2_index, ctx);
+      if (sampler_2_src_idx >= 0) {
+         progress |=
+            lower_heaps_samp_deref(b, tex, sampler_2_src_idx,
+                                   nir_tex_src_sampler_2_heap_offset,
+                                   &tex->sampler_2_non_uniform,
+                                   &tex->embedded_sampler_2,
+                                   &tex->sampler_2_index, ctx);
+      }
    }
 
    /* Remove unused sampler sources so we don't accidentally reference things
     * that don't actually exist.  The driver can add it back in if it really
     * needs it.
     */
-   if (progress && sampler_src_idx >= 0 && !nir_tex_instr_need_sampler(tex))
-      nir_tex_instr_remove_src(tex, sampler_src_idx);
+   if (progress && !nir_tex_instr_need_sampler(tex)) {
+      const int unused_sampler_src_idx =
+         nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+      if (unused_sampler_src_idx >= 0)
+         nir_tex_instr_remove_src(tex, unused_sampler_src_idx);
+   }
 
    return progress;
 }
@@ -776,6 +791,9 @@ lower_heaps_image(nir_builder *b, nir_intrinsic_instr *intrin,
                   struct heap_mapping_ctx *ctx, bool deref)
 {
    nir_deref_instr *image = nir_src_as_deref(intrin->src[0]);
+   if (image == NULL)
+      return false;
+
    bool is_non_uniform = false;
    nir_def *heap_offset = build_deref_heap_offset(b, image, false, ctx,
                                                   &is_non_uniform);

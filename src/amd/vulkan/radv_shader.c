@@ -532,7 +532,7 @@ nir_shader *
 radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
                          const struct radv_spirv_to_nir_options *options, bool is_internal)
 {
-   struct vk_sampler_state_array embedded_samplers;
+   struct vk_sampler_state_array embedded_samplers = {0};
    nir_shader *nir;
    bool progress;
 
@@ -941,7 +941,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
       return NULL;
    }
 
-   if (stage->key.descriptor_heap) {
+   if (stage->key.descriptor_heap && !stage->internal_nir) {
       const vk_nir_lower_descriptor_heaps_options heap_options = {
          .max_push_data_size = MAX_PUSH_CONSTANTS_SIZE,
          .lower_shader_record_index_to_non_uniform = true,
@@ -1055,26 +1055,28 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
       NIR_PASS(_, nir, radv_nir_lower_primitive_shading_rate, compiler_info->ac->gfx_level);
    }
 
-   /* Lower immutable/embedded sampler derefs to vec4. */
-   NIR_PASS(_, nir, radv_nir_lower_immediate_samplers, compiler_info, stage, &embedded_samplers);
+   if (!stage->internal_nir) {
+      /* Lower immutable/embedded sampler derefs to vec4. */
+      NIR_PASS(_, nir, radv_nir_lower_immediate_samplers, compiler_info, stage, &embedded_samplers);
 
-   progress = false;
+      progress = false;
 
-   struct radv_lower_ycbcr_state lower_ycbcr_state = {
-      .layout = &stage->layout,
-      .embedded_samplers = &embedded_samplers,
-   };
+      struct radv_lower_ycbcr_state lower_ycbcr_state = {
+         .layout = &stage->layout,
+         .embedded_samplers = &embedded_samplers,
+      };
 
-   /* Remove deref_cast(undefined) texture derefs in dead control flow before nir_vk_lower_ycbcr_tex.
-    * An earlier radv_optimize_nir() would have done this if optimisations_disabled=false.
-    */
-   if (stage->key.optimisations_disabled)
-      NIR_PASS(_, nir, nir_opt_dead_cf);
+      /* Remove deref_cast(undefined) texture derefs in dead control flow before nir_vk_lower_ycbcr_tex.
+       * An earlier radv_optimize_nir() would have done this if optimisations_disabled=false.
+       */
+      if (stage->key.optimisations_disabled)
+         NIR_PASS(_, nir, nir_opt_dead_cf);
 
-   NIR_PASS(progress, nir, nir_vk_lower_ycbcr_tex, ycbcr_conversion_lookup, &lower_ycbcr_state);
-   /* Gather info in the case that nir_vk_lower_ycbcr_tex might have emitted resinfo instructions. */
-   if (progress)
-      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      NIR_PASS(progress, nir, nir_vk_lower_ycbcr_tex, ycbcr_conversion_lookup, &lower_ycbcr_state);
+      /* Gather info in the case that nir_vk_lower_ycbcr_tex might have emitted resinfo instructions. */
+      if (progress)
+         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   }
 
    if (compiler_info->ac->has_cs_regalloc_hang_bug && mesa_shader_stage_is_compute(nir->info.stage)) {
       const uint32_t wg_size = nir->info.workgroup_size[0] * nir->info.workgroup_size[1] * nir->info.workgroup_size[2];
@@ -1089,8 +1091,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
       }
    }
 
-   if (stage->key.descriptor_heap)
-      vk_sampler_state_array_finish(&embedded_samplers);
+   vk_sampler_state_array_finish(&embedded_samplers);
 
    return nir;
 }

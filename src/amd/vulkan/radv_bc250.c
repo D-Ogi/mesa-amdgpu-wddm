@@ -2989,7 +2989,7 @@ static bool
 bc250_split_image_store(const nir_intrinsic_instr *in)
 {
    return in->intrinsic == nir_intrinsic_image_deref_store || in->intrinsic == nir_intrinsic_image_store ||
-          in->intrinsic == nir_intrinsic_bindless_image_store;
+          in->intrinsic == nir_intrinsic_bindless_image_store || in->intrinsic == nir_intrinsic_image_heap_store;
 }
 
 static bool

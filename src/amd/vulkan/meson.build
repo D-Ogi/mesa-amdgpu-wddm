@@ -750,6 +750,21 @@ if with_tests
     timeout : 5,
   )
   test(
+    'radv_descriptor_heap_reentry_test',
+    executable(
+      'radv_descriptor_heap_reentry_test',
+      files('tests/radv_descriptor_heap_reentry_test.c'),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,
+                             inc_compiler, inc_util, include_directories('.', 'nir', '../compiler')],
+      link_with : [libamd_common],
+      dependencies : [dep_thread, idep_nir, idep_mesautil, idep_vulkan_runtime,
+                      idep_amd_generated_headers, idep_vulkan_util, idep_vulkan_wsi_headers, radv_deps],
+    ),
+    suite : ['compiler', 'nir', 'amd'],
+    timeout : 5,
+  )
+  test(
     'radv_rtas_tools_vis_test',
     executable(
       'radv_rtas_tools_vis_test',
