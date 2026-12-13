@@ -3078,6 +3078,7 @@ RADV_BC250_THREAD bool radv_bc250_split_refused_retry;
 RADV_BC250_THREAD bool radv_bc250_split_piece_primid;
 RADV_BC250_THREAD bool radv_bc250_split_task_grid_fold;
 RADV_BC250_THREAD bool radv_bc250_split_folded;
+RADV_BC250_THREAD uint32_t radv_bc250_split_piece_zero_lds = UINT32_MAX;
 RADV_BC250_THREAD bool radv_bc250_owned_lds_direct;
 
 /* RADV_BC250_MESH_PIECE_PRIMID: the Mesh shader writes PrimitiveId, Layer or ViewportIndex as one
@@ -3316,9 +3317,10 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
     * x <= 65535. The flat launch order is unchanged. */
    bool fold = false;
    radv_bc250_split_folded = false;
+   radv_bc250_split_piece_zero_lds = UINT32_MAX;
    if (task) {
       struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
-      bool launch_ok = true, has_launch = false;
+      bool launch_ok = true, has_launch = false, all_z_const_one = true;
       nir_foreach_function_impl(impl, task) {
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
@@ -3342,6 +3344,7 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
                const bool y_ok = split_any_dims ? nir_unsigned_upper_bound(task, ranges, ys) <= 65535
                                                 : (nir_scalar_is_const(ys) && nir_scalar_as_uint(ys) == 1);
                const bool z_const_one = nir_scalar_is_const(zs) && nir_scalar_as_uint(zs) == 1;
+               all_z_const_one &= z_const_one;
                const bool z_ok = split_any_dims ? nir_unsigned_upper_bound(task, ranges, zs) <= 65535 : z_const_one;
                uint32_t upper = nir_unsigned_upper_bound(task, ranges, nir_scalar_chase_movs(nir_get_scalar(in->src[0].ssa, 0)));
                const bool x_ok = upper <= 65535 / pieces;
@@ -3353,6 +3356,8 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
          }
       }
       _mesa_hash_table_destroy(ranges, NULL);
+      if (fold && !all_z_const_one)
+         launch_ok = false;
       if (!launch_ok || !has_launch) {
          nir_print_shader(task, stderr);
          return bc250_split_reject("unproven task grid bound");
@@ -3736,6 +3741,21 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
    NIR_PASS(_, mesh, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
    nir_foreach_variable_with_modes(var, mesh, nir_var_mem_shared)
       assert(var->data.driver_location >= application_shared);
+   if (pieces > 1 && piece_select) {
+      /* Record piece_zero in an explicit LDS dword before radv_nir_lower_descriptors() so
+       * ac_nir_lower_ngg_mesh() can guard MS invocation queries without emitting load_push_constant. */
+      const unsigned piece_zero_lds = align(mesh->info.shared_size, 4);
+      mesh->info.shared_size = piece_zero_lds + 4;
+      b.cursor = nir_before_cf_list(&impl->body);
+      nir_def *piece_zero_lane = nir_load_local_invocation_index(&b);
+      nir_push_if(&b, nir_ieq_imm(&b, piece_zero_lane, 0));
+      nir_def *piece_zero_raw = bc250_split_flat_index(&b, pieces, true);
+      nir_def *is_piece_zero = nir_ieq_imm(&b, nir_umod_imm(&b, piece_zero_raw, pieces), 0);
+      nir_store_shared(&b, nir_b2i32(&b, is_piece_zero), nir_imm_int(&b, 0),
+                       .base = piece_zero_lds, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      radv_bc250_split_piece_zero_lds = piece_zero_lds;
+   }
    if (BC250_ENV_BOOL(BC250_TRACE_COMPILE, false))
       fprintf(stderr, "BC250 split shared layout: application=[0,%u) split=[%u,%u)\n",
               application_shared, application_shared, mesh->info.shared_size);
@@ -4908,7 +4928,8 @@ bc250_prepare_safe_pieces(struct radv_device *device, struct radv_graphics_pipel
    ms->bc250_split_mesh = true;
    ms->bc250_split_pieces = pieces;
    ms->bc250_split_flat_index = true;
-   ms->bc250_split_piece_select = false;
+   ms->bc250_split_piece_zero_lds = false;
+   ms->bc250_split_piece_zero_lds_addr = 0;
    pipeline->bc250_direct_split_pieces = pieces;
    pipeline->bc250_split_order_free = false;
    return true;
@@ -5922,7 +5943,9 @@ radv_bc250_prepare_task(struct radv_device *device,
          stages[MESA_SHADER_MESH].bc250_split_mesh = true;
          stages[MESA_SHADER_MESH].bc250_split_pieces = pieces;
          stages[MESA_SHADER_MESH].bc250_split_flat_index = true;
-         stages[MESA_SHADER_MESH].bc250_split_piece_select = device->compiler_info.key.bc250_split_prep_free;
+         stages[MESA_SHADER_MESH].bc250_split_piece_zero_lds = radv_bc250_split_piece_zero_lds != UINT32_MAX;
+         stages[MESA_SHADER_MESH].bc250_split_piece_zero_lds_addr =
+            radv_bc250_split_piece_zero_lds != UINT32_MAX ? radv_bc250_split_piece_zero_lds : 0;
          pipeline->bc250_direct_split_pieces = pieces;
          pipeline->bc250_split_order_free = order_free_fs;
          if (device->compiler_info.key.bc250_split_prep_free && device->bc250_env.trace_compile)
@@ -6081,7 +6104,8 @@ radv_bc250_prepare_task(struct radv_device *device,
       stages[MESA_SHADER_MESH].bc250_split_mesh = true;
       stages[MESA_SHADER_MESH].bc250_split_pieces = pieces;
       stages[MESA_SHADER_MESH].bc250_split_flat_index = radv_bc250_split_folded;
-      stages[MESA_SHADER_MESH].bc250_split_piece_select = false;
+      stages[MESA_SHADER_MESH].bc250_split_piece_zero_lds = false;
+      stages[MESA_SHADER_MESH].bc250_split_piece_zero_lds_addr = 0;
    }
    if (task->info.task_payload_size > 16384 || mesh->info.task_payload_size > 16384) {
       if (BC250_GETENV(BC250_TRACE_COMPILE))

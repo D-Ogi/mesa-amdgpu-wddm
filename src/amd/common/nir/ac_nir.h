@@ -374,8 +374,8 @@ typedef struct {
     * count MS invocations once on piece 0 instead of multiplying by pieces. */
    uint8_t bc250_split_pieces;
    bool bc250_split_flat_index;
-   bool bc250_split_piece_select;
-   uint32_t bc250_split_piece_offset;
+   bool bc250_split_piece_zero_lds;
+   uint32_t bc250_split_piece_zero_lds_addr;
    bool multiview;
    /* RADV_BC250_MESH_MULTIVIEW_VTX: the inserted multiview layer is a per-vertex output (GFX10.1 has no
     * layer field in the primitive export). */

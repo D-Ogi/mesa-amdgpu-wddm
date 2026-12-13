@@ -4,6 +4,7 @@
 #include "vulkan/vulkan_core.h"
 #include <stdbool.h>
 #include "radv_bc250_route.h"
+#include "radv_bc250_pipeline_plan.h"
 struct radv_device;
 struct radv_pipeline_layout;
 struct radv_graphics_pipeline;
@@ -207,9 +208,6 @@ radv_bc250_release_store(int *flag, int value)
 /* Byte offset of bc250_constants.split_piece / query_buf_va_lo. */
 #define RADV_BC250_SPLIT_PIECE_OFFSET 68
 
-/* Maximum number of split pieces for BC250 mesh replay splitting. */
-#define RADV_BC250_MAX_SPLIT_PIECES 16u
-
 extern RADV_BC250_THREAD bool radv_bc250_split_refused_retry;
 struct radv_shader_stage;
 bool radv_bc250_mesh_wave64_promotable(const struct radv_shader_stage *stage);
@@ -225,6 +223,8 @@ extern RADV_BC250_THREAD bool radv_bc250_owned_lds_direct;
 extern RADV_BC250_THREAD bool radv_bc250_split_task_grid_fold;
 /* Output of radv_bc250_split_mesh: true when task_grid_fold was applied (piece comes from workgroup_index). */
 extern RADV_BC250_THREAD bool radv_bc250_split_folded;
+/* Output of radv_bc250_split_mesh: LDS byte offset of piece-0 flag when piece_select && pieces > 1 (UINT32_MAX otherwise). */
+extern RADV_BC250_THREAD uint32_t radv_bc250_split_piece_zero_lds;
 /* bound_luid: the adapter LUID of a hosted instance (bc250_host.adapter_luid), whose board alone decides; NULL
  * for any other instance. */
 void radv_bc250_directmesh_env(const uint64_t *bound_luid);

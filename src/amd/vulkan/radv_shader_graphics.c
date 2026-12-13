@@ -259,8 +259,8 @@ radv_lower_ngg(const struct radv_compiler_info *compiler_info, struct radv_shade
       options.bc250_safe_stats = ngg_stage->bc250_safe_stats;
       options.bc250_split_pieces = ngg_stage->bc250_split_pieces;
       options.bc250_split_flat_index = ngg_stage->bc250_split_flat_index;
-      options.bc250_split_piece_select = ngg_stage->bc250_split_piece_select;
-      options.bc250_split_piece_offset = RADV_BC250_SPLIT_PIECE_OFFSET;
+      options.bc250_split_piece_zero_lds = ngg_stage->bc250_split_piece_zero_lds;
+      options.bc250_split_piece_zero_lds_addr = ngg_stage->bc250_split_piece_zero_lds_addr;
       options.bc250_safe_parallel = options.bc250_safe_fast || ngg_stage->bc250_safe_owned || (compiler_info->key.bc250_mesh_safe_parallel &&
                                    nir->info.mesh.max_primitives_out <= 85);
       if (ngg_stage->bc250_ordered_export) {

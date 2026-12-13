@@ -331,7 +331,8 @@ struct radv_shader_stage {
    /* Outputs of an attempt: */
    uint8_t bc250_split_pieces; /* Pieces of the split (0: not split). */
    bool bc250_split_flat_index; /* Split piece index comes from workgroup_index (direct_split or task_grid_fold). */
-   bool bc250_split_piece_select; /* Direct split prep-free push-constant piece selector. */
+   bool bc250_split_piece_zero_lds; /* Piece-0 flag stored in LDS by radv_bc250_split_mesh (prep-free piece_select). */
+   uint32_t bc250_split_piece_zero_lds_addr;
    bool bc250_lds_refused; /* Refused because the expanded outputs do not fit in LDS. */
    bool bc250_dead_shared; /* The expansion found dead shared-variable copies to drop. */
    bool bc250_expanded; /* Mesh outputs were staged by radv_bc250_expand_primitive_attributes. */

@@ -17,6 +17,8 @@
 #define RADV_BC250_PLAN_SPLIT (1u << 4)
 #define RADV_BC250_PLAN_EMPTY (1u << 5)
 #define RADV_BC250_PLAN_FLAGS 63u
+/* Maximum number of split pieces for BC250 mesh replay splitting. */
+#define RADV_BC250_MAX_SPLIT_PIECES 16u
 
 struct radv_bc250_pipeline_plan {
    uint32_t version;
@@ -60,7 +62,8 @@ radv_bc250_pipeline_plan_valid(const struct radv_bc250_pipeline_plan *plan)
    return plan->version == RADV_BC250_PIPELINE_PLAN_VERSION &&
           refs == plan->bary_ref_mask &&
           !(plan->flags & ~RADV_BC250_PLAN_FLAGS) && !plan->reserved &&
-          plan->direct_pieces <= 5 && plan->split_pieces <= 5 &&
+          plan->direct_pieces <= RADV_BC250_MAX_SPLIT_PIECES &&
+          plan->split_pieces <= RADV_BC250_MAX_SPLIT_PIECES &&
           (!(plan->flags & RADV_BC250_PLAN_SPLIT) || plan->split_pieces) &&
           (!task || (!plan->direct_pieces && plan->payload_stride >= 16 &&
                      plan->payload_stride <= ((plan->flags & RADV_BC250_PLAN_ORDERED) ? 65536 : 16384) &&

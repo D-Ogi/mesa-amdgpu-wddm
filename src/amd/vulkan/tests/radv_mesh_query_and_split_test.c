@@ -296,6 +296,87 @@ build_simple_task(uint32_t x, uint32_t y, uint32_t z, bool dynamic_xy)
 }
 
 static void
+strip_push_constants_for_test(nir_shader *shader)
+{
+   /* Simulate radv_nir_lower_descriptors() having already lowered every pre-NGG load_push_constant. */
+   nir_foreach_function_impl (impl, shader) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic != nir_intrinsic_load_push_constant)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def *val = nir_imm_zero(&b, in->def.num_components, in->def.bit_size);
+            nir_def_rewrite_uses(&in->def, val);
+            nir_instr_remove(instr);
+         }
+      }
+      nir_progress(true, impl, nir_metadata_none);
+   }
+}
+
+struct lowered_mesh_audit {
+   unsigned invoc_atomic;
+   unsigned prim_atomic;
+   unsigned load_wg_index;
+   unsigned load_wg_id;
+   unsigned load_push_const;
+   unsigned load_shared_at_addr;
+   bool found_mod;
+};
+
+static struct lowered_mesh_audit
+audit_lowered_mesh(nir_shader *mesh, unsigned expected_mod, uint32_t expected_lds_addr)
+{
+   struct lowered_mesh_audit a = {0};
+   nir_foreach_function_impl (impl, mesh) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               switch (in->intrinsic) {
+               case nir_intrinsic_atomic_add_shader_invocation_count_amd:
+                  a.invoc_atomic++;
+                  break;
+               case nir_intrinsic_atomic_add_gen_prim_count_amd:
+                  a.prim_atomic++;
+                  break;
+               case nir_intrinsic_load_workgroup_index:
+                  a.load_wg_index++;
+                  break;
+               case nir_intrinsic_load_workgroup_id:
+                  a.load_wg_id++;
+                  break;
+               case nir_intrinsic_load_push_constant:
+                  a.load_push_const++;
+                  break;
+               case nir_intrinsic_load_shared:
+                  if (expected_lds_addr != UINT32_MAX && nir_intrinsic_base(in) == expected_lds_addr)
+                     a.load_shared_at_addr++;
+                  break;
+               default:
+                  break;
+               }
+            } else if (instr->type == nir_instr_type_alu && expected_mod > 1) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if ((alu->op == nir_op_umod && nir_src_is_const(alu->src[1].src) &&
+                    nir_src_as_uint(alu->src[1].src) == expected_mod) ||
+                   (util_is_power_of_two_nonzero(expected_mod) && alu->op == nir_op_iand &&
+                    nir_src_is_const(alu->src[1].src) &&
+                    nir_src_as_uint(alu->src[1].src) == expected_mod - 1)) {
+                  a.found_mod = true;
+               }
+            }
+         }
+      }
+   }
+   return a;
+}
+
+static void
 test_split_mesh_invocation_query_guard(void)
 {
    struct ac_compiler_info ac = {.gfx_level = GFX10, .lds_size_per_workgroup = 65536};
@@ -307,42 +388,92 @@ test_split_mesh_invocation_query_guard(void)
       .has_ms_gs_invocations_query = true,
    };
 
-   /* Split into 4 pieces with flat index: invocation query must be guarded by umod(..., 4) == 0. */
+   /* 1. Split into 4 pieces with flat index (shader does NOT read workgroup_index itself):
+    *    must populate s->workgroup_index, guard by umod(..., 4) == 0, and leave ZERO unlowered
+    *    load_workgroup_index / load_workgroup_id / load_push_constant intrinsics. */
    nir_shader *mesh = build_simple_mesh(32, 32, false, false, false);
    radv_nir_lower_io(mesh);
    nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
    opts.bc250_split_pieces = 4;
    opts.bc250_split_flat_index = true;
+   opts.bc250_split_piece_zero_lds = false;
    bool scratch_ring = false;
    CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+   struct lowered_mesh_audit a = audit_lowered_mesh(mesh, 4, UINT32_MAX);
+   CHECK(a.invoc_atomic == 1);
+   CHECK(a.prim_atomic == 1);
+   CHECK(a.found_mod);
+   CHECK(a.load_wg_index == 0);
+   CHECK(a.load_wg_id == 0);
+   CHECK(a.load_push_const == 0);
+   ralloc_free(mesh);
 
-   bool found_invoc_atomic = false;
-   bool found_prim_atomic = false;
-   bool found_mod4 = false;
-   nir_foreach_function_impl (impl, mesh) {
-      nir_foreach_block (block, impl) {
-         nir_foreach_instr (instr, block) {
-            if (instr->type == nir_instr_type_intrinsic) {
-               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-               if (in->intrinsic == nir_intrinsic_atomic_add_shader_invocation_count_amd)
-                  found_invoc_atomic = true;
-               if (in->intrinsic == nir_intrinsic_atomic_add_gen_prim_count_amd)
-                  found_prim_atomic = true;
-            } else if (instr->type == nir_instr_type_alu) {
-               nir_alu_instr *alu = nir_instr_as_alu(instr);
-               if ((alu->op == nir_op_umod && nir_src_is_const(alu->src[1].src) &&
-                    nir_src_as_uint(alu->src[1].src) == 4) ||
-                   (alu->op == nir_op_iand && nir_src_is_const(alu->src[1].src) &&
-                    nir_src_as_uint(alu->src[1].src) == 3)) {
-                  found_mod4 = true;
-               }
-            }
-         }
-      }
-   }
-   CHECK(found_invoc_atomic);
-   CHECK(found_prim_atomic);
-   CHECK(found_mod4);
+   /* 2. Non-folded hybrid Task+Mesh split (pieces=3, bc250_split_flat_index=false) on GFX10:
+    *    uses s->workgroup_index % 3 == 0 without emitting unlowered load_workgroup_id. */
+   mesh = build_simple_mesh(32, 32, false, false, false);
+   radv_nir_lower_io(mesh);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   opts.bc250_split_pieces = 3;
+   opts.bc250_split_flat_index = false;
+   opts.bc250_split_piece_zero_lds = false;
+   CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+   a = audit_lowered_mesh(mesh, 3, UINT32_MAX);
+   CHECK(a.invoc_atomic == 1);
+   CHECK(a.prim_atomic == 1);
+   CHECK(a.found_mod);
+   CHECK(a.load_wg_index == 0);
+   CHECK(a.load_wg_id == 0);
+   CHECK(a.load_push_const == 0);
+   ralloc_free(mesh);
+
+   /* 3. Prep-free piece_select (bc250_split_prep_free): radv_bc250_split_mesh stores piece_zero
+    *    into LDS before descriptor lowering; ac_nir_lower_ngg_mesh reads it via load_shared and
+    *    leaves ZERO load_push_constant, ZERO load_workgroup_index, and ZERO load_workgroup_id. */
+   mesh = build_simple_mesh(64, 128, false, false, false);
+   nir_shader *fs = build_simple_fs(false, false, false, false);
+   unsigned pieces = 0;
+   CHECK(radv_bc250_split_mesh(mesh, NULL, fs, true, true, true, false, true, true, 64, 0, &pieces));
+   CHECK(pieces == 2);
+   CHECK(radv_bc250_split_piece_zero_lds != UINT32_MAX);
+   const uint32_t piece_zero_lds = radv_bc250_split_piece_zero_lds;
+   strip_push_constants_for_test(mesh);
+   radv_nir_lower_io(mesh);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   opts.bc250_split_pieces = pieces;
+   opts.bc250_split_flat_index = true;
+   opts.bc250_split_piece_zero_lds = true;
+   opts.bc250_split_piece_zero_lds_addr = piece_zero_lds;
+   CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+   a = audit_lowered_mesh(mesh, 0, piece_zero_lds);
+   CHECK(a.invoc_atomic == 1);
+   CHECK(a.prim_atomic == 1);
+   CHECK(a.load_shared_at_addr >= 1);
+   CHECK(a.load_wg_index == 0);
+   CHECK(a.load_wg_id == 0);
+   CHECK(a.load_push_const == 0);
+   ralloc_free(mesh);
+   ralloc_free(fs);
+
+   /* 4. GFX11 fast_launch_2 (s->workgroup_index == NULL): falls back to workgroup_id/num_workgroups
+    *    with ZERO load_workgroup_index and ZERO load_push_constant. */
+   struct ac_compiler_info ac11 = {.gfx_level = GFX11, .lds_size_per_workgroup = 65536};
+   ac_nir_lower_ngg_options opts11 = {
+      .compiler_info = &ac11,
+      .max_workgroup_size = 64,
+      .wave_size = 32,
+      .has_gen_prim_query = true,
+      .has_ms_gs_invocations_query = true,
+      .bc250_split_pieces = 4,
+      .bc250_split_flat_index = true,
+   };
+   mesh = build_simple_mesh(32, 32, false, false, false);
+   radv_nir_lower_io(mesh);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   CHECK(ac_nir_lower_ngg_mesh(mesh, &opts11, &scratch_ring));
+   a = audit_lowered_mesh(mesh, 4, UINT32_MAX);
+   CHECK(a.invoc_atomic == 1);
+   CHECK(a.load_wg_index == 0);
+   CHECK(a.load_push_const == 0);
    ralloc_free(mesh);
 }
 
@@ -440,7 +571,50 @@ test_split_mesh_pieces_above_5_and_task_grid_fold(void)
    CHECK(pieces == 8);
    ralloc_free(mesh);
    ralloc_free(task);
+
+   /* Multi-launch Task shader: one dynamic (cb_x, 1, 1) launch triggering fold plus a second
+    * launch with z == 2 MUST be rejected (cannot silently drop z > 1 under fold). */
+   mesh = build_simple_mesh(128, 256, false, false, false);
+   nir_builder tb = nir_builder_init_simple_shader(MESA_SHADER_TASK, &test_nir_options, "test_multi_launch_task");
+   tb.shader->info.workgroup_size[0] = 32;
+   tb.shader->info.workgroup_size[1] = 1;
+   tb.shader->info.workgroup_size[2] = 1;
+   nir_def *cond = nir_ine_imm(&tb, nir_load_push_constant(&tb, 1, 32, nir_imm_int(&tb, 0), .range = 4), 0);
+   nir_push_if(&tb, cond);
+   {
+      nir_def *dx = nir_load_push_constant(&tb, 1, 32, nir_imm_int(&tb, 4), .range = 4);
+      nir_launch_mesh_workgroups(&tb, nir_vec3(&tb, dx, nir_imm_int(&tb, 1), nir_imm_int(&tb, 1)));
+   }
+   nir_push_else(&tb, NULL);
+   {
+      nir_launch_mesh_workgroups(&tb, nir_imm_ivec3(&tb, 4, 1, 2));
+   }
+   nir_pop_if(&tb, NULL);
+   nir_shader_gather_info(tb.shader, nir_shader_get_entrypoint(tb.shader));
+   radv_bc250_split_task_grid_fold = true;
+   CHECK(!radv_bc250_split_mesh(mesh, tb.shader, fs, false, false, true, false, true, true, 64, 8, &pieces));
+   radv_bc250_split_task_grid_fold = false;
+   ralloc_free(mesh);
+   ralloc_free(tb.shader);
    ralloc_free(fs);
+
+   /* Pipeline plan cache validation: direct_pieces / split_pieces accept up to 16 and reject 17. */
+   struct radv_bc250_pipeline_plan plan = {
+      .version = RADV_BC250_PIPELINE_PLAN_VERSION,
+      .direct_pieces = RADV_BC250_MAX_SPLIT_PIECES,
+      .split_pieces = RADV_BC250_MAX_SPLIT_PIECES,
+      .flags = RADV_BC250_PLAN_SPLIT,
+   };
+   CHECK(radv_bc250_pipeline_plan_valid(&plan));
+   plan.direct_pieces = RADV_BC250_MAX_SPLIT_PIECES + 1;
+   CHECK(!radv_bc250_pipeline_plan_valid(&plan));
+   plan.direct_pieces = 0;
+   plan.flags = RADV_BC250_PLAN_TASK | RADV_BC250_PLAN_SPLIT;
+   plan.payload_stride = 64;
+   plan.split_pieces = RADV_BC250_MAX_SPLIT_PIECES;
+   CHECK(radv_bc250_pipeline_plan_valid(&plan));
+   plan.split_pieces = RADV_BC250_MAX_SPLIT_PIECES + 1;
+   CHECK(!radv_bc250_pipeline_plan_valid(&plan));
 }
 
 static void

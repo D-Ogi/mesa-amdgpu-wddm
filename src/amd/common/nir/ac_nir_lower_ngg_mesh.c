@@ -856,7 +856,11 @@ ms_emit_legacy_workgroup_index(nir_builder *b, lower_ngg_ms_state *s)
    assert(!BITSET_TEST(b->shader->info.system_values_read, SYSTEM_VALUE_WORKGROUP_ID));
 
    /* No need to do anything if the shader doesn't use the workgroup index. */
-   if (!BITSET_TEST(b->shader->info.system_values_read, SYSTEM_VALUE_WORKGROUP_INDEX))
+   const bool need_for_split_query =
+      s->options->has_ms_gs_invocations_query && s->options->bc250_split_pieces > 1 &&
+      !s->options->bc250_split_piece_zero_lds;
+   if (!need_for_split_query &&
+       !BITSET_TEST(b->shader->info.system_values_read, SYSTEM_VALUE_WORKGROUP_INDEX))
       return;
 
    b->cursor = nir_before_impl(b->impl);
@@ -1254,27 +1258,44 @@ ms_invocation_query(nir_builder *b,
    if (!s->options->has_ms_gs_invocations_query)
       return;
 
-   nir_def *cond = nir_ieq_imm(b, invocation_index, 0);
-   if (s->options->bc250_split_pieces > 1) {
-      nir_def *piece_zero;
-      if (s->options->bc250_split_piece_select) {
-         nir_def *select = nir_load_push_constant(b, 1, 32,
-                                                  nir_imm_int(b, s->options->bc250_split_piece_offset),
-                                                  .range = 4);
-         nir_def *wg_mod = nir_ieq_imm(b, nir_umod_imm(b, nir_load_workgroup_index(b), s->options->bc250_split_pieces), 0);
-         piece_zero = nir_bcsel(b, nir_ieq_imm(b, select, 0), wg_mod, nir_ieq_imm(b, select, 1));
-      } else {
-         nir_def *raw_x = s->options->bc250_split_flat_index
-                             ? nir_load_workgroup_index(b)
-                             : nir_channel(b, nir_load_workgroup_id(b), 0);
-         piece_zero = nir_ieq_imm(b, nir_umod_imm(b, raw_x, s->options->bc250_split_pieces), 0);
-      }
-      cond = nir_iand(b, cond, piece_zero);
-   }
-
-   nir_if *if_invocation_index_zero = nir_push_if(b, cond);
+   nir_if *if_invocation_index_zero = nir_push_if(b, nir_ieq_imm(b, invocation_index, 0));
    {
-      nir_if *if_pipeline_query = nir_push_if(b, nir_load_pipeline_stat_query_enabled_amd(b));
+      nir_def *cond = nir_load_pipeline_stat_query_enabled_amd(b);
+      if (s->options->bc250_split_pieces > 1) {
+         nir_def *piece_zero;
+         if (s->options->bc250_split_piece_zero_lds) {
+            /* Prep-free piece_select: lane 0 stored piece_zero into LDS before descriptor lowering. */
+            assert(s->options->bc250_split_piece_zero_lds_addr + 4 <= b->shader->info.shared_size);
+            nir_def *flag = nir_load_shared(b, 1, 32, nir_imm_int(b, 0),
+                                            .base = s->options->bc250_split_piece_zero_lds_addr,
+                                            .align_mul = 4);
+            piece_zero = nir_ine_imm(b, flag, 0);
+         } else {
+            /* Read the already-lowered workgroup index (populated by ms_emit_legacy_workgroup_index
+             * on !fast_launch_2). For non-folded Task+Mesh (x * pieces, y, z), workgroup_index % pieces
+             * equals workgroup_id.x % pieces because every higher-dimension stride is a multiple of pieces.
+             * On fast_launch_2 (s->workgroup_index == NULL), derive from native workgroup_id/num_workgroups. */
+            nir_def *wg_idx = s->workgroup_index;
+            if (!wg_idx) {
+               nir_def *wg_id = nir_load_workgroup_id(b);
+               if (!s->options->bc250_split_flat_index) {
+                  wg_idx = nir_channel(b, wg_id, 0);
+               } else {
+                  nir_def *num_wg = nir_load_num_workgroups(b);
+                  nir_def *nx = nir_channel(b, num_wg, 0);
+                  nir_def *ny = nir_channel(b, num_wg, 1);
+                  wg_idx = nir_iadd(b, nir_channel(b, wg_id, 0),
+                                    nir_imul(b, nx,
+                                             nir_iadd(b, nir_channel(b, wg_id, 1),
+                                                      nir_imul(b, nir_channel(b, wg_id, 2), ny))));
+               }
+            }
+            piece_zero = nir_ieq_imm(b, nir_umod_imm(b, wg_idx, s->options->bc250_split_pieces), 0);
+         }
+         cond = nir_iand(b, cond, piece_zero);
+      }
+
+      nir_if *if_pipeline_query = nir_push_if(b, cond);
       {
          /* Count API shader invocations; extra hardware waves are bookkeeping. */
          nir_atomic_add_shader_invocation_count_amd(b, nir_imm_int(b, s->api_workgroup_size));
@@ -3246,6 +3267,10 @@ emit_ms_finale(nir_builder *b, lower_ngg_ms_state *s)
    nir_block *last_block = nir_impl_last_block(b->impl);
    b->cursor = nir_after_block(last_block);
 
+   /* Count API mesh shader invocations once after the API body and legacy workgroup_index
+    * setup have executed, before autocull branches into two epilogues. */
+   ms_invocation_query(b, nir_load_local_invocation_index(b), s);
+
    /* RADV_BC250_MESH_CULLDIST_CULL: the cull distances are not exported, so the shader culls
     * with them on every draw (VS NGG culling: "If cull distances are present, always cull in
     * the shader"); the runtime switch-off branch below would export triangles the hardware
@@ -3287,12 +3312,8 @@ static void
 handle_smaller_ms_api_workgroup(nir_builder *b,
                                 lower_ngg_ms_state *s)
 {
-   if (s->api_workgroup_size >= s->hw_workgroup_size) {
-      /* The smaller-workgroup wrapper below also emits query accounting.
-       * Full workgroups need the same accounting without that wrapper. */
-      ms_invocation_query(b, nir_load_local_invocation_index(b), s);
+   if (s->api_workgroup_size >= s->hw_workgroup_size)
       return;
-   }
 
    /* Handle barriers manually when the API workgroup
     * size is less than the HW workgroup size.
@@ -3443,8 +3464,6 @@ handle_smaller_ms_api_workgroup(nir_builder *b,
                                .memory_semantics = NIR_MEMORY_ACQ_REL,
                                .memory_modes = nir_var_shader_out | nir_var_mem_shared);
       }
-
-      ms_invocation_query(b, invocation_index, s);
    }
    nir_pop_if(b, if_has_api_ms_invocation);
 
