@@ -10154,7 +10154,11 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
 
       cmd_buffer->state.inherited_pipeline_statistics = pBeginInfo->pInheritanceInfo->pipelineStatistics;
 
-      if (cmd_buffer->state.inherited_pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT)
+      if ((cmd_buffer->state.inherited_pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT) ||
+          (pdev->emulate_mesh_shader_queries &&
+           (cmd_buffer->state.inherited_pipeline_statistics &
+            (VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
+             VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT))))
          cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
 
       cmd_buffer->state.inherited_occlusion_queries = pBeginInfo->pInheritanceInfo->occlusionQueryEnable;
@@ -15195,13 +15199,10 @@ radv_get_ngg_state_query(struct radv_cmd_buffer *cmd_buffer)
    const struct radv_physical_device *pdev = radv_device_physical(device);
    enum radv_shader_query_state shader_query_state = radv_shader_query_none;
 
-   /* BD-119: below GFX11 every emulated shader-query counter is a GDS atomic
-    * (radv_nir_lower_abi.c, nir_gds_atomic_add_amd), and a submission that performs a GDS access on a
-    * winsys without a GDS partition does not retire (radeon_winsys::supports_gds). Leaving the state
-    * at none means the shader takes no such branch, so the affected statistic reads 0 instead of
-    * hanging the GPU. This covers the inherited-statistics route as well, which can enable the state
-    * with no query pool of ours involved. */
-   if (!radv_bc250_gds_available(device) && pdev->info.gfx_level < GFX11)
+   /* When shader queries write to VRAM shader_query_buf, never enable shader-side atomics unless
+    * a query buffer has been allocated on this command buffer (guards secondary command buffers
+    * with inherited pipeline statistics against dereferencing VA 0). */
+   if (radv_use_shader_query_buf(pdev) && !cmd_buffer->state.shader_query_buf_va)
       return shader_query_state;
 
    /* By default shader queries are disabled but they are enabled if the command buffer has active GDS
@@ -15242,8 +15243,10 @@ radv_emit_ngg_state(struct radv_cmd_buffer *cmd_buffer)
       SET_SGPR_FIELD(NGG_STATE_NO16_PASS,
                      cmd_buffer->state.no16_draw == RADV_NO16_DRAW_SPLIT16 && cmd_buffer->state.no16_pass);
 
-   const uint64_t query_va = pdev->info.gfx_level >= GFX11 ? cmd_buffer->state.shader_query_buf_va
-                                                           : cmd_buffer->state.bc250_safe_stats_buf_va;
+   const uint64_t query_va =
+      (last_vgt_shader->info.stage == MESA_SHADER_MESH && last_vgt_shader->info.ms.bc250_safe_stats)
+         ? cmd_buffer->state.bc250_safe_stats_buf_va
+         : (radv_use_shader_query_buf(pdev) ? cmd_buffer->state.shader_query_buf_va : 0);
 
    radeon_begin(cmd_buffer->cs);
    if (pdev->info.gfx_level >= GFX12) {
@@ -15326,25 +15329,32 @@ radv_emit_task_state(struct radv_cmd_buffer *cmd_buffer)
       return;
 
    const uint32_t task_state_offset = radv_get_user_sgpr_loc(task_shader, AC_UD_TASK_STATE);
+   const uint32_t query_buf_va_offset = radv_get_user_sgpr_loc(task_shader, AC_UD_NGG_QUERY_BUF_VA);
    enum radv_shader_query_state shader_query_state = radv_shader_query_none;
 
-   if (!task_state_offset)
+   if (!task_state_offset && !query_buf_va_offset)
       return;
 
    /* By default shader queries are disabled but they are enabled if the command buffer has active ACE
     * queries or if it's a secondary command buffer that inherits the number of task shader
-    * invocations query. BD-119: not below GFX11 without a GDS partition, see radv_get_ngg_state_query.
+    * invocations query. When shader_query_buf is used, require an allocated buffer VA.
     */
-   if ((radv_bc250_gds_available(device) || pdev->info.gfx_level >= GFX11) &&
+   if ((!radv_use_shader_query_buf(pdev) || cmd_buffer->state.shader_query_buf_va) &&
        (cmd_buffer->state.active_pipeline_ace_queries ||
         (cmd_buffer->state.inherited_pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT)))
       shader_query_state |= radv_shader_query_pipeline_stat;
 
    radeon_begin(cmd_buffer->gang.cs);
    if (pdev->info.gfx_level >= GFX12) {
-      gfx12_push_sh_reg(task_state_offset, shader_query_state);
+      if (task_state_offset)
+         gfx12_push_sh_reg(task_state_offset, shader_query_state);
+      if (query_buf_va_offset)
+         gfx12_push_sh_reg(query_buf_va_offset, cmd_buffer->state.shader_query_buf_va);
    } else {
-      radeon_set_sh_reg(task_state_offset, shader_query_state);
+      if (task_state_offset)
+         radeon_set_sh_reg(task_state_offset, shader_query_state);
+      if (query_buf_va_offset)
+         radeon_set_sh_reg(query_buf_va_offset, cmd_buffer->state.shader_query_buf_va);
    }
    radeon_end();
 }

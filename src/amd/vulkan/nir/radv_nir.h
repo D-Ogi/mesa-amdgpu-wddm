@@ -37,7 +37,8 @@ bool radv_nir_lower_point_rounding(nir_shader *shader, enum amd_gfx_level gfx_le
 bool radv_nir_tex_is_msaa_fbfetch(const nir_tex_instr *tex);
 
 bool radv_nir_lower_abi(nir_shader *shader, enum amd_gfx_level gfx_level, const struct radv_shader_stage *stage,
-                        const struct radv_graphics_state_key *gfx_state, uint32_t address32_hi);
+                        const struct radv_graphics_state_key *gfx_state, uint32_t address32_hi,
+                        bool use_shader_query_buf);
 
 bool radv_nir_lower_hit_attrib_derefs(nir_shader *shader);
 

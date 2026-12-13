@@ -1507,11 +1507,9 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       .multiviewMeshShader = taskmesh_en ||
          (pdev->bc250_native_mesh && BC250_ENV_BOOL_P(RADV_BC250_EXPOSE_MULTIVIEW_MESH, false)),
       .primitiveFragmentShadingRateMeshShader = taskmesh_en,
-      /* BC250 counts MESH/TASK invocations through GDS snapshots (v8). */
-      /* Replay splitting does not yet preserve mesh-invocation queries. */
-      /* DirectMesh counts MESH/TASK invocations through GDS snapshots. This port keeps the feature
-       * off: our KMD is the single owner of GDS state and no witness measures it. */
-      .meshShaderQueries = false,
+      /* Emulated shader queries use VRAM shader_query_buf on GFX11+ and on winsys without GDS
+       * (radv_use_shader_query_buf), and GDS on GFX10/GFX10.3 winsys with GDS. */
+      .meshShaderQueries = radv_mesh_enabled(pdev),
 
       /* VK_EXT_depth_clip_control */
       .depthClipControl = true,
@@ -3163,7 +3161,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
 
    pdev->emulate_ngg_gs_query_pipeline_stat = pdev->use_ngg && pdev->info.gfx_level < GFX11;
 
-   pdev->emulate_mesh_shader_queries = pdev->info.gfx_level == GFX10_3;
+   pdev->emulate_mesh_shader_queries = pdev->info.gfx_level == GFX10_3 || pdev->bc250_native_mesh;
 
    /* PKT3_LOAD_SH_REG_INDEX is supported on GFX8+, but it hangs with compute queues until GFX10.3. */
    /* Native mesh support does not make this packet safe on GFX10 ACE.

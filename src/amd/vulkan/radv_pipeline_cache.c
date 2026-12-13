@@ -544,7 +544,7 @@ radv_graphics_pipeline_cache_search(struct radv_device *device, struct vk_pipeli
        (pipeline->active_stages & VK_SHADER_STAGE_MESH_BIT_EXT)) {
       const struct radv_bc250_cached_plan *plan = pipeline_obj->data;
       if (pipeline_obj->data_size != sizeof(*plan) ||
-          plan->version != RADV_BC250_PLAN_VERSION || plan->direct_pieces > 5) {
+          plan->version != RADV_BC250_PLAN_VERSION || plan->direct_pieces > RADV_BC250_MAX_SPLIT_PIECES) {
          vk_pipeline_cache_object_unref(&device->vk, &pipeline_obj->base);
          return false;
       }

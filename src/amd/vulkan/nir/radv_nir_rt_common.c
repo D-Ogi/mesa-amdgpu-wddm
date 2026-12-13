@@ -113,13 +113,16 @@ intersect_ray_amd_software_box(const struct radv_compiler_info *compiler_info, n
 
       /* node->children[i] -> uint */
       nir_def *child_index = nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, child_offset), .align_mul = 64,
-                                             .align_offset = child_offset % 64);
+                                             .align_offset = child_offset % 64,
+                                             .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
       /* node->coords[i][0], node->coords[i][1] -> vec3 */
       nir_def *node_coords[2] = {
          nir_load_global(b, 3, 32, nir_iadd_imm(b, node_addr, coord_offsets[0]), .align_mul = 64,
-                         .align_offset = coord_offsets[0] % 64),
+                         .align_offset = coord_offsets[0] % 64,
+                         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
          nir_load_global(b, 3, 32, nir_iadd_imm(b, node_addr, coord_offsets[1]), .align_mul = 64,
-                         .align_offset = coord_offsets[1] % 64),
+                         .align_offset = coord_offsets[1] % 64,
+                         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
       };
 
       /* If x of the aabb min is NaN, then this is an inactive aabb.
@@ -217,11 +220,14 @@ intersect_ray_amd_software_tri(const struct radv_compiler_info *compiler_info, n
    /* node->coords[0], node->coords[1], node->coords[2] -> vec3 */
    nir_def *node_coords[3] = {
       nir_load_global(b, 3, 32, nir_iadd_imm(b, node_addr, coord_offsets[0]), .align_mul = 64,
-                      .align_offset = coord_offsets[0] % 64),
+                      .align_offset = coord_offsets[0] % 64,
+                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
       nir_load_global(b, 3, 32, nir_iadd_imm(b, node_addr, coord_offsets[1]), .align_mul = 64,
-                      .align_offset = coord_offsets[1] % 64),
+                      .align_offset = coord_offsets[1] % 64,
+                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
       nir_load_global(b, 3, 32, nir_iadd_imm(b, node_addr, coord_offsets[2]), .align_mul = 64,
-                      .align_offset = coord_offsets[2] % 64),
+                      .align_offset = coord_offsets[2] % 64,
+                      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
    };
 
    nir_variable *result = nir_variable_create(b->shader, nir_var_shader_temp, vec4_type, "result");
@@ -447,7 +453,8 @@ radv_load_vertex_position(const struct radv_compiler_info *compiler_info, nir_bu
       uint32_t offset = ROUND_DOWN_TO(RADV_GFX12_PRIMITIVE_NODE_HEADER_SIZE / 8, 4) + index * 3 * sizeof(float);
       nir_def *data[4];
       for (uint32_t i = 0; i < ARRAY_SIZE(data); i++) {
-         data[i] = nir_load_global(b, 1, 32, nir_iadd_imm(b, primitive_addr, offset));
+         data[i] = nir_load_global(b, 1, 32, nir_iadd_imm(b, primitive_addr, offset),
+                                   .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
          offset += 4;
       }
 
@@ -464,7 +471,8 @@ radv_load_vertex_position(const struct radv_compiler_info *compiler_info, nir_bu
    }
 
    uint32_t offset = index * 3 * sizeof(float);
-   return nir_load_global(b, 3, 32, nir_iadd_imm(b, primitive_addr, offset));
+   return nir_load_global(b, 3, 32, nir_iadd_imm(b, primitive_addr, offset),
+                          .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 }
 
 void
@@ -477,7 +485,8 @@ radv_load_wto_matrix(const struct radv_compiler_info *compiler_info, nir_builder
 
    for (unsigned i = 0; i < 3; ++i) {
       out[i] = nir_load_global(b, 4, 32, nir_iadd_imm(b, instance_addr, offset + i * 16), .align_mul = 64,
-                               .align_offset = (offset + i * 16) % 64);
+                               .align_offset = (offset + i * 16) % 64,
+                               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    }
 }
 
@@ -492,7 +501,8 @@ radv_load_otw_matrix(const struct radv_compiler_info *compiler_info, nir_builder
 
    for (unsigned i = 0; i < 3; ++i) {
       out[i] = nir_load_global(b, 4, 32, nir_iadd_imm(b, instance_addr, offset + i * 16), .align_mul = 64,
-                               .align_offset = (offset + i * 16) % 64);
+                               .align_offset = (offset + i * 16) % 64,
+                               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    }
 }
 
@@ -503,13 +513,15 @@ radv_load_custom_instance(const struct radv_compiler_info *compiler_info, nir_bu
       return nir_load_global(b, 1, 32,
                              nir_iadd_imm(b, instance_addr,
                                           sizeof(struct radv_gfx12_instance_node) +
-                                             offsetof(struct radv_gfx12_instance_node_user_data, custom_instance)));
+                                             offsetof(struct radv_gfx12_instance_node_user_data, custom_instance)),
+                             .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    }
 
    return nir_iand_imm(
       b,
       nir_load_global(
-         b, 1, 32, nir_iadd_imm(b, instance_addr, offsetof(struct radv_bvh_instance_node, custom_instance_and_mask))),
+         b, 1, 32, nir_iadd_imm(b, instance_addr, offsetof(struct radv_bvh_instance_node, custom_instance_and_mask)),
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
       0xFFFFFF);
 }
 
@@ -520,11 +532,13 @@ radv_load_instance_id(const struct radv_compiler_info *compiler_info, nir_builde
       return nir_load_global(b, 1, 32,
                              nir_iadd_imm(b, instance_addr,
                                           sizeof(struct radv_gfx12_instance_node) +
-                                             offsetof(struct radv_gfx12_instance_node_user_data, instance_index)));
+                                             offsetof(struct radv_gfx12_instance_node_user_data, instance_index)),
+                             .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
    }
 
    return nir_load_global(b, 1, 32,
-                          nir_iadd_imm(b, instance_addr, offsetof(struct radv_bvh_instance_node, instance_id)));
+                          nir_iadd_imm(b, instance_addr, offsetof(struct radv_bvh_instance_node, instance_id)),
+                          .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 }
 
 static void
@@ -627,7 +641,7 @@ load_opacity(nir_builder *b, nir_def *addr, nir_def *level, nir_def *barycentric
 
    nir_def *load_addr = nir_iadd(b, addr, nir_u2u64(b, nir_udiv_imm(b, index, 4)));
 
-   nir_def *data = nir_u2u32(b, nir_load_global(b, 1, 8, load_addr));
+   nir_def *data = nir_u2u32(b, nir_load_global(b, 1, 8, load_addr, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
    nir_def *bit_offset = nir_imul_imm(b, nir_umod(b, index, nir_imm_int(b, 4)), 2);
 
    return nir_isub_imm(b, -1, nir_iand_imm(b, nir_ishr(b, data, bit_offset), 0b11));
@@ -808,7 +822,8 @@ insert_traversal_triangle_case(const struct radv_compiler_info *compiler_info, n
             nir_def *triangle_info =
                nir_load_global(b, 4, 32,
                                nir_iadd_imm(b, intersection.base.node_addr,
-                                            offsetof(struct radv_bvh_triangle_node, micromap_addr.addr_lo)));
+                                            offsetof(struct radv_bvh_triangle_node, micromap_addr.addr_lo)),
+                               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
             nir_def *micromap_addr = nir_channels(b, triangle_info, 0x3);
             intersection.base.primitive_id = nir_channel(b, triangle_info, 2);
             intersection.base.geometry_id_and_flags = nir_channel(b, triangle_info, 3);
@@ -823,7 +838,8 @@ insert_traversal_triangle_case(const struct radv_compiler_info *compiler_info, n
          } else {
             nir_def *triangle_info = nir_load_global(
                b, 2, 32,
-               nir_iadd_imm(b, intersection.base.node_addr, offsetof(struct radv_bvh_triangle_node, triangle_id)));
+               nir_iadd_imm(b, intersection.base.node_addr, offsetof(struct radv_bvh_triangle_node, triangle_id)),
+               .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
             intersection.base.primitive_id = nir_channel(b, triangle_info, 0);
             intersection.base.geometry_id_and_flags = nir_channel(b, triangle_info, 1);
          }
@@ -928,7 +944,8 @@ insert_traversal_aabb_case(const struct radv_compiler_info *compiler_info, nir_b
       struct radv_leaf_intersection intersection;
       intersection.node_addr = build_node_to_addr(compiler_info, b, bvh_node, false);
       nir_def *triangle_info = nir_load_global(
-         b, 2, 32, nir_iadd_imm(b, intersection.node_addr, offsetof(struct radv_bvh_aabb_node, primitive_id)));
+         b, 2, 32, nir_iadd_imm(b, intersection.node_addr, offsetof(struct radv_bvh_aabb_node, primitive_id)),
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
       intersection.primitive_id = nir_channel(b, triangle_info, 0);
       intersection.geometry_id_and_flags = nir_channel(b, triangle_info, 1);
       intersection.opaque = hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags), ray_flags,
@@ -968,7 +985,8 @@ static nir_def *
 fetch_parent_node(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *bvh, nir_def *node)
 {
    nir_def *offset = nir_iadd_imm(b, nir_imul_imm(b, nir_udiv_imm(b, node, compiler_info->key.bvh8 ? 16 : 8), 4), 4);
-   return nir_load_global(b, 1, 32, nir_isub(b, bvh, nir_u2u64(b, offset)), .align_mul = 4);
+   return nir_load_global(b, 1, 32, nir_isub(b, bvh, nir_u2u64(b, offset)), .align_mul = 4,
+                          .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 }
 
 static nir_def *
@@ -1211,7 +1229,8 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
                nir_store_deref(b, args->vars.instance_addr, instance_node_addr, 1);
 
                nir_def *instance_data =
-                  nir_load_global(b, 4, 32, instance_node_addr, .align_mul = 64, .align_offset = 0);
+                  nir_load_global(b, 4, 32, instance_node_addr, .align_mul = 64, .align_offset = 0,
+                                  .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
 
                nir_def *wto_matrix[3];
                radv_load_wto_matrix(compiler_info, b, instance_node_addr, wto_matrix);
@@ -1457,7 +1476,8 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
                               (int32_t)offsetof(struct radv_gfx12_box_node, parent_id) - (radv_bvh_node_box32 << 3)));
                nir_def *offset = nir_iadd(b, nir_ishl_imm(b, prev, 3), field_offset);
                nir_def *bvh_addr = build_node_to_addr(compiler_info, b, nir_load_deref(b, args->vars.bvh_base), true);
-               loaded_parent_id = nir_load_global(b, 1, 32, nir_iadd(b, bvh_addr, nir_u2u64(b, offset)));
+               loaded_parent_id = nir_load_global(b, 1, 32, nir_iadd(b, bvh_addr, nir_u2u64(b, offset)),
+                                                  .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
             }
             nir_push_else(b, NULL);
             {

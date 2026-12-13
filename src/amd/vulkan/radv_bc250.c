@@ -2963,8 +2963,8 @@ bc250_group_output_region(nir_function_impl *impl, nir_variable **sources,
    return false;
 }
 
-/* Byte offset of bc250_constants.split_piece (static_assert next to the struct). */
-#define BC250_SPLIT_PIECE_OFFSET 68
+/* Byte offset of bc250_constants.split_piece / query_buf_va_lo (static_assert next to the struct). */
+#define BC250_SPLIT_PIECE_OFFSET RADV_BC250_SPLIT_PIECE_OFFSET
 
 /* The direct split's flat launch index: piece = index % pieces, API workgroup
  * = index / pieces. Direct draws and the split-argument setup launch pieces
@@ -3077,19 +3077,21 @@ bc250_slice_rebuild_deref(nir_builder *b, nir_deref_instr *d, nir_variable *targ
 RADV_BC250_THREAD bool radv_bc250_split_refused_retry;
 RADV_BC250_THREAD bool radv_bc250_split_piece_primid;
 RADV_BC250_THREAD bool radv_bc250_split_task_grid_fold;
+RADV_BC250_THREAD bool radv_bc250_split_folded;
 RADV_BC250_THREAD bool radv_bc250_owned_lds_direct;
 
-/* RADV_BC250_MESH_PIECE_PRIMID: the Mesh shader writes PrimitiveId as one scalar 32-bit integer per
- * primitive. The split slices it like any other per-primitive output, so each piece exports the value
- * the application wrote. */
+/* RADV_BC250_MESH_PIECE_PRIMID: the Mesh shader writes PrimitiveId, Layer or ViewportIndex as one
+ * scalar 32-bit integer per primitive. The split slices it like any other per-primitive output, so
+ * each piece exports the value the application wrote. */
 static bool
-bc250_split_primid_sliceable(const nir_shader *mesh)
+bc250_split_builtin_sliceable(const nir_shader *mesh, gl_varying_slot slot)
 {
-   if (!(mesh->info.outputs_written & mesh->info.per_primitive_outputs & VARYING_BIT_PRIMITIVE_ID))
+   const uint64_t bit = BITFIELD64_BIT(slot);
+   if (!(mesh->info.outputs_written & mesh->info.per_primitive_outputs & bit))
       return false;
    unsigned found = 0;
    nir_foreach_shader_out_variable(var, mesh) {
-      if (var->data.location != VARYING_SLOT_PRIMITIVE_ID)
+      if (var->data.location != slot)
          continue;
       const struct glsl_type *elem = glsl_type_is_array(var->type) ? glsl_get_array_element(var->type) : NULL;
       if (!var->data.per_primitive || !elem || !glsl_type_is_scalar(elem) || !glsl_type_is_32bit(elem) ||
@@ -3117,8 +3119,11 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
    const unsigned declared = contract.max_primitives;
    const unsigned bound = bc250_primitive_count_bound(mesh);
    unsigned old_limit = MIN2(CLAMP(piece_ceiling, 1, 85), MAX2(1, declared));
-   if (min_pieces > 1 && DIV_ROUND_UP(MAX2(1, bound), old_limit) < min_pieces)
+   if (min_pieces > 1 && DIV_ROUND_UP(MAX2(1, bound), old_limit) < min_pieces) {
       old_limit = MAX2(1, DIV_ROUND_UP(MAX2(1, bound), min_pieces));
+      if (DIV_ROUND_UP(MAX2(1, bound), old_limit) < min_pieces && old_limit > 1)
+         old_limit--;
+   }
    const unsigned pieces = DIV_ROUND_UP(MAX2(1, bound), old_limit);
    /* Keep the qualified child count and logical arrays; only reduce physical
     * child capacity from a proven bound. The 63-primitive ceiling remains. */
@@ -3138,31 +3143,38 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
       (split_any && (contract.primitive_type == MESA_PRIM_LINES ||
                      contract.primitive_type == MESA_PRIM_POINTS));
    if (!topo_ok || contract.nv ||
-       contract.max_primitives > 256 || pieces < 1 || pieces > 5 || (!fs && !split_any))
+       contract.max_primitives > 256 || pieces < 1 || pieces > RADV_BC250_MAX_SPLIT_PIECES || (!fs && !split_any))
       return bc250_split_reject("topology/capacity/stage");
    uint64_t primitive_inputs = VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT;
-   if (radv_bc250_split_piece_primid && direct_split && !task && fs &&
-       (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) && bc250_split_primid_sliceable(mesh)) {
-      primitive_inputs &= ~VARYING_BIT_PRIMITIVE_ID;
-      if (BC250_GETENV(BC250_TRACE_COMPILE))
-         fprintf(stderr, "BC250 MESH PIECE PRIMID: written PrimitiveId sliced with the pieces\n");
+   if (radv_bc250_split_piece_primid && fs) {
+      if (bc250_split_builtin_sliceable(mesh, VARYING_SLOT_PRIMITIVE_ID)) {
+         primitive_inputs &= ~VARYING_BIT_PRIMITIVE_ID;
+         if ((fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) && BC250_GETENV(BC250_TRACE_COMPILE))
+            fprintf(stderr, "BC250 MESH PIECE PRIMID: written PrimitiveId sliced with the pieces\n");
+      }
+      if (bc250_split_builtin_sliceable(mesh, VARYING_SLOT_LAYER))
+         primitive_inputs &= ~VARYING_BIT_LAYER;
+      if (bc250_split_builtin_sliceable(mesh, VARYING_SLOT_VIEWPORT))
+         primitive_inputs &= ~VARYING_BIT_VIEWPORT;
    }
    if (fs && fs->info.inputs_read & primitive_inputs)
       return bc250_split_reject("fragment primitive system input");
 
    /* SPIR-V PrimitiveId inputs are system values, not ordinary varyings. */
-   if (fs && BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID))
-      return bc250_split_reject("fragment primitive ID system value");
-   if (fs) nir_foreach_variable_with_modes(var, fs, nir_var_system_value) {
-      if (var->data.location == SYSTEM_VALUE_PRIMITIVE_ID)
-         return bc250_split_reject("fragment primitive ID system variable");
-   }
-   if (fs) nir_foreach_function_impl(fimpl, fs) {
-      nir_foreach_block(block, fimpl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_primitive_id)
-               return bc250_split_reject("fragment primitive ID intrinsic");
+   if (fs && (primitive_inputs & VARYING_BIT_PRIMITIVE_ID)) {
+      if (BITSET_TEST(fs->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID))
+         return bc250_split_reject("fragment primitive ID system value");
+      nir_foreach_variable_with_modes(var, fs, nir_var_system_value) {
+         if (var->data.location == SYSTEM_VALUE_PRIMITIVE_ID)
+            return bc250_split_reject("fragment primitive ID system variable");
+      }
+      nir_foreach_function_impl(fimpl, fs) {
+         nir_foreach_block(block, fimpl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_primitive_id)
+                  return bc250_split_reject("fragment primitive ID intrinsic");
+            }
          }
       }
    }
@@ -3268,6 +3280,8 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
                   return bc250_split_reject("atomic shared load/store");
                continue;
             }
+            if (in->intrinsic == nir_intrinsic_load_scratch || in->intrinsic == nir_intrinsic_store_scratch)
+               continue;
             if (in->intrinsic == nir_intrinsic_store_deref || in->intrinsic == nir_intrinsic_copy_deref) {
                nir_deref_instr *dst = nir_src_as_deref(in->src[0]);
                if (dst->modes & ~(nir_var_shader_out | nir_var_mem_shared |
@@ -3301,6 +3315,7 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
     * (x * pieces, y, z), so a launch count without a compile-time bound needs only the API bound
     * x <= 65535. The flat launch order is unchanged. */
    bool fold = false;
+   radv_bc250_split_folded = false;
    if (task) {
       struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
       bool launch_ok = true, has_launch = false;
@@ -3321,23 +3336,19 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
                }
                if (empty)
                   continue;
-               for (unsigned c = 1; c < 3; c++) {
-                  nir_scalar dim = nir_scalar_chase_movs(nir_get_scalar(in->src[0].ssa, c));
-                  /* RADV_BC250_MESH_SPLIT_ANY: y/z pass through unchanged (only x is multiplied by
-                   * the piece count), so they only need the per-dimension hardware bound. */
-                  if (BC250_ENV_BOOL_P(RADV_BC250_MESH_SPLIT_ANY, false))
-                     launch_ok &= nir_unsigned_upper_bound(task, ranges, dim) <= 65535;
-                  else
-                     launch_ok &= nir_scalar_is_const(dim) && nir_scalar_as_uint(dim) == 1;
-               }
+               nir_scalar ys = nir_scalar_chase_movs(nir_get_scalar(in->src[0].ssa, 1));
+               nir_scalar zs = nir_scalar_chase_movs(nir_get_scalar(in->src[0].ssa, 2));
+               const bool split_any_dims = BC250_ENV_BOOL_P(RADV_BC250_MESH_SPLIT_ANY, false);
+               const bool y_ok = split_any_dims ? nir_unsigned_upper_bound(task, ranges, ys) <= 65535
+                                                : (nir_scalar_is_const(ys) && nir_scalar_as_uint(ys) == 1);
+               const bool z_const_one = nir_scalar_is_const(zs) && nir_scalar_as_uint(zs) == 1;
+               const bool z_ok = split_any_dims ? nir_unsigned_upper_bound(task, ranges, zs) <= 65535 : z_const_one;
                uint32_t upper = nir_unsigned_upper_bound(task, ranges, nir_scalar_chase_movs(nir_get_scalar(in->src[0].ssa, 0)));
                const bool x_ok = upper <= 65535 / pieces;
-               nir_scalar zs = nir_scalar_chase_movs(nir_get_scalar(in->src[0].ssa, 2));
-               if (!x_ok && radv_bc250_split_task_grid_fold && !direct_split &&
-                   nir_scalar_is_const(zs) && nir_scalar_as_uint(zs) == 1)
+               if ((!x_ok || !y_ok) && radv_bc250_split_task_grid_fold && !direct_split && z_const_one)
                   fold = true;
                else
-                  launch_ok &= x_ok;
+                  launch_ok &= x_ok && y_ok && z_ok;
             }
          }
       }
@@ -3748,10 +3759,11 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
                nir_def *dims = nir_vec3(&tb, nir_imul_imm(&tb, nir_channel(&tb, old, 0), pieces),
                                         nir_channel(&tb, old, 1), nir_channel(&tb, old, 2));
                if (fold) {
-                  /* API: x <= 65535 and x * y <= 2^22. An out-of-spec launch is dropped, never clamped. */
+                  /* API: x <= 65535, y <= 65535 and x * y <= 2^22. An out-of-spec launch is dropped, never clamped. */
                   nir_def *x = nir_channel(&tb, old, 0), *y = nir_channel(&tb, old, 1);
                   nir_def *total = nir_imul(&tb, nir_u2u64(&tb, x), nir_u2u64(&tb, y));
-                  nir_def *valid = nir_iand(&tb, nir_ult_imm(&tb, x, 65536), nir_ule_imm(&tb, total, 1u << 22));
+                  nir_def *valid = nir_iand(&tb, nir_iand(&tb, nir_ult_imm(&tb, x, 65536), nir_ult_imm(&tb, y, 65536)),
+                                            nir_ule_imm(&tb, total, 1u << 22));
                   nir_def *empty = nir_ieq_imm(&tb, nir_channel(&tb, old, 2), 0);
                   dims = nir_vec3(&tb, nir_imm_int(&tb, pieces),
                                   nir_bcsel(&tb, nir_iand(&tb, valid, nir_inot(&tb, empty)), x, nir_imm_int(&tb, 0)), y);
@@ -3764,6 +3776,7 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
       nir_shader_gather_info(task, nir_shader_get_entrypoint(task));
       nir_validate_shader(task, "BC250 split task launch");
    }
+   radv_bc250_split_folded = fold;
    if (pieces_out)
       *pieces_out = pieces;
    fprintf(stderr, "BC250 split count proof: declared=%u bound=%u pieces=%u\n",
@@ -3791,11 +3804,19 @@ struct bc250_constants {
     * known to the CPU because it emits one producer/mesh pair per chunk slot.
     */
    uint32_t chunk_base;
-   /* RADV_BC250_SPLIT_PREP_FREE: piece + 1 of a prep-free split indirect
-    * draw, 0 for every other draw (bc250_split_flat_index). */
-   uint32_t split_piece;
+   union {
+      /* RADV_BC250_SPLIT_PREP_FREE: piece + 1 of a prep-free split indirect
+       * draw, 0 for every other draw (bc250_split_flat_index). */
+      uint32_t split_piece;
+      /* Low 32 bits of cmd_buffer->state.shader_query_buf_va (high 32 bits are
+       * address32_hi) for hybrid Task and safe-ordered producers when
+       * radv_use_shader_query_buf(pdev) is true and a shader query is active;
+       * 0 when no query is active. */
+      uint32_t query_buf_va_lo;
+   };
 };
 static_assert(offsetof(struct bc250_constants, split_piece) == BC250_SPLIT_PIECE_OFFSET, "split piece select");
+static_assert(offsetof(struct bc250_constants, query_buf_va_lo) == BC250_SPLIT_PIECE_OFFSET, "query buf va");
 static_assert(sizeof(struct bc250_constants) == RADV_BC250_IDX_CONSTANT_SIZE, "the constant block size is unchanged");
 static_assert(offsetof(struct bc250_constants, application_draw_id) == 20, "DGC count patch ABI");
 static_assert(offsetof(struct bc250_constants, application_constants) == 24, "DGC count patch ABI");
@@ -4584,16 +4605,22 @@ bc250_prepare_ordered(struct radv_device *device, struct radv_graphics_pipeline 
    nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
    nir_store_shared(&b, nir_imm_ivec2(&b, 0, 0), nir_imm_int(&b, 0),
                     .base = counts->data.driver_location, .align_mul = 4);
-   /* BD-119: the MESH-invocation counter is a GDS atomic, so it exists only where this winsys gives
-    * the submission a GDS partition (radeon_winsys::supports_gds). The safe-ordered route is
-    * hybrid-task-only (bc250_prepare_task), so without the guard one environment variable
-    * (RADV_BC250_MESH_SAFE_ORDERED) would put the same unretired-submission class back. Nothing on
-    * this platform reads the counter either way: meshShaderQueries is false. */
-   if (radv_bc250_gds_available(device)) {
+   /* Update MESH invocation counter via GDS when available, else via VRAM shader_query_buf. */
+   if (!radv_use_shader_query_buf(radv_device_physical(device))) {
       nir_gds_atomic_add_amd(&b, 32, nir_imm_int(&b,
          producer->info.workgroup_size[0] * producer->info.workgroup_size[1] * producer->info.workgroup_size[2]),
          nir_imm_int(&b, RADV_SHADER_QUERY_MS_INVOCATION_OFFSET), nir_imm_int(&b, 0x100));
       pipeline->bc250_task_gds = true;
+   } else {
+      nir_def *qva_lo = nir_load_push_constant(&b, 1, 32,
+                                               nir_imm_int(&b, offsetof(struct bc250_constants, query_buf_va_lo)),
+                                               .base = 0, .range = sizeof(struct bc250_constants));
+      nir_push_if(&b, nir_ine_imm(&b, qva_lo, 0));
+      nir_def *qva = nir_pack_64_2x32_split(&b, qva_lo, nir_imm_int(&b, device->compiler_info.hw.address32_hi));
+      nir_global_atomic_amd(&b, 32, qva, nir_imm_int(&b,
+         producer->info.workgroup_size[0] * producer->info.workgroup_size[1] * producer->info.workgroup_size[2]),
+         nir_imm_int(&b, RADV_SHADER_QUERY_MS_INVOCATION_OFFSET), .atomic_op = nir_atomic_op_iadd);
+      nir_pop_if(&b, NULL);
    }
    nir_pop_if(&b, NULL);
    bc250_ordered_barrier(&b);
@@ -4603,11 +4630,20 @@ bc250_prepare_ordered(struct radv_device *device, struct radv_graphics_pipeline 
                                 .base = counts->data.driver_location, .align_mul = 4);
    nir_def *vc = nir_channel(&b, cp, 0), *pc = nir_channel(&b, cp, 1);
    nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
-   /* BD-119, as above: the MESH-primitive counter is a GDS atomic. */
-   if (radv_bc250_gds_available(device)) {
+   /* Update MESH primitive counter via GDS when available, else via VRAM shader_query_buf. */
+   if (!radv_use_shader_query_buf(radv_device_physical(device))) {
       nir_gds_atomic_add_amd(&b, 32, pc, nir_imm_int(&b, RADV_SHADER_QUERY_MS_PRIM_GEN_OFFSET),
                             nir_imm_int(&b, 0x100));
       pipeline->bc250_task_gds = true;
+   } else {
+      nir_def *qva_lo = nir_load_push_constant(&b, 1, 32,
+                                               nir_imm_int(&b, offsetof(struct bc250_constants, query_buf_va_lo)),
+                                               .base = 0, .range = sizeof(struct bc250_constants));
+      nir_push_if(&b, nir_ine_imm(&b, qva_lo, 0));
+      nir_def *qva = nir_pack_64_2x32_split(&b, qva_lo, nir_imm_int(&b, device->compiler_info.hw.address32_hi));
+      nir_global_atomic_amd(&b, 32, qva, pc, nir_imm_int(&b, RADV_SHADER_QUERY_MS_PRIM_GEN_OFFSET),
+                            .atomic_op = nir_atomic_op_iadd);
+      nir_pop_if(&b, NULL);
    }
    nir_pop_if(&b, NULL);
    nir_def *record = bc250_payload_address(&b, nir_imm_int(&b, 0), true);
@@ -4871,6 +4907,8 @@ bc250_prepare_safe_pieces(struct radv_device *device, struct radv_graphics_pipel
    }
    ms->bc250_split_mesh = true;
    ms->bc250_split_pieces = pieces;
+   ms->bc250_split_flat_index = true;
+   ms->bc250_split_piece_select = false;
    pipeline->bc250_direct_split_pieces = pieces;
    pipeline->bc250_split_order_free = false;
    return true;
@@ -5848,9 +5886,12 @@ radv_bc250_prepare_task(struct radv_device *device,
             /* Preserve the original dispatch, DrawID and application constants.
              * A single child uses base zero without the private argument ABI. */
             unsigned single = 0;
-            if (!radv_bc250_split_mesh(mesh_only, NULL, fs->nir, false, false,
+            radv_bc250_split_piece_primid = device->compiler_info.hw.bc250_mesh_piece_primid;
+            const bool single_ok = radv_bc250_split_mesh(mesh_only, NULL, fs->nir, false, false,
                                       device->compiler_info.key.bc250_balanced_slices, device->compiler_info.key.bc250_parallel_cull, device->compiler_info.key.bc250_output_regions,
-                                      device->compiler_info.key.bc250_mesh_compact_lds, device->compiler_info.key.bc250_piece_prims, ms->bc250_fit_min_pieces, &single))
+                                      device->compiler_info.key.bc250_mesh_compact_lds, device->compiler_info.key.bc250_piece_prims, ms->bc250_fit_min_pieces, &single);
+            radv_bc250_split_piece_primid = false;
+            if (!single_ok)
                return VK_ERROR_FEATURE_NOT_PRESENT;
             stages[MESA_SHADER_MESH].bc250_split_mesh = true;
             stages[MESA_SHADER_MESH].bc250_split_pieces = single;
@@ -5880,6 +5921,8 @@ radv_bc250_prepare_task(struct radv_device *device,
             return VK_ERROR_FEATURE_NOT_PRESENT;
          stages[MESA_SHADER_MESH].bc250_split_mesh = true;
          stages[MESA_SHADER_MESH].bc250_split_pieces = pieces;
+         stages[MESA_SHADER_MESH].bc250_split_flat_index = true;
+         stages[MESA_SHADER_MESH].bc250_split_piece_select = device->compiler_info.key.bc250_split_prep_free;
          pipeline->bc250_direct_split_pieces = pieces;
          pipeline->bc250_split_order_free = order_free_fs;
          if (device->compiler_info.key.bc250_split_prep_free && device->bc250_env.trace_compile)
@@ -6027,14 +6070,18 @@ radv_bc250_prepare_task(struct radv_device *device,
         stages[MESA_SHADER_MESH].bc250_fit_min_pieces > 1)) {
       unsigned pieces = 0;
       radv_bc250_split_task_grid_fold = device->compiler_info.bc250x.task_grid_fold;
+      radv_bc250_split_piece_primid = device->compiler_info.hw.bc250_mesh_piece_primid;
       const bool split_ok = device->compiler_info.key.bc250_expand_primitives &&
           radv_bc250_split_mesh(mesh, task, stages[MESA_SHADER_FRAGMENT].nir, false, false, device->compiler_info.key.bc250_balanced_slices, device->compiler_info.key.bc250_parallel_cull, device->compiler_info.key.bc250_output_regions,
                                  device->compiler_info.key.bc250_mesh_compact_lds, device->compiler_info.key.bc250_piece_prims, stages[MESA_SHADER_MESH].bc250_fit_min_pieces, &pieces);
+      radv_bc250_split_piece_primid = false;
       radv_bc250_split_task_grid_fold = false;
       if (!split_ok)
          return VK_ERROR_FEATURE_NOT_PRESENT;
       stages[MESA_SHADER_MESH].bc250_split_mesh = true;
       stages[MESA_SHADER_MESH].bc250_split_pieces = pieces;
+      stages[MESA_SHADER_MESH].bc250_split_flat_index = radv_bc250_split_folded;
+      stages[MESA_SHADER_MESH].bc250_split_piece_select = false;
    }
    if (task->info.task_payload_size > 16384 || mesh->info.task_payload_size > 16384) {
       if (BC250_GETENV(BC250_TRACE_COMPILE))
@@ -6087,26 +6134,25 @@ radv_bc250_prepare_task(struct radv_device *device,
                                           producer->info.workgroup_size[1] *
                                           producer->info.workgroup_size[2];
          /* Internal producers are not application TASK invocations.
-          *
-          * BD-119: the counter is a GDS atomic, and a GDS access needs a GDS partition programmed for
-          * the submission's VMID. Only the amdgpu winsys gets one (radeon_winsys::supports_gds); under
-          * WDDM nothing programs one, and what was measured is that the producer's waves stay
-          * resident, the CP's following CS_PARTIAL_FLUSH never completes and the submission's fence
-          * times out. That the partition is base 0 size 0 and that the DS instruction's dropped
-          * acknowledgement is the wait in question are inferences (no GDS register was read in the
-          * fix-r1 round and no KMD code writes one); LAB-PLAN.md reads the partition and arm E reads
-          * the wave state. Nothing can read this counter either way: pipeline
-          * statistics for MESH/TASK are reported through meshShaderQueries, which this driver leaves
-          * false (radv_physical_device.c). So the counter is emitted only where GDS exists, and
-          * bc250_task_gds records the decision for bc250_draw_task's queue_state.gds_needed. */
-         if (!synthetic_task && radv_bc250_gds_available(device)) {
-            nir_gds_atomic_add_amd(&pb, 32, nir_imm_int(&pb, api_invocations),
-                                   nir_imm_int(&pb, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET),
-                                   nir_imm_int(&pb, 0x100));
-            pipeline->bc250_task_gds = true;
-         } else if (!synthetic_task && device->bc250_env.trace_compile) {
-            fprintf(stderr, "BC250 TASK: no GDS on this winsys, TASK invocation counter omitted "
-                            "(meshShaderQueries is false, nothing reads it)\n");
+          * Use GDS when supported on GFX10, else global atomic to VRAM shader_query_buf when
+          * a shader query is active (query_buf_va_lo != 0). */
+         if (!synthetic_task) {
+            if (!radv_use_shader_query_buf(radv_device_physical(device))) {
+               nir_gds_atomic_add_amd(&pb, 32, nir_imm_int(&pb, api_invocations),
+                                      nir_imm_int(&pb, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET),
+                                      nir_imm_int(&pb, 0x100));
+               pipeline->bc250_task_gds = true;
+            } else {
+               nir_def *qva_lo = nir_load_push_constant(&pb, 1, 32,
+                                                        nir_imm_int(&pb, offsetof(struct bc250_constants, query_buf_va_lo)),
+                                                        .base = 0, .range = sizeof(struct bc250_constants));
+               nir_push_if(&pb, nir_ine_imm(&pb, qva_lo, 0));
+               nir_def *qva = nir_pack_64_2x32_split(&pb, qva_lo, nir_imm_int(&pb, device->compiler_info.hw.address32_hi));
+               nir_global_atomic_amd(&pb, 32, qva, nir_imm_int(&pb, api_invocations),
+                                     nir_imm_int(&pb, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET),
+                                     .atomic_op = nir_atomic_op_iadd);
+               nir_pop_if(&pb, NULL);
+            }
          }
       }
       nir_pop_if(&pb, if_lid0);
@@ -7054,6 +7100,10 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
          (void *)cmd_buffer, (unsigned long long)cmd_buffer->bc250_trace_epoch,
          (unsigned long long)cmd_buffer->bc250_trace_chain, (unsigned long long)address,
          bytes, mapped == NULL, draw_id, payload_offset, slots_base, (unsigned long long)cmd_buffer->state.flush_bits);
+   const struct radv_physical_device *task_pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
+   const bool need_query_buf = radv_use_shader_query_buf(task_pdev) && cmd_buffer->state.shader_query_buf_va &&
+                               (cmd_buffer->state.active_emulated_pipeline_queries ||
+                                cmd_buffer->state.active_emulated_prims_gen_queries);
    struct bc250_constants constants = {
       .xyz = address,
       .payload = pipeline->bc250_ordered ? ordered_payload : address + payload_offset,
@@ -7062,6 +7112,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
       .application_draw_id = draw_id,
       .input = indirect_va,
       .input_count = count_va,
+      .query_buf_va_lo = need_query_buf ? (uint32_t)cmd_buffer->state.shader_query_buf_va : 0,
    };
 
    struct radv_descriptor_state *compute_descriptors =

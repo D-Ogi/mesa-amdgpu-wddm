@@ -3422,7 +3422,8 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
                                            compiler_info->key.bc250_native_task) ||
                                           compiler_info->key.load_grid_size_from_user_sgpr,
       });
-   NIR_PASS(_, stage->nir, radv_nir_lower_abi, gfx_level, stage, gfx_state, compiler_info->hw.address32_hi);
+   NIR_PASS(_, stage->nir, radv_nir_lower_abi, gfx_level, stage, gfx_state, compiler_info->hw.address32_hi,
+            compiler_info->key.use_shader_query_buf);
 
    if (!stage->key.optimisations_disabled) {
       NIR_PASS(_, stage->nir, nir_opt_dce);

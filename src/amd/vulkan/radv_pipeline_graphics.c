@@ -2093,7 +2093,7 @@ radv_bc250_fit_retry(struct radv_device *device, struct radv_graphics_pipeline *
                           !ms->bc250_dead_shared;
    const bool reclaim = true;
    const unsigned min_pieces = reclaimed ? pieces + 1 : pieces;
-   if (min_pieces > 5 || attempt > 6)
+   if (min_pieces > RADV_BC250_MAX_SPLIT_PIECES || attempt > RADV_BC250_MAX_SPLIT_PIECES + 1)
       return false;
    if (BC250_GETENV(BC250_TRACE_COMPILE))
       fprintf(stderr, "BC250 Mesh LDS fit: retry %u after refusal with pieces=%u reclaim=%u: min_pieces=%u reclaim=%u\n",

@@ -330,6 +330,8 @@ struct radv_shader_stage {
    uint8_t bc250_fit_min_pieces; /* Split into at least this many pieces (0/1: normal policy). */
    /* Outputs of an attempt: */
    uint8_t bc250_split_pieces; /* Pieces of the split (0: not split). */
+   bool bc250_split_flat_index; /* Split piece index comes from workgroup_index (direct_split or task_grid_fold). */
+   bool bc250_split_piece_select; /* Direct split prep-free push-constant piece selector. */
    bool bc250_lds_refused; /* Refused because the expanded outputs do not fit in LDS. */
    bool bc250_dead_shared; /* The expansion found dead shared-variable copies to drop. */
    bool bc250_expanded; /* Mesh outputs were staged by radv_bc250_expand_primitive_attributes. */
@@ -725,6 +727,7 @@ struct radv_compiler_info {
       uint32_t emulate_ngg_gs_query_pipeline_stat : 1;
       uint32_t primitives_generated_query : 1;
       uint32_t mesh_shader_queries : 1;
+      uint32_t use_shader_query_buf : 1;
       uint32_t image_2d_view_of_3d : 1;
       uint32_t use_fmask : 1;
       uint32_t force_64_byte_sampled_image : 1;
@@ -781,7 +784,7 @@ struct radv_compiler_info {
       uint32_t msrtss : 1;
       uint32_t d3d_sample_shading_semantics : 1;
       /* Fill the third word: every byte is hashed and serialized. */
-      uint32_t padding : 25;
+      uint32_t padding : 24;
 
       int32_t force_aniso;
 

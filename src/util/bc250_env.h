@@ -105,6 +105,7 @@ extern "C" {
 #define BC250_PRESET_RADV_BC250_TASK_MULTIVIEW "1"
 #define BC250_PRESET_RADV_BC250_TASK_TAIL "1"
 #define BC250_PRESET_RADV_BC250_EXPOSE_DGC "1"
+#define BC250_PRESET_RADV_BC250_MESH_COMPACT_LDS "1"
 /* RADV_BC250_NGGC_WIDE and RADV_BC250_DCC_32B are not in the preset, although the reference's preset sets both.
  * Neither has anything to do with mesh shaders: the first raises the NGG culling admission threshold from 8 to 12
  * for every pipeline (radv_device.c), the second makes every colour surface on GFX1013 use a 32-byte DCC minimum
@@ -135,7 +136,8 @@ extern "C" {
    X(RADV_BC250_MESH_PIECE_PRIMID) X(RADV_BC250_MESH_SAFE_PIECES_EXT) X(RADV_BC250_TASK_GRID_FOLD) \
    X(RADV_BC250_MESH_SAFE_COMPACT) X(RADV_BC250_MESH_PP_SHARE) X(RADV_BC250_MESH_LEAN_CHECK) \
    X(RADV_BC250_EXPOSE_MULTIVIEW_MESH) X(RADV_BC250_MESH_SPLIT_STORES) X(RADV_BC250_MESH_MULTIVIEW_VTX) \
-   X(RADV_BC250_TASK_MULTIVIEW) X(RADV_BC250_TASK_TAIL) X(RADV_BC250_EXPOSE_DGC)
+   X(RADV_BC250_TASK_MULTIVIEW) X(RADV_BC250_TASK_TAIL) X(RADV_BC250_EXPOSE_DGC) \
+   X(RADV_BC250_MESH_COMPACT_LDS)
 
 /* True when the DirectMesh preset applies to this process: a BC-250 is present. radv sets it at instance
  * creation; it is never cleared, as the lab build never removes a preset value from the environment. */

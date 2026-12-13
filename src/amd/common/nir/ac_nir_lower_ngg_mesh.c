@@ -1254,7 +1254,25 @@ ms_invocation_query(nir_builder *b,
    if (!s->options->has_ms_gs_invocations_query)
       return;
 
-   nir_if *if_invocation_index_zero = nir_push_if(b, nir_ieq_imm(b, invocation_index, 0));
+   nir_def *cond = nir_ieq_imm(b, invocation_index, 0);
+   if (s->options->bc250_split_pieces > 1) {
+      nir_def *piece_zero;
+      if (s->options->bc250_split_piece_select) {
+         nir_def *select = nir_load_push_constant(b, 1, 32,
+                                                  nir_imm_int(b, s->options->bc250_split_piece_offset),
+                                                  .range = 4);
+         nir_def *wg_mod = nir_ieq_imm(b, nir_umod_imm(b, nir_load_workgroup_index(b), s->options->bc250_split_pieces), 0);
+         piece_zero = nir_bcsel(b, nir_ieq_imm(b, select, 0), wg_mod, nir_ieq_imm(b, select, 1));
+      } else {
+         nir_def *raw_x = s->options->bc250_split_flat_index
+                             ? nir_load_workgroup_index(b)
+                             : nir_channel(b, nir_load_workgroup_id(b), 0);
+         piece_zero = nir_ieq_imm(b, nir_umod_imm(b, raw_x, s->options->bc250_split_pieces), 0);
+      }
+      cond = nir_iand(b, cond, piece_zero);
+   }
+
+   nir_if *if_invocation_index_zero = nir_push_if(b, cond);
    {
       nir_if *if_pipeline_query = nir_push_if(b, nir_load_pipeline_stat_query_enabled_amd(b));
       {

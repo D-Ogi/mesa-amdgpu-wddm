@@ -87,12 +87,17 @@ gfx10_copy_shader_query_gfx(struct radv_cmd_buffer *cmd_buffer, bool use_gds, ui
    /* Wait for shaders that update query counters via atomics to finish. */
    cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_VS;
 
-   if (pdev->info.cp_sdma_ge_use_system_memory_scope) {
-      /* GFX12 doesn't have GDS. */
-      assert(!use_gds);
+   if (src_offset == RADV_SHADER_QUERY_TS_INVOCATION_OFFSET || !use_gds) {
+      /* Wait for compute producers (hybrid task / safe-ordered mesh) as well. */
+      cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS;
+   }
 
-      /* Flush shader atomics to memory for COPY_DATA src. */
+   if (!use_gds) {
+      /* Flush shader global atomics from L2 to memory so CP COPY_DATA_SRC_MEM reads current counts
+       * on all generations (GFX10/GFX10.3/GFX11/GFX12+). */
       cmd_buffer->state.flush_bits |= AC_BARRIER_WB_L2;
+   } else {
+      assert(!pdev->info.cp_sdma_ge_use_system_memory_scope);
    }
 
    radv_emit_cache_flush(cmd_buffer, false);
@@ -101,27 +106,42 @@ gfx10_copy_shader_query_gfx(struct radv_cmd_buffer *cmd_buffer, bool use_gds, ui
       src_sel = COPY_DATA_GDS;
       src_va = src_offset;
    } else {
+      assert(cmd_buffer->state.shader_query_buf_va);
       src_sel = COPY_DATA_SRC_MEM;
       src_va = cmd_buffer->state.shader_query_buf_va + src_offset;
    }
 
+   radeon_check_space(device->ws, cmd_buffer->cs->b, 8);
    gfx10_copy_shader_query(cmd_buffer->cs, src_sel, src_va, dst_va);
 }
 
 static void
-gfx10_copy_shader_query_ace(struct radv_cmd_buffer *cmd_buffer, uint32_t src_offset, uint64_t dst_va)
+gfx10_copy_shader_query_ace(struct radv_cmd_buffer *cmd_buffer, bool use_gds, uint32_t src_offset, uint64_t dst_va)
 {
    ASSERTED const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    ASSERTED const struct radv_physical_device *pdev = radv_device_physical(device);
+   uint32_t src_sel;
+   uint64_t src_va;
 
    /* Handling other generations in this function may require updating the flush flags. */
    assert(pdev->info.gfx_level == GFX10_3);
 
    /* Wait for shaders that update query counters via atomics to finish. */
    cmd_buffer->gang.flush_bits |= AC_BARRIER_SYNC_CS;
+   if (!use_gds)
+      cmd_buffer->gang.flush_bits |= AC_BARRIER_WB_L2;
    radv_gang_cache_flush(cmd_buffer);
 
-   gfx10_copy_shader_query(cmd_buffer->gang.cs, COPY_DATA_GDS, src_offset, dst_va);
+   if (use_gds) {
+      src_sel = COPY_DATA_GDS;
+      src_va = src_offset;
+   } else {
+      assert(cmd_buffer->state.shader_query_buf_va);
+      src_sel = COPY_DATA_SRC_MEM;
+      src_va = cmd_buffer->state.shader_query_buf_va + src_offset;
+   }
+
+   gfx10_copy_shader_query(cmd_buffer->gang.cs, src_sel, src_va, dst_va);
 }
 
 enum radv_event_write {
@@ -631,19 +651,21 @@ radv_begin_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_q
 
    radv_emit_event_write(&pdev->info, cs, RADV_EVENT_WRITE_PIPELINE_STAT, va);
 
+   const bool use_gds = !radv_use_shader_query_buf(pdev);
+
    if (pool->uses_emulated_queries) {
       if (pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT) {
          const unsigned pipelinestat_block_size = radv_get_pipelinestat_query_size(device);
          const uint64_t prim_va = va + pipelinestat_block_size * 2;
 
-         gfx10_copy_shader_query_gfx(cmd_buffer, true, RADV_SHADER_QUERY_GS_PRIM_EMIT_OFFSET, prim_va);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_GS_PRIM_EMIT_OFFSET, prim_va);
       }
 
       if (pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT) {
          uint32_t mesh_invoc_offset =
             radv_get_pipelinestat_query_offset(VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT);
 
-         gfx10_copy_shader_query_gfx(cmd_buffer, true, RADV_SHADER_QUERY_MS_INVOCATION_OFFSET, va + mesh_invoc_offset);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_MS_INVOCATION_OFFSET, va + mesh_invoc_offset);
       }
 
       if (pdev->bc250_native_mesh &&
@@ -651,11 +673,12 @@ radv_begin_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_q
          uint32_t task_invoc_offset =
             radv_get_pipelinestat_query_offset(VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
 
-         gfx10_copy_shader_query_gfx(cmd_buffer, true, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
       }
 
-      /* Record that the command buffer needs GDS. */
-      cmd_buffer->queue_state.gds_needed = true;
+      /* Record that the command buffer needs GDS only when GDS is actually used. */
+      if (use_gds)
+         cmd_buffer->queue_state.gds_needed = true;
 
       if (!cmd_buffer->state.active_emulated_pipeline_queries)
          cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
@@ -677,11 +700,12 @@ radv_begin_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_q
       } else {
          radeon_check_space(device->ws, ace_cs->b, 11);
 
-         gfx10_copy_shader_query_ace(cmd_buffer, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
+         gfx10_copy_shader_query_ace(cmd_buffer, use_gds, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
          ac_emit_cp_write_data_imm(ace_cs->b, V_371_MICRO_ENGINE, va + task_invoc_offset + 4, 0x80000000);
 
-         /* Record that the command buffer needs GDS. */
-         cmd_buffer->queue_state.gds_needed = true;
+         /* Record that the command buffer needs GDS only when GDS is actually used. */
+         if (use_gds)
+            cmd_buffer->queue_state.gds_needed = true;
 
          if (!cmd_buffer->state.active_pipeline_ace_queries)
             cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
@@ -720,18 +744,20 @@ radv_end_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_que
 
    radv_emit_event_write(&pdev->info, cs, RADV_EVENT_WRITE_PIPELINE_STAT, va);
 
+   const bool use_gds = !radv_use_shader_query_buf(pdev);
+
    if (pool->uses_emulated_queries) {
       if (pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT) {
          const uint64_t prim_va = va + pipelinestat_block_size + 8;
 
-         gfx10_copy_shader_query_gfx(cmd_buffer, true, RADV_SHADER_QUERY_GS_PRIM_EMIT_OFFSET, prim_va);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_GS_PRIM_EMIT_OFFSET, prim_va);
       }
 
       if (pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT) {
          uint32_t mesh_invoc_offset =
             radv_get_pipelinestat_query_offset(VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT);
 
-         gfx10_copy_shader_query_gfx(cmd_buffer, true, RADV_SHADER_QUERY_MS_INVOCATION_OFFSET, va + mesh_invoc_offset);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_MS_INVOCATION_OFFSET, va + mesh_invoc_offset);
       }
 
       if (pdev->bc250_native_mesh &&
@@ -739,7 +765,7 @@ radv_end_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_que
          uint32_t task_invoc_offset =
             radv_get_pipelinestat_query_offset(VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
 
-         gfx10_copy_shader_query_gfx(cmd_buffer, true, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
       }
 
       cmd_buffer->state.active_emulated_pipeline_queries--;
@@ -762,7 +788,7 @@ radv_end_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_que
       } else {
          radeon_check_space(device->ws, ace_cs->b, 11);
 
-         gfx10_copy_shader_query_ace(cmd_buffer, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
+         gfx10_copy_shader_query_ace(cmd_buffer, use_gds, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
          ac_emit_cp_write_data_imm(ace_cs->b, V_371_MICRO_ENGINE, va + task_invoc_offset + 4, 0x80000000);
 
          cmd_buffer->state.active_pipeline_ace_queries--;
@@ -931,7 +957,7 @@ radv_alloc_shader_query_buf(struct radv_cmd_buffer *cmd_buffer)
    uint64_t va;
    void *ptr;
 
-   assert(pdev->info.gfx_level >= GFX11);
+   assert(radv_use_shader_query_buf(pdev));
 
    if (cmd_buffer->state.shader_query_buf_va)
       return;
@@ -1308,12 +1334,15 @@ radv_begin_pg_query(struct radv_cmd_buffer *cmd_buffer, struct radv_query_pool *
       radv_update_hw_pipelinestat(cmd_buffer);
 
       if (pool->uses_emulated_queries) {
+         const bool use_gds = !radv_use_shader_query_buf(pdev);
+
          /* generated prim counter */
-         gfx10_copy_shader_query_gfx(cmd_buffer, true, RADV_SHADER_QUERY_PRIM_GEN_OFFSET(index), va + 32);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_PRIM_GEN_OFFSET(index), va + 32);
          ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + 36, 0x80000000);
 
-         /* Record that the command buffer needs GDS. */
-         cmd_buffer->queue_state.gds_needed = true;
+         /* Record that the command buffer needs GDS only when GDS is actually used. */
+         if (use_gds)
+            cmd_buffer->queue_state.gds_needed = true;
 
          if (!cmd_buffer->state.active_emulated_prims_gen_queries)
             cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
@@ -1357,8 +1386,10 @@ radv_end_pg_query(struct radv_cmd_buffer *cmd_buffer, struct radv_query_pool *po
       radv_update_hw_pipelinestat(cmd_buffer);
 
       if (pool->uses_emulated_queries) {
+         const bool use_gds = !radv_use_shader_query_buf(pdev);
+
          /* generated prim counter */
-         gfx10_copy_shader_query_gfx(cmd_buffer, true, RADV_SHADER_QUERY_PRIM_GEN_OFFSET(index), va + 40);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_PRIM_GEN_OFFSET(index), va + 40);
          ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + 44, 0x80000000);
 
          cmd_buffer->state.active_emulated_prims_gen_queries--;
@@ -1517,11 +1548,14 @@ radv_begin_ms_prim_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va)
 
       radv_emit_event_write(&pdev->info, cs, RADV_EVENT_WRITE_PIPELINE_STAT, va);
    } else {
-      gfx10_copy_shader_query_gfx(cmd_buffer, true, RADV_SHADER_QUERY_MS_PRIM_GEN_OFFSET, va);
+      const bool use_gds = !radv_use_shader_query_buf(pdev);
+
+      gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_MS_PRIM_GEN_OFFSET, va);
       ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + 4, 0x80000000);
 
-      /* Record that the command buffer needs GDS. */
-      cmd_buffer->queue_state.gds_needed = true;
+      /* Record that the command buffer needs GDS only when GDS is actually used. */
+      if (use_gds)
+         cmd_buffer->queue_state.gds_needed = true;
 
       if (!cmd_buffer->state.active_emulated_prims_gen_queries)
          cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
@@ -1557,7 +1591,9 @@ radv_end_ms_prim_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va, uint64_t
                                    EOP_INT_SEL_SEND_DATA_AFTER_WR_CONFIRM, EOP_DATA_SEL_VALUE_32BIT, avail_va, 1,
                                    cmd_buffer->eop_bug_va);
    } else {
-      gfx10_copy_shader_query_gfx(cmd_buffer, true, RADV_SHADER_QUERY_MS_PRIM_GEN_OFFSET, va + 8);
+      const bool use_gds = !radv_use_shader_query_buf(pdev);
+
+      gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_MS_PRIM_GEN_OFFSET, va + 8);
       ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + 12, 0x80000000);
 
       cmd_buffer->state.active_emulated_prims_gen_queries--;
@@ -1650,8 +1686,10 @@ get_pipeline(struct radv_device *device, VkQueryType query_type, VkPipeline *pip
       cs = build_occlusion_query_shader(pdev->info.enabled_rb_mask, pdev->info.max_render_backends);
       break;
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+      /* On BC250, emulated task invocation snapshots run on the GFX queue before the EOP
+       * availability write (pool->uses_ace is false), so no ACE high-bit availability check applies. */
       cs = build_pipeline_statistics_query_shader(radv_get_pipelinestat_query_size(device),
-                                                  pdev->emulate_mesh_shader_queries);
+                                                  pdev->emulate_mesh_shader_queries && !pdev->bc250_native_mesh);
       break;
    case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT:
       cs = build_tfb_query_shader();
@@ -1844,28 +1882,11 @@ radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *
    pool->uses_ace = (pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT) &&
                     !pdev->bc250_native_mesh;
 
-   /* BD-119: below GFX11 the emulated counters live in GDS, written by the shader with a GDS atomic
-    * and read back by the CP with a COPY_DATA from GDS (gfx10_copy_shader_query_gfx with use_gds).
-    * On a winsys that programs no GDS partition a submission that performs a GDS access does not
-    * retire, so this pool must not emulate anything: the affected statistic then reads 0, which is
-    * the better of the two outcomes. radv_get_ngg_state_query() keeps the shader side off to match.
-    * This is the rule radeon_winsys::supports_gds states, applied to its other user. */
-   if (!radv_bc250_gds_available(device) && pdev->info.gfx_level < GFX11 &&
-       (pool->uses_emulated_queries || pool->uses_ace)) {
-      static bool said;
-      if (!said) {
-         said = true;
-         fprintf(stderr, "radv/bc250: this winsys has no GDS; emulated pipeline-statistics counters are "
-                         "not kept and read 0 (BD-119). The alternative is a submission that does not "
-                         "retire.\n");
-      }
-      pool->uses_emulated_queries = false;
-      pool->uses_ace = false;
-   }
-
    pool->uses_shader_query_buf =
-      pdev->info.gfx_level >= GFX11 && (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
-                                        pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
+      (pdev->info.gfx_level >= GFX11 && (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
+                                         pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)) ||
+      (pdev->info.gfx_level < GFX11 && radv_use_shader_query_buf(pdev) &&
+       (pool->uses_emulated_queries || pool->uses_ace));
 
    switch (pCreateInfo->queryType) {
    case VK_QUERY_TYPE_OCCLUSION:

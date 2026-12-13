@@ -370,6 +370,12 @@ typedef struct {
    /* GFX1013: waves without API invocations follow the API barriers by an exact published barrier total
     * instead of the "API waves in flight reached zero" check, which can end one barrier early. */
    bool bc250_wave_sync;
+   /* Split Mesh invocation query: when a logical Mesh workgroup is split into pieces > 1,
+    * count MS invocations once on piece 0 instead of multiplying by pieces. */
+   uint8_t bc250_split_pieces;
+   bool bc250_split_flat_index;
+   bool bc250_split_piece_select;
+   uint32_t bc250_split_piece_offset;
    bool multiview;
    /* RADV_BC250_MESH_MULTIVIEW_VTX: the inserted multiview layer is a per-vertex output (GFX10.1 has no
     * layer field in the primitive export). */

@@ -1594,7 +1594,7 @@ radv_device_init_compiler_info(struct radv_device *device)
              * (radv_bc250_split_mesh), packed per-vertex output records
              * (ac_nir_lower_ngg_mesh). Off by default (hardware A/B). */
             .bc250_mesh_compact_lds = pdev->bc250_native_mesh &&
-               BC250_ENV_BOOL(RADV_BC250_MESH_COMPACT_LDS, false),
+               BC250_ENV_BOOL_P(RADV_BC250_MESH_COMPACT_LDS, false),
             /* RADV_BC250_SPLIT_PREP_FREE=1: direct mesh-only split shaders also take
              * their piece from bc250_constants.split_piece, so order-independent split
              * indirect draws can skip the argument setup (radv_bc250.c,
@@ -1656,6 +1656,7 @@ radv_device_init_compiler_info(struct radv_device *device)
             .emulate_ngg_gs_query_pipeline_stat = pdev->emulate_ngg_gs_query_pipeline_stat,
             .primitives_generated_query = primitives_generated_query,
             .mesh_shader_queries = mesh_shader_queries && pdev->emulate_mesh_shader_queries,
+            .use_shader_query_buf = radv_use_shader_query_buf(pdev),
             .image_2d_view_of_3d = image_2d_view_of_3d && pdev->info.gfx_level == GFX9,
             .use_fmask = pdev->use_fmask,
             .msrtss = radv_msrtss_enabled(pdev),

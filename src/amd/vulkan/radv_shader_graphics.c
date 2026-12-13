@@ -257,6 +257,10 @@ radv_lower_ngg(const struct radv_compiler_info *compiler_info, struct radv_shade
       if (options.bc250_safe_local)
          options.bc250_compact_lds = true;
       options.bc250_safe_stats = ngg_stage->bc250_safe_stats;
+      options.bc250_split_pieces = ngg_stage->bc250_split_pieces;
+      options.bc250_split_flat_index = ngg_stage->bc250_split_flat_index;
+      options.bc250_split_piece_select = ngg_stage->bc250_split_piece_select;
+      options.bc250_split_piece_offset = RADV_BC250_SPLIT_PIECE_OFFSET;
       options.bc250_safe_parallel = options.bc250_safe_fast || ngg_stage->bc250_safe_owned || (compiler_info->key.bc250_mesh_safe_parallel &&
                                    nir->info.mesh.max_primitives_out <= 85);
       if (ngg_stage->bc250_ordered_export) {
@@ -1948,7 +1952,7 @@ radv_create_gs_copy_shader(const struct radv_compiler_info *compiler_info, struc
                                                        .workgroup_size = 64,
                                                        .use_llvm = compiler_info->key.use_llvm});
    NIR_PASS(_, nir, radv_nir_lower_abi, compiler_info->ac->gfx_level, &gs_copy_stage, gfx_state,
-            compiler_info->hw.address32_hi);
+            compiler_info->hw.address32_hi, compiler_info->key.use_shader_query_buf);
 
    NIR_PASS(_, nir, ac_nir_lower_global_access, compiler_info->ac->gfx_level);
    NIR_PASS(_, nir, nir_lower_int64);
@@ -2744,8 +2748,11 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
             (bc250_mesh->info.mesh.max_primitives_out > 85 || stages[MESA_SHADER_MESH].bc250_fit_min_pieces > 1 ||
              radv_bc250_mesh_culldist_split(compiler_info, bc250_mesh))))) {
          unsigned pieces = 0;
-         if (!radv_bc250_split_mesh(bc250_mesh, NULL, stages[MESA_SHADER_FRAGMENT].nir, false, false, compiler_info->key.bc250_balanced_slices, compiler_info->key.bc250_parallel_cull, compiler_info->key.bc250_output_regions,
-                                    compiler_info->key.bc250_mesh_compact_lds, compiler_info->key.bc250_piece_prims, stages[MESA_SHADER_MESH].bc250_fit_min_pieces, &pieces))
+         radv_bc250_split_piece_primid = compiler_info->hw.bc250_mesh_piece_primid;
+         const bool split_ok = radv_bc250_split_mesh(bc250_mesh, NULL, stages[MESA_SHADER_FRAGMENT].nir, false, false, compiler_info->key.bc250_balanced_slices, compiler_info->key.bc250_parallel_cull, compiler_info->key.bc250_output_regions,
+                                    compiler_info->key.bc250_mesh_compact_lds, compiler_info->key.bc250_piece_prims, stages[MESA_SHADER_MESH].bc250_fit_min_pieces, &pieces);
+         radv_bc250_split_piece_primid = false;
+         if (!split_ok)
             return VK_ERROR_FEATURE_NOT_PRESENT;
          stages[MESA_SHADER_MESH].bc250_split_mesh = true;
          stages[MESA_SHADER_MESH].bc250_split_pieces = pieces;
@@ -2930,7 +2937,8 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       stages[MESA_SHADER_MESH].info.ms.bc250_pp_direct = stages[MESA_SHADER_MESH].bc250_pp_direct;
       stages[MESA_SHADER_MESH].bc250_safe_stats =
          (compiler_info->key.bc250_mesh_direct_read & RADV_BC250_MESH_SAFE_STATS_KEY) &&
-         stages[MESA_SHADER_MESH].bc250_safe_fast;
+         stages[MESA_SHADER_MESH].bc250_safe_fast &&
+         !(compiler_info->key.use_shader_query_buf && compiler_info->key.mesh_shader_queries);
       stages[MESA_SHADER_MESH].info.ms.bc250_safe_stats = stages[MESA_SHADER_MESH].bc250_safe_stats;
       stages[MESA_SHADER_MESH].info.ms.bc250_safe_direct = stages[MESA_SHADER_MESH].bc250_safe_direct;
       stages[MESA_SHADER_MESH].info.ms.bc250_route_reason = radv_bc250_mesh_no_split_reason(compiler_info, stages, gfx_state);

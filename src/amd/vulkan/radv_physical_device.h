@@ -388,4 +388,10 @@ radv_get_combined_image_sampler_offset(const struct radv_physical_device *pdev)
    return radv_get_combined_image_sampler_desc_size(pdev) - RADV_SAMPLER_DESC_SIZE;
 }
 
+static inline bool
+radv_use_shader_query_buf(const struct radv_physical_device *pdev)
+{
+   return pdev->info.gfx_level >= GFX11 || (pdev->info.gfx_level >= GFX10 && !pdev->ws->supports_gds);
+}
+
 #endif /* RADV_PHYSICAL_DEVICE_H */
