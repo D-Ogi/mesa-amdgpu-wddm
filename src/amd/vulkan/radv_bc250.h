@@ -69,7 +69,8 @@ void radv_bc250_dump_mesh_nir(const char *dir, const struct nir_shader *nir, uns
 bool radv_bc250_expand_primitive_attributes(struct nir_shader *mesh, struct nir_shader *fs, bool compact_policy,
                                             bool reclaim_dead_shared, unsigned direct_read, bool *over_budget,
                                             bool *dead_shared, uint32_t index_staging[4], bool *compact_map,
-                                            bool clamp_primitives);
+                                            bool clamp_primitives, bool allow_vram_staging,
+                                            bool *needs_vram_staging, uint32_t *vram_staging_bytes_out);
 bool radv_bc250_mesh_needs_expansion(struct nir_shader *mesh);
 bool radv_bc250_prepare_bary_affine(const struct radv_compiler_info *ci, struct radv_shader_stage *ms,
                                    struct nir_shader *fs);

@@ -2089,12 +2089,201 @@ bc250_compact_written_elements(nir_function_impl *impl, nir_variable *var)
    return mask;
 }
 
+struct bc250_staging_cand {
+   unsigned index;
+   unsigned size;
+   unsigned align;
+   bool per_primitive;
+};
+
+/* Partition overflow staging variables between LDS (up to 26 KiB, keeping smaller arrays and
+ * indices in LDS when budget permits) and RING_MS_SCRATCH VRAM (spilling large per-vertex arrays
+ * first). Returns false when the spilled VRAM layout would exceed AC_MESH_SCRATCH_ENTRY_BYTES. */
+static bool
+bc250_select_vram_staging(nir_shader *mesh, nir_variable *const *source, const unsigned *source_size,
+                          const unsigned *source_align, unsigned count, nir_variable *indices,
+                          nir_variable *narrow_indices, nir_variable *const *uniform_cell,
+                          const struct set *replaced, struct set *vram_vars)
+{
+   const unsigned lds_cap = 26 * 1024;
+   const unsigned lds_floor_cap = 29 * 1024;
+   /* Account for existing shared memory + counts (4 B). */
+   unsigned lds_used = ALIGN_POT(mesh->info.shared_size, 16) + 4;
+
+   for (unsigned i = 0; i < count; i++) {
+      if (!uniform_cell[i])
+         continue;
+      unsigned sz = 0, al = 1;
+      glsl_get_explicit_type_for_size_align(uniform_cell[i]->type, bc250_shared_type, &sz, &al);
+      unsigned next = ALIGN_POT(lds_used, al) + sz;
+      if (next <= lds_floor_cap)
+         lds_used = next;
+      else
+         _mesa_set_add(vram_vars, uniform_cell[i]);
+   }
+
+   nir_variable *staged_indices = narrow_indices ? narrow_indices : indices;
+   {
+      unsigned sz = 0, al = 1;
+      glsl_get_explicit_type_for_size_align(staged_indices->type, bc250_shared_type, &sz, &al);
+      unsigned next = ALIGN_POT(lds_used, al) + sz;
+      if (next <= lds_cap)
+         lds_used = next;
+      else
+         _mesa_set_add(vram_vars, staged_indices);
+   }
+
+   struct bc250_staging_cand cands[128];
+   unsigned ncands = 0;
+   for (unsigned i = 0; i < count; i++) {
+      if (source[i] == indices || _mesa_set_search(replaced, source[i]))
+         continue;
+      cands[ncands++] = (struct bc250_staging_cand){
+         .index = i,
+         .size = source_size[i],
+         .align = source_align[i],
+         .per_primitive = source[i]->data.per_primitive,
+      };
+   }
+   /* Sort smaller arrays first (keep in LDS), tie-break per-primitive before per-vertex so large
+    * per-vertex [256] arrays spill first. */
+   for (unsigned i = 1; i < ncands; i++) {
+      struct bc250_staging_cand key = cands[i];
+      unsigned j = i;
+      while (j > 0) {
+         const struct bc250_staging_cand *prev = &cands[j - 1];
+         bool key_before = key.size < prev->size ||
+            (key.size == prev->size && key.per_primitive && !prev->per_primitive) ||
+            (key.size == prev->size && key.per_primitive == prev->per_primitive && key.index < prev->index);
+         if (!key_before)
+            break;
+         cands[j] = cands[j - 1];
+         j--;
+      }
+      cands[j] = key;
+   }
+
+   for (unsigned i = 0; i < ncands; i++) {
+      unsigned next = ALIGN_POT(lds_used, cands[i].align) + cands[i].size;
+      if (next <= lds_cap)
+         lds_used = next;
+      else
+         _mesa_set_add(vram_vars, source[cands[i].index]);
+   }
+
+   unsigned vram_est = 0;
+   nir_foreach_variable_with_modes(var, mesh, nir_var_mem_shared) {
+      if (!_mesa_set_search(vram_vars, var))
+         continue;
+      unsigned sz = 0, al = 1;
+      glsl_get_explicit_type_for_size_align(var->type, bc250_shared_type, &sz, &al);
+      vram_est = ALIGN_POT(vram_est, al) + sz;
+   }
+   return align(vram_est, 16) <= AC_MESH_SCRATCH_ENTRY_BYTES;
+}
+
+/* Lower only the variables in vram_vars to explicit byte offsets starting at 0 in each
+ * workgroup's RING_MS_SCRATCH entry, leaving all pre-existing load_shared/store_shared and
+ * LDS-staged shared variables untouched. */
+static uint32_t
+bc250_lower_vram_staging(nir_shader *mesh, const struct set *vram_vars)
+{
+   struct set *existing_shared = _mesa_pointer_set_create(NULL);
+   nir_foreach_function_impl(fimpl, mesh) {
+      nir_foreach_block(block, fimpl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_shared ||
+                intr->intrinsic == nir_intrinsic_store_shared)
+               _mesa_set_add(existing_shared, intr);
+         }
+      }
+   }
+
+   /* Park LDS-staged shared variables in a mode valid on MESA_SHADER_MESH and ignored by
+    * nir_var_mem_shared explicit-IO lowering, tracking the exact set so nothing can collide. */
+   struct set *parked_lds = _mesa_pointer_set_create(NULL);
+   nir_foreach_variable_with_modes(var, mesh, nir_var_mem_shared) {
+      if (!_mesa_set_search(vram_vars, var)) {
+         var->data.mode = nir_var_mem_pixel_local;
+         _mesa_set_add(parked_lds, var);
+      }
+   }
+   nir_fixup_deref_modes(mesh);
+
+   const unsigned saved_shared_size = mesh->info.shared_size;
+   mesh->info.shared_size = 0;
+
+   NIR_PASS(_, mesh, nir_lower_vars_to_explicit_types, nir_var_mem_shared, bc250_shared_type);
+   const uint32_t vram_staging_bytes = align(mesh->info.shared_size, 16);
+   NIR_PASS(_, mesh, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
+
+   nir_foreach_function_impl(fimpl, mesh) {
+      nir_builder rb = nir_builder_create(fimpl);
+      nir_foreach_block(block, fimpl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic != nir_intrinsic_load_shared &&
+                 intr->intrinsic != nir_intrinsic_store_shared) ||
+                _mesa_set_search(existing_shared, intr))
+               continue;
+            rb.cursor = nir_before_instr(instr);
+            nir_def *ring = nir_load_ring_mesh_scratch_amd(&rb);
+            nir_def *soff = nir_load_ring_mesh_scratch_offset_amd(&rb);
+            nir_def *zero = nir_imm_int(&rb, 0);
+            if (intr->intrinsic == nir_intrinsic_load_shared) {
+               nir_def *val = nir_load_buffer_amd(&rb, intr->def.num_components, intr->def.bit_size,
+                                                  ring, intr->src[0].ssa, soff, zero,
+                                                  .base = nir_intrinsic_base(intr),
+                                                  .align_mul = nir_intrinsic_align_mul(intr),
+                                                  .align_offset = nir_intrinsic_align_offset(intr),
+                                                  .memory_modes = nir_var_shader_out,
+                                                  .access = ACCESS_COHERENT);
+               nir_def_rewrite_uses(&intr->def, val);
+            } else {
+               nir_store_buffer_amd(&rb, intr->src[0].ssa, ring, intr->src[1].ssa, soff, zero,
+                                    .base = nir_intrinsic_base(intr),
+                                    .write_mask = nir_intrinsic_write_mask(intr),
+                                    .align_mul = nir_intrinsic_align_mul(intr),
+                                    .align_offset = nir_intrinsic_align_offset(intr),
+                                    .memory_modes = nir_var_shader_out,
+                                    .access = ACCESS_COHERENT);
+            }
+            nir_instr_remove(instr);
+         }
+      }
+      nir_progress(true, fimpl, nir_metadata_control_flow);
+   }
+
+   NIR_PASS(_, mesh, nir_remove_dead_variables, nir_var_mem_shared, NULL);
+   mesh->info.shared_size = saved_shared_size;
+
+   nir_foreach_variable_with_modes(var, mesh, nir_var_mem_pixel_local) {
+      if (_mesa_set_search(parked_lds, var))
+         var->data.mode = nir_var_mem_shared;
+   }
+   nir_fixup_deref_modes(mesh);
+
+   _mesa_set_destroy(parked_lds, NULL);
+   _mesa_set_destroy(existing_shared, NULL);
+   return vram_staging_bytes;
+}
+
 bool
 radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool compact_policy,
                                        bool reclaim_dead_shared, unsigned direct_read, bool *over_budget,
                                        bool *dead_shared, uint32_t index_staging[4], bool *compact_map,
-                                       bool clamp_primitives)
+                                       bool clamp_primitives, bool allow_vram_staging,
+                                       bool *needs_vram_staging, uint32_t *vram_staging_bytes_out)
 {
+   if (needs_vram_staging)
+      *needs_vram_staging = false;
+   if (vram_staging_bytes_out)
+      *vram_staging_bytes_out = 0;
    const uint64_t generic = mesh->info.per_primitive_outputs &
       ((UINT64_C(0xffffffff) << VARYING_SLOT_VAR0) | VARYING_BIT_PRIMITIVE_ID |
        VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER);
@@ -2147,7 +2336,7 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
          }
       }
    }
-   const bool compact = compact_policy && corners == 3 && generic &&
+   bool compact = compact_policy && corners == 3 && generic &&
       mesh->info.mesh.max_primitives_out <= 63 && logical_vertices > 0 &&
       logical_vertices + mesh->info.mesh.max_primitives_out - 1 < expanded &&
       !(mesh->info.outputs_written & (VARYING_BIT_CULL_PRIMITIVE | VARYING_BIT_LAYER |
@@ -2172,10 +2361,12 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
       return false;
 
    nir_variable *source[128], *output[128], *indices = NULL, *new_indices = NULL;
+   unsigned source_size[128], source_align[128];
    unsigned count = 0;
-   unsigned staging_bytes = ALIGN_POT(mesh->info.shared_size, 16) + 4;
+   unsigned total_staging_bytes = ALIGN_POT(mesh->info.shared_size, 16) + 4;
+   unsigned vtx_only_staging_bytes = total_staging_bytes;
    if (compact)
-      staging_bytes += (logical_vertices + expanded + 1) * 4;
+      total_staging_bytes += (logical_vertices + expanded + 1) * 4;
    nir_foreach_shader_out_variable(var, mesh) {
       if (count == ARRAY_SIZE(source) || !glsl_type_is_array(var->type))
          return false;
@@ -2191,29 +2382,57 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
          return false;
       unsigned size, alignment;
       glsl_get_explicit_type_for_size_align(var->type, bc250_shared_type, &size, &alignment);
-      staging_bytes = ALIGN_POT(staging_bytes, alignment) + size;
-      /* The staging arrays become API shared memory for the NGG Mesh
-       * lowering, which guarantees 28 KiB of it (the Vulkan minimum
-       * maxMeshSharedMemorySize) and keeps the total within the 32 KiB NGG
-       * LDS window, moving its own output storage to the Mesh scratch ring
-       * only when it runs out. That ring is not validated on GFX1013, so
-       * radv_graphics_shaders_compile refuses expanded shaders that need it.
-       * Hellblade 2's Nanite shaders stage 18.9 KiB (26.5 KiB total LDS). */
-      if (staging_bytes > 28 * 1024) {
-         if (over_budget)
-            *over_budget = true;
-         if (BC250_GETENV(BC250_TRACE_COMPILE))
-            fprintf(stderr, "BC250 expand over budget: shared=%u staging=%u V=%u P=%u\n",
-                    mesh->info.shared_size, staging_bytes, logical_vertices,
-                    mesh->info.mesh.max_primitives_out);
-         return false;
-      }
+      total_staging_bytes = ALIGN_POT(total_staging_bytes, alignment) + size;
+      if (!var->data.per_primitive)
+         vtx_only_staging_bytes = ALIGN_POT(vtx_only_staging_bytes, alignment) + size;
+      source_size[count] = size;
+      source_align[count] = alignment;
       source[count++] = var;
       if (var->data.location == VARYING_SLOT_PRIMITIVE_INDICES)
          indices = var;
    }
    if (!indices)
       return false;
+
+   const bool overflow = total_staging_bytes > 28 * 1024;
+   if (overflow) {
+      if (vtx_only_staging_bytes > 28 * 1024 && needs_vram_staging)
+         *needs_vram_staging = true;
+      if (!allow_vram_staging) {
+         if (over_budget)
+            *over_budget = true;
+         if (BC250_GETENV(BC250_TRACE_COMPILE))
+            fprintf(stderr, "BC250 expand over budget: shared=%u staging=%u vtx_only=%u V=%u P=%u\n",
+                    mesh->info.shared_size, total_staging_bytes, vtx_only_staging_bytes, logical_vertices,
+                    mesh->info.mesh.max_primitives_out);
+         return false;
+      }
+      if (compact) {
+         compact = false;
+         if (compact_map)
+            *compact_map = false;
+         expanded = corners * mesh->info.mesh.max_primitives_out;
+         if (expanded > 256)
+            return false;
+      }
+      if (!reclaim_dead_shared && dead) {
+         reclaim_dead_shared = true;
+         NIR_PASS(_, mesh, nir_remove_dead_variables, nir_var_mem_shared, NULL);
+         if (BC250_GETENV(BC250_TRACE_COMPILE))
+            fprintf(stderr, "BC250 Mesh compact LDS: dead shared variables dropped=%u (live shared_size=%u)\n",
+                    dead, mesh->info.shared_size);
+      }
+      const unsigned min_lds = ALIGN_POT(mesh->info.shared_size, 16) + 4;
+      if (min_lds >= 29 * 1024) {
+         if (over_budget)
+            *over_budget = true;
+         if (BC250_GETENV(BC250_TRACE_COMPILE))
+            fprintf(stderr, "BC250 expand over LDS floor: shared=%u min_lds=%u V=%u P=%u\n",
+                    mesh->info.shared_size, min_lds, logical_vertices,
+                    mesh->info.mesh.max_primitives_out);
+         return false;
+      }
+   }
 
    /* Compact arrays (ClipDistance/CullDistance): the elements the application writes. */
    nir_function_impl *entry = nir_shader_get_entrypoint(mesh);
@@ -2265,6 +2484,18 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
    }
    const bool corner_load = direct_read & RADV_BC250_DIRECT_READ_CORNER;
    nir_variable *counts = nir_variable_create(mesh, nir_var_mem_shared, glsl_uint_type(), "bc250_primitive_count");
+   struct set *vram_vars = NULL;
+   if (overflow) {
+      vram_vars = _mesa_pointer_set_create(NULL);
+      if (!bc250_select_vram_staging(mesh, source, source_size, source_align, count, indices, narrow_indices,
+                                     uniform_cell, replaced, vram_vars)) {
+         if (BC250_GETENV(BC250_TRACE_COMPILE))
+            fprintf(stderr, "BC250 expand VRAM staging over %u B entry limit\n", AC_MESH_SCRATCH_ENTRY_BYTES);
+         _mesa_set_destroy(vram_vars, NULL);
+         _mesa_set_destroy(replaced, NULL);
+         return false;
+      }
+   }
    nir_builder b = nir_builder_create(impl);
    b.cursor = nir_before_cf_list(&impl->body);
    nir_push_if(&b, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0));
@@ -2291,7 +2522,8 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
 
    b.cursor = nir_after_cf_list(&impl->body);
    nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
-               .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared | (vram_vars && vram_vars->entries ? nir_var_shader_out : 0));
    nir_def *primitives = nir_load_var(&b, counts);
    /* RADV_BC250_MESH_COMPACT: a primitive count above the declared maximum (undefined in
     * the API) must not make the copy loop below write past the expanded records, into the
@@ -2434,6 +2666,16 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
       };
       NIR_PASS(_, mesh, nir_remove_dead_variables, nir_var_mem_shared, &remove);
    }
+   bool indices_in_vram = false;
+   uint32_t vram_staging_bytes = 0;
+   if (vram_vars) {
+      nir_variable *staged = narrow_indices ? narrow_indices : indices;
+      indices_in_vram = _mesa_set_search(vram_vars, staged) != NULL;
+      if (vram_vars->entries)
+         vram_staging_bytes = bc250_lower_vram_staging(mesh, vram_vars);
+      _mesa_set_destroy(vram_vars, NULL);
+      vram_vars = NULL;
+   }
    NIR_PASS(_, mesh, nir_lower_vars_to_explicit_types, nir_var_mem_shared, bc250_shared_type);
    if (BC250_GETENV(BC250_TRACE_STAGING)) {
       /* The LDS staging layout: name@offset+bytes of every shared variable. */
@@ -2441,15 +2683,21 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
       nir_foreach_variable_with_modes(var, mesh, nir_var_mem_shared)
          fprintf(stderr, " %s@%u+%u", var->name ? var->name : "?", var->data.driver_location,
                  glsl_get_explicit_size(var->type, false));
-      fprintf(stderr, " shared_size=%u\n", mesh->info.shared_size);
+      fprintf(stderr, " shared_size=%u vram_staging=%u\n", mesh->info.shared_size, vram_staging_bytes);
    }
    if (index_staging) {
-      nir_variable *staged = narrow_indices ? narrow_indices : indices;
-      index_staging[0] = staged->data.driver_location;
-      index_staging[2] = glsl_get_bit_size(glsl_without_array(staged->type)) / 8;
-      index_staging[1] = narrow_indices ? corners * index_staging[2] : glsl_get_explicit_stride(staged->type);
-      index_staging[3] = logical_vertices;
+      if (indices_in_vram) {
+         memset(index_staging, 0, 4 * sizeof(uint32_t));
+      } else {
+         nir_variable *staged = narrow_indices ? narrow_indices : indices;
+         index_staging[0] = staged->data.driver_location;
+         index_staging[2] = glsl_get_bit_size(glsl_without_array(staged->type)) / 8;
+         index_staging[1] = narrow_indices ? corners * index_staging[2] : glsl_get_explicit_stride(staged->type);
+         index_staging[3] = logical_vertices;
+      }
    }
+   if (vram_staging_bytes_out)
+      *vram_staging_bytes_out = vram_staging_bytes;
    if ((direct_read & (RADV_BC250_DIRECT_READ_UNIFORM | RADV_BC250_DIRECT_READ_INDEX16)) &&
        BC250_GETENV(BC250_TRACE_COMPILE)) {
       unsigned uniform = 0;
@@ -2799,7 +3047,7 @@ radv_bc250_mesh_safe_owned(nir_shader **mesh_ptr, nir_shader **fs_ptr, bool corn
    const uint64_t payload = mesh->info.per_primitive_outputs & (UINT64_C(0xffffffff) << VARYING_SLOT_VAR0);
    const bool transformed = (corners || radv_bc250_mesh_needs_expansion(mesh)) &&
       radv_bc250_expand_primitive_attributes(mesh, fs, !corners, true, corners ? direct_read : 0, &over_budget,
-                                             NULL, staged, &compact, clamp_primitives);
+                                             NULL, staged, &compact, clamp_primitives, false, NULL, NULL);
    /* The general planner fits 3*P <= 192; the ordinary private exporter
     * admits N*P <= 256. The conservative LDS proof rules out a scratch ring. Private
     * bary corners may exceed 16 KiB API staging: the full conservative 32 KiB
@@ -4914,7 +5162,7 @@ bc250_prepare_safe_pieces(struct radv_device *device, struct radv_graphics_pipel
               original->info.min_subgroup_size, original->info.workgroup_size[0] * original->info.workgroup_size[1] * original->info.workgroup_size[2],
               original->info.outputs_written, original->info.per_primitive_outputs, original->info.shared_size);
    const bool bary = radv_bc250_mesh_private_bary(&device->compiler_info, fs->nir);
-   if (!original || !fs->nir || (original->info.min_subgroup_size != 64 &&
+   if (!original || !fs->nir || ms->bc250_fit_allow_scratch || (original->info.min_subgroup_size != 64 &&
                                 !device->compiler_info.key.bc250_mesh_safe_bary_last) ||
        /* RADV_BC250_MESH_PIECES_65: 65..85 primitives take the safe pieces too (instead of the unsplit
         * private-corner expansion); measured 1.7x vs 2.6x of VS on the 65/80-primitive classes. */

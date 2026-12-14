@@ -1026,7 +1026,7 @@ test_split_mesh_cull_slice_staging_and_expansion(void)
          bool compact_map = false;
          uint32_t index_staging[4] = {0};
          CHECK(radv_bc250_expand_primitive_attributes(mesh, fs, false, true, 0, &over_budget, &dead_shared,
-                                                      index_staging, &compact_map, true));
+                                                      index_staging, &compact_map, true, false, NULL, NULL));
          CHECK(!over_budget);
          nir_validate_shader(mesh, "cull_slice_expand");
          ralloc_free(mesh);
@@ -1436,7 +1436,7 @@ test_ms_prim_gen_query_discard_autocull_and_split(void)
    bool over_budget = false, dead_shared = false, compact_map = false;
    uint32_t index_staging[4] = {0};
    CHECK(radv_bc250_expand_primitive_attributes(cull_mesh, fs, false, true, 0, &over_budget, &dead_shared,
-                                                index_staging, &compact_map, true));
+                                                index_staging, &compact_map, true, false, NULL, NULL));
    CHECK(!over_budget);
    strip_push_constants_for_test(cull_mesh);
    radv_nir_lower_io(cull_mesh);
@@ -1484,6 +1484,390 @@ test_ms_prim_gen_query_discard_autocull_and_split(void)
    ralloc_free(fs);
 }
 
+static nir_shader *
+build_largemesh_fs(unsigned num_vtx_vec4, unsigned num_prim_vec4)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "largemesh_fs");
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f);
+   for (unsigned i = 0; i < num_vtx_vec4 + num_prim_vec4; i++) {
+      nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "in_var");
+      in->data.location = VARYING_SLOT_VAR0 + i;
+      if (i >= num_vtx_vec4) {
+         in->data.per_primitive = true;
+         in->data.interpolation = INTERP_MODE_FLAT;
+      }
+      acc = nir_fadd(&b, acc, nir_load_var(&b, in));
+   }
+   nir_store_var(&b, out, acc, 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static nir_shader *
+build_largemesh_nir(unsigned max_verts, unsigned max_prims, unsigned num_vtx_vec4, unsigned num_prim_vec4,
+                    unsigned groupshared_bytes)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &test_nir_options, "largemesh_ms");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+   b.shader->info.mesh.max_vertices_out = max_verts;
+   b.shader->info.mesh.max_primitives_out = max_prims;
+   b.shader->info.shared_size = groupshared_bytes;
+
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *lane_f = nir_u2f32(&b, lane);
+   nir_def *shared_val = nir_imm_float(&b, 1.0f);
+   if (groupshared_bytes >= 4) {
+      nir_store_shared(&b, lane, nir_imm_int(&b, 0), .base = 0, .write_mask = 1, .align_mul = 4, .align_offset = 0);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+      shared_val = nir_u2f32(&b, nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .base = 0, .align_mul = 4,
+                                                 .align_offset = 0));
+   }
+
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_array_type(glsl_vec4_type(), max_verts, 0), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_variable *idx = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 3), max_prims, 0),
+                                           "indices");
+   idx->data.location = VARYING_SLOT_PRIMITIVE_INDICES;
+   idx->data.per_primitive = true;
+
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, max_verts), nir_imm_int(&b, max_prims),
+                                      nir_undef(&b, 1, 32));
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, pos), lane),
+                   nir_vec4(&b, lane_f, shared_val, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, idx), lane),
+                   nir_imm_ivec3(&b, 0, 1, 2), 0x7);
+
+   for (unsigned i = 0; i < num_vtx_vec4; i++) {
+      nir_variable *v = nir_variable_create(b.shader, nir_var_shader_out,
+                                            glsl_array_type(glsl_vec4_type(), max_verts, 0), "vattr");
+      v->data.location = VARYING_SLOT_VAR0 + i;
+      nir_def *val = nir_vec4(&b, lane_f, nir_imm_float(&b, (float)(i + 1)), shared_val, nir_imm_float(&b, 1.0f));
+      nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, v), lane), val, 0xf);
+   }
+   for (unsigned i = 0; i < num_prim_vec4; i++) {
+      nir_variable *p = nir_variable_create(b.shader, nir_var_shader_out,
+                                            glsl_array_type(glsl_vec4_type(), max_prims, 0), "pattr");
+      p->data.location = VARYING_SLOT_VAR0 + num_vtx_vec4 + i;
+      p->data.per_primitive = true;
+      nir_def *val = nir_vec4(&b, lane_f, nir_imm_float(&b, (float)(100 + i)), shared_val, nir_imm_float(&b, 1.0f));
+      nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, p), lane), val, 0xf);
+   }
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static void
+test_bc250_largemesh_vram_staging(void)
+{
+   struct ac_compiler_info ac = {
+      .gfx_level = GFX10,
+      .wave64_vgpr_alloc_granularity = 4,
+      .lds_size_per_workgroup = 65536,
+      .has_attr_ring = false,
+   };
+
+   /* (a) LargeMesh-shaped NIR (V=256, P=222, 8 per-vertex vec4s = 32 KiB, 2 per-primitive vec4s,
+    *     4 KiB groupshared): attempt 0 fails with over_budget + needs_vram_staging; retry with
+    *     allow_vram_staging succeeds, emits coherent buffer_amd on RING_MS_SCRATCH, keeps LDS
+    *     < 29 KiB, updates expansion barrier, and lowers cleanly through ac_nir_lower_ngg_mesh. */
+   {
+      nir_shader *fs = build_largemesh_fs(7, 2);
+      nir_shader *mesh = build_largemesh_nir(256, 222, 7, 2, 4096);
+      unsigned pieces = 0;
+      CHECK(radv_bc250_split_mesh(mesh, NULL, fs, true, false, true, false, true, true, 63, 0, &pieces));
+      CHECK(pieces == 4);
+      nir_validate_shader(mesh, "bd504_largemesh_split");
+
+      nir_shader *mesh_attempt0 = nir_shader_clone(NULL, mesh);
+      nir_shader *fs_attempt0 = nir_shader_clone(NULL, fs);
+      bool over_budget = false, dead_shared = false, compact_map = false, needs_vram = false;
+      uint32_t index_staging[4] = {0};
+      uint32_t vram_bytes = 999;
+      CHECK(!radv_bc250_expand_primitive_attributes(mesh_attempt0, fs_attempt0, true, false,
+                                                    RADV_BC250_DIRECT_READ_ALL, &over_budget, &dead_shared,
+                                                    index_staging, &compact_map, true, false, &needs_vram,
+                                                    &vram_bytes));
+      CHECK(over_budget);
+      CHECK(needs_vram);
+      CHECK(vram_bytes == 0);
+      ralloc_free(mesh_attempt0);
+      ralloc_free(fs_attempt0);
+
+      over_budget = dead_shared = compact_map = needs_vram = false;
+      memset(index_staging, 0, sizeof(index_staging));
+      vram_bytes = 0;
+      CHECK(radv_bc250_expand_primitive_attributes(mesh, fs, true, true, RADV_BC250_DIRECT_READ_ALL,
+                                                   &over_budget, &dead_shared, index_staging, &compact_map, true,
+                                                   true, &needs_vram, &vram_bytes));
+      CHECK(!over_budget);
+      CHECK(needs_vram);
+      CHECK(!compact_map);
+      CHECK(vram_bytes > 0);
+      CHECK(vram_bytes <= AC_MESH_SCRATCH_ENTRY_BYTES);
+      CHECK(mesh->info.shared_size < 29 * 1024);
+      nir_validate_shader(mesh, "bd504_largemesh_vram_expand");
+
+      unsigned buf_loads = 0, buf_stores = 0, orig_shared_loads = 0, orig_shared_stores = 0;
+      unsigned shader_out_barriers = 0;
+      nir_foreach_function_impl (impl, mesh) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_load_buffer_amd) {
+                  buf_loads++;
+                  CHECK(nir_intrinsic_access(in) == ACCESS_COHERENT);
+                  CHECK(nir_intrinsic_memory_modes(in) == nir_var_shader_out);
+                  CHECK(nir_def_instr(in->src[0].ssa)->type == nir_instr_type_intrinsic &&
+                        nir_instr_as_intrinsic(nir_def_instr(in->src[0].ssa))->intrinsic ==
+                           nir_intrinsic_load_ring_mesh_scratch_amd);
+                  CHECK(nir_def_instr(in->src[2].ssa)->type == nir_instr_type_intrinsic &&
+                        nir_instr_as_intrinsic(nir_def_instr(in->src[2].ssa))->intrinsic ==
+                           nir_intrinsic_load_ring_mesh_scratch_offset_amd);
+               } else if (in->intrinsic == nir_intrinsic_store_buffer_amd) {
+                  buf_stores++;
+                  CHECK(nir_intrinsic_access(in) == ACCESS_COHERENT);
+                  CHECK(nir_intrinsic_memory_modes(in) == nir_var_shader_out);
+                  CHECK(nir_def_instr(in->src[1].ssa)->type == nir_instr_type_intrinsic &&
+                        nir_instr_as_intrinsic(nir_def_instr(in->src[1].ssa))->intrinsic ==
+                           nir_intrinsic_load_ring_mesh_scratch_amd);
+                  CHECK(nir_def_instr(in->src[3].ssa)->type == nir_instr_type_intrinsic &&
+                        nir_instr_as_intrinsic(nir_def_instr(in->src[3].ssa))->intrinsic ==
+                           nir_intrinsic_load_ring_mesh_scratch_offset_amd);
+               } else if (in->intrinsic == nir_intrinsic_load_shared && nir_intrinsic_base(in) == 0 &&
+                          nir_src_is_const(in->src[0]) && nir_src_as_uint(in->src[0]) == 0) {
+                  orig_shared_loads++;
+               } else if (in->intrinsic == nir_intrinsic_store_shared && nir_intrinsic_base(in) == 0 &&
+                          nir_src_is_const(in->src[1]) && nir_src_as_uint(in->src[1]) == 0) {
+                  orig_shared_stores++;
+               } else if (in->intrinsic == nir_intrinsic_barrier &&
+                          (nir_intrinsic_memory_modes(in) & (nir_var_mem_shared | nir_var_shader_out)) ==
+                             (nir_var_mem_shared | nir_var_shader_out)) {
+                  shader_out_barriers++;
+               }
+            }
+         }
+      }
+      CHECK(buf_loads > 0);
+      CHECK(buf_stores > 0);
+      CHECK(orig_shared_loads >= 1);
+      CHECK(orig_shared_stores >= 1);
+      CHECK(shader_out_barriers >= 1);
+
+      strip_push_constants_for_test(mesh);
+      radv_nir_lower_io(mesh);
+      nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+
+      bool scratch_ring = false, scratch_overflow = false;
+      ac_nir_lower_ngg_options opts = {
+         .compiler_info = &ac,
+         .max_workgroup_size = 256,
+         .wave_size = 64,
+         .bc250_scratch_ring_offset = vram_bytes,
+         .bc250_scratch_ring_overflow = &scratch_overflow,
+      };
+      CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+      CHECK(scratch_ring);
+      CHECK(!scratch_overflow);
+      CHECK(mesh->info.shared_size <= 32 * 1024);
+
+      /* Verify NGG scratch-ring stores/loads start at or after align(vram_bytes, 16). */
+      const uint32_t aligned_base = align(vram_bytes, 16);
+      unsigned post_offset_stores = 0;
+      nir_foreach_function_impl (impl, mesh) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_store_buffer_amd && nir_intrinsic_base(in) >= aligned_base)
+                  post_offset_stores++;
+            }
+         }
+      }
+      CHECK(post_offset_stores > 0);
+
+      ralloc_free(mesh);
+      ralloc_free(fs);
+   }
+
+   /* (b) Extreme 28 KiB groupshared + 32 KiB per-vertex outputs: passes without UNREACHABLE,
+    *     spills indices too (zeroing index_staging[4]), keeps LDS <= 32 KiB. */
+   {
+      nir_shader *fs = build_largemesh_fs(7, 2);
+      nir_shader *mesh = build_largemesh_nir(256, 56, 7, 2, 28 * 1024);
+      bool over_budget = false, dead_shared = false, compact_map = false, needs_vram = false;
+      uint32_t index_staging[4] = {1, 2, 3, 4};
+      uint32_t vram_bytes = 0;
+      CHECK(radv_bc250_expand_primitive_attributes(mesh, fs, false, true, RADV_BC250_DIRECT_READ_ALL,
+                                                   &over_budget, &dead_shared, index_staging, &compact_map, true,
+                                                   true, &needs_vram, &vram_bytes));
+      CHECK(!over_budget);
+      CHECK(needs_vram);
+      CHECK(vram_bytes >= 32 * 1024);
+      CHECK(vram_bytes <= AC_MESH_SCRATCH_ENTRY_BYTES);
+      CHECK(mesh->info.shared_size < 29 * 1024);
+      CHECK(index_staging[0] == 0 && index_staging[1] == 0 && index_staging[2] == 0 && index_staging[3] == 0);
+      nir_validate_shader(mesh, "bd504_extreme_vram_expand");
+
+      radv_nir_lower_io(mesh);
+      nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+
+      bool scratch_ring = false, scratch_overflow = false;
+      ac_nir_lower_ngg_options opts = {
+         .compiler_info = &ac,
+         .max_workgroup_size = 256,
+         .wave_size = 64,
+         .bc250_scratch_ring_offset = vram_bytes,
+         .bc250_scratch_ring_overflow = &scratch_overflow,
+      };
+      CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+      CHECK(scratch_ring);
+      CHECK(!scratch_overflow);
+      CHECK(mesh->info.shared_size <= 32 * 1024);
+
+      ralloc_free(mesh);
+      ralloc_free(fs);
+   }
+
+   /* (c) Small/Medium (<= 28 KiB) shader stays 100% LDS-only even with allow_vram_staging=true. */
+   {
+      nir_shader *fs = build_largemesh_fs(1, 1);
+      nir_shader *mesh = build_largemesh_nir(64, 40, 1, 1, 1024);
+      bool over_budget = false, dead_shared = false, compact_map = false, needs_vram = true;
+      uint32_t index_staging[4] = {0};
+      uint32_t vram_bytes = 1234;
+      CHECK(radv_bc250_expand_primitive_attributes(mesh, fs, false, true, 0, &over_budget, &dead_shared,
+                                                   index_staging, &compact_map, true, true, &needs_vram,
+                                                   &vram_bytes));
+      CHECK(!over_budget);
+      CHECK(!needs_vram);
+      CHECK(vram_bytes == 0);
+      CHECK(index_staging[1] > 0 && index_staging[3] == 64);
+
+      unsigned buf_ops = 0;
+      nir_foreach_function_impl (impl, mesh) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_load_buffer_amd || in->intrinsic == nir_intrinsic_store_buffer_amd)
+                  buf_ops++;
+            }
+         }
+      }
+      CHECK(buf_ops == 0);
+
+      ralloc_free(mesh);
+      ralloc_free(fs);
+   }
+
+   /* (d) AC_MESH_SCRATCH_ENTRY_BYTES (160 KiB) overflow sets bc250_scratch_overflow = true,
+    *     and pre-expansion VRAM staging > 160 KiB fails closed cleanly. */
+   {
+      nir_shader *fs = build_largemesh_fs(7, 2);
+      nir_shader *mesh = build_largemesh_nir(256, 56, 7, 2, 28 * 1024);
+      bool over_budget = false, dead_shared = false, compact_map = false, needs_vram = false;
+      uint32_t index_staging[4] = {0};
+      uint32_t vram_bytes = 0;
+      CHECK(radv_bc250_expand_primitive_attributes(mesh, fs, false, true, 0, &over_budget, &dead_shared,
+                                                   index_staging, &compact_map, true, true, &needs_vram,
+                                                   &vram_bytes));
+      radv_nir_lower_io(mesh);
+      nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+
+      bool scratch_ring = false, scratch_overflow = false;
+      ac_nir_lower_ngg_options opts = {
+         .compiler_info = &ac,
+         .max_workgroup_size = 256,
+         .wave_size = 64,
+         .bc250_scratch_ring_offset = AC_MESH_SCRATCH_ENTRY_BYTES - 1024,
+         .bc250_scratch_ring_overflow = &scratch_overflow,
+      };
+      CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+      CHECK(scratch_ring);
+      CHECK(scratch_overflow);
+
+      ralloc_free(mesh);
+      ralloc_free(fs);
+
+      /* Pre-expansion VRAM staging > 160 KiB fails closed without requesting another LDS retry. */
+      nir_shader *fs_huge = build_largemesh_fs(1, 1);
+      nir_shader *mesh_huge = build_largemesh_nir(256, 16, 40, 1, 28 * 1024);
+      over_budget = false;
+      needs_vram = false;
+      vram_bytes = 0;
+      CHECK(!radv_bc250_expand_primitive_attributes(mesh_huge, fs_huge, false, true, 0, &over_budget,
+                                                    &dead_shared, index_staging, &compact_map, true, true,
+                                                    &needs_vram, &vram_bytes));
+      CHECK(!over_budget);
+      CHECK(needs_vram);
+      ralloc_free(mesh_huge);
+      ralloc_free(fs_huge);
+   }
+
+   /* (e) LargeMesh with CullPrimitive (V=256, P=222, cull_compaction=1, generic_primitive_arrays=2,
+    *     > 28 KiB per-vertex + groupshared) splits, expands with VRAM staging, and lowers cleanly. */
+   {
+      nir_shader *fs = build_largemesh_fs(7, 2);
+      nir_shader *mesh = build_largemesh_nir(256, 222, 7, 2, 4096);
+      nir_variable *cull = nir_variable_create(mesh, nir_var_shader_out,
+                                               glsl_array_type(glsl_bool_type(), 222, 0), "cull");
+      cull->data.location = VARYING_SLOT_CULL_PRIMITIVE;
+      cull->data.per_primitive = true;
+      nir_builder cb = nir_builder_at(nir_after_cf_list(&nir_shader_get_entrypoint(mesh)->body));
+      nir_def *lane = nir_load_local_invocation_index(&cb);
+      nir_store_deref(&cb, nir_build_deref_array(&cb, nir_build_deref_var(&cb, cull), lane),
+                      nir_i2b(&cb, nir_iand_imm(&cb, lane, 1)), 1);
+      nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+
+      unsigned pieces = 0;
+      CHECK(radv_bc250_split_mesh(mesh, NULL, fs, true, false, true, true, true, true, 63, 0, &pieces));
+      CHECK(pieces == 4);
+      bool over_budget = false, dead_shared = false, compact_map = false, needs_vram = false;
+      uint32_t index_staging[4] = {0};
+      uint32_t vram_bytes = 0;
+      CHECK(radv_bc250_expand_primitive_attributes(mesh, fs, false, true, RADV_BC250_DIRECT_READ_ALL,
+                                                   &over_budget, &dead_shared, index_staging, &compact_map, true,
+                                                   true, &needs_vram, &vram_bytes));
+      CHECK(!over_budget);
+      CHECK(needs_vram);
+      CHECK(vram_bytes > 0);
+      CHECK(mesh->info.shared_size < 29 * 1024);
+      nir_validate_shader(mesh, "bd504_largemesh_cull_expand");
+
+      strip_push_constants_for_test(mesh);
+      radv_nir_lower_io(mesh);
+      nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+      bool scratch_ring = false, scratch_overflow = false;
+      ac_nir_lower_ngg_options opts = {
+         .compiler_info = &ac,
+         .max_workgroup_size = 256,
+         .wave_size = 64,
+         .bc250_scratch_ring_offset = vram_bytes,
+         .bc250_scratch_ring_overflow = &scratch_overflow,
+      };
+      CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+      CHECK(scratch_ring);
+      CHECK(!scratch_overflow);
+      CHECK(mesh->info.shared_size <= 32 * 1024);
+
+      ralloc_free(mesh);
+      ralloc_free(fs);
+   }
+}
+
 int
 main(void)
 {
@@ -1500,6 +1884,7 @@ main(void)
    test_bc250_hw_wg_counter_and_abi();
    test_query_pool_flags_stride_and_offsets();
    test_ms_prim_gen_query_discard_autocull_and_split();
+   test_bc250_largemesh_vram_staging();
    glsl_type_singleton_decref();
 
    printf("radv_mesh_query_and_split_test: %u checks, %u failures\n", checks, failures);

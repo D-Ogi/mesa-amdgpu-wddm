@@ -333,6 +333,7 @@ struct radv_shader_stage {
    /* BC250 Mesh LDS fit (radv_graphics_pipeline_init retries a pipeline whose
     * expanded Mesh shader does not fit in LDS). Inputs of a retry: */
    bool bc250_fit_reclaim; /* Drop dead shared-variable copies before the expansion layout. */
+   bool bc250_fit_allow_scratch; /* Allow RING_MS_SCRATCH VRAM staging when expansion exceeds 28 KiB LDS. */
    uint8_t bc250_fit_min_pieces; /* Split into at least this many pieces (0/1: normal policy). */
    /* Outputs of an attempt: */
    uint8_t bc250_split_pieces; /* Pieces of the split (0: not split). */
@@ -342,6 +343,9 @@ struct radv_shader_stage {
    bool bc250_split_pre_cull_prims_lds; /* Pre-cull slice primitive count stored in LDS by radv_bc250_split_mesh. */
    uint32_t bc250_split_pre_cull_prims_lds_addr;
    bool bc250_lds_refused; /* Refused because the expanded outputs do not fit in LDS. */
+   bool bc250_lds_needs_scratch; /* Per-vertex staging alone exceeds 28 KiB LDS (piece splitting cannot shrink it). */
+   bool bc250_scratch_overflow; /* Combined VRAM staging + scratch-ring outputs exceeded AC_MESH_SCRATCH_ENTRY_BYTES. */
+   uint32_t bc250_scratch_staging_bytes; /* Bytes reserved at start of RING_MS_SCRATCH for pre-expansion staging. */
    bool bc250_dead_shared; /* The expansion found dead shared-variable copies to drop. */
    bool bc250_expanded; /* Mesh outputs were staged by radv_bc250_expand_primitive_attributes. */
    bool bc250_empty_output; /* Mesh shader proven to output nothing (both counts literally zero). */

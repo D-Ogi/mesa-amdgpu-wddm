@@ -386,6 +386,12 @@ typedef struct {
    /* RADV_BC250_MESH_MULTIVIEW_VTX: the inserted multiview layer is a per-vertex output (GFX10.1 has no
     * layer field in the primitive export). */
    bool multiview_layer_per_vertex;
+   /* BC250 VRAM output staging (radv_bc250_expand_primitive_attributes): bytes reserved at the
+    * start of each workgroup's RING_MS_SCRATCH entry for pre-expansion staging (0 = unused).
+    * When nonzero, scratch-ring outputs start after align(offset, 16) and overflow past
+    * AC_MESH_SCRATCH_ENTRY_BYTES is reported via bc250_scratch_ring_overflow. */
+   uint32_t bc250_scratch_ring_offset;
+   bool *bc250_scratch_ring_overflow;
 } ac_nir_lower_ngg_options;
 
 /* RADV_BC250_MESH_COMPACT: the hardware-proven backjump window (MESH_PERF/rawroot:

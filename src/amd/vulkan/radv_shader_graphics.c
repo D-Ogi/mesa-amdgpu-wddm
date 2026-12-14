@@ -197,23 +197,24 @@ radv_lower_ngg(const struct radv_compiler_info *compiler_info, struct radv_shade
       options.multiview_layer_per_vertex = compiler_info->bc250x.mesh_multiview_vtx;
       options.bc250_cull_compact = compiler_info->key.bc250_cull_compact;
       options.bc250_pack_triangle_vertices = compiler_info->key.bc250_pack_triangle_vertices;
-      options.bc250_autocull = info->ms.bc250_autocull;
+      options.bc250_autocull = info->ms.bc250_autocull && !ngg_stage->bc250_scratch_staging_bytes;
       /* RADV_BC250_MESH_CULLDIST_CULL: cull the cull distances in the shader, do not export them. */
-      options.bc250_autocull_culldist = info->ms.bc250_autocull_culldist;
+      options.bc250_autocull_culldist = info->ms.bc250_autocull_culldist && !ngg_stage->bc250_scratch_staging_bytes;
       bool culldist_culled = false;
       options.bc250_culldist_culled = &culldist_culled;
       /* RADV_BC250_MESH_COMPACT_LDS: packed per-vertex LDS records for the expanded shaders. */
       options.bc250_compact_lds = compiler_info->key.bc250_mesh_compact_lds && ngg_stage->bc250_expanded;
       /* RADV_BC250_MESH_DIRECT_READ: export the expanded shaders' outputs from their staging. */
       options.bc250_direct_read = (compiler_info->key.bc250_mesh_direct_read & RADV_BC250_DIRECT_READ_EXPORT) &&
-                                  (ngg_stage->bc250_expanded || ngg_stage->bc250_safe_direct);
+                                  (ngg_stage->bc250_expanded || ngg_stage->bc250_safe_direct) &&
+                                  !ngg_stage->bc250_scratch_staging_bytes;
       /* RADV_BC250_MESH_IMPLICIT_TRIS: derive the expanded shaders' primitive connectivity. */
       options.bc250_implicit_tris = compiler_info->key.bc250_mesh_implicit_tris && ngg_stage->bc250_expanded &&
                                     ngg_stage->bc250_private_tris;
       options.bc250_bary_ref_mask = ngg_stage->bc250_bary_ref_mask;
       options.bc250_safe_bary = compiler_info->key.bc250_mesh_safe_bary;
       /* RADV_BC250_MESH_COMPACT: shared-vertex renumbering of the expanded shaders. */
-      options.bc250_compact = ngg_stage->bc250_compact;
+      options.bc250_compact = ngg_stage->bc250_compact && !ngg_stage->bc250_scratch_staging_bytes;
       options.bc250_safe_autocull = info->ms.bc250_safe_autocull;
       if (compiler_info->key.bc250_mesh_safe_bary && ngg_stage->bc250_bary_ref_mask)
          options.bc250_safe_autocull &= radv_bc250_autocull_size_policy(compiler_info,
@@ -312,6 +313,9 @@ radv_lower_ngg(const struct radv_compiler_info *compiler_info, struct radv_shade
             fprintf(stderr, "BC250 MESH SAFE BARY TINY: proven private connectivity, no remap\n");
       }
       options.bc250_wave_sync = compiler_info->hw.bc250_mesh_wave_sync;
+      options.bc250_scratch_ring_offset = ngg_stage->bc250_scratch_staging_bytes;
+      ngg_stage->bc250_scratch_overflow = false;
+      options.bc250_scratch_ring_overflow = &ngg_stage->bc250_scratch_overflow;
 
       bool scratch_ring = false;
       NIR_PASS(_, nir, ac_nir_lower_ngg_mesh, &options, &scratch_ring);
@@ -2786,7 +2790,10 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
          stages[MESA_SHADER_MESH].bc250_fit_reclaim || compiler_info->key.bc250_mesh_compact_lds,
          (compiler_info->key.bc250_mesh_direct_read & RADV_BC250_DIRECT_READ_ALL), &bc250_over_budget,
          &stages[MESA_SHADER_MESH].bc250_dead_shared, stages[MESA_SHADER_MESH].bc250_index_staging,
-         &stages[MESA_SHADER_MESH].bc250_compact_map, compiler_info->key.bc250_mesh_compact);
+         &stages[MESA_SHADER_MESH].bc250_compact_map, compiler_info->key.bc250_mesh_compact,
+         stages[MESA_SHADER_MESH].bc250_fit_allow_scratch,
+         &stages[MESA_SHADER_MESH].bc250_lds_needs_scratch,
+         &stages[MESA_SHADER_MESH].bc250_scratch_staging_bytes);
       ralloc_free(bc250_empty_fs);
       stages[MESA_SHADER_MESH].bc250_expanded = bc250_expanded;
       /* RADV_BC250_MESH_IMPLICIT_TRIS: without the compact vertex map every primitive has
@@ -2866,7 +2873,8 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       const bool bc250_culldist = compiler_info->hw.bc250_mesh_culldist_cull &&
                                   stages[MESA_SHADER_MESH].nir->info.cull_distance_array_size &&
                                   (stages[MESA_SHADER_MESH].nir->info.outputs_written & RADV_BC250_CLIPCULL_OUTPUTS);
-      if (compiler_info->key.bc250_mesh_autocull || bc250_culldist) {
+      if ((compiler_info->key.bc250_mesh_autocull || bc250_culldist) &&
+          !stages[MESA_SHADER_MESH].bc250_scratch_staging_bytes) {
          const char *reason;
          stages[MESA_SHADER_MESH].bc250_autocull = radv_bc250_mesh_autocull_candidate(
             stages[MESA_SHADER_MESH].nir, stages[MESA_SHADER_MESH].bc250_expanded, bc250_merged,
@@ -2894,6 +2902,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
    if (compiler_info->key.bc250_mesh_compact && stages[MESA_SHADER_MESH].nir) {
       struct radv_shader_stage *ms = &stages[MESA_SHADER_MESH];
       ms->bc250_compact = ms->bc250_expanded && !ms->bc250_compact_map && !ms->bc250_amd_mesh &&
+                          !ms->bc250_scratch_staging_bytes &&
                           ms->bc250_merge_k <= 1 && !ms->key.multiview &&
                           ms->nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES;
       ms->bc250_compact_owned = !ms->bc250_pp_locations ? 0 :
@@ -3370,14 +3379,23 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       stages[i].feedback.duration += os_time_get_nano() - stage_start;
    }
 
-   /* BC250: expanded Mesh shaders may stage up to 28 KiB of outputs in LDS
-    * (radv_bc250_expand_primitive_attributes). Fail closed if the NGG lowering
-    * then had to move output storage to the Mesh scratch ring, which has no
-    * hardware validation on GFX1013.
+   /* BC250: expanded Mesh shaders stage up to 28 KiB in LDS by default and only
+    * admit RING_MS_SCRATCH when the LDS fit retry explicitly enables VRAM staging
+    * (bc250_fit_allow_scratch) and the combined scratch entry fits within
+    * AC_MESH_SCRATCH_ENTRY_BYTES. Merged subgroups (bc250_merge_k > 1) never use
+    * the scratch ring.
     */
+   if (stages[MESA_SHADER_MESH].nir && stages[MESA_SHADER_MESH].bc250_scratch_overflow) {
+      if (BC250_GETENV(BC250_TRACE_COMPILE))
+         fprintf(stderr, "BC250 expanded Mesh rejected: scratch ring entry exceeded %u bytes\n",
+                 AC_MESH_SCRATCH_ENTRY_BYTES);
+      stages[MESA_SHADER_MESH].bc250_lds_refused = true;
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
    if (stages[MESA_SHADER_MESH].nir &&
-       (stages[MESA_SHADER_MESH].bc250_expanded || stages[MESA_SHADER_MESH].bc250_merge_k > 1) &&
-       stages[MESA_SHADER_MESH].info.ms.needs_ms_scratch_ring) {
+       stages[MESA_SHADER_MESH].info.ms.needs_ms_scratch_ring &&
+       (stages[MESA_SHADER_MESH].bc250_merge_k > 1 ||
+        (stages[MESA_SHADER_MESH].bc250_expanded && !stages[MESA_SHADER_MESH].bc250_fit_allow_scratch))) {
       if (BC250_GETENV(BC250_TRACE_COMPILE))
          fprintf(stderr, "BC250 expanded Mesh rejected: output storage would spill to the Mesh scratch ring\n");
       stages[MESA_SHADER_MESH].bc250_lds_refused = stages[MESA_SHADER_MESH].bc250_expanded;

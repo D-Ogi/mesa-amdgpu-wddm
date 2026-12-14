@@ -3564,7 +3564,8 @@ ms_calculate_output_layout(const struct ac_compiler_info *info, unsigned api_sha
                            uint64_t per_vertex_output_mask, uint64_t per_primitive_output_mask,
                            uint64_t cross_invocation_output_access, unsigned max_vertices,
                            unsigned max_primitives, unsigned vertices_per_prim,
-                           const uint8_t *packed_vertex_comps, bool implicit_indices, bool private_bary)
+                           const uint8_t *packed_vertex_comps, bool implicit_indices, bool private_bary,
+                           uint32_t scratch_ring_base_offset)
 {
    /* These outputs always need export instructions and can't use the attributes ring. */
    const uint64_t always_export_mask =
@@ -3593,7 +3594,10 @@ ms_calculate_output_layout(const struct ac_compiler_info *info, unsigned api_sha
       cross_invocation_output_access & VARYING_BIT_CULL_PRIMITIVE;
 
    /* Shared memory used by the API shader. */
-   ms_out_mem_layout l = { .lds = { .total_size = api_shared_size } };
+   ms_out_mem_layout l = {
+      .lds = { .total_size = api_shared_size },
+      .scratch_ring = { .vtx_attr = { .addr = align(scratch_ring_base_offset, 16) } },
+   };
 
    /* Use attribute ring for all generic attributes (on GPUs with an attribute ring). */
    l.attr_ring.vtx_attr.mask = attr_ring_per_vertex_output_mask;
@@ -4131,6 +4135,8 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
    const char *compact_reason = NULL;
    if (!options->bc250_compact)
       compact_reason = "switch off";
+   else if (options->bc250_scratch_ring_offset)
+      compact_reason = "VRAM staging";
    else if (options->compiler_info->gfx_level != GFX10 || options->compiler_info->has_attr_ring || options->multiview)
       compact_reason = "not GFX10 without attribute ring, or multiview";
    else if (vertices_per_prim != 3 || !max_primitives || max_vertices != 3 * max_primitives)
@@ -4176,7 +4182,9 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
    ms_direct_read direct = {0};
    const char *direct_reason = "switch off";
    if (options->bc250_direct_read) {
-      if (options->compiler_info->gfx_level != GFX10 || options->compiler_info->has_attr_ring || options->multiview)
+      if (options->bc250_scratch_ring_offset)
+         direct_reason = "VRAM staging";
+      else if (options->compiler_info->gfx_level != GFX10 || options->compiler_info->has_attr_ring || options->multiview)
          direct_reason = "not GFX10 without attribute ring, or multiview";
       else
          direct_reason = ms_direct_read_analyze(shader, api_workgroup_size, per_vertex_outputs, &direct);
@@ -4198,7 +4206,7 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
     * packed vertices load them from their source vertex (ms_autocull_accept also culls
     * with them). */
    const uint64_t autocull_unhandled_outputs = VARYING_BIT_VIEWPORT | VARYING_BIT_VIEWPORT_MASK;
-   bool autocull = options->bc250_autocull &&
+   bool autocull = options->bc250_autocull && !options->bc250_scratch_ring_offset &&
       options->compiler_info->gfx_level == GFX10 && !options->compiler_info->has_attr_ring &&
       !options->multiview && vertices_per_prim == 3 &&
       (per_vertex_outputs & VARYING_BIT_POS) &&
@@ -4225,7 +4233,7 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
    ms_out_mem_layout layout = ms_calculate_output_layout(
       options->compiler_info, shader->info.shared_size, layout_per_vertex_outputs, per_primitive_outputs,
       cross_invocation_access, max_vertices, max_primitives, vertices_per_prim, packed_comps, implicit_indices,
-      options->bc250_safe_corners && options->bc250_safe_bary);
+      options->bc250_safe_corners && options->bc250_safe_bary, options->bc250_scratch_ring_offset);
 
    uint32_t autocull_lds_addr = 0;
    if (autocull) {
@@ -4240,7 +4248,8 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
          plain_access |= per_primitive_outputs | VARYING_BIT_PRIMITIVE_INDICES | VARYING_BIT_CULL_PRIMITIVE;
       const ms_out_mem_layout plain_layout = ms_calculate_output_layout(
          options->compiler_info, shader->info.shared_size, layout_per_vertex_outputs, per_primitive_outputs,
-         plain_access, max_vertices, max_primitives, vertices_per_prim, packed_comps, implicit_indices, false);
+         plain_access, max_vertices, max_primitives, vertices_per_prim, packed_comps, implicit_indices, false,
+         options->bc250_scratch_ring_offset);
       if (layout.scratch_ring.vtx_attr.mask || layout.scratch_ring.prm_attr.mask ||
           autocull_total > 32 * 1024 ||
           !ms_autocull_layouts_compatible(&plain_layout, &layout, plain_access)) {
@@ -4258,7 +4267,8 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
                VARYING_BIT_PRIMITIVE_INDICES | VARYING_BIT_CULL_PRIMITIVE;
          layout = ms_calculate_output_layout(
             options->compiler_info, shader->info.shared_size, layout_per_vertex_outputs, per_primitive_outputs,
-            cross_invocation_access, max_vertices, max_primitives, vertices_per_prim, packed_comps, implicit_indices, false);
+            cross_invocation_access, max_vertices, max_primitives, vertices_per_prim, packed_comps, implicit_indices,
+            false, options->bc250_scratch_ring_offset);
       } else {
          layout.lds.total_size = autocull_total;
       }
@@ -4280,12 +4290,15 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
               dont_export_cull ? " culldist=culled_not_exported always_cull=1" : "");
 
    /* Scratch-ring synchronization/remapping is outside this prototype. */
-   if (compact_cull && (layout.scratch_ring.vtx_attr.mask || layout.scratch_ring.prm_attr.mask)) {
+   if (compact_cull &&
+       (layout.scratch_ring.vtx_attr.mask || layout.scratch_ring.prm_attr.mask ||
+        options->bc250_scratch_ring_offset)) {
       compact_cull = false;
       pack_triangle_vertices = false;
       layout = ms_calculate_output_layout(
          options->compiler_info, shader->info.shared_size, layout_per_vertex_outputs, per_primitive_outputs,
-         original_cross_invocation_access, max_vertices, max_primitives, vertices_per_prim, packed_comps, implicit_indices, false);
+         original_cross_invocation_access, max_vertices, max_primitives, vertices_per_prim, packed_comps,
+         implicit_indices, false, options->bc250_scratch_ring_offset);
    }
 
    /* RADV_BC250_MESH_COMPACT LDS area, after everything else. Without it (no room, or
@@ -4444,7 +4457,13 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
    shader->info.shared_size = layout.lds.total_size;
    if (corner_alias && BC250_GETENV(BC250_TRACE_COMPILE))
       fprintf(stderr, "BC250 MESH CORNER ALIAS: applied V=%u P=%u\n", max_vertices, max_primitives);
-   *out_needs_scratch_ring = layout.scratch_ring.vtx_attr.mask || layout.scratch_ring.prm_attr.mask;
+   const uint32_t scratch_ring_end =
+      layout.scratch_ring.prm_attr.addr +
+      util_bitcount64(layout.scratch_ring.prm_attr.mask) * max_primitives * 16;
+   if (options->bc250_scratch_ring_overflow)
+      *options->bc250_scratch_ring_overflow = scratch_ring_end > AC_MESH_SCRATCH_ENTRY_BYTES;
+   *out_needs_scratch_ring = layout.scratch_ring.vtx_attr.mask || layout.scratch_ring.prm_attr.mask ||
+                             options->bc250_scratch_ring_offset > 0;
 
    /* The workgroup size that is specified by the API shader may be different
     * from the size of the workgroup that actually runs on the HW, due to the

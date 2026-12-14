@@ -1811,7 +1811,8 @@ radv_graphics_pipeline_compile(struct radv_device *device, struct vk_pipeline_ca
    /* BC250 Mesh LDS fit retry (radv_bc250_fit_retry): without the cached plan,
     * a cache hit would pair the retried shaders with the first attempt's split
     * draw multiplier (radv_bc250_prepare_task runs before the lookup). */
-   if (stages[MESA_SHADER_MESH].bc250_fit_reclaim && !compiler_info->key.bc250_cache_plan)
+   if ((stages[MESA_SHADER_MESH].bc250_fit_reclaim || stages[MESA_SHADER_MESH].bc250_fit_allow_scratch) &&
+       !compiler_info->key.bc250_cache_plan)
       skip_shaders_cache = true;
 
    /* Cached native split shaders still require their draw multiplier and
@@ -2066,7 +2067,7 @@ radv_graphics_pipeline_import_binaries(struct radv_device *device, struct radv_g
 static bool
 radv_bc250_fit_reset(struct radv_device *device, struct radv_graphics_pipeline *pipeline,
                      const VkGraphicsPipelineCreateInfo *pCreateInfo, struct radv_graphics_pipeline_state *gfx_state,
-                     VkShaderStageFlags active_stages, bool reclaim, unsigned min_pieces);
+                     VkShaderStageFlags active_stages, bool reclaim, unsigned min_pieces, bool allow_scratch);
 
 static bool
 radv_bc250_fit_retry(struct radv_device *device, struct radv_graphics_pipeline *pipeline,
@@ -2091,14 +2092,27 @@ radv_bc250_fit_retry(struct radv_device *device, struct radv_graphics_pipeline *
    const bool reclaimed = ms->bc250_fit_reclaim || device->compiler_info.key.bc250_mesh_compact_lds ||
                           (device->compiler_info.key.bc250_mesh_direct_read & RADV_BC250_DIRECT_READ_DEAD) ||
                           !ms->bc250_dead_shared;
-   const bool reclaim = true;
-   const unsigned min_pieces = reclaimed ? pieces + 1 : pieces;
-   if (min_pieces > RADV_BC250_MAX_SPLIT_PIECES || attempt > RADV_BC250_MAX_SPLIT_PIECES + 1)
+   bool reclaim = true;
+   bool allow_scratch = ms->bc250_fit_allow_scratch;
+   unsigned min_pieces = reclaimed ? pieces + 1 : pieces;
+   if (!allow_scratch && (ms->bc250_lds_needs_scratch || min_pieces > RADV_BC250_MAX_SPLIT_PIECES)) {
+      /* Fast-escalate to RING_MS_SCRATCH VRAM staging when per-vertex staging alone exceeds
+       * 28 KiB LDS (splitting cannot shrink it) or LDS-only piece splitting reached its limit. */
+      allow_scratch = true;
+      reclaim = true;
+      min_pieces = 0;
+   } else if (min_pieces > RADV_BC250_MAX_SPLIT_PIECES) {
+      return false;
+   }
+   if (attempt > 2 * RADV_BC250_MAX_SPLIT_PIECES + 3)
       return false;
    if (BC250_GETENV(BC250_TRACE_COMPILE))
-      fprintf(stderr, "BC250 Mesh LDS fit: retry %u after refusal with pieces=%u reclaim=%u: min_pieces=%u reclaim=%u\n",
-              attempt, pieces, ms->bc250_fit_reclaim, min_pieces, reclaim);
-   return radv_bc250_fit_reset(device, pipeline, pCreateInfo, gfx_state, active_stages, reclaim, min_pieces);
+      fprintf(stderr,
+              "BC250 Mesh LDS fit: retry %u after refusal with pieces=%u reclaim=%u allow_scratch=%u: "
+              "min_pieces=%u reclaim=%u allow_scratch=%u\n",
+              attempt, pieces, ms->bc250_fit_reclaim, ms->bc250_fit_allow_scratch, min_pieces, reclaim, allow_scratch);
+   return radv_bc250_fit_reset(device, pipeline, pCreateInfo, gfx_state, active_stages, reclaim, min_pieces,
+                               allow_scratch);
 }
 
 /* Undo a refused attempt's pipeline state (radv_bc250_prepare_task) and regenerate gfx_state for
@@ -2106,7 +2120,7 @@ radv_bc250_fit_retry(struct radv_device *device, struct radv_graphics_pipeline *
 static bool
 radv_bc250_fit_reset(struct radv_device *device, struct radv_graphics_pipeline *pipeline,
                      const VkGraphicsPipelineCreateInfo *pCreateInfo, struct radv_graphics_pipeline_state *gfx_state,
-                     VkShaderStageFlags active_stages, bool reclaim, unsigned min_pieces)
+                     VkShaderStageFlags active_stages, bool reclaim, unsigned min_pieces, bool allow_scratch)
 {
    /* Undo the refused attempt's pipeline state (radv_bc250_prepare_task). */
    VkDevice _device = radv_device_to_handle(device);
@@ -2144,6 +2158,7 @@ radv_bc250_fit_reset(struct radv_device *device, struct radv_graphics_pipeline *
    }
    gfx_state->stages[MESA_SHADER_MESH].bc250_fit_reclaim = reclaim;
    gfx_state->stages[MESA_SHADER_MESH].bc250_fit_min_pieces = min_pieces;
+   gfx_state->stages[MESA_SHADER_MESH].bc250_fit_allow_scratch = allow_scratch;
    return true;
 }
 
@@ -2366,7 +2381,7 @@ radv_graphics_pipeline_init(struct radv_device *device, struct vk_pipeline_cache
                   BC250_ENV_BOOL_P(RADV_BC250_MESH_SPLIT_ANY, false) &&
                   radv_device_physical(device)->bc250_native_mesh && pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
                   !vk_find_struct_const(pCreateInfo->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) &&
-                  radv_bc250_fit_reset(device, pipeline, pCreateInfo, &gfx_state, active_stages, false, 0)))
+                  radv_bc250_fit_reset(device, pipeline, pCreateInfo, &gfx_state, active_stages, false, 0, false)))
                break;
             radv_bc250_split_refused_retry = true;
             radv_bc250_multiview_fast_retry = pass == 1;
@@ -2383,10 +2398,11 @@ radv_graphics_pipeline_init(struct radv_device *device, struct vk_pipeline_cache
                        pass ? ", multiview owned/AMD routes" : "", result == VK_SUCCESS ? "admitted" : "refused");
          }
          if (retries && BC250_GETENV(BC250_TRACE_COMPILE))
-            fprintf(stderr, "BC250 Mesh LDS fit: %s after %u retries (pieces=%u reclaim=%u)\n",
+            fprintf(stderr, "BC250 Mesh LDS fit: %s after %u retries (pieces=%u reclaim=%u allow_scratch=%u)\n",
                     result == VK_SUCCESS ? "admitted" : "refused", retries,
                     gfx_state.stages ? gfx_state.stages[MESA_SHADER_MESH].bc250_split_pieces : 0,
-                    gfx_state.stages ? gfx_state.stages[MESA_SHADER_MESH].bc250_fit_reclaim : 0);
+                    gfx_state.stages ? gfx_state.stages[MESA_SHADER_MESH].bc250_fit_reclaim : 0,
+                    gfx_state.stages ? gfx_state.stages[MESA_SHADER_MESH].bc250_fit_allow_scratch : 0);
       }
    }
 
