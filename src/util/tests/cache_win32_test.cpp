@@ -38,7 +38,9 @@
  *   instance reads them all;
  * - threads of one instance put and get at once;
  * - the size bound: no entry past MESA_SHADER_CACHE_MAX_SIZE, and a full
- *   database emptied at the next start when no other instance has it open.
+ *   database emptied at the next start when no other instance has it open;
+ * - an index of many records opens without an allocation for each record,
+ *   and a lookup that misses reads the records that others added since.
  *
  * Every test works in a directory of its own under the current directory.
  */
@@ -61,6 +63,7 @@
 #include <thread>
 #include <vector>
 
+#include "util/crc32.h"
 #include "util/disk_cache.h"
 #include "util/disk_cache_os.h"
 #include "util/mesa-blake3.h"
@@ -506,6 +509,166 @@ copy_as_rebuilt(const fs::path &from, const fs::path &to, bool pdb_guid)
    return out.good();
 }
 
+/* The single-file database of a cache. */
+struct foz_db *
+foz_of(struct disk_cache *cache)
+{
+   return &cache->foz_db;
+}
+
+/* The blocks of the process heap, which the C runtime's malloc() uses, that are in use now. */
+unsigned
+heap_busy_blocks()
+{
+   HANDLE heap = GetProcessHeap();
+   PROCESS_HEAP_ENTRY entry = {};
+   unsigned busy = 0;
+   HeapLock(heap);
+   while (HeapWalk(heap, &entry)) {
+      if (entry.wFlags & PROCESS_HEAP_ENTRY_BUSY)
+         busy++;
+   }
+   HeapUnlock(heap);
+   return busy;
+}
+
+/* Whether no handle has the file open: the open shares nothing, so it fails while another handle is open. */
+bool
+nobody_has_open(const fs::path &file)
+{
+   HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+   if (handle == INVALID_HANDLE_VALUE)
+      return false;
+   CloseHandle(handle);
+   return true;
+}
+
+/* Entries of a single-file database written the way foz_write_entry() writes them, without a cache in between: the
+ * test of the index load needs more entries than the cache's writer thread puts in a test's time. Entry i has a
+ * key whose first 64 bits are distinct for each i, and a payload that names i.
+ */
+namespace foz_file {
+
+typedef std::array<uint8_t, FOSSILIZE_BLOB_HASH_LENGTH / 2> key;
+
+const uint8_t magic[16] = { 0x81, 'F', 'O', 'S', 'S', 'I', 'L', 'I', 'Z', 'E', 'D', 'B', 0, 0, 0,
+                            FOSSILIZE_FORMAT_VERSION };
+
+uint64_t
+mix(uint64_t x)
+{
+   /* A bijection (the splitmix64 finalizer). */
+   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+   x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+   return x ^ (x >> 31);
+}
+
+key
+key_of(uint64_t i)
+{
+   key k;
+   uint64_t words[3] = { mix(i), mix(i + 0x100000000ull), mix(i + 0x200000000ull) };
+   for (unsigned b = 0; b < k.size(); b++)
+      k[b] = (uint8_t)(words[b / 8] >> (56 - 8 * (b % 8)));
+   return k;
+}
+
+std::array<uint64_t, 2>
+payload_of(uint64_t i)
+{
+   return { i, ~i };
+}
+
+std::string
+hex_of(const key &k)
+{
+   static const char digits[] = "0123456789abcdef";
+   std::string hex;
+   for (uint8_t byte : k) {
+      hex += digits[byte >> 4];
+      hex += digits[byte & 0xf];
+   }
+   return hex;
+}
+
+/* The index record of an entry whose payload header is at offset in the data file. */
+std::string
+index_record(const key &k, uint64_t offset, uint32_t payload_size = sizeof(uint64_t))
+{
+   struct foz_payload_header header = { payload_size, FOSSILIZE_COMPRESSION_NONE, 0, payload_size };
+   std::string record = hex_of(k);
+   record.append((const char *)&header, sizeof(header));
+   record.append((const char *)&offset, sizeof(offset));
+   return record;
+}
+
+/* Appends entries first .. first + count - 1 to the data file and their records to the index (in one write, or in
+ * the pieces of index_bytes when it is given); makes the files with their magic if they do not exist.
+ */
+void
+append(const fs::path &dir, uint64_t first, uint64_t count, std::string *index_bytes = nullptr)
+{
+   fs::path data_path = dir / "foz_cache.foz", index_path = dir / "foz_cache_idx.foz";
+   std::error_code ec;
+   bool exists = fs::exists(data_path, ec);
+   uint64_t offset = exists ? fs::file_size(data_path, ec) : 0;
+
+   std::string data, index;
+   if (!exists) {
+      data.append((const char *)magic, sizeof(magic));
+      index.append((const char *)magic, sizeof(magic));
+      offset = sizeof(magic);
+   }
+   for (uint64_t i = first; i < first + count; i++) {
+      std::array<uint64_t, 2> payload = payload_of(i);
+      struct foz_payload_header header = { sizeof(payload), FOSSILIZE_COMPRESSION_NONE,
+                                           util_hash_crc32(payload.data(), sizeof(payload)), sizeof(payload) };
+      std::string hex = hex_of(key_of(i));
+      data += hex;
+      offset += hex.size();
+      index += index_record(key_of(i), offset);
+      data.append((const char *)&header, sizeof(header));
+      data.append((const char *)payload.data(), sizeof(payload));
+      offset += sizeof(header) + sizeof(payload);
+   }
+
+   std::ofstream(data_path, std::ios::binary | std::ios::app).write(data.data(), data.size());
+   if (index_bytes)
+      *index_bytes = index;
+   else
+      std::ofstream(index_path, std::ios::binary | std::ios::app).write(index.data(), index.size());
+}
+
+void
+append_index_bytes(const fs::path &dir, const std::string &bytes)
+{
+   std::ofstream(dir / "foz_cache_idx.foz", std::ios::binary | std::ios::app).write(bytes.data(), bytes.size());
+}
+
+/* Whether the database holds entry i with its payload. */
+::testing::AssertionResult
+holds_entry(struct foz_db *db, uint64_t i)
+{
+   key k = key_of(i);
+   uint8_t cache_key[BLAKE3_KEY_LEN] = {};
+   memcpy(cache_key, k.data(), k.size());
+
+   size_t size = 0;
+   void *data = foz_read_entry(db, cache_key, &size);
+   if (!data)
+      return ::testing::AssertionFailure() << "entry " << i << " missing";
+
+   std::array<uint64_t, 2> payload = payload_of(i);
+   bool same = size == sizeof(payload) && memcmp(data, payload.data(), size) == 0;
+   free(data);
+   if (!same)
+      return ::testing::AssertionFailure() << "entry " << i << " differs (" << size << " bytes)";
+   return ::testing::AssertionSuccess();
+}
+
+} /* namespace foz_file */
+
 } /* namespace */
 
 TEST_F(CacheWin32, TwoInstancesShareEntriesAndSize)
@@ -915,7 +1078,7 @@ TEST_F(CacheWin32SingleFile, DatabaseTypeIsSingleFile)
    ASSERT_TRUE(custom && !custom->path_init_failed);
    EXPECT_EQ(custom->type, DISK_CACHE_SINGLE_FILE);
    EXPECT_EQ(custom->max_size, 64u * 1024);
-   EXPECT_EQ(custom->foz_db.max_size, 64u * 1024) << "the bound of the database";
+   EXPECT_EQ(foz_of(custom)->max_size, 64u * 1024) << "the bound of the database";
 
    std::error_code ec;
    EXPECT_TRUE(fs::equivalent(fs::u8path(custom->path), dir / "custom_cache", ec));
@@ -955,7 +1118,7 @@ TEST_F(CacheWin32SingleFile, IsTheDefault)
    struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
    ASSERT_TRUE(cache && !cache->path_init_failed);
    EXPECT_EQ(cache->type, DISK_CACHE_SINGLE_FILE);
-   EXPECT_EQ(cache->foz_db.max_size, 1024ull * 1024 * 1024) << "upstream's default limit, as the bound";
+   EXPECT_EQ(foz_of(cache)->max_size, 1024ull * 1024 * 1024) << "upstream's default limit, as the bound";
 
    std::error_code ec;
    EXPECT_TRUE(fs::equivalent(fs::u8path(cache->path), sf_dir(), ec)) << cache->path;
@@ -1172,7 +1335,7 @@ TEST_F(CacheWin32SingleFile, SizeBound)
 
    struct disk_cache *a = disk_cache_create(gpu_name, driver_id, 0);
    ASSERT_TRUE(a && !a->path_init_failed);
-   ASSERT_EQ(a->foz_db.max_size, bound);
+   ASSERT_EQ(foz_of(a)->max_size, bound);
 
    cache_key key;
    std::vector<std::array<uint8_t, CACHE_KEY_SIZE>> keys;
@@ -1188,8 +1351,8 @@ TEST_F(CacheWin32SingleFile, SizeBound)
       if (holds(a, keys[i].data(), make_data(0xA000 + i, entry_size)))
          stored++;
    }
-   EXPECT_GT(a->foz_db.writes_refused_full, 0u);
-   EXPECT_EQ(stored + a->foz_db.writes_refused_full, num_entries);
+   EXPECT_GT(foz_of(a)->writes_refused_full, 0u);
+   EXPECT_EQ(stored + foz_of(a)->writes_refused_full, num_entries);
    EXPECT_GE(stored, 10u) << "the bound holds about 15 of these entries";
    EXPECT_LE(size_on_disk(sf_dir() / "foz_cache.foz"), bound);
    std::error_code ec;
@@ -1215,10 +1378,86 @@ TEST_F(CacheWin32SingleFile, SizeBound)
    put(c, data, key);
    disk_cache_wait_for_idle(c);
    EXPECT_TRUE(holds(c, key, data)) << "entries again after the reset";
-   EXPECT_EQ(c->foz_db.writes_refused_full, 0u);
+   EXPECT_EQ(foz_of(c)->writes_refused_full, 0u);
    disk_cache_destroy(c);
 
    os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+/* A database that many programs and driver builds have filled has hundreds of thousands of index records (650,000 in
+ * the account of a test machine), and each cache open reads all of them. An allocation for each record made that
+ * open slow where the heap is instrumented (Application Verifier: 47 s for a D3D12 device), and its close as slow.
+ */
+TEST_F(CacheWin32SingleFile, LargeIndexOpensWithoutAnAllocationPerRecord)
+{
+   const uint64_t num_entries = 100000;
+   std::error_code ec;
+   fs::create_directories(sf_dir(), ec);
+   foz_file::append(sf_dir(), 0, num_entries);
+   ASSERT_EQ(size_on_disk(sf_dir() / "foz_cache_idx.foz"), foz_magic_size + num_entries * foz_index_record_size);
+
+   unsigned before = heap_busy_blocks();
+   struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
+   unsigned held = heap_busy_blocks() - before;
+   ASSERT_TRUE(cache && !cache->path_init_failed);
+   ASSERT_EQ(cache->type, DISK_CACHE_SINGLE_FILE);
+
+   RecordProperty("heap_blocks_held", std::to_string(held));
+   EXPECT_LT(held, 1000u) << "heap blocks that the open of " << num_entries << " index records holds";
+
+   struct foz_db *db = foz_of(cache);
+   for (uint64_t i = 0; i < num_entries; i += 997)
+      EXPECT_TRUE(foz_file::holds_entry(db, i));
+   EXPECT_TRUE(foz_file::holds_entry(db, num_entries - 1)) << "the last record";
+   EXPECT_FALSE(foz_file::holds_entry(db, num_entries)) << "a key that the index does not have";
+
+   disk_cache_destroy(cache);
+}
+
+/* The records that other processes add while the database is open: every lookup that misses reads them, a record
+ * that is not complete yet waits for its end, a corrupt record stops the parse, and of two records with one key
+ * the later one counts.
+ */
+TEST_F(CacheWin32SingleFile, IndexRecordsAddedWhileOpen)
+{
+   struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(cache && !cache->path_init_failed);
+   struct foz_db *db = foz_of(cache);
+
+   /* Another writer's entries, one record cut in two. */
+   foz_file::append(sf_dir(), 100, 10);
+   std::string record;
+   foz_file::append(sf_dir(), 110, 1, &record);
+   foz_file::append_index_bytes(sf_dir(), record.substr(0, 30));
+   for (uint64_t i = 100; i < 110; i++)
+      EXPECT_TRUE(foz_file::holds_entry(db, i)) << "a record added while open";
+   EXPECT_FALSE(foz_file::holds_entry(db, 110)) << "a record without its end";
+   foz_file::append_index_bytes(sf_dir(), record.substr(30));
+   EXPECT_TRUE(foz_file::holds_entry(db, 110)) << "the same record, complete";
+
+   /* A later record of entry 101's key points at entry 120's payload. */
+   std::string later;
+   foz_file::append(sf_dir(), 120, 1, &later);
+   uint64_t offset;
+   memcpy(&offset, later.data() + later.size() - sizeof(offset), sizeof(offset));
+   foz_file::append_index_bytes(sf_dir(), foz_file::index_record(foz_file::key_of(101), offset));
+   EXPECT_FALSE(foz_file::holds_entry(db, 999)) << "a miss, which reads the new record";
+   size_t size = 0;
+   uint8_t cache_key[BLAKE3_KEY_LEN] = {};
+   memcpy(cache_key, foz_file::key_of(101).data(), foz_file::key_of(101).size());
+   void *data = foz_read_entry(db, cache_key, &size);
+   const std::array<uint64_t, 2> payload_120 = foz_file::payload_of(120);
+   EXPECT_TRUE(data && size == sizeof(payload_120) && memcmp(data, payload_120.data(), size) == 0)
+      << "the later record of a key counts";
+   free(data);
+
+   /* A corrupt record (a payload that is not an offset) and a good one after it. */
+   foz_file::append_index_bytes(sf_dir(), foz_file::index_record(foz_file::key_of(130), 16, 4));
+   foz_file::append(sf_dir(), 131, 1);
+   EXPECT_FALSE(foz_file::holds_entry(db, 131)) << "nothing after a corrupt record";
+   EXPECT_TRUE(foz_file::holds_entry(db, 100)) << "the entries before it stay";
+
+   disk_cache_destroy(cache);
 }
 
 TEST_F(CacheWin32, DefaultDirectoryForUserAccountsOnly)

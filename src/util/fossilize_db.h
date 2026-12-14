@@ -51,6 +51,10 @@
 #include "mesa-blake3.h"
 #include "simple_mtx.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Max number of DBs our implementation can read from at once */
 #define FOZ_MAX_DBS 9 /* Default DB + 8 Read only DBs */
 
@@ -74,10 +78,10 @@ struct foz_payload_header {
 };
 
 struct foz_db_entry {
-   uint8_t file_idx;
+   uint64_t hash;                    /* The key of the index: the first 64 bits of key */
+   uint64_t offset;                  /* Offset of the entry's payload header in file[file_idx] */
    uint8_t key[BLAKE3_KEY_LEN];
-   uint64_t offset;
-   struct foz_payload_header header;
+   uint8_t file_idx;
 };
 
 struct foz_dbs_list_updater {
@@ -93,7 +97,7 @@ struct foz_db {
    simple_mtx_t mtx;                 /* Mutex for file/hash table read/writes */
    simple_mtx_t flock_mtx;           /* Mutex for flocking the file for writes */
    void *mem_ctx;
-   struct hash_table_u64 *index_db;  /* Hash table of all foz db entries */
+   struct hash_table *index_db;      /* All foz db entries, by &foz_db_entry::hash */
    bool alive;
    const char *cache_path;
    /* amdgpu-wddm BD-216: the size bound of the writable database on Windows (0: none). The caller sets it
@@ -117,5 +121,9 @@ foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
 bool
 foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
                 const void *blob, size_t size);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* FOSSILIZE_DB_H */

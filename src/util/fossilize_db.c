@@ -57,6 +57,7 @@
 
 #include "crc32.h"
 #include "hash_table.h"
+#include "hex.h"
 #include "mesa-blake3.h"
 #include "ralloc.h"
 
@@ -314,8 +315,46 @@ create_foz_db_filenames(const char *cache_path,
 }
 
 
+/* An index record: the entry's key as FOSSILIZE_BLOB_HASH_LENGTH lower case hex digits, a payload header, and the
+ * payload, which is the offset of the entry's payload header in the data file.
+ */
+#define FOZ_INDEX_RECORD_SIZE \
+   (FOSSILIZE_BLOB_HASH_LENGTH + sizeof(struct foz_payload_header) + sizeof(uint64_t))
+
+/* The records that one read of the index file takes (256 KiB). */
+#define FOZ_INDEX_RECORDS_PER_READ 4096
+
+static void
+init_foz_db_entry(struct foz_db_entry *entry, const char *hash_str, uint64_t offset, unsigned file_idx)
+{
+   static_assert(FOSSILIZE_BLOB_HASH_LENGTH / 2 <= BLAKE3_KEY_LEN, "");
+
+   memset(entry->key, 0, sizeof(entry->key));
+   mesa_hex_to_bytes(entry->key, hash_str, FOSSILIZE_BLOB_HASH_LENGTH / 2);
+
+   /* The index looks entries up by the first 64 bits of their key, as truncate_hash_to_64bits() gives them for a
+    * cache key.
+    */
+   entry->hash = truncate_hash_to_64bits(entry->key);
+   entry->offset = offset;
+   entry->file_idx = file_idx;
+}
+
+static struct foz_db_entry *
+find_foz_db_entry(struct foz_db *foz_db, uint64_t hash)
+{
+   struct hash_entry *found = _mesa_hash_table_search(foz_db->index_db, &hash);
+   return found ? found->data : NULL;
+}
+
 /* This looks at stuff that was added to the index since the last time we looked at it. This is safe
- * to do without locking the file as we assume the file is append only */
+ * to do without locking the file as we assume the file is append only.
+ *
+ * The first call reads a whole index, which can hold hundreds of thousands of records, and every lookup that misses
+ * and every write calls it again for the records that other processes added. So the records are read in large
+ * blocks, and the entries of one call share one allocation: an allocation per entry costs much more than the parse
+ * where the heap is instrumented (Application Verifier), and so does its free when the database closes.
+ */
 static void
 update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx)
 {
@@ -324,69 +363,66 @@ update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx)
    uint64_t len = ftell(db_idx);
    uint64_t parsed_offset = offset;
 
-   if (offset == len)
+   /* A record that is not complete yet stays for a later call: another process may still be writing it, or ours
+    * may have been killed before it could write all data.
+    */
+   uint64_t records = len > offset ? (len - offset) / FOZ_INDEX_RECORD_SIZE : 0;
+   if (!records) {
+      fseek(db_idx, parsed_offset, SEEK_SET);
       return;
-
-   fseek(db_idx, offset, SEEK_SET);
-   while (offset < len) {
-      char bytes_to_read[FOSSILIZE_BLOB_HASH_LENGTH + sizeof(struct foz_payload_header)];
-      struct foz_payload_header *header;
-
-      /* Corrupt entry. Our process might have been killed before we
-       * could write all data.
-       */
-      if (offset + sizeof(bytes_to_read) > len)
-         break;
-
-      /* NAME + HEADER in one read */
-      if (fread(bytes_to_read, 1, sizeof(bytes_to_read), db_idx) !=
-          sizeof(bytes_to_read))
-         break;
-
-      offset += sizeof(bytes_to_read);
-      header = (struct foz_payload_header*)&bytes_to_read[FOSSILIZE_BLOB_HASH_LENGTH];
-
-      /* Corrupt entry. Our process might have been killed before we
-       * could write all data.
-       */
-      if (offset + header->payload_size > len ||
-          header->payload_size != sizeof(uint64_t))
-         break;
-
-      static_assert(FOSSILIZE_BLOB_HASH_LENGTH <= BLAKE3_HEX_LEN, "");
-      char hash_str[BLAKE3_HEX_LEN] = {0};
-      memcpy(hash_str, bytes_to_read, FOSSILIZE_BLOB_HASH_LENGTH);
-      /* Fill the rest of the key string with zeros. */
-      memset(hash_str + FOSSILIZE_BLOB_HASH_LENGTH, '0',
-             BLAKE3_HEX_LEN - 1 - FOSSILIZE_BLOB_HASH_LENGTH);
-
-      /* read cache item offset from index file */
-      uint64_t cache_offset;
-      if (fread(&cache_offset, 1, sizeof(cache_offset), db_idx) !=
-          sizeof(cache_offset))
-         break;
-
-      offset += header->payload_size;
-      parsed_offset = offset;
-
-      struct foz_db_entry *entry = ralloc(foz_db->mem_ctx,
-                                          struct foz_db_entry);
-      entry->header = *header;
-      entry->file_idx = file_idx;
-      _mesa_blake3_hex_to_blake3(entry->key, hash_str);
-
-      /* Truncate the entry's hash string to a 64bit hash for use with a
-       * 64bit hash table for looking up file offsets.
-       */
-      hash_str[16] = '\0';
-      uint64_t key = strtoull(hash_str, NULL, 16);
-
-      entry->offset = cache_offset;
-
-      _mesa_hash_table_u64_insert(foz_db->index_db, key, entry);
    }
 
+   unsigned records_per_read = MIN2(records, FOZ_INDEX_RECORDS_PER_READ);
+   uint8_t *buffer = malloc(records_per_read * FOZ_INDEX_RECORD_SIZE);
+   struct foz_db_entry *entries = ralloc_array(foz_db->mem_ctx, struct foz_db_entry, records);
+   if (!buffer || !entries) {
+      free(buffer);
+      ralloc_free(entries);
+      fseek(db_idx, parsed_offset, SEEK_SET);
+      return;
+   }
 
+   _mesa_hash_table_reserve(foz_db->index_db,
+                            MIN2(_mesa_hash_table_num_entries(foz_db->index_db) + records, UINT32_MAX));
+
+   fseek(db_idx, offset, SEEK_SET);
+
+   uint64_t parsed = 0;
+   bool corrupt = false;
+   while (parsed < records && !corrupt) {
+      size_t wanted = MIN2(records - parsed, records_per_read);
+      size_t got = fread(buffer, FOZ_INDEX_RECORD_SIZE, wanted, db_idx);
+
+      for (size_t i = 0; i < got; i++) {
+         const uint8_t *record = buffer + i * FOZ_INDEX_RECORD_SIZE;
+         struct foz_payload_header header;
+         uint64_t cache_offset;
+
+         memcpy(&header, record + FOSSILIZE_BLOB_HASH_LENGTH, sizeof(header));
+
+         /* Corrupt entry: the payload of an index record is a file offset. Nothing after it is read. */
+         if (header.payload_size != sizeof(uint64_t)) {
+            corrupt = true;
+            break;
+         }
+
+         memcpy(&cache_offset, record + FOSSILIZE_BLOB_HASH_LENGTH + sizeof(header), sizeof(cache_offset));
+
+         struct foz_db_entry *entry = &entries[parsed++];
+         init_foz_db_entry(entry, (const char *)record, cache_offset, file_idx);
+
+         /* A later record of the same key replaces the earlier one. */
+         _mesa_hash_table_insert(foz_db->index_db, &entry->hash, entry);
+         parsed_offset += FOZ_INDEX_RECORD_SIZE;
+      }
+
+      if (got < wanted)
+         break;
+   }
+
+   free(buffer);
+   if (!parsed)
+      ralloc_free(entries);
    fseek(db_idx, parsed_offset, SEEK_SET);
 }
 
@@ -727,7 +763,7 @@ foz_prepare(struct foz_db *foz_db, char *cache_path)
    simple_mtx_init(&foz_db->mtx, mtx_plain);
    simple_mtx_init(&foz_db->flock_mtx, mtx_plain);
    foz_db->mem_ctx = ralloc_context(NULL);
-   foz_db->index_db = _mesa_hash_table_u64_create(NULL);
+   foz_db->index_db = _mesa_hash_table_create(foz_db->mem_ctx, _mesa_hash_u64, _mesa_key_u64_equal);
    foz_db->cache_path = cache_path;
 
    /* Open the default foz dbs for read/write. If the files didn't already exist
@@ -811,7 +847,6 @@ foz_destroy(struct foz_db *foz_db)
    }
 
    if (foz_db->mem_ctx) {
-      _mesa_hash_table_u64_destroy(foz_db->index_db);
       ralloc_free(foz_db->mem_ctx);
       simple_mtx_destroy(&foz_db->flock_mtx);
       simple_mtx_destroy(&foz_db->mtx);
@@ -836,11 +871,10 @@ foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
 
    simple_mtx_lock(&foz_db->mtx);
 
-   struct foz_db_entry *entry =
-      _mesa_hash_table_u64_search(foz_db->index_db, hash);
+   struct foz_db_entry *entry = find_foz_db_entry(foz_db, hash);
    if (!entry && foz_db->db_idx) {
       update_foz_index(foz_db, foz_db->db_idx, 0);
-      entry = _mesa_hash_table_u64_search(foz_db->index_db, hash);
+      entry = find_foz_db_entry(foz_db, hash);
    }
    if (!entry) {
       simple_mtx_unlock(&foz_db->mtx);
@@ -851,8 +885,9 @@ foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
    if (fseek(foz_db->file[file_idx], entry->offset, SEEK_SET) < 0)
       goto fail;
 
-   uint32_t header_size = sizeof(struct foz_payload_header);
-   if (fread(&entry->header, 1, header_size, foz_db->file[file_idx]) !=
+   struct foz_payload_header header;
+   uint32_t header_size = sizeof(header);
+   if (fread(&header, 1, header_size, foz_db->file[file_idx]) !=
        header_size)
       goto fail;
 
@@ -864,14 +899,14 @@ foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
          goto fail;
    }
 
-   uint32_t data_sz = entry->header.payload_size;
+   uint32_t data_sz = header.payload_size;
    data = malloc(data_sz);
    if (fread(data, 1, data_sz, foz_db->file[file_idx]) != data_sz)
       goto fail;
 
    /* verify checksum */
-   if (entry->header.crc != 0) {
-      if (util_hash_crc32(data, data_sz) != entry->header.crc)
+   if (header.crc != 0) {
+      if (util_hash_crc32(data, data_sz) != header.crc)
          goto fail;
    }
 
@@ -917,8 +952,7 @@ foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
 
    update_foz_index(foz_db, foz_db->db_idx, 0);
 
-   struct foz_db_entry *entry =
-      _mesa_hash_table_u64_search(foz_db->index_db, hash);
+   struct foz_db_entry *entry = find_foz_db_entry(foz_db, hash);
    if (entry) {
       simple_mtx_unlock(&foz_db->mtx);
       flock(fileno(foz_db->file[0]), LOCK_UN);
@@ -991,11 +1025,8 @@ foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
    fflush(foz_db->db_idx);
 
    entry = ralloc(foz_db->mem_ctx, struct foz_db_entry);
-   entry->header = header;
-   entry->offset = offset;
-   entry->file_idx = 0;
-   _mesa_blake3_hex_to_blake3(entry->key, hash_str);
-   _mesa_hash_table_u64_insert(foz_db->index_db, hash, entry);
+   init_foz_db_entry(entry, hash_str, offset, 0);
+   _mesa_hash_table_insert(foz_db->index_db, &entry->hash, entry);
 
    simple_mtx_unlock(&foz_db->mtx);
    flock(fileno(foz_db->file[0]), LOCK_UN);
