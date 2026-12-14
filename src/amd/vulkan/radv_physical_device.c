@@ -807,7 +807,7 @@ radv_msrtss_enabled(const struct radv_physical_device *pdev)
 #endif
 }
 
-static void
+void
 radv_physical_device_get_supported_extensions(const struct radv_physical_device *pdev,
                                               struct vk_device_extension_table *out_ext)
 {
@@ -1128,7 +1128,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
    *out_ext = ext;
 }
 
-static void
+void
 radv_physical_device_get_features(const struct radv_physical_device *pdev, struct vk_features *features)
 {
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
@@ -1951,8 +1951,8 @@ radv_init_image_properties(struct radv_physical_device *pdev)
    pdev->image_props.max_array_layers = pdev->info.gfx_level >= GFX10 ? 8192 : 2048;
 }
 
-static void
-radv_get_physical_device_properties(struct radv_physical_device *pdev)
+void
+radv_physical_device_get_properties(struct radv_physical_device *pdev)
 {
    VkSampleCountFlags sample_counts = 0xf;
 
@@ -3248,7 +3248,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    pdev->disk_cache_meta =
       disk_cache_create_custom("RADV", buf, 0, "radv_builtin_shaders", 1024 * 1024 * 32 /* 32MiB */);
 
-   radv_get_physical_device_properties(pdev);
+   radv_physical_device_get_properties(pdev);
 
    if ((RADV_DEBUG(instance, INFO)))
       ac_print_gpu_info(stdout, &pdev->info, fd);
