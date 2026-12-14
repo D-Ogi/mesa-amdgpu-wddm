@@ -2094,6 +2094,99 @@ test_bc250_largemesh_vram_staging(void)
    }
 }
 
+/* 7d856efa#8: a no-FS Mesh shader (depth-only or rasterizer-discard) with ViewInstancing
+ * per-primitive BuiltInLayer / BuiltInViewportIndex requires expansion and must synthesize
+ * bc250_empty_fs unconditionally (even when RADV_BC250_MESH_SPLIT_ANY is false). */
+static void
+test_no_fs_mesh_view_instancing_expansion(void)
+{
+   /* Decision helper truth table. */
+   CHECK(!radv_bc250_mesh_needs_empty_fs(true, true, true, true));
+   CHECK(!radv_bc250_mesh_needs_empty_fs(false, false, false, false));
+   CHECK(radv_bc250_mesh_needs_empty_fs(false, true, false, false));
+   CHECK(radv_bc250_mesh_needs_empty_fs(false, false, true, false));
+   CHECK(radv_bc250_mesh_needs_empty_fs(false, false, false, true));
+
+   nir_builder mb = nir_builder_init_simple_shader(MESA_SHADER_MESH, &test_nir_options, "no_fs_vi_mesh");
+   nir_shader *mesh = mb.shader;
+   mesh->info.workgroup_size[0] = 32;
+   mesh->info.workgroup_size[1] = 1;
+   mesh->info.workgroup_size[2] = 1;
+   mesh->info.mesh.max_vertices_out = 12;
+   mesh->info.mesh.max_primitives_out = 4;
+   mesh->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+
+   nir_def *lane = nir_load_local_invocation_index(&mb);
+   nir_set_vertex_and_primitive_count(&mb, nir_imm_int(&mb, 12), nir_imm_int(&mb, 4), nir_undef(&mb, 1, 32));
+
+   nir_variable *pos = nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(glsl_vec4_type(), 12, 0), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_store_deref(&mb, nir_build_deref_array(&mb, nir_build_deref_var(&mb, pos), lane),
+                   nir_imm_vec4(&mb, 0.0f, 0.0f, 0.5f, 1.0f), 0xf);
+
+   nir_variable *idx =
+      nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 3), 4, 0), "idx");
+   idx->data.location = VARYING_SLOT_PRIMITIVE_INDICES;
+   idx->data.per_primitive = true;
+   nir_def *base = nir_imul_imm(&mb, lane, 3);
+   nir_store_deref(&mb, nir_build_deref_array(&mb, nir_build_deref_var(&mb, idx), lane),
+                   nir_vec3(&mb, base, nir_iadd_imm(&mb, base, 1), nir_iadd_imm(&mb, base, 2)), 0x7);
+
+   /* Per-primitive BuiltInLayer + BuiltInViewportIndex as emitted by ViewInstancing draw_loop. */
+   nir_variable *layer =
+      nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(glsl_int_type(), 4, 0), "layer");
+   layer->data.location = VARYING_SLOT_LAYER;
+   layer->data.per_primitive = true;
+   nir_store_deref(&mb, nir_build_deref_array(&mb, nir_build_deref_var(&mb, layer), lane),
+                   nir_iand_imm(&mb, lane, 1), 0x1);
+
+   nir_variable *vp =
+      nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(glsl_int_type(), 4, 0), "viewport");
+   vp->data.location = VARYING_SLOT_VIEWPORT;
+   vp->data.per_primitive = true;
+   nir_store_deref(&mb, nir_build_deref_array(&mb, nir_build_deref_var(&mb, vp), lane),
+                   nir_iand_imm(&mb, lane, 3), 0x1);
+
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   CHECK(radv_bc250_mesh_needs_expansion(mesh));
+   CHECK(radv_bc250_mesh_needs_empty_fs(false, false, radv_bc250_mesh_needs_expansion(mesh), false));
+
+   /* Without bc250_empty_fs (NULL fs), expansion refuses (the old bug). */
+   bool over_budget = false, dead_shared = false, compact_map = false;
+   uint32_t index_staging[4] = {0};
+   CHECK(!radv_bc250_expand_primitive_attributes(mesh, NULL, false, false, 0, &over_budget, &dead_shared,
+                                                 index_staging, &compact_map, true, false, NULL, NULL));
+
+   /* With synthetic bc250_empty_fs, expansion succeeds and lowers cleanly to NGG mesh. */
+   nir_shader *empty_fs =
+      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, mesh->options, "bc250_empty_fs").shader;
+   CHECK(radv_bc250_expand_primitive_attributes(mesh, empty_fs, false, false, 0, &over_budget, &dead_shared,
+                                                index_staging, &compact_map, true, false, NULL, NULL));
+   CHECK(!over_budget);
+   nir_validate_shader(mesh, "no_fs_vi_mesh_expanded");
+
+   /* Expanded layer & viewport must now be flat per-vertex outputs (no remaining per-primitive layer/vp). */
+   CHECK(!(mesh->info.per_primitive_outputs & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)));
+   CHECK((mesh->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)) ==
+         (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT));
+
+   radv_nir_lower_io(mesh);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   struct ac_compiler_info ac = {.gfx_level = GFX10, .lds_size_per_workgroup = 65536};
+   ac_nir_lower_ngg_options opts = {
+      .compiler_info = &ac,
+      .max_workgroup_size = 32,
+      .wave_size = 32,
+   };
+   bool scratch_ring = false;
+   CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+   CHECK(!scratch_ring);
+   nir_validate_shader(mesh, "no_fs_vi_mesh_ngg");
+
+   ralloc_free(empty_fs);
+   ralloc_free(mesh);
+}
+
 int
 main(void)
 {
@@ -2111,6 +2204,7 @@ main(void)
    test_query_pool_flags_stride_and_offsets();
    test_ms_prim_gen_query_discard_autocull_and_split();
    test_bc250_largemesh_vram_staging();
+   test_no_fs_mesh_view_instancing_expansion();
    glsl_type_singleton_decref();
 
    printf("radv_mesh_query_and_split_test: %u checks, %u failures\n", checks, failures);

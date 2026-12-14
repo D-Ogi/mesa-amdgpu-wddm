@@ -2776,10 +2776,15 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
          bc250_mesh->info.per_primitive_outputs & bc250_mesh->info.outputs_written &
          ((UINT64_C(0xffffffff) << VARYING_SLOT_VAR0) | VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT |
           VARYING_BIT_LAYER);
-      /* RADV_BC250_MESH_SPLIT_ANY: a Mesh shader without a fragment shader (rasterizer discard)
-       * expands against an empty fragment shader: no varying is read, only positions export. */
+      /* A Mesh shader without a fragment shader (depth-only / rasterizer discard) that requires
+       * expansion (split mesh, per-primitive outputs such as ViewInstancing Layer/ViewportIndex,
+       * or RADV_BC250_MESH_SPLIT_ANY) expands against an empty fragment shader: no varying is
+       * read, only positions and system outputs export. */
       nir_shader *bc250_empty_fs = NULL;
-      if (!stages[MESA_SHADER_FRAGMENT].nir && BC250_ENV_BOOL_P(RADV_BC250_MESH_SPLIT_ANY, false))
+      if (radv_bc250_mesh_needs_empty_fs(stages[MESA_SHADER_FRAGMENT].nir != NULL,
+                                         stages[MESA_SHADER_MESH].bc250_split_mesh,
+                                         radv_bc250_mesh_needs_expansion(bc250_mesh),
+                                         BC250_ENV_BOOL_P(RADV_BC250_MESH_SPLIT_ANY, false)))
          bc250_empty_fs = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, bc250_mesh->options,
                                                          "bc250_empty_fs").shader;
       bool bc250_expanded = radv_bc250_expand_primitive_attributes(bc250_mesh, bc250_empty_fs ? bc250_empty_fs : stages[MESA_SHADER_FRAGMENT].nir, compiler_info->key.bc250_compact_vertices &&
