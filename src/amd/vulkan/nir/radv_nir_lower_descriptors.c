@@ -867,6 +867,69 @@ lower_msrtss_input_attachment(nir_builder *b, nir_tex_instr *tex, void *_state)
    return true;
 }
 
+static bool
+descriptor_binding_is_in_layout(const struct radv_shader_layout *layout, uint32_t set, uint32_t binding)
+{
+   return set < MAX_SETS && layout->set[set].layout && binding < layout->set[set].layout->binding_count;
+}
+
+/* Whether the layout has a set layout and a binding for every descriptor that the shader names by set and binding:
+ * the descriptor lowering reads both for each of them (visit_vulkan_resource_index, get_dynamic_descriptors_offset,
+ * load_ubo_descriptor and get_sampler_desc here; also radv_nir_lower_immediate_samplers and the YCbCr lowering).
+ * Otherwise, returns false and the set and binding of the first such descriptor.
+ *
+ * A shader that names a descriptor the layout does not have is not valid usage: a binding that is not in the
+ * pipeline layout, or with descriptor heaps, a resource without a mapping or an access that its mapping does not
+ * support, which vk_nir_lower_descriptor_heaps leaves as a descriptor set access (for example OpArrayLength on a
+ * buffer that a push, indirect or shader record address maps: VUID-VkPipelineShaderStageCreateInfo-pNext-11378 and
+ * VUID-VkShaderCreateInfoEXT-pNext-11378). Heap pipelines have no set layouts at all.
+ */
+bool
+radv_nir_check_descriptor_bindings(nir_shader *shader, const struct radv_shader_layout *layout, uint32_t *out_set,
+                                   uint32_t *out_binding)
+{
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            uint32_t set, binding;
+
+            if (instr->type == nir_instr_type_intrinsic) {
+               /* Buffers, inline uniform blocks and acceleration structures. */
+               nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+               if (intrin->intrinsic != nir_intrinsic_vulkan_resource_index)
+                  continue;
+
+               set = nir_intrinsic_desc_set(intrin);
+               binding = nir_intrinsic_binding(intrin);
+            } else if (instr->type == nir_instr_type_deref) {
+               /* Images, textures and samplers, which image intrinsics and texture instructions take as derefs. */
+               nir_deref_instr *deref = nir_instr_as_deref(instr);
+               if (deref->deref_type != nir_deref_type_var ||
+                   !(deref->var->data.mode & (nir_var_uniform | nir_var_image)))
+                  continue;
+
+               const struct glsl_type *type = glsl_without_array(deref->var->type);
+               if (!glsl_type_is_image(type) && !glsl_type_is_texture(type) && !glsl_type_is_sampler(type))
+                  continue;
+
+               set = deref->var->data.descriptor_set;
+               binding = deref->var->data.binding;
+            } else {
+               continue;
+            }
+
+            if (!descriptor_binding_is_in_layout(layout, set, binding)) {
+               *out_set = set;
+               *out_binding = binding;
+               return false;
+            }
+         }
+      }
+   }
+
+   return true;
+}
+
 bool
 radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *compiler_info,
                            const struct radv_shader_stage *stage)

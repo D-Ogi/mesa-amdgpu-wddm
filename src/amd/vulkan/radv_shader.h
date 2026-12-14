@@ -401,8 +401,22 @@ struct radv_shader_stage {
 
    VkPipelineCreationFeedback feedback;
 
+   /* Why the compilation of this stage gave no shader, when the reason is not a failed allocation: the result that
+    * the creation of the pipeline or shader object returns. VK_SUCCESS otherwise.
+    */
+   VkResult compile_result;
+
    struct radv_shader_layout layout;
 };
+
+/* The result of a stage whose compilation gave no shader: the reason that the compiler recorded, otherwise the given
+ * result of a failed allocation.
+ */
+static inline VkResult
+radv_shader_stage_failure(const struct radv_shader_stage *stage, VkResult allocation_failure)
+{
+   return stage->compile_result != VK_SUCCESS ? stage->compile_result : allocation_failure;
+}
 
 static inline struct radv_spirv_to_nir_options
 radv_get_graphics_spirv_to_nir_options(const struct radv_shader_stage *stage)

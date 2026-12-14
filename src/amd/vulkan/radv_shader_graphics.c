@@ -2208,9 +2208,9 @@ radv_graphics_shaders_spirv_to_nir(const struct radv_compiler_info *compiler_inf
       stages[s].feedback.duration += os_time_get_nano() - stage_start;
 
       if (!stages[s].nir) {
-         /* The shader has no NIR: the SPIR-V could not be translated, which only happens when an
-          * allocation failed. Report it instead of building a pipeline without this stage (session 486). */
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+         /* The shader has no NIR: the translation refused the shader, or an allocation failed. Report it instead
+          * of building a pipeline without this stage (session 486). */
+         return radv_shader_stage_failure(&stages[s], VK_ERROR_OUT_OF_HOST_MEMORY);
       }
    }
 

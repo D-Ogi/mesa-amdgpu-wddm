@@ -82,7 +82,7 @@ radv_compute_pipeline_compile(struct radv_device *device, struct vk_pipeline_cac
    /* session 486: a compute pipeline without its shader is not a pipeline. Report the failure instead of
     * caching an entry that carries no shader and letting the dispatch path read a null shader. */
    if (!pipeline->base.shaders[MESA_SHADER_COMPUTE])
-      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      result = radv_shader_stage_failure(&cs_stage, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    cs_stage.feedback.duration += os_time_get_nano() - stage_start;
 

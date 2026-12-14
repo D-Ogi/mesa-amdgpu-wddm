@@ -668,7 +668,7 @@ radv_rt_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv
 {
    stage->nir = radv_shader_spirv_to_nir(compiler_info, stage, NULL, false);
    if (!stage->nir)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+      return radv_shader_stage_failure(stage, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    NIR_PASS(_, stage->nir, ac_nir_lower_indirect_derefs);
    NIR_PASS(_, stage->nir, nir_lower_vars_to_ssa);

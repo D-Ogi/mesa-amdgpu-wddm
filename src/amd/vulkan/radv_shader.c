@@ -382,6 +382,29 @@ radv_spirv_nir_debug(void *private_data, enum nir_spirv_debug_level level, size_
 }
 
 static void
+radv_shader_report_unbound_descriptor(const struct radv_compiler_info *compiler_info,
+                                      const struct radv_shader_stage *stage, uint32_t set, uint32_t binding)
+{
+   char message[320];
+
+   if (stage->key.descriptor_heap) {
+      snprintf(message, sizeof(message),
+               "%s shader: descriptor set %u binding %u has no descriptor heap mapping that this access can use "
+               "(no mapping, or for example OpArrayLength on a buffer that an address maps, VUID pNext-11378)",
+               _mesa_shader_stage_to_string(stage->stage), set, binding);
+   } else {
+      snprintf(message, sizeof(message), "%s shader: descriptor set %u binding %u is not in the pipeline layout",
+               _mesa_shader_stage_to_string(stage->stage), set, binding);
+   }
+
+   amdgpu_wddm_log("radv: shader refused: %s\n", message);
+
+   if (compiler_info->debug.debug_report)
+      vk_debug_report(compiler_info->debug.debug_report, VK_DEBUG_REPORT_ERROR_BIT_EXT, stage->spirv.object, 0, 0,
+                      "radv", message);
+}
+
+static void
 radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info, nir_shader *nir,
                                  const struct radv_shader_stage_key *stage_key, unsigned spirv_version)
 {
@@ -953,6 +976,20 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
          NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image, NULL);
          NIR_PASS(_, nir, nir_opt_dce);
       }
+   }
+
+   /* The lowering of descriptors reads the set layout and binding of every descriptor that the shader names by set
+    * and binding. An application shader that names one which the layout does not have is refused here, before any
+    * pass reads it.
+    */
+   uint32_t unbound_set, unbound_binding;
+   if (!stage->internal_nir &&
+       !radv_nir_check_descriptor_bindings(nir, &stage->layout, &unbound_set, &unbound_binding)) {
+      radv_shader_report_unbound_descriptor(compiler_info, stage, unbound_set, unbound_binding);
+      stage->compile_result = VK_ERROR_VALIDATION_FAILED;
+      vk_sampler_state_array_finish(&embedded_samplers);
+      ralloc_free(nir);
+      return NULL;
    }
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);

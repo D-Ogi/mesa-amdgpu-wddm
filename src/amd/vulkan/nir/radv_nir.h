@@ -30,6 +30,9 @@ struct vk_sampler_state_array;
 bool radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *compiler_info,
                                 const struct radv_shader_stage *stage);
 
+bool radv_nir_check_descriptor_bindings(nir_shader *shader, const struct radv_shader_layout *layout,
+                                        uint32_t *out_set, uint32_t *out_binding);
+
 bool radv_nir_lower_null_shadow_tex(nir_shader *shader);
 
 bool radv_nir_lower_point_rounding(nir_shader *shader, enum amd_gfx_level gfx_level);

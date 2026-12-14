@@ -798,6 +798,24 @@ if with_tests
     timeout : 10,
   )
   test(
+    'radv_unbound_descriptor_test',
+    executable(
+      'radv_unbound_descriptor_test',
+      files('tests/radv_unbound_descriptor_test.c'),
+      objects : libvulkan_radeon.extract_all_objects(recursive : false),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,
+                             inc_compiler, inc_util, include_directories('.', 'nir', '../compiler')],
+      link_with : [libamd_common, libamd_common_llvm, libamd_common_rdp, libamdgpu_addrlib],
+      dependencies : [dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
+                      dep_valgrind, radv_deps, idep_aco,
+                      idep_mesautil, idep_nir, idep_vulkan_util, idep_vulkan_wsi,
+                      idep_vulkan_runtime, idep_amd_generated_headers, idep_xmlconfig],
+    ),
+    suite : ['compiler', 'nir', 'amd'],
+    timeout : 10,
+  )
+  test(
     'radv_bc250_surface_query_test',
     executable(
       'radv_bc250_surface_query_test',

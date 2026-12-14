@@ -4712,7 +4712,7 @@ bc250_prepare_clip_cull_const(struct radv_device *device, struct radv_graphics_p
       };
       fs->nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, fs, &options, false);
       if (!fs->nir)
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+         return radv_shader_stage_failure(fs, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    const bool no_fs = fs->stage == MESA_SHADER_NONE && pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
                       !(pipeline->active_stages & VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -6014,7 +6014,7 @@ radv_bc250_prepare_task(struct radv_device *device,
             struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
             stages[st].nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &stages[st], &options, false);
             if (!stages[st].nir)
-               return VK_ERROR_OUT_OF_HOST_MEMORY;
+               return radv_shader_stage_failure(&stages[st], VK_ERROR_OUT_OF_HOST_MEMORY);
          }
       }
       if (bc250_prepare_safe_pieces(device, pipeline, gfx_state))
@@ -6036,7 +6036,7 @@ radv_bc250_prepare_task(struct radv_device *device,
             struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
             stages[st].nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &stages[st], &options, false);
             if (!stages[st].nir)
-               return VK_ERROR_OUT_OF_HOST_MEMORY;
+               return radv_shader_stage_failure(&stages[st], VK_ERROR_OUT_OF_HOST_MEMORY);
          }
       }
       nir_shader *fast_mesh = stages[MESA_SHADER_MESH].nir;
@@ -6137,7 +6137,7 @@ radv_bc250_prepare_task(struct radv_device *device,
             struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
             stages[stage].nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &stages[stage], &options, false);
             if (!stages[stage].nir)
-               return VK_ERROR_OUT_OF_HOST_MEMORY;
+               return radv_shader_stage_failure(&stages[stage], VK_ERROR_OUT_OF_HOST_MEMORY);
          }
       }
       if (bc250_ordered_eligible(stages[MESA_SHADER_MESH].nir, stages[MESA_SHADER_FRAGMENT].nir))
@@ -6160,7 +6160,7 @@ radv_bc250_prepare_task(struct radv_device *device,
          ms->nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, ms, &options, false);
       }
       if (!ms->nir)
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+         return radv_shader_stage_failure(ms, VK_ERROR_OUT_OF_HOST_MEMORY);
       const bool native_eligible =
          ms->nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
          ms->nir->info.mesh.max_primitives_out <= 63 &&
@@ -6193,7 +6193,7 @@ radv_bc250_prepare_task(struct radv_device *device,
       }
       nir_shader *mesh_only = ms->nir;
       if (!mesh_only)
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+         return radv_shader_stage_failure(ms, VK_ERROR_OUT_OF_HOST_MEMORY);
       /* RADV_BC250_MESH_CLIPCULL_CONST before the route decision and the split. With
        * RADV_BC250_MESH_REFERENCE (CULLDIST=keep) a Mesh shader the raw route admits keeps its
        * clip/cull distances (POS1), as in the reference driver. */
@@ -6245,7 +6245,7 @@ radv_bc250_prepare_task(struct radv_device *device,
                struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
                fs->nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, fs, &options, false);
                if (!fs->nir)
-                  return VK_ERROR_OUT_OF_HOST_MEMORY;
+                  return radv_shader_stage_failure(fs, VK_ERROR_OUT_OF_HOST_MEMORY);
             }
             fs_nir = fs->nir;
          }
@@ -6394,7 +6394,7 @@ radv_bc250_prepare_task(struct radv_device *device,
          };
          stages[s].nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, &stages[s], &options, false);
          if (!stages[s].nir)
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+            return radv_shader_stage_failure(&stages[s], VK_ERROR_OUT_OF_HOST_MEMORY);
       }
       /* The SPIR-V conversion above has already applied this stage's descriptor-heap mapping.
        * Redirect its generated application push-data loads along with explicit push constants,
