@@ -495,7 +495,7 @@ radv_get_sequence_size(const struct radv_indirect_command_layout *layout, const 
             *cmd_size += 3 * 4;
          }
 
-         *cmd_size += (3 * util_bitcount64(layout->push_constant_mask)) * 4;
+         *cmd_size += (3 * util_bitcount64(radv_dgc_push_map_inline(layout->push_constant_mask))) * 4;
       } else {
          radv_foreach_stage (s, dgc_pc_info.stages) {
             const uint16_t upload_sgpr = dgc_pc_info.shaders[s].upload_sgpr;
@@ -511,8 +511,9 @@ radv_get_sequence_size(const struct radv_indirect_command_layout *layout, const 
             }
 
             if (inline_sgpr) {
-               /* One PKT3_SET_SH_REG writing all inline push constants. */
-               const uint32_t inline_pc_size = (3 * util_bitcount64(layout->push_constant_mask)) * 4;
+               /* One PKT3_SET_SH_REG for each inline push constant that a token writes. */
+               const uint32_t inline_pc_size =
+                  (3 * util_bitcount64(radv_dgc_push_map_inline(layout->push_constant_mask))) * 4;
 
                if (s == MESA_SHADER_TASK) {
                   *ace_cmd_size += inline_pc_size;
@@ -1746,6 +1747,22 @@ struct dgc_pc_params {
    nir_def *const_offset;
 };
 
+/* Whether a push map has the push dword dw, a value of the shader. A dword past the map is not in it. */
+static nir_def *
+dgc_push_map_test(nir_builder *b, const BITSET_WORD *map, nir_def *dw)
+{
+   static_assert(BITSET_WORDBITS == 32, "one 32-bit value for each word of the map");
+   nir_def *index = nir_ushr_imm(b, dw, 5);
+   nir_def *word = nir_imm_int(b, 0);
+
+   for (unsigned w = 0; w < BITSET_WORDS(RADV_DGC_PUSH_DWORDS); w++) {
+      if (map[w])
+         word = nir_bcsel(b, nir_ieq_imm(b, index, w), nir_imm_int(b, map[w]), word);
+   }
+
+   return nir_ine_imm(b, nir_iand(b, word, nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, dw, 31))), 0);
+}
+
 static struct dgc_pc_params
 dgc_get_pc_params(struct dgc_cmdbuf *cs)
 {
@@ -1788,8 +1805,7 @@ dgc_alloc_push_constant(struct dgc_cmdbuf *cs, nir_def *stream_addr, nir_def *se
 
       nir_break_if(b, nir_ieq(b, cur_idx, load_param8(b, push_constant_size)));
 
-      nir_def *l = nir_ishl(b, nir_imm_int64(b, 1), cur_idx);
-      nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, l, layout->push_constant_mask), 0));
+      nir_push_if(b, dgc_push_map_test(b, layout->push_constant_mask, cur_idx));
       {
          nir_store_var(b, idx, nir_iadd_imm(b, cur_idx, 1), 0x1);
          nir_jump(b, nir_jump_continue);
@@ -1808,12 +1824,13 @@ dgc_alloc_push_constant(struct dgc_cmdbuf *cs, nir_def *stream_addr, nir_def *se
    nir_pop_loop(b, loop);
 
    /* Store push constants set by DGC tokens. */
-   u_foreach_bit64 (i, layout->push_constant_mask) {
+   unsigned i;
+   BITSET_FOREACH_SET (i, layout->push_constant_mask, RADV_DGC_PUSH_DWORDS) {
       nir_push_if(b, nir_ult(b, nir_imm_int(b, i), load_param8(b, push_constant_size)));
       {
          nir_def *data;
 
-         if (layout->sequence_index_mask & (1ull << i)) {
+         if (BITSET_TEST(layout->sequence_index_mask, i)) {
             data = sequence_id;
          } else {
             data = nir_load_global(b, 1, 32, nir_iadd_imm(b, stream_addr, layout->push_constant_offsets[i]),
@@ -1853,12 +1870,13 @@ dgc_emit_push_constant_for_stage(struct dgc_cmdbuf *cs, nir_def *stream_addr, ni
 
    nir_push_if(b, nir_ine_imm(b, inline_sgpr, 0));
    {
-      u_foreach_bit64 (i, layout->push_constant_mask) {
+      /* Only the dwords of the inline mask can be inline push constants. */
+      u_foreach_bit64 (i, radv_dgc_push_map_inline(layout->push_constant_mask)) {
          nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, inline_mask, 1ull << i), 0));
          {
             nir_def *data;
 
-            if (layout->sequence_index_mask & (1ull << i)) {
+            if (BITSET_TEST(layout->sequence_index_mask, i)) {
                data = sequence_id;
             } else {
                data = nir_load_global(b, 1, 32, nir_iadd_imm(b, stream_addr, layout->push_constant_offsets[i]),
@@ -2850,7 +2868,7 @@ dgc_emit_one_sequence_main(struct dgc_cmdbuf *cs, nir_def *sequence_id, nir_def 
    if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_IES))
       cs->ies_va = dgc_load_ies_va(cs, stream_addr);
 
-   if (layout->push_constant_mask) {
+   if (!BITSET_IS_EMPTY(layout->push_constant_mask)) {
       const VkShaderStageFlags stages =
          (layout->vk.dgc_info & (BITFIELD_BIT(MESA_VK_DGC_RT) | BITFIELD_BIT(MESA_VK_DGC_DISPATCH)))
             ? VK_SHADER_STAGE_COMPUTE_BIT
@@ -2949,7 +2967,7 @@ dgc_emit_one_sequence_ace(struct dgc_cmdbuf *cs, nir_def *sequence_id, nir_def *
    if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_IES))
       cs->ies_va = dgc_load_ies_va(cs, stream_addr);
 
-   if (layout->push_constant_mask) {
+   if (!BITSET_IS_EMPTY(layout->push_constant_mask)) {
       nir_def *push_constant_stages = dgc_get_push_constant_stages(cs);
 
       nir_push_if(b, nir_test_mask(b, push_constant_stages, VK_SHADER_STAGE_TASK_BIT_EXT));
@@ -3395,7 +3413,7 @@ radv_prepare_dgc(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedCommandsIn
       params.predication_type = state_cmd_buffer->state.cond_render.type;
    }
 
-   if (layout->push_constant_mask) {
+   if (!BITSET_IS_EMPTY(layout->push_constant_mask)) {
       radv_dgc_get_pc_layout_info(layout, ies, pipeline_info, eso_info, &dgc_pc_info);
 
       upload_size = dgc_pc_info.size + MESA_VULKAN_SHADER_STAGES * 12;
@@ -3411,7 +3429,7 @@ radv_prepare_dgc(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedCommandsIn
                                 &upload_data, &params);
    }
 
-   if (layout->push_constant_mask) {
+   if (!BITSET_IS_EMPTY(layout->push_constant_mask)) {
       params.const_copy = dgc_pc_info.need_upload;
       params.push_constant_stages = dgc_pc_info.stages;
       params.push_constant_size = dgc_pc_info.size / 4;
@@ -3444,6 +3462,29 @@ radv_prepare_dgc(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedCommandsIn
    radv_CmdDispatchBase(radv_cmd_buffer_to_handle(cmd_buffer), 0, 0, 0, block_count, 1, 1);
 
    radv_meta_end(cmd_buffer);
+}
+
+/* Records the push dwords that the push constant, push data and sequence index tokens of a layout write, and the
+ * offset in the sequence of the value of each. A dword past the push data space is not valid usage and is not
+ * recorded.
+ */
+static void
+radv_dgc_init_push_map(struct radv_indirect_command_layout *layout)
+{
+   for (uint32_t i = 0; i < layout->vk.n_pc_layouts; i++) {
+      const struct vk_indirect_command_push_constant_layout *pc = &layout->vk.pc_layouts[i];
+
+      for (uint32_t k = 0; k < pc->size_B / 4 && pc->dst_offset_B / 4 + k < RADV_DGC_PUSH_DWORDS; k++) {
+         BITSET_SET(layout->push_constant_mask, pc->dst_offset_B / 4 + k);
+         layout->push_constant_offsets[pc->dst_offset_B / 4 + k] = pc->src_offset_B + k * 4;
+      }
+   }
+
+   if ((layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_SI)) &&
+       layout->vk.si_layout.dst_offset_B / 4 < RADV_DGC_PUSH_DWORDS) {
+      BITSET_SET(layout->sequence_index_mask, layout->vk.si_layout.dst_offset_B / 4);
+      BITSET_SET(layout->push_constant_mask, layout->vk.si_layout.dst_offset_B / 4);
+   }
 }
 
 static void
@@ -3488,25 +3529,17 @@ radv_CreateIndirectCommandsLayoutEXT(VkDevice _device, const VkIndirectCommandsL
       for (unsigned i = 0; i < layout->vk.n_pc_layouts + !!(layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_SI)); i++) {
          const struct vk_indirect_command_push_constant_layout *pc = i < layout->vk.n_pc_layouts ?
             &layout->vk.pc_layouts[i] : &layout->vk.si_layout;
-         for (unsigned word = pc->dst_offset_B / 4; word < (pc->dst_offset_B + pc->size_B) / 4; word++)
-            if (!radv_bc250_dgc_push_word_valid(kind, pl != NULL, pc->stages, pl ? pl->bc250_pc_stages[word] : 0,
-                                                graphics))
+         for (unsigned word = pc->dst_offset_B / 4; word < (pc->dst_offset_B + pc->size_B) / 4; word++) {
+            /* Push data past the push constants has no push constant range in a pipeline layout. */
+            const VkShaderStageFlags layout_stages =
+               pl && word < ARRAY_SIZE(pl->bc250_pc_stages) ? pl->bc250_pc_stages[word] : 0;
+            if (!radv_bc250_dgc_push_word_valid(kind, pl != NULL, pc->stages, layout_stages, graphics))
                layout->bc250_pc_stages_valid = false;
+         }
       }
    }
 
-   for (uint32_t i = 0; i < layout->vk.n_pc_layouts; i++) {
-      for (uint32_t j = layout->vk.pc_layouts[i].dst_offset_B / 4, k = 0; k < layout->vk.pc_layouts[i].size_B / 4;
-           j++, k++) {
-         layout->push_constant_mask |= 1ull << j;
-         layout->push_constant_offsets[j] = layout->vk.pc_layouts[i].src_offset_B + k * 4;
-      }
-   }
-
-   if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_SI)) {
-      layout->sequence_index_mask = 1ull << (layout->vk.si_layout.dst_offset_B / 4);
-      layout->push_constant_mask |= layout->sequence_index_mask;
-   }
+   radv_dgc_init_push_map(layout);
 
    /* A mesh draw token on this board can only run through radv_bc250_dgc. Two of that route's
     * conditions are properties of the layout alone, so a layout that fails either can never produce a

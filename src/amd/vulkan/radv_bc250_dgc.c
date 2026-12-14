@@ -6,6 +6,7 @@
  */
 #include "radv_bc250_dgc.h"
 #include "radv_bc250_dgc_query.h"
+#include "radv_bc250_dgc_table.h"
 #include "radv_bc250.h"
 #include "radv_cmd_buffer.h"
 #include "radv_cs.h"
@@ -147,7 +148,8 @@ radv_bc250_dgc_shader(struct radv_device *device, const struct radv_indirect_com
    nir_def *active = nir_ult(&b, seq, count);
    nir_def *input_bytes = nir_iadd_imm(&b, nir_imul_imm(&b, records, 12), 4);
    nir_def *app_offset = nir_iand_imm(&b, nir_iadd_imm(&b, input_bytes, 15), ~15u);
-   nir_def *reserved = layout->push_constant_mask ? nir_iadd_imm(&b, app_offset, MAX_PUSH_CONSTANTS_SIZE) : input_bytes;
+   const bool push_tokens = !BITSET_IS_EMPTY(layout->push_constant_mask);
+   nir_def *reserved = push_tokens ? nir_iadd_imm(&b, app_offset, BC250_APPLICATION_CONSTANT_BYTES) : input_bytes;
    /* Copy programs and initial uploads. Reserved token records are written
     * separately, so no workgroup lane can race a copy with a token write. */
    nir_variable *i = nir_local_variable_create(b.impl, glsl_uint_type(), "word");
@@ -167,19 +169,17 @@ radv_bc250_dgc_shader(struct radv_device *device, const struct radv_indirect_com
    nir_store_var(&b, i, nir_iadd_imm(&b, word, 64), 1);
    nir_pop_loop(&b, NULL);
    nir_def *input = nir_iadd(&b, dst, nir_u2u64(&b, code));
-   if (layout->push_constant_mask) {
-      nir_push_if(&b, nir_ult_imm(&b, lane, MAX_PUSH_CONSTANTS_SIZE / 4));
-      nir_def *pc_offset = nir_iadd(&b, app_offset, nir_imul_imm(&b, lane, 4));
-      nir_def *initial = nir_load_global(&b, 1, 32, nir_iadd(&b, nir_iadd(&b, src, nir_u2u64(&b, code)),
-         nir_u2u64(&b, pc_offset)), .align_mul = 4);
-      nir_def *value = initial;
-      u_foreach_bit64(idx, layout->push_constant_mask) {
-         nir_def *pc_value = (layout->sequence_index_mask & (1ull << idx)) ? seq :
-            nir_load_global(&b, 1, 32, nir_iadd_imm(&b, stream, layout->push_constant_offsets[idx]), .align_mul = 4);
-         value = nir_bcsel(&b, nir_ieq_imm(&b, lane, idx), pc_value, value);
-      }
-      nir_store_global(&b, value, nir_iadd(&b, input, nir_u2u64(&b, pc_offset)), .align_mul = 4);
-      nir_pop_if(&b, NULL);
+   if (push_tokens) {
+      const struct radv_bc250_dgc_push_tokens tokens = {
+         .written = layout->push_constant_mask,
+         .sequence_index = layout->sequence_index_mask,
+         .offsets = layout->push_constant_offsets,
+      };
+      nir_def *table_offset = nir_u2u64(&b, app_offset);
+      nir_def *initial = nir_iadd(&b, nir_iadd(&b, src, nir_u2u64(&b, code)), table_offset);
+      radv_bc250_dgc_build_push_table(&b, lane, b.shader->info.workgroup_size[0],
+                                      BC250_APPLICATION_CONSTANT_BYTES / 4, seq, stream, initial,
+                                      nir_iadd(&b, input, table_offset), &tokens);
    }
    nir_def *token = nir_iadd_imm(&b, stream, layout->vk.draw_src_offset_B);
    nir_def *draws = nir_imm_int(&b, 1), *address = token, *step = nir_imm_int(&b, 12);
@@ -307,7 +307,8 @@ bc250_dgc_state_valid(const struct radv_cmd_buffer *state, const VkGeneratedComm
    VK_FROM_HANDLE(radv_pipeline, p, pi ? pi->pipeline : VK_NULL_HANDLE);
    const struct radv_cmd_state *s = &state->state;
    VK_FROM_HANDLE(radv_indirect_command_layout, layout, info->indirectCommandsLayout);
-   if (state->bc250_dgc_nonuniform_pc & ~layout->push_constant_mask)
+   /* Push constants are the first dwords of the push space. */
+   if (state->bc250_dgc_nonuniform_pc & ~radv_dgc_push_map_inline(layout->push_constant_mask))
       return false;
    if (!p || state->qf != RADV_QUEUE_GENERAL || state->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        (state->vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
@@ -473,13 +474,13 @@ bc250_dgc_capture(struct radv_cmd_buffer *owner, const struct radv_cmd_buffer *s
    capture_upload->size = shape->data;
    unsigned app_offset = align(4 + shape->records * 12, 16);
    const struct radv_shader *fs = cmd->state.graphics_pipeline->base.shaders[MESA_SHADER_FRAGMENT];
-   bool app_constants = layout->push_constant_mask ||
+   bool app_constants = !BITSET_IS_EMPTY(layout->push_constant_mask) ||
       (fs && (fs->info.loads_push_constants || fs->info.inline_push_constant_mask));
    if (app_constants) {
       cmd->bc250_dgc_application_va = cmd->bc250_dgc_upload_va + app_offset;
-      memcpy(capture_upload->cpu_map + app_offset, state->push_constants, MAX_PUSH_CONSTANTS_SIZE);
+      memcpy(capture_upload->cpu_map + app_offset, state->push_constants, BC250_APPLICATION_CONSTANT_BYTES);
    }
-   capture_upload->offset = align(app_offset + (app_constants ? MAX_PUSH_CONSTANTS_SIZE : 0), 256);
+   capture_upload->offset = align(app_offset + (app_constants ? BC250_APPLICATION_CONSTANT_BYTES : 0), 256);
    unsigned fence_offset = align(capture_upload->offset, 8);
    cmd->eop_fence_va = cmd->bc250_dgc_upload_va + fence_offset;
    cmd->eop_fence_idx = 0;

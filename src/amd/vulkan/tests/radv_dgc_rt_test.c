@@ -387,25 +387,24 @@ test_pc_layout_info_alignment(void)
    printf("ok  test_pc_layout_info_alignment\n");
 }
 
+/* The dwords of the push data of a D3D12 root signature of 128 DWORDs. */
+#define ROOT_SIGNATURE_DWORDS 128
+
+/* Counts the token stores of dgc_alloc_push_constant for a push constant size in dwords, and records the push dwords
+ * that they write.
+ */
 static unsigned
-count_dgc_token_stores_for_pc_size(uint64_t pc_mask, uint64_t seq_idx_mask, uint8_t push_constant_size_dw,
-                                   uint64_t *written_dw_mask)
+count_dgc_token_stores(const struct radv_indirect_command_layout *layout, uint8_t push_constant_size_dw,
+                       BITSET_WORD *written_dws)
 {
    const nir_shader_compiler_options nir_options = {0};
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_options, "dgc_pc_guard_test");
-
-   struct radv_indirect_command_layout layout;
-   memset(&layout, 0, sizeof(layout));
-   layout.push_constant_mask = pc_mask;
-   layout.sequence_index_mask = seq_idx_mask;
-   for (unsigned i = 0; i < MAX_PUSH_CONSTANTS_SIZE / 4; i++)
-      layout.push_constant_offsets[i] = i * 4;
 
    nir_variable *upload_offset = nir_variable_create(b.shader, nir_var_shader_temp, glsl_uint_type(), "upload_offset");
    nir_store_var(&b, upload_offset, nir_imm_int(&b, 0), 0x1);
 
    struct dgc_cmdbuf cs = {
-      .layout = &layout,
+      .layout = layout,
       .b = &b,
       .va = nir_imm_int64(&b, 0x20000000ull),
       .upload_offset = upload_offset,
@@ -457,7 +456,7 @@ count_dgc_token_stores_for_pc_size(uint64_t pc_mask, uint64_t seq_idx_mask, uint
 
    /* Count global stores outside the cmdbuf copy loop (i.e. from the DGC token section). */
    unsigned token_stores = 0;
-   *written_dw_mask = 0;
+   memset(written_dws, 0, BITSET_WORDS(ROOT_SIGNATURE_DWORDS) * sizeof(BITSET_WORD));
    foreach_list_typed (nir_cf_node, node, node, &impl->body) {
       if (node->type == nir_cf_node_loop)
          continue;
@@ -479,14 +478,36 @@ count_dgc_token_stores_for_pc_size(uint64_t pc_mask, uint64_t seq_idx_mask, uint
             uint64_t byte_off = addr - 0x20000000ull;
             CHECK((byte_off % 4) == 0);
             uint64_t dw = byte_off / 4;
-            CHECK(dw < 64);
-            *written_dw_mask |= 1ull << dw;
+            CHECK(dw < ROOT_SIGNATURE_DWORDS);
+            if (dw < ROOT_SIGNATURE_DWORDS)
+               BITSET_SET(written_dws, dw);
          }
       }
    }
 
    ralloc_free(b.shader);
    return token_stores;
+}
+
+static unsigned
+count_dgc_token_stores_for_pc_size(uint64_t pc_mask, uint64_t seq_idx_mask, uint8_t push_constant_size_dw,
+                                   uint64_t *written_dw_mask)
+{
+   struct radv_indirect_command_layout layout;
+   memset(&layout, 0, sizeof(layout));
+   for (unsigned i = 0; i < 64; i++) {
+      if (pc_mask & BITFIELD64_BIT(i))
+         BITSET_SET(layout.push_constant_mask, i);
+      if (seq_idx_mask & BITFIELD64_BIT(i))
+         BITSET_SET(layout.sequence_index_mask, i);
+   }
+   for (unsigned i = 0; i < RADV_DGC_PUSH_DWORDS; i++)
+      layout.push_constant_offsets[i] = i * 4;
+
+   BITSET_DECLARE(written, ROOT_SIGNATURE_DWORDS);
+   const unsigned stores = count_dgc_token_stores(&layout, push_constant_size_dw, written);
+   *written_dw_mask = (uint64_t)written[0] | (uint64_t)written[1] << 32;
+   return stores;
 }
 
 static void
