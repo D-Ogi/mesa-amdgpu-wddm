@@ -179,6 +179,15 @@ test_force_disable_vrs_exclusions(void)
    CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
    b.shader->info.fs.sample_mask_out_declared = false;
 
+   /* Sample mask outputs / system values even without *_declared flags (parity with gather_shader_info_fs). */
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   b.shader->info.outputs_written = 0;
+
+   BITSET_SET(b.shader->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   BITSET_CLEAR(b.shader->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
+
    /* ROV / fragment shader interlock */
    b.shader->info.fs.pixel_interlock_ordered = true;
    CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
@@ -253,6 +262,34 @@ test_nir_basic_pos_bary_and_abi(void)
    CHECK(count_intrinsic(b.shader, nir_intrinsic_load_bc250_sw_vrs_rate_amd) == 1);
    CHECK(count_intrinsic(b.shader, nir_intrinsic_load_bc250_ps_query_buf_va_amd) == 1);
    CHECK(count_intrinsic(b.shader, nir_intrinsic_atomic_add_bc250_ps_vrs_skipped_amd) == 1);
+   /* BLOCKER regression: skipped atomic must be elected from active skipped lanes via find_lsb(ballot),
+    * never ungated WQM nir_elect (which would pick helper lane 0 and drop the atomic). */
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_elect) == 0);
+   bool atomic_guarded_by_find_lsb = false;
+   nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_atomic_add_bc250_ps_vrs_skipped_amd) {
+            if (block->cf_node.parent->type == nir_cf_node_if) {
+               nir_if *nif = nir_cf_node_as_if(block->cf_node.parent);
+               nir_instr *cond_i = nir_def_instr(nif->condition.ssa);
+               if (cond_i->type == nir_instr_type_alu && nir_instr_as_alu(cond_i)->op == nir_op_ieq) {
+                  nir_alu_instr *eq = nir_instr_as_alu(cond_i);
+                  nir_instr *s0 = nir_def_instr(eq->src[0].src.ssa);
+                  nir_instr *s1 = nir_def_instr(eq->src[1].src.ssa);
+                  bool has_lane = (s0->type == nir_instr_type_intrinsic &&
+                                   nir_instr_as_intrinsic(s0)->intrinsic == nir_intrinsic_load_subgroup_invocation) ||
+                                  (s1->type == nir_instr_type_intrinsic &&
+                                   nir_instr_as_intrinsic(s1)->intrinsic == nir_intrinsic_load_subgroup_invocation);
+                  bool has_lsb = (s0->type == nir_instr_type_alu && nir_instr_as_alu(s0)->op == nir_op_find_lsb) ||
+                                 (s1->type == nir_instr_type_alu && nir_instr_as_alu(s1)->op == nir_op_find_lsb);
+                  atomic_guarded_by_find_lsb = has_lane && has_lsb;
+               }
+            }
+         }
+      }
+   }
+   CHECK(atomic_guarded_by_find_lsb);
    CHECK(count_intrinsic(b.shader, nir_intrinsic_load_frag_coord_xy) == 0);
    CHECK(count_intrinsic(b.shader, nir_intrinsic_load_pixel_coord) == 1);
    CHECK(count_intrinsic(b.shader, nir_intrinsic_load_frag_coord_w_rcp) == 1);
@@ -492,6 +529,76 @@ test_nir_fallback_impure_deriv(void)
 }
 
 static void
+test_nir_fallback_with_discard_and_global_load(void)
+{
+   /* 1. Fallback mode with unconditional terminate + conditional demote_if:
+    *    all body discards must be gated by is_leader so non-leader lanes cannot kill themselves. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "sw_vrs_fb_discard");
+      nir_def *prev = nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                      .atomic_op = nir_atomic_op_iadd);
+      nir_def *dx = nir_ddx(&b, nir_u2f32(&b, prev));
+      nir_def *cond = nir_flt_imm(&b, dx, 0.0f);
+      nir_demote_if(&b, cond);
+      nir_push_if(&b, nir_fgt_imm(&b, dx, 10.0f));
+      nir_terminate(&b);
+      nir_pop_if(&b, NULL);
+      nir_store_output(&b, nir_vec4(&b, dx, dx, dx, dx), nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      CHECK(radv_nir_lower_sw_vrs(b.shader));
+      nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs fb_discard");
+      nir_lower_vars_to_ssa(b.shader);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after vars_to_ssa fb_discard");
+
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_ddx) == 1);
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_terminate) == 0);
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_terminate_if) == 0);
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_demote) == 0);
+      /* 2 gated body demote_if + 1 epilogue group broadcast demote_if = 3. */
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_demote_if) == 3);
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_is_helper_invocation) == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Non-speculatable load_global (without ACCESS_CAN_SPECULATE) feeding ddx after discard
+    *    must NOT be hoisted above discard (takes fallback mode). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "sw_vrs_bda_nospec");
+      nir_def *fc = nir_load_frag_coord_xy(&b);
+      nir_terminate_if(&b, nir_flt_imm(&b, nir_channel(&b, fc, 0), 1.0f));
+      nir_def *val = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x10000), .access = ACCESS_NON_WRITEABLE);
+      nir_def *dx = nir_ddx(&b, val);
+      nir_store_output(&b, nir_vec4(&b, dx, dx, dx, dx), nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      CHECK(radv_nir_lower_sw_vrs(b.shader));
+      nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs bda_nospec");
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_ddx) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Speculatable load_global (ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE) hoists in Full Mode. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "sw_vrs_bda_spec");
+      nir_def *val = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x10000),
+                                     .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE);
+      nir_def *dx = nir_ddx(&b, val);
+      nir_store_output(&b, nir_vec4(&b, dx, dx, dx, dx), nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      CHECK(radv_nir_lower_sw_vrs(b.shader));
+      nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs bda_spec");
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_ddx) == 0);
+      ralloc_free(b.shader);
+   }
+}
+
+static void
 test_query_pool_composition(void)
 {
    /* Verify offset/size constants coordinated with Batch 16c. */
@@ -625,13 +732,23 @@ test_quad_math_invariants(void)
             }
          }
 
-         /* Verify PSInvocations delta subtraction: hw_ps - skipped == number of covered coarse pixels. */
-         unsigned hw_ps = 0, skipped = 0;
+         /* Verify PSInvocations delta subtraction and non-helper skipped-lane election
+          * (even when lane 0 is a helper lane). */
+         unsigned hw_ps = 0, skipped = 0, skipped_ballot = 0;
          for (unsigned q = 0; q < 4; q++) {
             if (active[q])
                hw_ps++;
-            if (active[q] && !is_leader[q])
+            if (active[q] && !is_leader[q]) {
                skipped++;
+               skipped_ballot |= 1u << q;
+            }
+         }
+         int elected_lane = skipped_ballot ? (__builtin_ffs((int)skipped_ballot) - 1) : -1;
+         if (skipped == 0) {
+            CHECK(elected_lane == -1);
+         } else {
+            CHECK(elected_lane >= 0 && elected_lane < 4);
+            CHECK(active[elected_lane] && !is_leader[elected_lane]);
          }
          unsigned expected_coarse = 0;
          if (rate == 0)
@@ -704,6 +821,7 @@ main(void)
    test_nir_derivs_and_implicit_tex();
    test_nir_discard_propagation();
    test_nir_fallback_impure_deriv();
+   test_nir_fallback_with_discard_and_global_load();
    test_query_pool_composition();
    test_quad_math_invariants();
 

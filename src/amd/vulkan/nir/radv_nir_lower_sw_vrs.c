@@ -375,9 +375,19 @@ check_def_hoistable(nir_def *def, struct slice_check_ctx *ctx)
          return ctx->hoistable;
 
       case nir_intrinsic_load_ssbo:
-      case nir_intrinsic_load_global:
       case nir_intrinsic_load_buffer_amd:
          if (!ctx->allow_mem_loads || !(nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE)) {
+            ctx->hoistable = false;
+            return false;
+         }
+         nir_foreach_src(instr, check_src_hoistable_cb, ctx);
+         return ctx->hoistable;
+
+      case nir_intrinsic_load_global:
+         /* Raw 64-bit BDA loads must not be speculated onto helper lanes or above a discard. */
+         if (!ctx->allow_mem_loads ||
+             (nir_intrinsic_access(intr) & (ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE)) !=
+                (ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE)) {
             ctx->hoistable = false;
             return false;
          }
@@ -791,14 +801,19 @@ emit_common_prologue(nir_builder *b, struct sw_vrs_state *s)
 
    /* 3. Exact PSInvocations delta counter (offset 56 in shader_query_buf / GDS):
     *    Wave-uniform branch -> zero overhead when no PS pipeline-stat query is active or rate == 1x1.
+    *    Elect strictly an active skipped lane via find_lsb(ballot(skipped_lane)) so the chosen lane
+    *    is guaranteed non-helper (in exact_mask) even when lane 0 is a helper, and zero-add waves
+    *    skip the atomic entirely (find_lsb(0) == -1 != subgroup_invocation).
     */
    nir_def *qbuf_lo = nir_load_bc250_ps_query_buf_va_amd(b);
    nir_def *track_skipped = nir_iand(b, nir_ine_imm(b, qbuf_lo, 0), s->is_coarse);
    nir_push_if(b, track_skipped);
    {
       nir_def *skipped_lane = nir_iand(b, s->active, nir_inot(b, s->is_leader));
-      nir_def *skipped = nir_bit_count(b, nir_ballot(b, 1, 64, skipped_lane));
-      nir_push_if(b, nir_elect(b, 1));
+      nir_def *skipped_ballot = nir_ballot(b, 1, 64, skipped_lane);
+      nir_def *skipped = nir_bit_count(b, skipped_ballot);
+      nir_def *elected_lane = nir_find_lsb(b, skipped_ballot);
+      nir_push_if(b, nir_ieq(b, nir_load_subgroup_invocation(b), elected_lane));
       {
          nir_atomic_add_bc250_ps_vrs_skipped_amd(b, skipped);
       }
@@ -1041,10 +1056,17 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
                scale = nir_f2fN(&b, scale, intr->def.bit_size);
             nir_def *scaled = nir_fmul(&b, &intr->def, scale);
             nir_def_rewrite_uses_after(&intr->def, scaled);
-         } else if (intr->intrinsic == nir_intrinsic_terminate) {
-            intr->intrinsic = nir_intrinsic_demote;
-         } else if (intr->intrinsic == nir_intrinsic_terminate_if) {
-            intr->intrinsic = nir_intrinsic_demote_if;
+         } else if (intr->intrinsic == nir_intrinsic_terminate || intr->intrinsic == nir_intrinsic_demote) {
+            /* In fallback mode the body executes on all lanes: gate discard strictly to the leader
+             * so a non-leader lane cannot kill itself independently; the epilogue broadcasts the
+             * leader's discard state across the coarse group. */
+            b.cursor = nir_before_instr(instr);
+            nir_demote_if(&b, s->is_leader);
+            nir_instr_remove(instr);
+         } else if (intr->intrinsic == nir_intrinsic_terminate_if || intr->intrinsic == nir_intrinsic_demote_if) {
+            b.cursor = nir_before_instr(instr);
+            nir_demote_if(&b, nir_iand(&b, s->is_leader, intr->src[0].ssa));
+            nir_instr_remove(instr);
          } else if (intr->intrinsic == nir_intrinsic_store_output) {
             redirect_color_store(&b, s, intr);
          } else if (is_side_effect_mem_write(intr)) {

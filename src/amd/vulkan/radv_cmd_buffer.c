@@ -15167,10 +15167,17 @@ radv_emit_ps_state(struct radv_cmd_buffer *cmd_buffer)
       if (pdev->bc250_sw_vrs && ps->info.ps.uses_bc250_sw_vrs && !ps->info.ps.force_disable_vrs &&
           radv_hw_rast_samples(cmd_buffer) <= 4 && cmd_buffer->state.no16_draw == RADV_NO16_DRAW_DEFAULT &&
           !radv_is_sample_shading_enabled(cmd_buffer, NULL)) {
-         const VkExtent2D fsr = cmd_buffer->state.dynamic.vk.fsr.fragment_size;
-         const uint32_t rate_x = fsr.width >= 2 ? 1u : 0u;
-         const uint32_t rate_y = fsr.height >= 2 ? 1u : 0u;
-         sw_vrs_rate = rate_x | (rate_y << 1);
+         const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
+         const bool forced_1x1_by_combiner =
+            fsr->combiner_ops[0] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR ||
+            fsr->combiner_ops[0] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR ||
+            fsr->combiner_ops[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR ||
+            fsr->combiner_ops[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR;
+         if (!forced_1x1_by_combiner) {
+            const uint32_t rate_x = fsr->fragment_size.width >= 2 ? 1u : 0u;
+            const uint32_t rate_y = fsr->fragment_size.height >= 2 ? 1u : 0u;
+            sw_vrs_rate = rate_x | (rate_y << 1);
+         }
       }
       const unsigned ps_state = SET_SGPR_FIELD(PS_STATE_NUM_SAMPLES, rasterization_samples) |
                                 SET_SGPR_FIELD(PS_STATE_PS_ITER_MASK, ps_iter_mask) |

@@ -1031,9 +1031,11 @@ radv_force_disable_vrs(const struct radv_compiler_info *compiler_info, const str
    if (compiler_info->hw.bc250_sw_vrs) {
       const bool writes_z = !!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH));
       const bool writes_stencil = !!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL));
+      const bool writes_sample_mask = !!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
+      const bool reads_sample_mask_in = BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
 
       return gfx_state->ms.sample_shading_enable || nir->info.fs.uses_sample_shading ||
-             writes_z || writes_stencil ||
+             writes_z || writes_stencil || writes_sample_mask || reads_sample_mask_in ||
              nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared ||
              has_interlock || nir->info.fs.uses_fbfetch_output ||
              gfx_state->no16_logical16 || gfx_state->tir_forced_samples != 0;
