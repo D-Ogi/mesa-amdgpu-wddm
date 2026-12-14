@@ -3400,9 +3400,10 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
        BC250_ENV_BOOL(BC250_TRACE_COMPILE, false))
       fprintf(stderr, "BC250 split piece ceiling: ceiling=%u min_pieces=%u bound=%u pieces=%u primitives_per_piece=%u\n",
               piece_ceiling, min_pieces, bound, pieces, limit);
-   /* RADV_BC250_MESH_SPLIT_ANY (default 0): also split line and point Mesh shaders and Mesh shaders
-    * without a fragment shader (rasterizer discard) behind a Task stage. The pieces copy the index array element type
-    * as it is, so lines/points keep their index width. Only shapes refused before are affected. */
+   /* RADV_BC250_MESH_SPLIT_ANY (default 0): also split line and point Mesh shaders behind a Task
+    * stage or on a refused-pipeline retry. Fragment-less triangle Mesh shaders (depth-only /
+    * rasterizer discard) are always allowed to split directly with fs == NULL. The pieces copy
+    * the index array element type as it is, so lines/points keep their index width. */
    /* Task pipelines only (real or the internal mesh-only amplification producer): Mesh-only
     * shapes keep their existing direct routes, which the split would otherwise pre-empt. */
    const bool split_any = (task || radv_bc250_split_refused_retry) &&

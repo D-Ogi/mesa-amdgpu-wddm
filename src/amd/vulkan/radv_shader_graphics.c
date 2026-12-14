@@ -2778,8 +2778,8 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
           VARYING_BIT_LAYER);
       /* A Mesh shader without a fragment shader (depth-only / rasterizer discard) that requires
        * expansion (split mesh, per-primitive outputs such as ViewInstancing Layer/ViewportIndex,
-       * or RADV_BC250_MESH_SPLIT_ANY) expands against an empty fragment shader: no varying is
-       * read, only positions and system outputs export. */
+       * RADV_BC250_MESH_SPLIT_ANY, or bc250_mesh_fail_closed) expands against an empty fragment
+       * shader: no varying is read, only positions and system outputs export. */
       nir_shader *bc250_empty_fs = NULL;
       if (radv_bc250_mesh_needs_empty_fs(stages[MESA_SHADER_FRAGMENT].nir != NULL,
                                          stages[MESA_SHADER_MESH].bc250_split_mesh,
