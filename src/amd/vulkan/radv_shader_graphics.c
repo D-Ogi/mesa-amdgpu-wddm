@@ -2733,6 +2733,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
                                 stages[MESA_SHADER_MESH].key.multiview && !radv_bc250_multiview_fast_retry,
                                 compiler_info->hw.bc250_mesh_allow_pos1 || compiler_info->hw.bc250_mesh_reference_keep_cd));
 
+   bool bc250_over_budget = false;
    if (compiler_info->key.bc250_expand_primitives && stages[MESA_SHADER_MESH].nir &&
        !stages[MESA_SHADER_MESH].bc250_amd_mesh) {
       nir_shader *bc250_mesh = stages[MESA_SHADER_MESH].nir;
@@ -2770,7 +2771,6 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
          stages[MESA_SHADER_MESH].bc250_split_pre_cull_prims_lds_addr =
             radv_bc250_split_pre_cull_prims_lds != UINT32_MAX ? radv_bc250_split_pre_cull_prims_lds : 0;
       }
-      bool bc250_over_budget = false;
       /* The per-primitive outputs the expansion turns into flat per-vertex outputs. */
       stages[MESA_SHADER_MESH].bc250_pp_locations =
          bc250_mesh->info.per_primitive_outputs & bc250_mesh->info.outputs_written &
@@ -2833,6 +2833,10 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
                  stages[MESA_SHADER_MESH].nir->info.mesh.max_vertices_out,
                  stages[MESA_SHADER_MESH].nir->info.mesh.max_primitives_out,
                  stages[MESA_SHADER_MESH].nir->info.mesh.primitive_type);
+      /* Unsplit large mesh shaders (e.g. P <= 85 with 0 per-primitive generic outputs) that
+       * hit the 28 KiB LDS expansion ceiling still need radv_bc250_fit_retry to escalate to
+       * RING_MS_SCRATCH VRAM staging. */
+      stages[MESA_SHADER_MESH].bc250_lds_refused = bc250_over_budget;
       return VK_ERROR_FEATURE_NOT_PRESENT;
    }
 

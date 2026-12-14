@@ -1802,7 +1802,8 @@ test_bc250_largemesh_vram_staging(void)
       ralloc_free(mesh);
       ralloc_free(fs);
 
-      /* Pre-expansion VRAM staging > 160 KiB fails closed without requesting another LDS retry. */
+      /* Pre-expansion VRAM staging > 160 KiB fails closed without requesting another LDS retry
+       * and without mutating shader outputs into half-lowered shared variables. */
       nir_shader *fs_huge = build_largemesh_fs(1, 1);
       nir_shader *mesh_huge = build_largemesh_nir(256, 16, 40, 1, 28 * 1024);
       over_budget = false;
@@ -1813,6 +1814,16 @@ test_bc250_largemesh_vram_staging(void)
                                                     &needs_vram, &vram_bytes));
       CHECK(!over_budget);
       CHECK(needs_vram);
+      CHECK(vram_bytes == 0);
+      CHECK(mesh_huge->info.mesh.max_vertices_out == 256);
+      unsigned huge_shader_outs = 0, huge_shared_vars = 0;
+      nir_foreach_shader_out_variable (var, mesh_huge)
+         huge_shader_outs++;
+      nir_foreach_variable_with_modes (var, mesh_huge, nir_var_mem_shared)
+         huge_shared_vars++;
+      CHECK(huge_shader_outs == 43);
+      CHECK(huge_shared_vars == 0);
+      nir_validate_shader(mesh_huge, "bd504_huge_fail_closed_unmutated");
       ralloc_free(mesh_huge);
       ralloc_free(fs_huge);
    }
@@ -1848,6 +1859,66 @@ test_bc250_largemesh_vram_staging(void)
       nir_validate_shader(mesh, "bd504_largemesh_cull_expand");
 
       strip_push_constants_for_test(mesh);
+      radv_nir_lower_io(mesh);
+      nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+      bool scratch_ring = false, scratch_overflow = false;
+      ac_nir_lower_ngg_options opts = {
+         .compiler_info = &ac,
+         .max_workgroup_size = 256,
+         .wave_size = 64,
+         .bc250_scratch_ring_offset = vram_bytes,
+         .bc250_scratch_ring_overflow = &scratch_overflow,
+      };
+      CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+      CHECK(scratch_ring);
+      CHECK(!scratch_overflow);
+      CHECK(mesh->info.shared_size <= 32 * 1024);
+
+      ralloc_free(mesh);
+      ralloc_free(fs);
+   }
+
+   /* (f) Unsplit (P <= 85) per-vertex-only large mesh (0 per-primitive generic outputs, > 28 KiB
+    *     per-vertex staging): attempt 0 fails with over_budget + needs_vram_staging (triggering
+    *     bc250_lds_refused on fail-closed so radv_bc250_fit_retry escalates to allow_scratch),
+    *     and attempt 1 with allow_vram_staging expands into a protected route and lowers cleanly. */
+   {
+      nir_shader *fs = build_largemesh_fs(7, 0);
+      nir_shader *mesh = build_largemesh_nir(256, 64, 7, 0, 4096);
+      CHECK(!radv_bc250_mesh_needs_expansion(mesh));
+
+      nir_shader *mesh_attempt0 = nir_shader_clone(NULL, mesh);
+      nir_shader *fs_attempt0 = nir_shader_clone(NULL, fs);
+      bool over_budget = false, dead_shared = false, compact_map = false, needs_vram = false;
+      uint32_t index_staging[4] = {0};
+      uint32_t vram_bytes = 0;
+      CHECK(!radv_bc250_expand_primitive_attributes(mesh_attempt0, fs_attempt0, true, false,
+                                                    RADV_BC250_DIRECT_READ_ALL, &over_budget, &dead_shared,
+                                                    index_staging, &compact_map, true, false, &needs_vram,
+                                                    &vram_bytes));
+      CHECK(over_budget);
+      CHECK(needs_vram);
+      CHECK(vram_bytes == 0);
+      CHECK(!radv_bc250_mesh_protected_route(false, false, false, false, 0, false));
+      nir_validate_shader(mesh_attempt0, "bd504_unsplit_vtx_only_attempt0");
+      ralloc_free(mesh_attempt0);
+      ralloc_free(fs_attempt0);
+
+      over_budget = dead_shared = compact_map = needs_vram = false;
+      memset(index_staging, 0, sizeof(index_staging));
+      vram_bytes = 0;
+      CHECK(radv_bc250_expand_primitive_attributes(mesh, fs, true, true, RADV_BC250_DIRECT_READ_ALL,
+                                                   &over_budget, &dead_shared, index_staging, &compact_map, true,
+                                                   true, &needs_vram, &vram_bytes));
+      CHECK(!over_budget);
+      CHECK(needs_vram);
+      CHECK(!compact_map);
+      CHECK(vram_bytes > 0);
+      CHECK(vram_bytes <= AC_MESH_SCRATCH_ENTRY_BYTES);
+      CHECK(mesh->info.shared_size < 29 * 1024);
+      CHECK(radv_bc250_mesh_protected_route(false, false, false, true, 0, false));
+      nir_validate_shader(mesh, "bd504_unsplit_vtx_only_vram_expand");
+
       radv_nir_lower_io(mesh);
       nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
       bool scratch_ring = false, scratch_overflow = false;
