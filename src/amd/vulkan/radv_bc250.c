@@ -2354,6 +2354,7 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
 
    nir_variable *source[128], *output[128], *indices = NULL, *new_indices = NULL;
    unsigned source_size[128], source_align[128];
+   unsigned indices_size = 0;
    unsigned count = 0;
    unsigned total_staging_bytes = ALIGN_POT(mesh->info.shared_size, 16) + 4;
    unsigned vtx_only_staging_bytes = total_staging_bytes;
@@ -2380,8 +2381,10 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
       source_size[count] = size;
       source_align[count] = alignment;
       source[count++] = var;
-      if (var->data.location == VARYING_SLOT_PRIMITIVE_INDICES)
+      if (var->data.location == VARYING_SLOT_PRIMITIVE_INDICES) {
          indices = var;
+         indices_size = size;
+      }
    }
    if (!indices)
       return false;
@@ -2473,8 +2476,10 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
       for (unsigned i = 0; i < count; i++) {
          if (source[i] == indices || source[i]->data.location < VARYING_SLOT_VAR0)
             continue;
-         /* Keep 1-element VRAM-staged vars intact so list-order alignment never grows vram_est. */
-         if (vram_vars && _mesa_set_search(vram_vars, source[i]) && glsl_get_length(source[i]->type) <= 1)
+         /* Keep 1-element or <8-byte VRAM-staged vars intact so list-order alignment with
+          * 8-byte aligned 64-bit outputs can never grow vram_staging_bytes past vram_est. */
+         if (vram_vars && _mesa_set_search(vram_vars, source[i]) &&
+             (source_size[i] < 8 || glsl_get_length(source[i]->type) <= 1))
             continue;
          uniform_cell[i] = bc250_uniform_staging(mesh, impl, source[i]);
          if (uniform_cell[i]) {
@@ -2486,7 +2491,8 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
          }
       }
    }
-   if ((direct_read & RADV_BC250_DIRECT_READ_INDEX16) && logical_vertices <= 256) {
+   if ((direct_read & RADV_BC250_DIRECT_READ_INDEX16) && logical_vertices <= 256 &&
+       !(vram_vars && _mesa_set_search(vram_vars, indices) && indices_size < 8)) {
       narrow_indices = bc250_narrow_index_staging(mesh, impl, indices, corners);
       if (narrow_indices) {
          _mesa_set_add(replaced, indices);

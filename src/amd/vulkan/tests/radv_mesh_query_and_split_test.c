@@ -1937,6 +1937,161 @@ test_bc250_largemesh_vram_staging(void)
       ralloc_free(mesh);
       ralloc_free(fs);
    }
+
+   /* (g) VRAM alignment invariance with 8-byte aligned 64-bit outputs:
+    *     A POINTS shader (P=1, indices = uint[1] = 4 B < 8 B) with a 4 B uniform output
+    *     (float[1]) and a 12 B 1-element uniform output (vec3[1]) packed before 64-bit
+    *     outputs up to exact AC_MESH_SCRATCH_ENTRY_BYTES must never grow vram_staging_bytes
+    *     through list-order relocation of uniform_cell or narrow_indices. */
+   {
+      nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "vram_align_fs");
+      nir_variable *fin0 = nir_variable_create(fb.shader, nir_var_shader_in, glsl_float_type(), "in0");
+      fin0->data.location = VARYING_SLOT_VAR0;
+      fin0->data.interpolation = INTERP_MODE_FLAT;
+      nir_variable *fout = nir_variable_create(fb.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+      fout->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&fb, fout, nir_vec4(&fb, nir_load_var(&fb, fin0), nir_imm_float(&fb, 0.0f),
+                                        nir_imm_float(&fb, 0.0f), nir_imm_float(&fb, 1.0f)),
+                    0xf);
+      nir_shader_gather_info(fb.shader, nir_shader_get_entrypoint(fb.shader));
+
+      nir_builder mb = nir_builder_init_simple_shader(MESA_SHADER_MESH, &test_nir_options, "vram_align_ms");
+      nir_shader *mesh = mb.shader;
+      mesh->info.workgroup_size[0] = 64;
+      mesh->info.workgroup_size[1] = 1;
+      mesh->info.workgroup_size[2] = 1;
+      mesh->info.mesh.max_vertices_out = 252;
+      mesh->info.mesh.max_primitives_out = 1;
+      mesh->info.mesh.primitive_type = MESA_PRIM_POINTS;
+      /* 28 KiB pre-existing shared memory forces every output (including 4 B indices) to spill to VRAM. */
+      mesh->info.shared_size = 28 * 1024;
+
+      nir_def *lane = nir_load_local_invocation_index(&mb);
+      nir_set_vertex_and_primitive_count(&mb, nir_imm_int(&mb, 252), nir_imm_int(&mb, 1), nir_undef(&mb, 1, 32));
+
+      /* Layout before replacement (all in vram_vars, every per-vertex array has length 252 and
+       * every per-primitive array has length 1):
+       *   pos: vec4[252] = 4032 B (align 4) -> [0..4032)
+       *   indices: uint[1] = 4 B (align 4) -> [4032..4036)
+       *   u_scalar: float[1] = 4 B (align 4, uniform) -> [4036..4040)
+       *   u_vec3: vec3[1] = 12 B (align 4, uniform) -> [4040..4052)
+       *   pad4: float[1] = 4 B (align 4, non-uniform) -> [4052..4056) -> 8-byte aligned!
+       *   big64[0..18]: u64vec4[252] (8064 B each, align 8) -> 19 * 8064 = 153216 B -> [4056..157272)
+       *   tail_v2: u64vec2[252] = 4032 B (align 8) -> [157272..161304)
+       *   tail_s1: uint64_t[252] = 2016 B (align 8) -> [161304..163320)
+       *   tail_u16: uint16_t[252] = 504 B (align 2) -> [163320..163824)
+       *   tail_p: u64vec2[1] = 16 B (align 8) -> [163824..163840) == exact AC_MESH_SCRATCH_ENTRY_BYTES!
+       * Moving indices (4 B -> 2 B), u_scalar (4 B -> 4 B), or u_vec3 (12 B -> 12 B) to the tail
+       * would pad big64[0] back up to 4056 B, pushing total to 163842..163852 B (align 16 = 163856 B > 160 KiB). */
+      nir_variable *pos = nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(glsl_vec4_type(), 252, 0), "pos");
+      pos->data.location = VARYING_SLOT_POS;
+      nir_store_deref(&mb, nir_build_deref_array(&mb, nir_build_deref_var(&mb, pos), lane),
+                      nir_imm_vec4(&mb, 0.0f, 0.0f, 0.0f, 1.0f), 0xf);
+
+      nir_variable *idx = nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(glsl_uint_type(), 1, 0), "idx");
+      idx->data.location = VARYING_SLOT_PRIMITIVE_INDICES;
+      idx->data.per_primitive = true;
+      nir_store_deref(&mb, nir_build_deref_array_imm(&mb, nir_build_deref_var(&mb, idx), 0), nir_imm_int(&mb, 0), 0x1);
+
+      nir_variable *u_scalar = nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(glsl_float_type(), 1, 0), "u_scalar");
+      u_scalar->data.location = VARYING_SLOT_VAR0;
+      u_scalar->data.per_primitive = true;
+      nir_store_deref(&mb, nir_build_deref_array_imm(&mb, nir_build_deref_var(&mb, u_scalar), 0),
+                      nir_imm_float(&mb, 1.0f), 0x1);
+
+      nir_variable *u_vec3 = nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(glsl_vec_type(3), 1, 0), "u_vec3");
+      u_vec3->data.location = VARYING_SLOT_VAR1;
+      u_vec3->data.per_primitive = true;
+      nir_store_deref(&mb, nir_build_deref_array_imm(&mb, nir_build_deref_var(&mb, u_vec3), 0),
+                      nir_imm_vec3(&mb, 1.0f, 2.0f, 3.0f), 0x7);
+
+      nir_variable *pad4 = nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(glsl_float_type(), 1, 0), "pad4");
+      pad4->data.location = VARYING_SLOT_VAR2;
+      pad4->data.per_primitive = true;
+      nir_store_deref(&mb, nir_build_deref_array_imm(&mb, nir_build_deref_var(&mb, pad4), 0),
+                      nir_u2f32(&mb, lane), 0x1);
+
+      const struct glsl_type *u64vec4_t = glsl_vector_type(GLSL_TYPE_UINT64, 4);
+      const struct glsl_type *u64vec2_t = glsl_vector_type(GLSL_TYPE_UINT64, 2);
+      for (unsigned k = 0; k < 19; k++) {
+         char name[24];
+         snprintf(name, sizeof(name), "big64_%u", k);
+         nir_variable *v = nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(u64vec4_t, 252, 0), name);
+         v->data.location = VARYING_SLOT_VAR3 + k;
+         nir_store_deref(&mb, nir_build_deref_array(&mb, nir_build_deref_var(&mb, v), lane),
+                         nir_imm_ivec4_intN(&mb, k, k + 1, k + 2, k + 3, 64), 0xf);
+      }
+      nir_variable *tail_v2 = nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(u64vec2_t, 252, 0), "tail_v2");
+      tail_v2->data.location = VARYING_SLOT_VAR22;
+      nir_store_deref(&mb, nir_build_deref_array(&mb, nir_build_deref_var(&mb, tail_v2), lane),
+                      nir_vec2(&mb, nir_imm_int64(&mb, 1), nir_imm_int64(&mb, 2)), 0x3);
+
+      nir_variable *tail_s1 = nir_variable_create(mesh, nir_var_shader_out,
+                                                  glsl_array_type(glsl_uint64_t_type(), 252, 0), "tail_s1");
+      tail_s1->data.location = VARYING_SLOT_VAR23;
+      nir_store_deref(&mb, nir_build_deref_array(&mb, nir_build_deref_var(&mb, tail_s1), lane),
+                      nir_imm_int64(&mb, 42), 0x1);
+
+      nir_variable *tail_u16 = nir_variable_create(mesh, nir_var_shader_out,
+                                                   glsl_array_type(glsl_uint16_t_type(), 252, 0), "tail_u16");
+      tail_u16->data.location = VARYING_SLOT_VAR24;
+      nir_store_deref(&mb, nir_build_deref_array(&mb, nir_build_deref_var(&mb, tail_u16), lane),
+                      nir_imm_intN_t(&mb, 7, 16), 0x1);
+
+      nir_variable *tail_p = nir_variable_create(mesh, nir_var_shader_out, glsl_array_type(u64vec2_t, 1, 0), "tail_p");
+      tail_p->data.location = VARYING_SLOT_VAR25;
+      tail_p->data.per_primitive = true;
+      nir_store_deref(&mb, nir_build_deref_array_imm(&mb, nir_build_deref_var(&mb, tail_p), 0),
+                      nir_vec2(&mb, nir_imm_int64(&mb, 3), nir_imm_int64(&mb, 4)), 0x3);
+
+      nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+
+      bool over_budget = false, dead_shared = false, compact_map = false, needs_vram = false;
+      uint32_t index_staging[4] = {1, 2, 3, 4};
+      uint32_t vram_bytes = 0;
+      CHECK(radv_bc250_expand_primitive_attributes(mesh, fb.shader, false, true, RADV_BC250_DIRECT_READ_ALL,
+                                                   &over_budget, &dead_shared, index_staging, &compact_map, true,
+                                                   true, &needs_vram, &vram_bytes));
+      CHECK(!over_budget);
+      CHECK(vram_bytes == AC_MESH_SCRATCH_ENTRY_BYTES);
+      CHECK(index_staging[0] == 0 && index_staging[1] == 0 && index_staging[2] == 0 && index_staging[3] == 0);
+      nir_validate_shader(mesh, "bd504_vram_align_64bit_invariance");
+
+      ralloc_free(mesh);
+      ralloc_free(fb.shader);
+   }
+
+   /* (h) radv_bc250_fit_retry_next: unsplittable shaders (e.g. LINES/POINTS or storage-read)
+    *     whose piece split stalls escalate to allow_scratch=true, reclaim=true, min_pieces=0
+    *     instead of failing closed, and stop cleanly if a second stall occurs with allow_scratch. */
+   {
+      bool reclaim = false, allow_scratch = false;
+      unsigned min_pieces = 0;
+
+      /* Attempt 1: initial LDS refusal with nothing to reclaim -> tries 2 pieces first. */
+      CHECK(radv_bc250_fit_retry_next(1, 0, false, true, false, 5, 1, &reclaim, &min_pieces, &allow_scratch));
+      CHECK(reclaim && min_pieces == 2 && !allow_scratch);
+
+      /* Attempt 2: split stalled (requested 2, shader produced 1) without allow_scratch -> escalates to scratch! */
+      CHECK(radv_bc250_fit_retry_next(1, 2, false, true, false, 5, 2, &reclaim, &min_pieces, &allow_scratch));
+      CHECK(reclaim && min_pieces == 0 && allow_scratch);
+
+      /* Attempt 3: still refused with allow_scratch=true, min_pieces=0 -> tries min_pieces=2 with allow_scratch. */
+      CHECK(radv_bc250_fit_retry_next(1, 0, true, true, false, 5, 3, &reclaim, &min_pieces, &allow_scratch));
+      CHECK(reclaim && min_pieces == 2 && allow_scratch);
+
+      /* Attempt 4: split stalled again while already allow_scratch=true -> stops cleanly (returns false). */
+      CHECK(!radv_bc250_fit_retry_next(1, 2, true, true, false, 5, 4, &reclaim, &min_pieces, &allow_scratch));
+
+      /* Fast-escalation when needs_scratch=true on attempt 1. */
+      CHECK(radv_bc250_fit_retry_next(1, 0, false, false, true, 5, 1, &reclaim, &min_pieces, &allow_scratch));
+      CHECK(reclaim && min_pieces == 0 && allow_scratch);
+
+      /* Splittable shader hitting max_split_pieces escalates once to allow_scratch, then stops past max. */
+      CHECK(radv_bc250_fit_retry_next(5, 5, false, true, false, 5, 5, &reclaim, &min_pieces, &allow_scratch));
+      CHECK(reclaim && min_pieces == 0 && allow_scratch);
+      CHECK(!radv_bc250_fit_retry_next(5, 5, true, true, false, 5, 10, &reclaim, &min_pieces, &allow_scratch));
+   }
 }
 
 int

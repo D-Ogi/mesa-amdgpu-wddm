@@ -2081,30 +2081,19 @@ radv_bc250_fit_retry(struct radv_device *device, struct radv_graphics_pipeline *
    const struct radv_shader_stage *ms = &gfx_state->stages[MESA_SHADER_MESH];
    if (!ms->bc250_lds_refused)
       return false;
-   /* The previous attempt must have produced the pieces it asked for;
-    * otherwise the split cannot go further for this shader. */
-   const unsigned pieces = MAX2(ms->bc250_split_pieces, 1);
-   if (ms->bc250_fit_min_pieces > pieces)
-      return false;
    /* Skip the same-pieces step when there is nothing to drop, or when the
     * refused attempt already had the compact layout (RADV_BC250_MESH_COMPACT_LDS)
     * or dropped the dead copies itself (RADV_BC250_MESH_DIRECT_READ dead part). */
+   const unsigned pieces = MAX2(ms->bc250_split_pieces, 1);
    const bool reclaimed = ms->bc250_fit_reclaim || device->compiler_info.key.bc250_mesh_compact_lds ||
                           (device->compiler_info.key.bc250_mesh_direct_read & RADV_BC250_DIRECT_READ_DEAD) ||
                           !ms->bc250_dead_shared;
-   bool reclaim = true;
-   bool allow_scratch = ms->bc250_fit_allow_scratch;
-   unsigned min_pieces = reclaimed ? pieces + 1 : pieces;
-   if (!allow_scratch && (ms->bc250_lds_needs_scratch || min_pieces > RADV_BC250_MAX_SPLIT_PIECES)) {
-      /* Fast-escalate to RING_MS_SCRATCH VRAM staging when per-vertex staging alone exceeds
-       * 28 KiB LDS (splitting cannot shrink it) or LDS-only piece splitting reached its limit. */
-      allow_scratch = true;
-      reclaim = true;
-      min_pieces = 0;
-   } else if (min_pieces > RADV_BC250_MAX_SPLIT_PIECES) {
-      return false;
-   }
-   if (attempt > 2 * RADV_BC250_MAX_SPLIT_PIECES + 3)
+   bool reclaim = false;
+   bool allow_scratch = false;
+   unsigned min_pieces = 0;
+   if (!radv_bc250_fit_retry_next(pieces, ms->bc250_fit_min_pieces, ms->bc250_fit_allow_scratch, reclaimed,
+                                  ms->bc250_lds_needs_scratch, RADV_BC250_MAX_SPLIT_PIECES, attempt, &reclaim,
+                                  &min_pieces, &allow_scratch))
       return false;
    if (BC250_GETENV(BC250_TRACE_COMPILE))
       fprintf(stderr,
