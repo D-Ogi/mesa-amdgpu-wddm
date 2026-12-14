@@ -49,11 +49,14 @@ radv_bc250_fit_retry_next(unsigned pieces, unsigned prev_min_pieces, bool prev_a
 
 /* True when a Mesh shader without a fragment shader needs a synthetic empty FS
  * to run radv_bc250_expand_primitive_attributes() (split mesh, per-primitive
- * outputs such as ViewInstancing Layer/ViewportIndex, or RADV_BC250_MESH_SPLIT_ANY). */
+ * outputs such as ViewInstancing Layer/ViewportIndex, RADV_BC250_MESH_SPLIT_ANY,
+ * or BC250 fail-closed mode where unexpanded non-AMD-route Mesh shaders would
+ * otherwise fail closed). */
 static inline bool
-radv_bc250_mesh_needs_empty_fs(bool has_fs, bool split_mesh, bool needs_expansion, bool split_any)
+radv_bc250_mesh_needs_empty_fs(bool has_fs, bool split_mesh, bool needs_expansion,
+                               bool split_any, bool mesh_fail_closed)
 {
-   return !has_fs && (split_mesh || needs_expansion || split_any);
+   return !has_fs && (split_mesh || needs_expansion || split_any || mesh_fail_closed);
 }
 
 #endif

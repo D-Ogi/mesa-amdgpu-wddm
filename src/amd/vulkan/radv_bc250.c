@@ -3411,7 +3411,7 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
       (split_any && (contract.primitive_type == MESA_PRIM_LINES ||
                      contract.primitive_type == MESA_PRIM_POINTS));
    if (!topo_ok || contract.nv ||
-       contract.max_primitives > 256 || pieces < 1 || pieces > RADV_BC250_MAX_SPLIT_PIECES || (!fs && !split_any))
+       contract.max_primitives > 256 || pieces < 1 || pieces > RADV_BC250_MAX_SPLIT_PIECES)
       return bc250_split_reject("topology/capacity/stage");
    uint64_t primitive_inputs = VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT;
    if (radv_bc250_split_piece_primid && fs) {
@@ -6236,14 +6236,17 @@ radv_bc250_prepare_task(struct radv_device *device,
       if (device->compiler_info.key.bc250_direct_split &&
           pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
           !(pipeline->base.create_flags & bc250_refused_create_flags(device)) &&
-          !ms->key.multiview &&
-          stages[MESA_SHADER_FRAGMENT].stage != MESA_SHADER_NONE) {
-         struct radv_shader_stage *fs = &stages[MESA_SHADER_FRAGMENT];
-         if (!fs->nir) {
-            struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
-            fs->nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, fs, &options, false);
-            if (!fs->nir)
-               return VK_ERROR_OUT_OF_HOST_MEMORY;
+          !ms->key.multiview) {
+         nir_shader *fs_nir = NULL;
+         if (stages[MESA_SHADER_FRAGMENT].stage != MESA_SHADER_NONE) {
+            struct radv_shader_stage *fs = &stages[MESA_SHADER_FRAGMENT];
+            if (!fs->nir) {
+               struct radv_spirv_to_nir_options options = {.lower_view_index_to_zero = true};
+               fs->nir = radv_shader_spirv_to_nir_cached(&device->compiler_info, NULL, fs, &options, false);
+               if (!fs->nir)
+                  return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            fs_nir = fs->nir;
          }
          if (device->compiler_info.key.bc250_single_piece && ms->bc250_fit_min_pieces <= 1 &&
              bc250_primitive_count_bound(mesh_only) <= 63) {
@@ -6251,7 +6254,7 @@ radv_bc250_prepare_task(struct radv_device *device,
              * A single child uses base zero without the private argument ABI. */
             unsigned single = 0;
             radv_bc250_split_piece_primid = device->compiler_info.hw.bc250_mesh_piece_primid;
-            const bool single_ok = radv_bc250_split_mesh(mesh_only, NULL, fs->nir, false, false,
+            const bool single_ok = radv_bc250_split_mesh(mesh_only, NULL, fs_nir, false, false,
                                       device->compiler_info.key.bc250_balanced_slices, device->compiler_info.key.bc250_parallel_cull, device->compiler_info.key.bc250_output_regions,
                                       device->compiler_info.key.bc250_mesh_compact_lds, device->compiler_info.key.bc250_piece_prims, ms->bc250_fit_min_pieces, &single);
             radv_bc250_split_piece_primid = false;
@@ -6269,19 +6272,20 @@ radv_bc250_prepare_task(struct radv_device *device,
          }
          unsigned pieces = 0;
          /* Before bc250_lower_application_constants (it adds global loads). */
-         const char *order_reason = NULL;
-         const bool order_free_fs = device->compiler_info.key.bc250_split_prep_free &&
-                                    bc250_fs_order_independent(fs->nir, &order_reason);
+         const char *order_reason = "no fragment shader";
+         const bool order_free_fs = fs_nir && device->compiler_info.key.bc250_split_prep_free &&
+                                    bc250_fs_order_independent(fs_nir, &order_reason);
          /* Preserve application push constants while private draw pointers use
           * the graphics constant block; DrawID remains native. */
          NIR_PASS(_, mesh_only, nir_shader_intrinsics_pass, bc250_lower_application_constants,
                   nir_metadata_control_flow, pipeline);
-         NIR_PASS(_, fs->nir, nir_shader_intrinsics_pass, bc250_lower_application_constants,
-                  nir_metadata_control_flow, pipeline);
+         if (fs_nir)
+            NIR_PASS(_, fs_nir, nir_shader_intrinsics_pass, bc250_lower_application_constants,
+                     nir_metadata_control_flow, pipeline);
          /* RADV_BC250_MESH_PIECE_PRIMID also for the direct split fallback: the same slicing keeps the
           * application's PrimitiveId values. */
          radv_bc250_split_piece_primid = device->compiler_info.hw.bc250_mesh_piece_primid;
-         const bool split_ok = radv_bc250_split_mesh(mesh_only, NULL, fs->nir, true,
+         const bool split_ok = radv_bc250_split_mesh(mesh_only, NULL, fs_nir, true,
                                     device->compiler_info.key.bc250_split_prep_free, device->compiler_info.key.bc250_balanced_slices, device->compiler_info.key.bc250_parallel_cull, device->compiler_info.key.bc250_output_regions,
                                     device->compiler_info.key.bc250_mesh_compact_lds, device->compiler_info.key.bc250_piece_prims, ms->bc250_fit_min_pieces, &pieces);
          radv_bc250_split_piece_primid = false;

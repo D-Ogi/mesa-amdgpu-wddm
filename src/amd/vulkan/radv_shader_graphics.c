@@ -2784,7 +2784,8 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       if (radv_bc250_mesh_needs_empty_fs(stages[MESA_SHADER_FRAGMENT].nir != NULL,
                                          stages[MESA_SHADER_MESH].bc250_split_mesh,
                                          radv_bc250_mesh_needs_expansion(bc250_mesh),
-                                         BC250_ENV_BOOL_P(RADV_BC250_MESH_SPLIT_ANY, false)))
+                                         BC250_ENV_BOOL_P(RADV_BC250_MESH_SPLIT_ANY, false),
+                                         compiler_info->hw.bc250_mesh_fail_closed))
          bc250_empty_fs = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, bc250_mesh->options,
                                                          "bc250_empty_fs").shader;
       bool bc250_expanded = radv_bc250_expand_primitive_attributes(bc250_mesh, bc250_empty_fs ? bc250_empty_fs : stages[MESA_SHADER_FRAGMENT].nir, compiler_info->key.bc250_compact_vertices &&

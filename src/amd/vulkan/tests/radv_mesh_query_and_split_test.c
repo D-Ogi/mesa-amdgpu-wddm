@@ -2101,11 +2101,12 @@ static void
 test_no_fs_mesh_view_instancing_expansion(void)
 {
    /* Decision helper truth table. */
-   CHECK(!radv_bc250_mesh_needs_empty_fs(true, true, true, true));
-   CHECK(!radv_bc250_mesh_needs_empty_fs(false, false, false, false));
-   CHECK(radv_bc250_mesh_needs_empty_fs(false, true, false, false));
-   CHECK(radv_bc250_mesh_needs_empty_fs(false, false, true, false));
-   CHECK(radv_bc250_mesh_needs_empty_fs(false, false, false, true));
+   CHECK(!radv_bc250_mesh_needs_empty_fs(true, true, true, true, true));
+   CHECK(!radv_bc250_mesh_needs_empty_fs(false, false, false, false, false));
+   CHECK(radv_bc250_mesh_needs_empty_fs(false, true, false, false, false));
+   CHECK(radv_bc250_mesh_needs_empty_fs(false, false, true, false, false));
+   CHECK(radv_bc250_mesh_needs_empty_fs(false, false, false, true, false));
+   CHECK(radv_bc250_mesh_needs_empty_fs(false, false, false, false, true));
 
    nir_builder mb = nir_builder_init_simple_shader(MESA_SHADER_MESH, &test_nir_options, "no_fs_vi_mesh");
    nir_shader *mesh = mb.shader;
@@ -2149,7 +2150,7 @@ test_no_fs_mesh_view_instancing_expansion(void)
 
    nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
    CHECK(radv_bc250_mesh_needs_expansion(mesh));
-   CHECK(radv_bc250_mesh_needs_empty_fs(false, false, radv_bc250_mesh_needs_expansion(mesh), false));
+   CHECK(radv_bc250_mesh_needs_empty_fs(false, false, radv_bc250_mesh_needs_expansion(mesh), false, false));
 
    /* Without bc250_empty_fs (NULL fs), expansion refuses (the old bug). */
    bool over_budget = false, dead_shared = false, compact_map = false;
@@ -2185,6 +2186,87 @@ test_no_fs_mesh_view_instancing_expansion(void)
 
    ralloc_free(empty_fs);
    ralloc_free(mesh);
+
+   /* 7d856efa#8: fragment-less Mesh shader with NO per-primitive outputs (so
+    * needs_expansion == false) under bc250_mesh_fail_closed == true must still
+    * synthesize bc250_empty_fs and expand, and radv_bc250_split_mesh() must accept
+    * fs == NULL without RADV_BC250_MESH_SPLIT_ANY. */
+   {
+      nir_builder pb = nir_builder_init_simple_shader(MESA_SHADER_MESH, &test_nir_options, "no_fs_plain_mesh");
+      nir_shader *pmesh = pb.shader;
+      pmesh->info.workgroup_size[0] = 32;
+      pmesh->info.workgroup_size[1] = 1;
+      pmesh->info.workgroup_size[2] = 1;
+      pmesh->info.mesh.max_vertices_out = 12;
+      pmesh->info.mesh.max_primitives_out = 4;
+      pmesh->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+
+      nir_def *plane = nir_load_local_invocation_index(&pb);
+      nir_set_vertex_and_primitive_count(&pb, nir_imm_int(&pb, 12), nir_imm_int(&pb, 4), nir_undef(&pb, 1, 32));
+
+      nir_variable *ppos =
+         nir_variable_create(pmesh, nir_var_shader_out, glsl_array_type(glsl_vec4_type(), 12, 0), "pos");
+      ppos->data.location = VARYING_SLOT_POS;
+      nir_store_deref(&pb, nir_build_deref_array(&pb, nir_build_deref_var(&pb, ppos), plane),
+                      nir_imm_vec4(&pb, 0.0f, 0.0f, 0.5f, 1.0f), 0xf);
+
+      nir_variable *pidx = nir_variable_create(
+         pmesh, nir_var_shader_out, glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 3), 4, 0), "idx");
+      pidx->data.location = VARYING_SLOT_PRIMITIVE_INDICES;
+      pidx->data.per_primitive = true;
+      nir_def *pbase = nir_imul_imm(&pb, plane, 3);
+      nir_store_deref(&pb, nir_build_deref_array(&pb, nir_build_deref_var(&pb, pidx), plane),
+                      nir_vec3(&pb, pbase, nir_iadd_imm(&pb, pbase, 1), nir_iadd_imm(&pb, pbase, 2)), 0x7);
+
+      nir_shader_gather_info(pmesh, nir_shader_get_entrypoint(pmesh));
+      CHECK(!radv_bc250_mesh_needs_expansion(pmesh));
+      CHECK(radv_bc250_mesh_needs_empty_fs(false, false, false, false, true));
+
+      nir_shader *pempty_fs =
+         nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, pmesh->options, "bc250_empty_fs").shader;
+      bool pob = false, pds = false, pcm = false;
+      uint32_t pis[4] = {0};
+      CHECK(radv_bc250_expand_primitive_attributes(pmesh, pempty_fs, false, false, 0, &pob, &pds, pis, &pcm, true,
+                                                   false, NULL, NULL));
+      CHECK(!pob);
+      nir_validate_shader(pmesh, "no_fs_plain_mesh_expanded");
+      ralloc_free(pempty_fs);
+      ralloc_free(pmesh);
+
+      /* Fragment-less radv_bc250_split_mesh(mesh, NULL, NULL, ...) succeeds without SPLIT_ANY. */
+      nir_builder sb = nir_builder_init_simple_shader(MESA_SHADER_MESH, &test_nir_options, "no_fs_split_mesh");
+      nir_shader *smesh = sb.shader;
+      smesh->info.workgroup_size[0] = 64;
+      smesh->info.workgroup_size[1] = 1;
+      smesh->info.workgroup_size[2] = 1;
+      smesh->info.mesh.max_vertices_out = 192;
+      smesh->info.mesh.max_primitives_out = 126;
+      smesh->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+
+      nir_def *slane = nir_load_local_invocation_index(&sb);
+      nir_set_vertex_and_primitive_count(&sb, nir_imm_int(&sb, 192), nir_imm_int(&sb, 126), nir_undef(&sb, 1, 32));
+
+      nir_variable *spos =
+         nir_variable_create(smesh, nir_var_shader_out, glsl_array_type(glsl_vec4_type(), 192, 0), "pos");
+      spos->data.location = VARYING_SLOT_POS;
+      nir_store_deref(&sb, nir_build_deref_array(&sb, nir_build_deref_var(&sb, spos), slane),
+                      nir_imm_vec4(&sb, 0.0f, 0.0f, 0.5f, 1.0f), 0xf);
+
+      nir_variable *sidx = nir_variable_create(
+         smesh, nir_var_shader_out, glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 3), 126, 0), "idx");
+      sidx->data.location = VARYING_SLOT_PRIMITIVE_INDICES;
+      sidx->data.per_primitive = true;
+      nir_def *sbase = nir_imul_imm(&sb, slane, 3);
+      nir_store_deref(&sb, nir_build_deref_array(&sb, nir_build_deref_var(&sb, sidx), slane),
+                      nir_vec3(&sb, sbase, nir_iadd_imm(&sb, sbase, 1), nir_iadd_imm(&sb, sbase, 2)), 0x7);
+
+      nir_shader_gather_info(smesh, nir_shader_get_entrypoint(smesh));
+      unsigned pieces = 0;
+      CHECK(radv_bc250_split_mesh(smesh, NULL, NULL, true, false, true, false, true, true, 63, 0, &pieces));
+      CHECK(pieces == 2);
+      nir_validate_shader(smesh, "no_fs_split_mesh_after");
+      ralloc_free(smesh);
+   }
 }
 
 int
