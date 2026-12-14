@@ -183,28 +183,41 @@ instr_in_top_level_cf(const nir_instr *instr)
 }
 
 /*
- * 2-step pure-DPP butterfly broadcast from `leader` (0..3, uniform across each
- * coarse group) to every lane `q` in the same coarse group.
- * Always scalarized so ACO emits 2 single-cycle v_mov_b32_dpp instructions
- * (or bool VALU equivalents) across 1/8/16/32/64-bit values.
+ * Broadcast from `leader` (0..3, uniform across each coarse group) to every lane
+ * `q` in the same coarse group:
+ * - For 1-bit booleans: pure SALU nir_quad_broadcast(0..3) selected by `leader`
+ *   (compiles in ACO to s_and + s_wqm, never touching VALU v_cndmask_b32 or DPP
+ *   on demoted lanes).
+ * - For 8/16/32/64-bit values: 2-step pure-DPP butterfly (quad_swap_horizontal +
+ *   quad_swap_vertical), always scalarized so ACO emits 2 single-cycle v_mov_b32_dpp
+ *   instructions.
  */
 static nir_def *
-sw_vrs_broadcast_scalar(nir_builder *b, nir_def *val, nir_def *need_h, nir_def *need_v)
+sw_vrs_broadcast_scalar(nir_builder *b, struct sw_vrs_state *s, nir_def *val)
 {
    assert(val->num_components == 1);
-   nir_def *v1 = nir_bcsel(b, need_h, nir_quad_swap_horizontal(b, val), val);
-   return nir_bcsel(b, need_v, nir_quad_swap_vertical(b, v1), v1);
+   if (val->bit_size == 1) {
+      nir_def *b0 = nir_quad_broadcast(b, val, nir_imm_int(b, 0));
+      nir_def *b1 = nir_quad_broadcast(b, val, nir_imm_int(b, 1));
+      nir_def *b2 = nir_quad_broadcast(b, val, nir_imm_int(b, 2));
+      nir_def *b3 = nir_quad_broadcast(b, val, nir_imm_int(b, 3));
+      return nir_bcsel(b, nir_ieq_imm(b, s->leader, 0), b0,
+                       nir_bcsel(b, nir_ieq_imm(b, s->leader, 1), b1,
+                                 nir_bcsel(b, nir_ieq_imm(b, s->leader, 2), b2, b3)));
+   }
+   nir_def *v1 = nir_bcsel(b, s->need_h, nir_quad_swap_horizontal(b, val), val);
+   return nir_bcsel(b, s->need_v, nir_quad_swap_vertical(b, v1), v1);
 }
 
 static nir_def *
-sw_vrs_broadcast(nir_builder *b, nir_def *val, nir_def *need_h, nir_def *need_v)
+sw_vrs_broadcast(nir_builder *b, struct sw_vrs_state *s, nir_def *val)
 {
    if (val->num_components == 1)
-      return sw_vrs_broadcast_scalar(b, val, need_h, need_v);
+      return sw_vrs_broadcast_scalar(b, s, val);
 
    nir_def *comps[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < val->num_components; c++)
-      comps[c] = sw_vrs_broadcast_scalar(b, nir_channel(b, val, c), need_h, need_v);
+      comps[c] = sw_vrs_broadcast_scalar(b, s, nir_channel(b, val, c));
    return nir_vec(b, comps, val->num_components);
 }
 
@@ -725,7 +738,7 @@ emit_epilogue_discard_and_outputs(nir_builder *b, struct sw_vrs_state *s)
 {
    if (s->has_discard) {
       nir_def *leader_discarded = nir_iand(b, s->active, nir_is_helper_invocation(b, 1));
-      nir_def *group_discarded = sw_vrs_broadcast_scalar(b, leader_discarded, s->need_h, s->need_v);
+      nir_def *group_discarded = sw_vrs_broadcast_scalar(b, s, leader_discarded);
       nir_demote_if(b, group_discarded);
    }
 
@@ -738,7 +751,7 @@ emit_epilogue_discard_and_outputs(nir_builder *b, struct sw_vrs_state *s)
       for (unsigned c = 0; c < num_comps; c++) {
          if (slot->written_mask & BITFIELD_BIT(c)) {
             nir_def *v = nir_load_var(b, slot->comp_vars[c]);
-            comps[c] = sw_vrs_broadcast_scalar(b, v, s->need_h, s->need_v);
+            comps[c] = sw_vrs_broadcast_scalar(b, s, v);
          } else {
             comps[c] = nir_undef(b, 1, slot->bit_size);
          }
@@ -1103,7 +1116,7 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
             nir_instr_as_intrinsic(nir_block_last_instr(nir_cursor_current_block(b.cursor)));
          nir_pop_if(&b, nif);
 
-         nir_def *bcast = sw_vrs_broadcast(&b, nir_load_var(&b, tmp), s->need_h, s->need_v);
+         nir_def *bcast = sw_vrs_broadcast(&b, s, nir_load_var(&b, tmp));
          nir_def_rewrite_uses(&intr->def, bcast);
          nir_src_rewrite(&store_tmp->src[1], &intr->def);
       } else {
@@ -1155,6 +1168,10 @@ radv_nir_lower_sw_vrs(nir_shader *nir)
       nir_cf_list body;
       nir_cf_extract(&body, b.cursor, nir_after_impl(impl));
 
+      /* Reset cursor after nir_cf_extract: when the prologue emitted 0 instructions after
+       * emit_common_prologue's nir_pop_if (e.g. zero-input, zero-output UAV-only PS),
+       * b.cursor may point into the extracted block and cause a CF-tree cycle on reinsert. */
+      b.cursor = nir_after_impl(impl);
       nir_if *if_leader = nir_push_if(&b, s.is_leader);
       nir_cf_reinsert(&body, b.cursor);
       nir_pop_if(&b, if_leader);

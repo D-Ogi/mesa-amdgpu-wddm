@@ -477,6 +477,66 @@ test_nir_discard_propagation(void)
    CHECK(count_intrinsic(b.shader, nir_intrinsic_demote_if) == 2);
    /* Two is_helper_invocation calls: entry active mask + post-body leader_discarded. */
    CHECK(count_intrinsic(b.shader, nir_intrinsic_is_helper_invocation) == 2);
+   /* 3 quad_broadcast from entry leader election + 4 pure-SALU 1-bit quad_broadcast for leader_discarded. */
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_quad_broadcast) == 7);
+   CHECK(all_quad_broadcasts_const(b.shader));
+
+   /* Regression (live Unit A 1x2/2x2 discard bug): 1-bit leader_discarded must NEVER use
+    * VALU quad_swap_horizontal/quad_swap_vertical (which fails on demoted leader lanes). */
+   unsigned bool_quad_swaps = 0;
+   nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if ((intr->intrinsic == nir_intrinsic_quad_swap_horizontal ||
+              intr->intrinsic == nir_intrinsic_quad_swap_vertical) &&
+             intr->def.bit_size == 1) {
+            bool_quad_swaps++;
+         }
+      }
+   }
+   CHECK(bool_quad_swaps == 0);
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_nir_uav_only_zero_io(void)
+{
+   /* Regression (live Unit A CF-tree cycle crash): zero-input, zero-output UAV-only PS.
+    * Prologue emits 0 instructions after emit_common_prologue's nir_pop_if; cursor reset
+    * after nir_cf_extract must prevent CF-tree cycles on nir_cf_reinsert. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "sw_vrs_uav_only");
+
+   nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                   .atomic_op = nir_atomic_op_iadd);
+
+   CHECK(radv_nir_lower_sw_vrs(b.shader));
+   nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs uav_only");
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after vars_to_ssa uav_only");
+
+   /* Bounded traversal verifies acyclic CF tree. */
+   unsigned block_count = 0;
+   bool atomic_guarded = false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   for (nir_block *block = nir_start_block(impl); block != NULL && block_count < 64;
+        block = nir_block_cf_tree_next(block)) {
+      block_count++;
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         if (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_ssbo_atomic)
+            atomic_guarded = (block->cf_node.parent->type == nir_cf_node_if);
+      }
+   }
+   CHECK(block_count > 0 && block_count < 32);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_ssbo_atomic) == 1);
+   CHECK(atomic_guarded);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_bc250_sw_vrs_rate_amd) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_atomic_add_bc250_ps_vrs_skipped_amd) == 1);
    CHECK(all_quad_broadcasts_const(b.shader));
 
    ralloc_free(b.shader);
@@ -820,6 +880,7 @@ main(void)
    test_nir_basic_pos_bary_and_abi();
    test_nir_derivs_and_implicit_tex();
    test_nir_discard_propagation();
+   test_nir_uav_only_zero_io();
    test_nir_fallback_impure_deriv();
    test_nir_fallback_with_discard_and_global_load();
    test_query_pool_composition();
