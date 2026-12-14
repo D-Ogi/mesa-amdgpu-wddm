@@ -32,6 +32,7 @@
 #include "radv_bc250_surface.h"
 #include "radv_rtas_tools_vis.h"
 #include "radv_pipeline_query_suspend.h"
+#include "radv_bc250_vrs.h"
 #include "radv_device.h"
 #include "radv_device_memory.h"
 
@@ -717,6 +718,21 @@ radv_bc250_get_memory_allocation(VkDevice _device, VkDeviceMemory _memory, struc
    return VK_SUCCESS;
 }
 
+static VKAPI_ATTR enum bc250_vrs_mode VKAPI_CALL
+radv_bc250_query_vrs_provenance(VkPhysicalDevice physical_device)
+{
+   if (!physical_device)
+      return BC250_VRS_MODE_NONE;
+   VK_FROM_HANDLE(radv_physical_device, pdev, physical_device);
+   if (pdev->info.gfx_level >= GFX10_3)
+      return BC250_VRS_MODE_NATIVE_HW;
+   if (pdev->bc250_vrs_noop)
+      return BC250_VRS_MODE_NOOP_STUB;
+   if (pdev->bc250_sw_vrs)
+      return BC250_VRS_MODE_SOFTWARE_TIER1;
+   return BC250_VRS_MODE_NONE;
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
 {
@@ -740,6 +756,8 @@ radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_get_rtas_tools_visualization_procs;
    if (!_instance && pName && !strcmp(pName, BC250_PIPELINE_QUERY_SUSPEND_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_pipeline_query_suspend_procs;
+   if (!_instance && pName && !strcmp(pName, BC250_VRS_PROVENANCE_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_query_vrs_provenance;
    VK_FROM_HANDLE(vk_instance, instance, _instance);
    return vk_instance_get_proc_addr(instance, &radv_instance_entrypoints, pName);
 }

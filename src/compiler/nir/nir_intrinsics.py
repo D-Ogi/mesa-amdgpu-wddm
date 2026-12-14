@@ -2474,6 +2474,14 @@ intrinsic("atomic_add_shader_invocation_count_amd", [1])
 # src[] = { wg_count }.
 intrinsic("atomic_add_bc250_mesh_hw_wg_count_amd", [1])
 
+# BC250 (GFX1013) software VRS Tier 1 intrinsics.
+# load_bc250_sw_vrs_rate_amd: 2-bit wave-uniform rate from PS_STATE (bit 0 = rate_x, bit 1 = rate_y).
+# load_bc250_ps_query_buf_va_amd: wave-uniform low 32-bit VA of shader_query_buf (or non-zero GDS query flag), 0 when inactive.
+# atomic_add_bc250_ps_vrs_skipped_amd: src[] = { skipped_fine_invocations }.
+intrinsic("load_bc250_sw_vrs_rate_amd", dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("load_bc250_ps_query_buf_va_amd", dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("atomic_add_bc250_ps_vrs_skipped_amd", [1])
+
 # LDS offset for NGG GS shader vertex emit
 system_value("lds_ngg_gs_out_vertex_base_amd", 1)
 

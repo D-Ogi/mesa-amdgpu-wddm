@@ -850,7 +850,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
 #endif
       .KHR_format_feature_flags2 = true,
       .KHR_fragment_shader_barycentric = pdev->info.gfx_level >= GFX10_3 || pdev->bc250_barycentrics,
-      .KHR_fragment_shading_rate = pdev->info.gfx_level >= GFX10_3 || pdev->bc250_vrs_noop,
+      .KHR_fragment_shading_rate = pdev->info.gfx_level >= GFX10_3 || pdev->bc250_sw_vrs || pdev->bc250_vrs_noop,
       .KHR_get_memory_requirements2 = true,
       .KHR_global_priority = true,
       .KHR_image_format_list = true,
@@ -1390,8 +1390,8 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
 
       /* VK_KHR_fragment_shading_rate */
       .pipelineFragmentShadingRate = true,
-      .primitiveFragmentShadingRate = true,
-      .attachmentFragmentShadingRate = radv_vrs_attachment_enabled(pdev) || pdev->bc250_vrs_noop,
+      .primitiveFragmentShadingRate = !pdev->bc250_sw_vrs,
+      .attachmentFragmentShadingRate = !pdev->bc250_sw_vrs && (radv_vrs_attachment_enabled(pdev) || pdev->bc250_vrs_noop),
 
       /* VK_KHR_workgroup_memory_explicit_layout */
       .workgroupMemoryExplicitLayout = true,
@@ -1506,7 +1506,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
        * is exposed without multiview Mesh. */
       .multiviewMeshShader = taskmesh_en ||
          (pdev->bc250_native_mesh && BC250_ENV_BOOL_P(RADV_BC250_EXPOSE_MULTIVIEW_MESH, false)),
-      .primitiveFragmentShadingRateMeshShader = taskmesh_en,
+      .primitiveFragmentShadingRateMeshShader = taskmesh_en && !pdev->bc250_sw_vrs,
       /* Emulated shader queries use VRAM shader_query_buf on GFX11+ and on winsys without GDS
        * (radv_use_shader_query_buf), and GDS on GFX10/GFX10.3 winsys with GDS. */
       .meshShaderQueries = radv_mesh_enabled(pdev),
@@ -2383,20 +2383,20 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .minFragmentShadingRateAttachmentTexelSize = vrs_texel_extent,
       .maxFragmentShadingRateAttachmentTexelSize = vrs_texel_extent,
       .maxFragmentShadingRateAttachmentTexelSizeAspectRatio = 1,
-      .primitiveFragmentShadingRateWithMultipleViewports = true,
+      .primitiveFragmentShadingRateWithMultipleViewports = !pdev->bc250_sw_vrs,
       .layeredShadingRateAttachments = false,
-      .fragmentShadingRateNonTrivialCombinerOps = true,
+      .fragmentShadingRateNonTrivialCombinerOps = !pdev->bc250_sw_vrs,
       .maxFragmentSize = (VkExtent2D){2, 2},
       .maxFragmentSizeAspectRatio = 2,
       .maxFragmentShadingRateCoverageSamples = 16,
       .maxFragmentShadingRateRasterizationSamples = VK_SAMPLE_COUNT_4_BIT,
-      .fragmentShadingRateWithShaderDepthStencilWrites = !pdev->info.has_vrs_ds_export_bug,
+      .fragmentShadingRateWithShaderDepthStencilWrites = !pdev->bc250_sw_vrs && !pdev->info.has_vrs_ds_export_bug,
       .fragmentShadingRateWithSampleMask = true,
-      .fragmentShadingRateWithShaderSampleMask = !pdev->info.compiler_info.has_vrs_ds_export_bug,
+      .fragmentShadingRateWithShaderSampleMask = !pdev->bc250_sw_vrs && !pdev->info.compiler_info.has_vrs_ds_export_bug,
       .fragmentShadingRateWithConservativeRasterization = true,
-      .fragmentShadingRateWithFragmentShaderInterlock = pdev->info.gfx_level >= GFX11 && radv_has_pops(pdev),
+      .fragmentShadingRateWithFragmentShaderInterlock = !pdev->bc250_sw_vrs && pdev->info.gfx_level >= GFX11 && radv_has_pops(pdev),
       .fragmentShadingRateWithCustomSampleLocations = true,
-      .fragmentShadingRateStrictMultiplyCombiner = true,
+      .fragmentShadingRateStrictMultiplyCombiner = !pdev->bc250_sw_vrs,
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,
@@ -2732,10 +2732,13 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
 
    /* VK_EXT_shader_object */
    radv_device_get_cache_uuid(pdev, p->shaderBinaryUUID);
-   /* RADV_BC250_VRS_NOOP compiles shading rate shaders differently: binaries are not interchangeable with
-    * the switch off (pipeline and shader caches already key on it through compiler_info.hw). */
+   /* RADV_BC250_VRS_NOOP and RADV_BC250_SW_VRS compile fragment shaders differently: binaries are
+    * not interchangeable across off / sw_vrs / vrs_noop (pipeline and shader caches already key on
+    * them through compiler_info.hw). */
    if (pdev->bc250_vrs_noop)
       p->shaderBinaryUUID[VK_UUID_SIZE - 1] ^= 0x01;
+   if (pdev->bc250_sw_vrs)
+      p->shaderBinaryUUID[VK_UUID_SIZE - 1] ^= 0x02;
    p->shaderBinaryVersion = 1;
 }
 
@@ -3145,6 +3148,8 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     * RADV_BC250_VRS_NOOP=1 turns it on, for measurement. */
    pdev->bc250_vrs_noop = pdev->info.family == CHIP_GFX1013 &&
       BC250_ENV_BOOL(RADV_BC250_VRS_NOOP, false);
+   pdev->bc250_sw_vrs = pdev->info.family == CHIP_GFX1013 && !pdev->use_llvm &&
+      !pdev->bc250_vrs_noop && BC250_ENV_BOOL(RADV_BC250_SW_VRS, true);
    if (pdev->bc250_native_mesh) {
       assert(pdev->info.family == CHIP_GFX1013);
       assert(pdev->info.gfx_level == GFX10);

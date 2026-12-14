@@ -10161,7 +10161,10 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
             (VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
              VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT))) ||
           (pdev->bc250_native_mesh &&
-           (cmd_buffer->state.inherited_pipeline_statistics & RADV_BC250_MESH_HW_WG_LEAK_STATS)))
+           (cmd_buffer->state.inherited_pipeline_statistics & RADV_BC250_MESH_HW_WG_LEAK_STATS)) ||
+          (pdev->bc250_sw_vrs &&
+           (cmd_buffer->state.inherited_pipeline_statistics &
+            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)))
          cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
 
       cmd_buffer->state.inherited_occlusion_queries = pBeginInfo->pInheritanceInfo->occlusionQueryEnable;
@@ -11351,6 +11354,8 @@ radv_bind_shader(struct radv_cmd_buffer *cmd_buffer, struct radv_shader *shader,
             RADV_CMD_DIRTY(DB_SHADER_CONTROL) | RADV_CMD_DIRTY(MSAA_STATE) | RADV_CMD_DIRTY(RAST_SAMPLES_STATE);
          if (pdev->info.gfx_level >= GFX10_3)
             cmd_buffer->state.dirty |= RADV_CMD_DIRTY(FSR_STATE);
+         if (pdev->bc250_sw_vrs)
+            cmd_buffer->state.dirty |= RADV_CMD_DIRTY(PS_STATE);
          if (pdev->info.gfx_level >= GFX9)
             cmd_buffer->state.dirty |= RADV_CMD_DIRTY(BINNING_STATE);
          break;
@@ -15138,6 +15143,13 @@ radv_emit_ps_state(struct radv_cmd_buffer *cmd_buffer)
       radeon_opt_set_context_reg(R_0286CC_SPI_PS_INPUT_ENA, AC_TRACKED_SPI_PS_INPUT_ENA, spi_ps_input_ena);
 
    const uint32_t ps_state_offset = radv_get_user_sgpr_loc(ps, AC_UD_PS_STATE);
+   const uint32_t ps_query_buf_va_offset = radv_get_user_sgpr_loc(ps, AC_UD_PS_QUERY_BUF_VA);
+   const bool ps_vrs_query_active =
+      pdev->bc250_sw_vrs &&
+      (!radv_use_shader_query_buf(pdev) || cmd_buffer->state.shader_query_buf_va != 0) &&
+      (cmd_buffer->state.active_emulated_pipeline_queries > 0 ||
+       (cmd_buffer->state.inherited_pipeline_statistics &
+        VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT));
 
    if (ps_state_offset) {
       const unsigned rasterization_samples = MIN2(radv_hw_rast_samples(cmd_buffer), 8);
@@ -15151,6 +15163,15 @@ radv_emit_ps_state(struct radv_cmd_buffer *cmd_buffer)
       const bool provoking_last =
          pdev->bc250_barycentrics &&
          cmd_buffer->state.dynamic.vk.rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+      uint32_t sw_vrs_rate = 0;
+      if (pdev->bc250_sw_vrs && ps->info.ps.uses_bc250_sw_vrs && !ps->info.ps.force_disable_vrs &&
+          radv_hw_rast_samples(cmd_buffer) <= 4 && cmd_buffer->state.no16_draw == RADV_NO16_DRAW_DEFAULT &&
+          !radv_is_sample_shading_enabled(cmd_buffer, NULL)) {
+         const VkExtent2D fsr = cmd_buffer->state.dynamic.vk.fsr.fragment_size;
+         const uint32_t rate_x = fsr.width >= 2 ? 1u : 0u;
+         const uint32_t rate_y = fsr.height >= 2 ? 1u : 0u;
+         sw_vrs_rate = rate_x | (rate_y << 1);
+      }
       const unsigned ps_state = SET_SGPR_FIELD(PS_STATE_NUM_SAMPLES, rasterization_samples) |
                                 SET_SGPR_FIELD(PS_STATE_PS_ITER_MASK, ps_iter_mask) |
                                 SET_SGPR_FIELD(PS_STATE_SMOOTH_LINES, smooth_lines) |
@@ -15160,12 +15181,25 @@ radv_emit_ps_state(struct radv_cmd_buffer *cmd_buffer)
                                 SET_SGPR_FIELD(PS_STATE_USE_SAMPLE_MASK_IN, use_sample_mask_in) |
                                 SET_SGPR_FIELD(PS_STATE_FRONT_FACE_SELECT, front_face_select) |
                                 SET_SGPR_FIELD(PS_STATE_PROVOKING_LAST, provoking_last) |
-                                SET_SGPR_FIELD(PS_STATE_NO16_BASE, no16_base);
+                                SET_SGPR_FIELD(PS_STATE_NO16_BASE, no16_base) |
+                                SET_SGPR_FIELD(PS_STATE_SW_VRS_RATE, sw_vrs_rate) |
+                                SET_SGPR_FIELD(PS_STATE_SW_VRS_QUERY, ps_vrs_query_active);
 
       if (pdev->info.gfx_level >= GFX12) {
          gfx12_push_sh_reg(ps_state_offset, ps_state);
       } else {
          radeon_set_sh_reg(ps_state_offset, ps_state);
+      }
+   }
+
+   if (ps_query_buf_va_offset) {
+      const uint32_t ps_query_va_lo =
+         ps_vrs_query_active ? (uint32_t)cmd_buffer->state.shader_query_buf_va : 0u;
+
+      if (pdev->info.gfx_level >= GFX12) {
+         gfx12_push_sh_reg(ps_query_buf_va_offset, ps_query_va_lo);
+      } else {
+         radeon_set_sh_reg(ps_query_buf_va_offset, ps_query_va_lo);
       }
    }
 
@@ -16409,6 +16443,8 @@ radv_validate_dynamic_states(struct radv_cmd_buffer *cmd_buffer, uint64_t dynami
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY(NGGC_VIEWPORT);
       if (pdev->info.gfx_level >= GFX10_3 && pdev->info.gfx_level < GFX12)
          cmd_buffer->state.dirty |= RADV_CMD_DIRTY(OVERRIDE_VRS_STATE);
+      if (pdev->bc250_sw_vrs)
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY(PS_STATE);
    }
 
    if (dynamic_states & RADV_DYNAMIC(PATCH_CONTROL_POINTS)) {

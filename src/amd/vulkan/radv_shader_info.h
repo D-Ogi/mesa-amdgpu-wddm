@@ -251,6 +251,7 @@ struct radv_shader_info {
       /* BC250 barycentric vertex order with a dynamic provoking vertex mode. */
       bool load_provoking_last : 1;
       bool selects_front_face_dynamically : 1;
+      bool uses_bc250_sw_vrs : 1;
 
       bool has_epilog : 1;
       /* radv_no16.h route marker: enum radv_no16_draw, NATIVE16 or SPLIT16 for a 16-sample shader. */

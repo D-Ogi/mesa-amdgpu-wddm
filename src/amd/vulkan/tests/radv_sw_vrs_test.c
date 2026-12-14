@@ -1,0 +1,718 @@
+/*
+ * Copyright © 2026 D-Ogi
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Host unit tests for BC-250 / GFX10.1 Software VRS Tier 1 (Layers A1-A4):
+ * 1. bc250QueryVrsProvenance across GFX10/10.3/11/11.5/12, bc250_sw_vrs, bc250_vrs_noop.
+ * 2. radv_force_disable_vrs exclusions for bc250_sw_vrs vs native HW VRS.
+ * 3. radv_nir_lower_sw_vrs IR lowering + nir_validate_shader:
+ *    - leader election (constant quad_broadcast only), 2-step DPP butterfly
+ *    - coarse SV_Position.xyzw and perspective/noperspective barycentrics
+ *    - explicit ddx/ddy, implicit-LOD tex->txd, txb->txd, hoisted lod
+ *    - terminate->demote & discard propagation (and Early-Z preservation without discard)
+ *    - fallback mode for impure/divergent-CF derivatives (guarded UAV atomics + scaled ddx)
+ * 4. radv_nir_shader_info_pass + radv_declare_shader_args + radv_nir_lower_abi
+ *    for WDDM shader_query_buf (offset 56) vs Linux GDS fallback.
+ * 5. Query pool flag/offset/stride composition across all 8 combinations of
+ *    (GS_PRIM, BC250_HW_WG, BC250_PS_VRS).
+ * 6. Exhaustive mathematical verification of leader election, 2-step DPP butterfly,
+ *    coarse SV_Position, perspective barycentrics, and PSInvocations delta across
+ *    all 4 rates (1x1, 2x1, 1x2, 2x2) and all 16 quad coverage masks.
+ */
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "nir/radv_nir.h"
+#include "nir_builder.h"
+#include "radv_bc250_vrs.h"
+#include "radv_constants.h"
+#include "radv_physical_device.h"
+#include "radv_query.h"
+#include "radv_shader.h"
+#include "radv_shader_args.h"
+#include "radv_shader_info.h"
+
+extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
+
+static int failures = 0;
+static int checks = 0;
+
+#define CHECK(cond)                                                                                                    \
+   do {                                                                                                                \
+      checks++;                                                                                                        \
+      if (!(cond)) {                                                                                                   \
+         fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                               \
+         failures++;                                                                                                   \
+      }                                                                                                                \
+   } while (0)
+
+static const nir_shader_compiler_options test_nir_options = {
+   .lower_to_scalar = true,
+   .has_fsub = true,
+   .has_isub = true,
+};
+
+static unsigned
+count_intrinsic(nir_shader *nir, nir_intrinsic_op op)
+{
+   unsigned n = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(instr)->intrinsic == op)
+            n++;
+      }
+   }
+   return n;
+}
+
+static unsigned
+count_tex_op(nir_shader *nir, nir_texop op)
+{
+   unsigned n = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_tex && nir_instr_as_tex(instr)->op == op)
+            n++;
+      }
+   }
+   return n;
+}
+
+static bool
+all_quad_broadcasts_const(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_quad_broadcast) {
+            if (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]) > 3)
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+static void
+test_vrs_provenance_query(void)
+{
+   PFN_bc250_query_vrs_provenance query =
+      (PFN_bc250_query_vrs_provenance)vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, BC250_VRS_PROVENANCE_QUERY_NAME);
+   CHECK(query != NULL);
+   if (!query)
+      return;
+
+   CHECK(query(VK_NULL_HANDLE) == BC250_VRS_MODE_NONE);
+
+   struct radv_physical_device pdev;
+   memset(&pdev, 0, sizeof(pdev));
+
+   /* GFX10 BC-250 with SW VRS Tier 1 */
+   pdev.info.gfx_level = GFX10;
+   pdev.info.family = CHIP_GFX1013;
+   pdev.bc250_sw_vrs = true;
+   pdev.bc250_vrs_noop = false;
+   CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_SOFTWARE_TIER1);
+
+   /* GFX10 BC-250 with vrs_noop stub (mutually exclusive with sw_vrs) */
+   pdev.bc250_sw_vrs = false;
+   pdev.bc250_vrs_noop = true;
+   CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_NOOP_STUB);
+
+   /* GFX10 BC-250 with both disabled */
+   pdev.bc250_sw_vrs = false;
+   pdev.bc250_vrs_noop = false;
+   CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_NONE);
+
+   /* Non-BC250 GFX10 (Navi10) */
+   pdev.info.family = CHIP_NAVI10;
+   CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_NONE);
+
+   /* Native HW VRS generations: GFX10.3, GFX11, GFX11.5, GFX12 */
+   const enum amd_gfx_level native_gens[] = {GFX10_3, GFX11, GFX11_5, GFX12};
+   for (unsigned i = 0; i < ARRAY_SIZE(native_gens); i++) {
+      memset(&pdev, 0, sizeof(pdev));
+      pdev.info.gfx_level = native_gens[i];
+      CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_NATIVE_HW);
+   }
+}
+
+static void
+test_force_disable_vrs_exclusions(void)
+{
+   struct ac_compiler_info ac = {.gfx_level = GFX10};
+   struct radv_compiler_info ci = {.ac = &ac};
+   ci.hw.bc250_sw_vrs = 1;
+
+   struct radv_graphics_state_key gfx_state = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "vrs_excl");
+
+   /* Base color-only shader: SW VRS allowed. */
+   CHECK(!radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+
+   /* writes_z */
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   b.shader->info.outputs_written = 0;
+
+   /* writes_stencil */
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_STENCIL);
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   b.shader->info.outputs_written = 0;
+
+   /* sample_mask_in / sample_mask_out */
+   b.shader->info.fs.sample_mask_in_declared = true;
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   b.shader->info.fs.sample_mask_in_declared = false;
+
+   b.shader->info.fs.sample_mask_out_declared = true;
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   b.shader->info.fs.sample_mask_out_declared = false;
+
+   /* ROV / fragment shader interlock */
+   b.shader->info.fs.pixel_interlock_ordered = true;
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   b.shader->info.fs.pixel_interlock_ordered = false;
+
+   b.shader->info.fs.sample_interlock_unordered = true;
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   b.shader->info.fs.sample_interlock_unordered = false;
+
+   /* fbfetch output */
+   b.shader->info.fs.uses_fbfetch_output = true;
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   b.shader->info.fs.uses_fbfetch_output = false;
+
+   /* sample shading */
+   b.shader->info.fs.uses_sample_shading = true;
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   b.shader->info.fs.uses_sample_shading = false;
+
+   gfx_state.ms.sample_shading_enable = true;
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   gfx_state.ms.sample_shading_enable = false;
+
+   /* no16_logical16 and TIR */
+   gfx_state.no16_logical16 = true;
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   gfx_state.no16_logical16 = false;
+
+   gfx_state.tir_forced_samples = 4;
+   CHECK(radv_force_disable_vrs(&ci, b.shader, &gfx_state));
+   gfx_state.tir_forced_samples = 0;
+
+   /* Native HW VRS (GFX10.3, bc250_sw_vrs = 0) is NOT disabled by writes_z. */
+   struct ac_compiler_info ac103 = {.gfx_level = GFX10_3};
+   struct radv_compiler_info ci103 = {.ac = &ac103};
+   b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+   CHECK(!radv_force_disable_vrs(&ci103, b.shader, &gfx_state));
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_nir_basic_pos_bary_and_abi(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "sw_vrs_basic");
+
+   nir_def *fc_xy = nir_load_frag_coord_xy(&b);
+   nir_def *fc_z = nir_load_frag_coord_z(&b);
+   nir_def *fsr = nir_load_frag_shading_rate(&b);
+   nir_def *persp_bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *lin_bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+   nir_def *v_persp = nir_load_interpolated_input(&b, 2, 32, persp_bary, nir_imm_int(&b, 0),
+                                                  .base = 0, .io_semantics.location = VARYING_SLOT_VAR0);
+   nir_def *v_lin = nir_load_interpolated_input(&b, 1, 32, lin_bary, nir_imm_int(&b, 0),
+                                                .base = 1, .io_semantics.location = VARYING_SLOT_VAR1);
+
+   nir_def *r = nir_fadd(&b, nir_channel(&b, fc_xy, 0), nir_channel(&b, v_persp, 0));
+   nir_def *g = nir_fadd(&b, nir_channel(&b, fc_xy, 1), nir_channel(&b, v_persp, 1));
+   nir_def *bl = nir_fadd(&b, fc_z, v_lin);
+   nir_def *a = nir_u2f32(&b, fsr);
+   nir_store_output(&b, nir_vec4(&b, r, g, bl, a), nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+
+   CHECK(radv_nir_lower_sw_vrs(b.shader));
+   nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs basic");
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after vars_to_ssa basic");
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_bc250_sw_vrs_rate_amd) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_bc250_ps_query_buf_va_amd) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_atomic_add_bc250_ps_vrs_skipped_amd) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_frag_coord_xy) == 0);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_pixel_coord) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_frag_coord_w_rcp) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_load_frag_shading_rate) == 0);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_quad_broadcast) == 3);
+   CHECK(all_quad_broadcasts_const(b.shader));
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_quad_swap_horizontal) >= 4);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_quad_swap_vertical) >= 4);
+   /* No discard in source -> Early-Z preserved (zero demote/demote_if). */
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_demote) == 0);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_demote_if) == 0);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_store_output) == 1);
+
+   /* Verify shader_info + SGPR args + ABI lowering for WDDM (use_shader_query_buf=true). */
+   struct ac_compiler_info ac = {.gfx_level = GFX10};
+   struct radv_compiler_info ci = {.ac = &ac};
+   ci.hw.bc250_sw_vrs = 1;
+   ci.hw.address32_hi = 0x1000u;
+   ci.key.use_shader_query_buf = 1;
+
+   struct radv_graphics_state_key gfx_state = {0};
+   gfx_state.vrs_may_be_enabled = 1;
+
+   struct radv_shader_stage stage = {0};
+   stage.stage = MESA_SHADER_FRAGMENT;
+   stage.next_stage = MESA_SHADER_NONE;
+   stage.nir = nir_shader_clone(NULL, b.shader);
+
+   radv_nir_shader_info_pass(&ci, stage.nir, &stage.layout, &stage.key, &gfx_state, false, &stage.info);
+   CHECK(stage.info.ps.uses_bc250_sw_vrs);
+   CHECK(!stage.info.ps.allow_flat_shading);
+   CHECK(!stage.info.ps.can_discard);
+   CHECK(!stage.info.ps.force_disable_vrs);
+   CHECK(!stage.info.ps.writes_memory);
+
+   radv_declare_shader_args(&ci, &gfx_state, &stage, MESA_SHADER_NONE, NULL);
+   CHECK(stage.args.user_sgprs_locs.shader_data[AC_UD_PS_STATE].sgpr_idx >= 0);
+   CHECK(stage.args.user_sgprs_locs.shader_data[AC_UD_PS_QUERY_BUF_VA].sgpr_idx >= 0);
+
+   radv_nir_lower_abi(stage.nir, GFX10, &stage, &gfx_state, ci.hw.address32_hi, true);
+   nir_validate_shader(stage.nir, "after radv_nir_lower_abi WDDM");
+   CHECK(count_intrinsic(stage.nir, nir_intrinsic_load_bc250_sw_vrs_rate_amd) == 0);
+   CHECK(count_intrinsic(stage.nir, nir_intrinsic_load_bc250_ps_query_buf_va_amd) == 0);
+   CHECK(count_intrinsic(stage.nir, nir_intrinsic_atomic_add_bc250_ps_vrs_skipped_amd) == 0);
+   CHECK(count_intrinsic(stage.nir, nir_intrinsic_global_atomic_amd) == 1);
+   CHECK(count_intrinsic(stage.nir, nir_intrinsic_gds_atomic_add_amd) == 0);
+
+   /* Verify offset == RADV_SHADER_QUERY_PS_VRS_SKIPPED_OFFSET (56). */
+   bool found_off56 = false;
+   nir_foreach_block (block, nir_shader_get_entrypoint(stage.nir)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_global_atomic_amd) {
+            nir_intrinsic_instr *atom = nir_instr_as_intrinsic(instr);
+            if (nir_src_is_const(atom->src[2]) &&
+                nir_src_as_uint(atom->src[2]) == RADV_SHADER_QUERY_PS_VRS_SKIPPED_OFFSET)
+               found_off56 = true;
+         }
+      }
+   }
+   CHECK(found_off56);
+   ralloc_free(stage.nir);
+
+   /* Verify Linux GDS fallback (use_shader_query_buf=false): no AC_UD_PS_QUERY_BUF_VA SGPR, GDS atomic at offset 56. */
+   ci.key.use_shader_query_buf = 0;
+   memset(&stage, 0, sizeof(stage));
+   stage.stage = MESA_SHADER_FRAGMENT;
+   stage.next_stage = MESA_SHADER_NONE;
+   stage.nir = nir_shader_clone(NULL, b.shader);
+
+   radv_nir_shader_info_pass(&ci, stage.nir, &stage.layout, &stage.key, &gfx_state, false, &stage.info);
+   radv_declare_shader_args(&ci, &gfx_state, &stage, MESA_SHADER_NONE, NULL);
+   CHECK(stage.args.user_sgprs_locs.shader_data[AC_UD_PS_STATE].sgpr_idx >= 0);
+   CHECK(stage.args.user_sgprs_locs.shader_data[AC_UD_PS_QUERY_BUF_VA].sgpr_idx == -1);
+
+   radv_nir_lower_abi(stage.nir, GFX10, &stage, &gfx_state, ci.hw.address32_hi, false);
+   nir_validate_shader(stage.nir, "after radv_nir_lower_abi GDS");
+   CHECK(count_intrinsic(stage.nir, nir_intrinsic_global_atomic_amd) == 0);
+   CHECK(count_intrinsic(stage.nir, nir_intrinsic_gds_atomic_add_amd) == 1);
+   ralloc_free(stage.nir);
+   ralloc_free(b.shader);
+}
+
+static void
+test_nir_derivs_and_implicit_tex(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "sw_vrs_tex_deriv");
+
+   nir_def *persp_bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *uv = nir_load_interpolated_input(&b, 2, 32, persp_bary, nir_imm_int(&b, 0),
+                                             .base = 0, .io_semantics.location = VARYING_SLOT_VAR0);
+   nir_def *dx = nir_ddx(&b, uv);
+   nir_def *dy = nir_ddy(&b, uv);
+
+   /* Implicit-LOD tex */
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   /* Implicit-LOD txb with bias */
+   nir_tex_instr *txb = nir_tex_instr_create(b.shader, 2);
+   txb->op = nir_texop_txb;
+   txb->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txb->dest_type = nir_type_float32;
+   txb->coord_components = 2;
+   txb->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   txb->src[1] = nir_tex_src_for_ssa(nir_tex_src_bias, nir_imm_float(&b, 0.5f));
+   nir_def_init(&txb->instr, &txb->def, 4, 32);
+   nir_builder_instr_insert(&b, &txb->instr);
+
+   /* Implicit-LOD query (lod) */
+   nir_tex_instr *lod = nir_tex_instr_create(b.shader, 1);
+   lod->op = nir_texop_lod;
+   lod->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   lod->dest_type = nir_type_float32;
+   lod->coord_components = 2;
+   lod->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   nir_def_init(&lod->instr, &lod->def, 2, 32);
+   nir_builder_instr_insert(&b, &lod->instr);
+
+   nir_def *sum = nir_fadd(&b, &tex->def, &txb->def);
+   nir_def *out = nir_vec4(&b, nir_fadd(&b, nir_channel(&b, sum, 0), nir_channel(&b, dx, 0)),
+                           nir_fadd(&b, nir_channel(&b, sum, 1), nir_channel(&b, dy, 1)),
+                           nir_fadd(&b, nir_channel(&b, sum, 2), nir_channel(&b, &lod->def, 0)),
+                           nir_channel(&b, sum, 3));
+   nir_store_output(&b, out, nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+
+   CHECK(radv_nir_lower_sw_vrs(b.shader));
+   nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs tex_deriv");
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after vars_to_ssa tex_deriv");
+
+   /* Explicit ddx/ddy lowered to fine-quad prologue ops. */
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_ddx) == 0);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_ddy) == 0);
+   /* tex and txb both converted to txd with explicit ddx/ddy, bias stripped. */
+   CHECK(count_tex_op(b.shader, nir_texop_tex) == 0);
+   CHECK(count_tex_op(b.shader, nir_texop_txb) == 0);
+   CHECK(count_tex_op(b.shader, nir_texop_txd) == 2);
+   CHECK(count_tex_op(b.shader, nir_texop_lod) == 1);
+   CHECK(all_quad_broadcasts_const(b.shader));
+
+   /* Verify lod was hoisted to top-level CF (outside if (is_leader)). */
+   bool lod_top_level = false;
+   nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_tex && nir_instr_as_tex(instr)->op == nir_texop_lod) {
+            lod_top_level = (block->cf_node.parent->type == nir_cf_node_function);
+         }
+      }
+   }
+   CHECK(lod_top_level);
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_nir_discard_propagation(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "sw_vrs_discard");
+
+   nir_def *fc = nir_load_frag_coord_xy(&b);
+   nir_def *cond = nir_flt_imm(&b, nir_channel(&b, fc, 0), 4.0f);
+   nir_terminate_if(&b, cond);
+   nir_store_output(&b, nir_imm_vec4(&b, 1.0f, 0.5f, 0.25f, 1.0f), nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+
+   CHECK(radv_nir_lower_sw_vrs(b.shader));
+   nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs discard");
+   nir_lower_vars_to_ssa(b.shader);
+   nir_validate_shader(b.shader, "after vars_to_ssa discard");
+
+   /* terminate_if rewritten to demote_if + post-body group demote_if. */
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_terminate) == 0);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_terminate_if) == 0);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_demote_if) == 2);
+   /* Two is_helper_invocation calls: entry active mask + post-body leader_discarded. */
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_is_helper_invocation) == 2);
+   CHECK(all_quad_broadcasts_const(b.shader));
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_nir_fallback_impure_deriv(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &test_nir_options, "sw_vrs_fallback");
+
+   /* Impure UAV atomic whose return value feeds ddx -> must take fallback mode. */
+   nir_def *prev = nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                   .atomic_op = nir_atomic_op_iadd);
+   nir_def *fval = nir_u2f32(&b, prev);
+   nir_def *dx = nir_ddx(&b, fval);
+   nir_store_ssbo(&b, nir_f2u32(&b, dx), nir_imm_int(&b, 0), nir_imm_int(&b, 4), .write_mask = 0x1);
+   nir_store_output(&b, nir_vec4(&b, dx, dx, dx, dx), nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+
+   CHECK(radv_nir_lower_sw_vrs(b.shader));
+   nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs fallback");
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after vars_to_ssa fallback");
+
+   /* In fallback mode, ddx remains in-place (scaled), while ssbo_atomic and store_ssbo are inside if (is_leader). */
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_ddx) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_ssbo_atomic) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_store_ssbo) == 1);
+   CHECK(all_quad_broadcasts_const(b.shader));
+
+   bool atomic_guarded = false;
+   bool store_guarded = false;
+   nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_ssbo_atomic)
+            atomic_guarded = (block->cf_node.parent->type == nir_cf_node_if);
+         if (op == nir_intrinsic_store_ssbo)
+            store_guarded = (block->cf_node.parent->type == nir_cf_node_if);
+      }
+   }
+   CHECK(atomic_guarded);
+   CHECK(store_guarded);
+
+   ralloc_free(b.shader);
+}
+
+static void
+test_query_pool_composition(void)
+{
+   /* Verify offset/size constants coordinated with Batch 16c. */
+   CHECK(RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET == 52);
+   CHECK(RADV_SHADER_QUERY_PS_VRS_SKIPPED_OFFSET == 56);
+   CHECK(RADV_SHADER_QUERY_BUF_SIZE == 60);
+   CHECK(RADV_SHADER_QUERY_BUF_SIZE <= 64);
+
+   struct radeon_winsys ws = {.supports_gds = false};
+   struct radv_physical_device pdev;
+   memset(&pdev, 0, sizeof(pdev));
+   pdev.ws = &ws;
+   pdev.info.gfx_level = GFX10;
+   pdev.info.family = CHIP_GFX1013;
+   pdev.use_ngg = true;
+   pdev.bc250_native_mesh = true;
+   pdev.bc250_sw_vrs = true;
+   pdev.emulate_ngg_gs_query_pipeline_stat = true;
+   pdev.emulate_mesh_shader_queries = true;
+
+   const uint32_t block_size = 14 * 8; /* 112 bytes */
+
+   /* Exhaustively test all 8 combinations of (uses_emulated_queries, uses_bc250_mesh_hw_wg, uses_bc250_ps_vrs_skipped). */
+   for (unsigned mask = 0; mask < 8; mask++) {
+      const bool want_emu = !!(mask & 1);
+      const bool want_hw_wg = !!(mask & 2);
+      const bool want_ps_vrs = !!(mask & 4);
+
+      VkQueryPipelineStatisticFlags stats = VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT;
+      if (want_emu)
+         stats |= VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT;
+      if (want_hw_wg)
+         stats |= VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT;
+      if (want_ps_vrs)
+         stats |= VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+
+      struct radv_query_pool pool;
+      memset(&pool, 0, sizeof(pool));
+      radv_init_query_pool_flags(&pdev, VK_QUERY_TYPE_PIPELINE_STATISTICS, stats, &pool);
+
+      CHECK(pool.uses_emulated_queries == want_emu);
+      CHECK(pool.uses_bc250_mesh_hw_wg == want_hw_wg);
+      CHECK(pool.uses_bc250_ps_vrs_skipped == want_ps_vrs);
+      CHECK(pool.uses_shader_query_buf == (want_emu || want_hw_wg || want_ps_vrs));
+
+      uint32_t expected_flags = (want_emu ? RADV_PIPELINE_STAT_EMU_GS_PRIM_BIT : 0u) |
+                                (want_hw_wg ? RADV_PIPELINE_STAT_EMU_BC250_HW_WG_BIT : 0u) |
+                                (want_ps_vrs ? RADV_PIPELINE_STAT_EMU_BC250_PS_VRS_BIT : 0u);
+      CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg,
+                                               pool.uses_bc250_ps_vrs_skipped) == expected_flags);
+
+      uint32_t expected_hw_wg_off = block_size * 2 + (want_emu ? 16u : 0u);
+      uint32_t expected_ps_vrs_off = expected_hw_wg_off + (want_hw_wg ? 16u : 0u);
+      uint32_t expected_stride = expected_ps_vrs_off + (want_ps_vrs ? 16u : 0u);
+
+      CHECK(radv_pipeline_stat_query_hw_wg_offset(block_size, pool.uses_emulated_queries) == expected_hw_wg_off);
+      CHECK(radv_pipeline_stat_query_ps_vrs_offset(block_size, pool.uses_emulated_queries,
+                                                   pool.uses_bc250_mesh_hw_wg) == expected_ps_vrs_off);
+      CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg,
+                                            pool.uses_bc250_ps_vrs_skipped) == expected_stride);
+   }
+
+   /* Linux GDS (supports_gds=true): uses_bc250_ps_vrs_skipped is still true, uses_shader_query_buf is false. */
+   ws.supports_gds = true;
+   struct radv_query_pool gds_pool;
+   memset(&gds_pool, 0, sizeof(gds_pool));
+   radv_init_query_pool_flags(&pdev, VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                              VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT, &gds_pool);
+   CHECK(gds_pool.uses_bc250_ps_vrs_skipped);
+   CHECK(!gds_pool.uses_shader_query_buf);
+
+   /* Non-BC250 (GFX10.3/11/12): uses_bc250_ps_vrs_skipped is always false. */
+   const enum amd_gfx_level other_gens[] = {GFX10_3, GFX11, GFX12};
+   for (unsigned i = 0; i < ARRAY_SIZE(other_gens); i++) {
+      struct radv_physical_device other;
+      memset(&other, 0, sizeof(other));
+      other.ws = &ws;
+      other.info.gfx_level = other_gens[i];
+      struct radv_query_pool op;
+      memset(&op, 0, sizeof(op));
+      radv_init_query_pool_flags(&other, VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                                 VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT, &op);
+      CHECK(!op.uses_bc250_ps_vrs_skipped);
+   }
+}
+
+static void
+test_quad_math_invariants(void)
+{
+   /* Exhaustively simulate all 4 rates (0=1x1, 1=2x1, 2=1x2, 3=2x2) and all 16 quad active masks. */
+   for (unsigned rate = 0; rate < 4; rate++) {
+      const bool rate_x = !!(rate & 1);
+      const bool rate_y = !!(rate & 2);
+      const float scale_x = rate_x ? 2.0f : 1.0f;
+      const float scale_y = rate_y ? 2.0f : 1.0f;
+
+      for (unsigned active_mask = 0; active_mask < 16; active_mask++) {
+         bool active[4];
+         for (unsigned q = 0; q < 4; q++)
+            active[q] = !!(active_mask & (1u << q));
+
+         unsigned leader[4];
+         bool is_leader[4];
+         for (unsigned q = 0; q < 4; q++) {
+            unsigned l_2x1 = (q < 2) ? (active[0] ? 0 : 1) : (active[2] ? 2 : 3);
+            unsigned l_1x2 = ((q & 1) == 0) ? (active[0] ? 0 : 2) : (active[1] ? 1 : 3);
+            unsigned l_2x2 = active[0] ? 0 : (active[1] ? 1 : (active[2] ? 2 : 3));
+            leader[q] = rate_x ? (rate_y ? l_2x2 : l_2x1) : (rate_y ? l_1x2 : q);
+            is_leader[q] = active[q] && (q == leader[q]);
+         }
+
+         /* Verify 2-step DPP butterfly broadcasts leader's unique value to every active lane in its coarse group. */
+         int val[4] = {-1, -1, -1, -1};
+         for (unsigned q = 0; q < 4; q++) {
+            if (is_leader[q])
+               val[q] = 100 + (int)q;
+         }
+         int v1[4], vout[4];
+         for (unsigned q = 0; q < 4; q++) {
+            bool need_h = (((leader[q] ^ q) & 1) != 0);
+            v1[q] = need_h ? val[q ^ 1] : val[q];
+         }
+         for (unsigned q = 0; q < 4; q++) {
+            bool need_v = (((leader[q] ^ q) & 2) != 0);
+            vout[q] = need_v ? v1[q ^ 2] : v1[q];
+         }
+         for (unsigned q = 0; q < 4; q++) {
+            if (active[q]) {
+               CHECK(is_leader[leader[q]]);
+               CHECK(vout[q] == 100 + (int)leader[q]);
+            }
+         }
+
+         /* Verify PSInvocations delta subtraction: hw_ps - skipped == number of covered coarse pixels. */
+         unsigned hw_ps = 0, skipped = 0;
+         for (unsigned q = 0; q < 4; q++) {
+            if (active[q])
+               hw_ps++;
+            if (active[q] && !is_leader[q])
+               skipped++;
+         }
+         unsigned expected_coarse = 0;
+         if (rate == 0)
+            expected_coarse = hw_ps;
+         else if (rate == 1)
+            expected_coarse = ((active[0] || active[1]) ? 1u : 0u) + ((active[2] || active[3]) ? 1u : 0u);
+         else if (rate == 2)
+            expected_coarse = ((active[0] || active[2]) ? 1u : 0u) + ((active[1] || active[3]) ? 1u : 0u);
+         else
+            expected_coarse = (active_mask != 0) ? 1u : 0u;
+
+         CHECK(hw_ps - skipped == expected_coarse);
+      }
+
+      /* Verify coarse SV_Position.xy and ddx/ddy of SV_Position on quad [10..11, 20..21]. */
+      const unsigned px[4] = {10, 11, 10, 11};
+      const unsigned py[4] = {20, 20, 21, 21};
+      float fine_x[4], fine_y[4];
+      for (unsigned q = 0; q < 4; q++) {
+         fine_x[q] = (float)px[q] + 0.5f;
+         fine_y[q] = (float)py[q] + 0.5f;
+         float cx = rate_x ? (float)(px[q] | 1u) : fine_x[q];
+         float cy = rate_y ? (float)(py[q] | 1u) : fine_y[q];
+         if (rate_x)
+            CHECK(cx == 11.0f);
+         if (rate_y)
+            CHECK(cy == 21.0f);
+      }
+      for (unsigned q = 0; q < 4; q++) {
+         float row_dx = (q & 1) ? (fine_x[q] - fine_x[q ^ 1]) : (fine_x[q ^ 1] - fine_x[q]);
+         float col_dy = (q & 2) ? (fine_y[q] - fine_y[q ^ 2]) : (fine_y[q ^ 2] - fine_y[q]);
+         CHECK(fabsf(row_dx * scale_x - (rate_x ? 2.0f : 1.0f)) < 1e-6f);
+         CHECK(fabsf(col_dy * scale_y - (rate_y ? 2.0f : 1.0f)) < 1e-6f);
+      }
+
+      /* Verify perspective-correct coarse barycentric: coarse_avg(I * w_rcp) / coarse_avg(w_rcp). */
+      const float a1_0 = 0.2f, da1_dx = 0.1f, da1_dy = 0.05f;
+      const float w_0 = 0.5f, dw_dx = 0.08f, dw_dy = -0.04f;
+      float fine_w[4], fine_I[4], fine_Iw[4];
+      for (unsigned q = 0; q < 4; q++) {
+         float dx = (float)(q & 1);
+         float dy = (float)((q >> 1) & 1);
+         fine_w[q] = w_0 + dw_dx * dx + dw_dy * dy;
+         fine_Iw[q] = a1_0 + da1_dx * dx + da1_dy * dy;
+         fine_I[q] = fine_Iw[q] / fine_w[q];
+      }
+      for (unsigned q = 0; q < 4; q++) {
+         float hw_h = rate_x ? 0.5f * (fine_w[q] + fine_w[q ^ 1]) : fine_w[q];
+         float cw = rate_y ? 0.5f * (hw_h + (rate_x ? 0.5f * (fine_w[q ^ 2] + fine_w[q ^ 3]) : fine_w[q ^ 2])) : hw_h;
+         float hiw_h = rate_x ? 0.5f * (fine_Iw[q] + fine_Iw[q ^ 1]) : fine_Iw[q];
+         float ciw =
+            rate_y ? 0.5f * (hiw_h + (rate_x ? 0.5f * (fine_Iw[q ^ 2] + fine_Iw[q ^ 3]) : fine_Iw[q ^ 2])) : hiw_h;
+         float got_I = ciw / cw;
+         float cx_off = rate_x ? 0.5f : (float)(q & 1);
+         float cy_off = rate_y ? 0.5f : (float)((q >> 1) & 1);
+         float exact_I = (a1_0 + da1_dx * cx_off + da1_dy * cy_off) / (w_0 + dw_dx * cx_off + dw_dy * cy_off);
+         CHECK(fabsf(got_I - exact_I) < 1e-6f);
+      }
+   }
+}
+
+int
+main(void)
+{
+   glsl_type_singleton_init_or_ref();
+
+   test_vrs_provenance_query();
+   test_force_disable_vrs_exclusions();
+   test_nir_basic_pos_bary_and_abi();
+   test_nir_derivs_and_implicit_tex();
+   test_nir_discard_propagation();
+   test_nir_fallback_impure_deriv();
+   test_query_pool_composition();
+   test_quad_math_invariants();
+
+   glsl_type_singleton_decref();
+
+   if (failures) {
+      fprintf(stderr, "radv_sw_vrs_test: %d/%d checks FAILED\n", failures, checks);
+      return 1;
+   }
+   printf("radv_sw_vrs_test: %d/%d checks PASSED\n", checks, checks);
+   return 0;
+}

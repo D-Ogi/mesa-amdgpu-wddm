@@ -524,6 +524,32 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       replacement =
          nir_ishr_imm(b, ac_nir_load_arg(b, &s->args->ac, s->args->ps_state), PS_STATE_FRONT_FACE_SELECT__SHIFT);
       break;
+   case nir_intrinsic_load_bc250_sw_vrs_rate_amd:
+      replacement = GET_SGPR_FIELD_NIR(s->args->ps_state, PS_STATE_SW_VRS_RATE);
+      break;
+   case nir_intrinsic_load_bc250_ps_query_buf_va_amd:
+      if (s->gfx_level >= GFX11 || s->use_shader_query_buf) {
+         assert(s->args->ps_query_buf_va.used);
+         replacement = ac_nir_load_arg(b, &s->args->ac, s->args->ps_query_buf_va);
+      } else {
+         replacement = GET_SGPR_FIELD_NIR(s->args->ps_state, PS_STATE_SW_VRS_QUERY);
+      }
+      break;
+   case nir_intrinsic_atomic_add_bc250_ps_vrs_skipped_amd: {
+      assert(stage == MESA_SHADER_FRAGMENT);
+      if (s->gfx_level >= GFX11 || s->use_shader_query_buf) {
+         assert(s->args->ps_query_buf_va.used);
+         nir_def *va = nir_pack_64_2x32_split(b, ac_nir_load_arg(b, &s->args->ac, s->args->ps_query_buf_va),
+                                              nir_imm_int(b, s->address32_hi));
+         nir_global_atomic_amd(b, 32, va, intrin->src[0].ssa,
+                               nir_imm_int(b, RADV_SHADER_QUERY_PS_VRS_SKIPPED_OFFSET),
+                               .atomic_op = nir_atomic_op_iadd);
+      } else {
+         nir_gds_atomic_add_amd(b, 32, intrin->src[0].ssa,
+                                nir_imm_int(b, RADV_SHADER_QUERY_PS_VRS_SKIPPED_OFFSET), nir_imm_int(b, 0x100));
+      }
+      break;
+   }
    case nir_intrinsic_load_user_data_amd:
       /* RADV_BC250_MESH_MERGE option A: component 0 is the dims user SGPR
        * (AC_UD_MS_BC250_DIMS_VA); radv emits user_data_amd nowhere else. */

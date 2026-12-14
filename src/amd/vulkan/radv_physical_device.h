@@ -127,11 +127,15 @@ struct radv_physical_device {
     * the fragment shader, radv_nir_bc250_lower_bary_rotation); off with
     * RADV_BC250_NO_BARYCENTRICS=1. */
    bool bc250_barycentrics;
-   /* GFX1013, on by default (RADV_BC250_VRS_NOOP=0 hides it): VK_KHR_fragment_shading_rate is
+   /* GFX1013, off by default (RADV_BC250_VRS_NOOP=1 enables it): VK_KHR_fragment_shading_rate is
     * exposed (pipeline, primitive and attachment rates) but every fragment is shaded at 1x1.
     * GFX10.1 has no VRS hardware: no VRS register or HTILE VRS field is ever written, shading
     * rate outputs are stripped and shading rate reads return 0 (radv_nir_bc250_vrs_noop). */
    bool bc250_vrs_noop;
+   /* GFX1013 software VRS Tier 1 (RADV_BC250_SW_VRS, on by default on CHIP_GFX1013 when !use_llvm
+    * and !bc250_vrs_noop): exposes pipelineFragmentShadingRate only ({1x1, 1x2, 2x1, 2x2} up to
+    * 4x MSAA) via radv_nir_lower_sw_vrs inside hardware 2x2 quads. */
+   bool bc250_sw_vrs;
    /* RADV_BC250_EXPOSE_FAST_BINDING (opt-in): VK_EXT_descriptor_buffer stays exposed
     * with hybrid Task, and the BC250 Mesh/Task pipeline paths accept descriptor
     * buffer pipelines (radv_bc250_prepare_task). */

@@ -5748,7 +5748,8 @@ radv_bc250_prepare_task(struct radv_device *device,
        stages[MESA_SHADER_FRAGMENT].stage == MESA_SHADER_FRAGMENT &&
        pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
        !(pipeline->base.create_flags & bc250_refused_create_flags(device)) &&
-       !stages[MESA_SHADER_MESH].key.multiview && !gfx_state->key.gfx_state.vrs_may_be_enabled) {
+       !stages[MESA_SHADER_MESH].key.multiview &&
+       (!gfx_state->key.gfx_state.vrs_may_be_enabled || device->compiler_info.hw.bc250_sw_vrs)) {
       for (unsigned st = MESA_SHADER_FRAGMENT; st <= MESA_SHADER_MESH; st++) {
          if (st != MESA_SHADER_FRAGMENT && st != MESA_SHADER_MESH)
             continue;
@@ -5769,7 +5770,8 @@ radv_bc250_prepare_task(struct radv_device *device,
        stages[MESA_SHADER_FRAGMENT].stage == MESA_SHADER_FRAGMENT &&
        pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
        !(pipeline->base.create_flags & bc250_refused_create_flags(device)) &&
-       !stages[MESA_SHADER_MESH].key.multiview && !gfx_state->key.gfx_state.vrs_may_be_enabled) {
+       !stages[MESA_SHADER_MESH].key.multiview &&
+       (!gfx_state->key.gfx_state.vrs_may_be_enabled || device->compiler_info.hw.bc250_sw_vrs)) {
       for (unsigned st = MESA_SHADER_FRAGMENT; st <= MESA_SHADER_MESH; st++) {
          if (st != MESA_SHADER_FRAGMENT && st != MESA_SHADER_MESH)
             continue;
@@ -5869,7 +5871,8 @@ radv_bc250_prepare_task(struct radv_device *device,
        stages[MESA_SHADER_FRAGMENT].stage == MESA_SHADER_FRAGMENT &&
        pipeline->base.type == RADV_PIPELINE_GRAPHICS &&
        !(pipeline->base.create_flags & bc250_refused_create_flags(device)) &&
-       !stages[MESA_SHADER_MESH].key.multiview && !gfx_state->key.gfx_state.vrs_may_be_enabled) {
+       !stages[MESA_SHADER_MESH].key.multiview &&
+       (!gfx_state->key.gfx_state.vrs_may_be_enabled || device->compiler_info.hw.bc250_sw_vrs)) {
       for (unsigned stage = MESA_SHADER_FRAGMENT; stage <= MESA_SHADER_MESH; stage++) {
          if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_MESH)
             continue;

@@ -112,6 +112,7 @@ libradv_files = files(
   'nir/radv_nir_lower_io.c',
   'nir/radv_nir_lower_opt_fs_frag_pos.c',
   'nir/radv_nir_lower_primitive_shading_rate.c',
+  'nir/radv_nir_lower_sw_vrs.c',
   'nir/radv_nir_lower_printf.c',
   'nir/radv_nir_lower_ray_queries.c',
   'nir/radv_nir_lower_vs_inputs.c',
@@ -783,6 +784,24 @@ if with_tests
     executable(
       'radv_mesh_query_and_split_test',
       files('tests/radv_mesh_query_and_split_test.c'),
+      objects : libvulkan_radeon.extract_all_objects(recursive : false),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,
+                             inc_compiler, inc_util, include_directories('.', 'nir', '../compiler')],
+      link_with : [libamd_common, libamd_common_llvm, libamd_common_rdp, libamdgpu_addrlib],
+      dependencies : [dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
+                      dep_valgrind, radv_deps, idep_aco,
+                      idep_mesautil, idep_nir, idep_vulkan_util, idep_vulkan_wsi,
+                      idep_vulkan_runtime, idep_amd_generated_headers, idep_xmlconfig],
+    ),
+    suite : ['compiler', 'nir', 'amd', 'bc250'],
+    timeout : 10,
+  )
+  test(
+    'radv_sw_vrs_test',
+    executable(
+      'radv_sw_vrs_test',
+      files('tests/radv_sw_vrs_test.c'),
       objects : libvulkan_radeon.extract_all_objects(recursive : false),
       c_args : [radv_flags, c_msvc_compat_args],
       include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,

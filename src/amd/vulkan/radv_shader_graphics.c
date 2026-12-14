@@ -2169,7 +2169,7 @@ radv_graphics_state_key_init(const struct radv_compiler_info *compiler_info, str
 {
    memset(key, 0, sizeof(*key));
 
-   key->vrs_may_be_enabled = compiler_info->ac->gfx_level >= GFX10_3;
+   key->vrs_may_be_enabled = compiler_info->ac->gfx_level >= GFX10_3 || compiler_info->hw.bc250_sw_vrs;
    key->adjust_frag_coord_z = compiler_info->ac->has_vrs_frag_pos_z_bug;
    key->has_vrs_ds_export_bug = compiler_info->ac->has_vrs_ds_export_bug;
 
@@ -2335,7 +2335,7 @@ radv_bc250_mesh_no_split_reason(const struct radv_compiler_info *compiler_info,
       return RADV_BC250_ROUTE_REASON_TASK_STAGE;
    if (ms->key.multiview)
       return RADV_BC250_ROUTE_REASON_MULTIVIEW;
-   if (gfx_state->vrs_may_be_enabled)
+   if (gfx_state->vrs_may_be_enabled && !compiler_info->hw.bc250_sw_vrs)
       return RADV_BC250_ROUTE_REASON_VRS;
    if (!fs)
       return RADV_BC250_ROUTE_REASON_NO_FRAGMENT;
@@ -2549,7 +2549,8 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
        !owned_ms->bc250_imported_nir && !owned_ms->bc250_split_mesh &&
        !owned_ms->bc250_ordered_export && !owned_ms->bc250_safe_fast && !owned_ms->bc250_safe_owned &&
        stages[MESA_SHADER_TASK].stage == MESA_SHADER_NONE &&
-       (!owned_ms->key.multiview || radv_bc250_multiview_fast_retry) && !gfx_state->vrs_may_be_enabled &&
+       (!owned_ms->key.multiview || radv_bc250_multiview_fast_retry) &&
+       (!gfx_state->vrs_may_be_enabled || compiler_info->hw.bc250_sw_vrs) &&
        !compiler_info->key.bc250_mesh_amd_size && !compiler_info->key.bc250_mesh_min2waves)
       radv_bc250_prepare_bary_affine(compiler_info, owned_ms, stages[MESA_SHADER_FRAGMENT].nir);
    const bool private_bary = radv_bc250_mesh_private_bary(compiler_info, stages[MESA_SHADER_FRAGMENT].nir);
@@ -2596,7 +2597,8 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
          owned_ms->bc250_task_replay && owned_ms->bc250_split_pieces == 1)) &&
        !owned_ms->bc250_ordered_export &&
        !owned_ms->bc250_imported_nir && !owned_ms->bc250_safe_fast && !owned_ms->bc250_safe_owned &&
-       (!owned_ms->key.multiview || radv_bc250_multiview_fast_retry) && !gfx_state->vrs_may_be_enabled &&
+       (!owned_ms->key.multiview || radv_bc250_multiview_fast_retry) &&
+       (!gfx_state->vrs_may_be_enabled || compiler_info->hw.bc250_sw_vrs) &&
        (private_bary || tiny_bary || (!gfx_state->dynamic_provoking_vtx_mode && !gfx_state->rs.provoking_vtx_last)) &&
        !compiler_info->key.bc250_mesh_amd_size && !compiler_info->key.bc250_mesh_min2waves) {
       for (unsigned attempt = 0; attempt < 2; attempt++) {
@@ -2672,7 +2674,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
          pp_refusal = radv_bc250_merge_fs_refusal(merge_fs);
          if (!pp_refusal && gfx_state->dynamic_provoking_vtx_mode)
             pp_refusal = "dynamic provoking vertex mode";
-         if (!pp_refusal && gfx_state->vrs_may_be_enabled)
+         if (!pp_refusal && gfx_state->vrs_may_be_enabled && !compiler_info->hw.bc250_sw_vrs)
             pp_refusal = "VRS may be enabled";
       }
       struct radv_bc250_merge_plan plan;
@@ -2705,7 +2707,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
    safe_ms->bc250_safe_direct = safe_ms->bc250_safe_fast || safe_ms->bc250_safe_owned || (compiler_info->key.bc250_mesh_safe_direct &&
       !safe_ms->bc250_ordered_export && !safe_ms->bc250_split_mesh && !safe_ms->bc250_task_replay && safe_ms->bc250_merge_k <= 1 &&
       stages[MESA_SHADER_TASK].stage == MESA_SHADER_NONE && !safe_ms->key.has_task_shader &&
-      !safe_ms->key.multiview && !gfx_state->vrs_may_be_enabled &&
+      !safe_ms->key.multiview && (!gfx_state->vrs_may_be_enabled || compiler_info->hw.bc250_sw_vrs) &&
       !compiler_info->key.bc250_mesh_amd_size && !compiler_info->key.bc250_mesh_min2waves &&
       radv_bc250_mesh_safe_direct_candidate(safe_ms->nir, compiler_info->key.bc250_mesh_safe_parallel) &&
       stages[MESA_SHADER_FRAGMENT].nir && !radv_bc250_mesh_fs_refused(compiler_info, stages[MESA_SHADER_FRAGMENT].nir));
@@ -2778,7 +2780,8 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
                                                          "bc250_empty_fs").shader;
       bool bc250_expanded = radv_bc250_expand_primitive_attributes(bc250_mesh, bc250_empty_fs ? bc250_empty_fs : stages[MESA_SHADER_FRAGMENT].nir, compiler_info->key.bc250_compact_vertices &&
          stages[MESA_SHADER_TASK].stage == MESA_SHADER_NONE &&
-         !stages[MESA_SHADER_MESH].key.multiview && !gfx_state->vrs_may_be_enabled &&
+         !stages[MESA_SHADER_MESH].key.multiview &&
+         (!gfx_state->vrs_may_be_enabled || compiler_info->hw.bc250_sw_vrs) &&
          !gfx_state->dynamic_provoking_vtx_mode && !gfx_state->rs.provoking_vtx_last,
          stages[MESA_SHADER_MESH].bc250_fit_reclaim || compiler_info->key.bc250_mesh_compact_lds,
          (compiler_info->key.bc250_mesh_direct_read & RADV_BC250_DIRECT_READ_ALL), &bc250_over_budget,
@@ -3170,9 +3173,14 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_dce);
       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_cse);
 
-      /* nir_opt_dce must be run before this pass. */
-      NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_opt_fs_frag_pos, vrs_may_be_enabled,
-               gfx_state->ms.sample_shading_enable || stages[MESA_SHADER_FRAGMENT].nir->info.fs.uses_sample_shading);
+      /* nir_opt_dce must be run before this pass.
+       * On BC-250 software VRS Tier 1, skip frag_pos lowering when VRS is active so
+       * radv_nir_lower_sw_vrs lowers both load_frag_coord_xy and load_pixel_coord directly
+       * from POS_FIXED_PT without emitting float POS_X/Y_FLOAT or the quad_pos bit-0 shortcut. */
+      if (!(compiler_info->hw.bc250_sw_vrs && vrs_may_be_enabled && !stages[MESA_SHADER_FRAGMENT].nir->info.internal)) {
+         NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_opt_fs_frag_pos, vrs_may_be_enabled,
+                  gfx_state->ms.sample_shading_enable || stages[MESA_SHADER_FRAGMENT].nir->info.fs.uses_sample_shading);
+      }
 
       ac_nir_lower_sample_mask_in_options lower_sample_mask_in_options = {0};
 
@@ -3286,6 +3294,19 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
          radv_optimize_nir(stages[i].nir, false);
 
       stages[i].feedback.duration += os_time_get_nano() - stage_start;
+   }
+
+   if (compiler_info->hw.bc250_sw_vrs && stages[MESA_SHADER_FRAGMENT].nir &&
+       !stages[MESA_SHADER_FRAGMENT].nir->info.internal && gfx_state->vrs_may_be_enabled &&
+       !radv_force_disable_vrs(compiler_info, stages[MESA_SHADER_FRAGMENT].nir, gfx_state)) {
+      bool sw_vrs_progress = false;
+      NIR_PASS(sw_vrs_progress, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_sw_vrs);
+      if (sw_vrs_progress) {
+         NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_dce);
+         nir_shader_gather_info(stages[MESA_SHADER_FRAGMENT].nir,
+                                nir_shader_get_entrypoint(stages[MESA_SHADER_FRAGMENT].nir));
+      }
    }
 
    radv_fill_shader_info(compiler_info, gfx_state, stages, active_nir_stages);

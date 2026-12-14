@@ -442,7 +442,8 @@ radv_ps_needs_state_sgpr(const struct radv_compiler_info *compiler_info, const s
       return true;
 
    if (info->ps.selects_frag_coord_xy_dynamically || info->ps.selects_quad_pos_dynamically ||
-       info->ps.selects_sample_mask_in_dynamically || info->ps.selects_front_face_dynamically)
+       info->ps.selects_sample_mask_in_dynamically || info->ps.selects_front_face_dynamically ||
+       info->ps.uses_bc250_sw_vrs)
       return true;
 
    return false;
@@ -950,6 +951,9 @@ declare_shader_args(const struct radv_compiler_info *compiler_info, struct radv_
 
       if (info->ps.reads_msrtss_inputs)
          RADV_ADD_UD_ARG(state, 1, AC_ARG_CONST_ADDR, ps_msrtss_inputs, AC_UD_PS_MSRTSS_INPUTS);
+
+      if (info->ps.uses_bc250_sw_vrs && use_shader_query_buf)
+         RADV_ADD_UD_ARG(state, 1, AC_ARG_VALUE, ps_query_buf_va, AC_UD_PS_QUERY_BUF_VA);
 
       if (info->uses_view_index)
          RADV_ADD_UD_ARG(state, 1, AC_ARG_VALUE, ac.view_index, AC_UD_VIEW_INDEX);

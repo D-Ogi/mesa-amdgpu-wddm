@@ -138,7 +138,7 @@ enum radv_cmd_dirty_bits {
 
 #define RADV_CMD_DIRTY(state)       (1ull << RADV_CMD_DIRTY_##state)
 #define RADV_CMD_DIRTY_ALL          ((1ull << RADV_CMD_DIRTY_COUNT) - 1)
-#define RADV_CMD_DIRTY_SHADER_QUERY (RADV_CMD_DIRTY(NGG_STATE) | RADV_CMD_DIRTY(TASK_STATE))
+#define RADV_CMD_DIRTY_SHADER_QUERY (RADV_CMD_DIRTY(NGG_STATE) | RADV_CMD_DIRTY(TASK_STATE) | RADV_CMD_DIRTY(PS_STATE))
 
 enum radv_linear_suballocator {
    RADV_SUBALLOCATOR_VRAM,

@@ -271,9 +271,15 @@ struct radv_graphics_state_key {
 #define PS_STATE_PS_ITER_MASK__SHIFT 5
 #define PS_STATE_PS_ITER_MASK__MASK  0xff
 /* radv_no16.h SPLIT16: the logical sample index of hardware sample h is h + NO16_BASE. */
-#define PS_STATE_NO16_BASE__SHIFT 13
-#define PS_STATE_NO16_BASE__MASK  0xf
-/* gap: bits 13:21 */
+#define PS_STATE_NO16_BASE__SHIFT    13
+#define PS_STATE_NO16_BASE__MASK     0xf
+/* BC-250 software VRS Tier 1: bit 0 = rate_x (0:1px, 1:2px), bit 1 = rate_y (0:1px, 1:2px). */
+#define PS_STATE_SW_VRS_RATE__SHIFT  17
+#define PS_STATE_SW_VRS_RATE__MASK   0x3
+/* BC-250 software VRS Tier 1 GDS fallback query-active flag (used when !use_shader_query_buf). */
+#define PS_STATE_SW_VRS_QUERY__SHIFT 19
+#define PS_STATE_SW_VRS_QUERY__MASK  0x1
+/* gap: bits 20:21 */
 #define PS_STATE_RAST_PRIM__SHIFT               22
 #define PS_STATE_RAST_PRIM__MASK                0x3
 #define PS_STATE_USE_FLOAT_FRAG_COORD_XY__SHIFT 24
@@ -710,7 +716,8 @@ struct radv_compiler_info {
        * ordered, split or expanded) is refused instead of drawing the raw API connectivity; the
        * refused-pipeline retry may still split it (radv_pipeline_graphics.c). */
       uint32_t bc250_mesh_fail_closed : 1;
-      uint32_t padding : 1;
+      /* GFX1013 software VRS Tier 1 (radv_physical_device::bc250_sw_vrs, RADV_BC250_SW_VRS). */
+      uint32_t bc250_sw_vrs : 1;
    } hw;
 
    /* Misc values included as part of the cache key */

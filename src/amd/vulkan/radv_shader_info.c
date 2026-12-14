@@ -277,6 +277,11 @@ gather_intrinsic_info(const nir_shader *nir, const nir_intrinsic_instr *instr, s
    case nir_intrinsic_load_provoking_last:
       info->ps.load_provoking_last = true;
       break;
+   case nir_intrinsic_load_bc250_sw_vrs_rate_amd:
+   case nir_intrinsic_load_bc250_ps_query_buf_va_amd:
+   case nir_intrinsic_atomic_add_bc250_ps_vrs_skipped_amd:
+      info->ps.uses_bc250_sw_vrs = true;
+      break;
    case nir_intrinsic_load_local_invocation_id:
    case nir_intrinsic_load_workgroup_id: {
       unsigned mask = nir_def_components_read(&instr->def);
@@ -1020,15 +1025,27 @@ radv_force_disable_vrs(const struct radv_compiler_info *compiler_info, const str
     *   VK_FALSE.
     */
 
+   const bool has_interlock = nir->info.fs.sample_interlock_ordered || nir->info.fs.sample_interlock_unordered ||
+                              nir->info.fs.pixel_interlock_ordered || nir->info.fs.pixel_interlock_unordered;
+
+   if (compiler_info->hw.bc250_sw_vrs) {
+      const bool writes_z = !!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH));
+      const bool writes_stencil = !!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL));
+
+      return gfx_state->ms.sample_shading_enable || nir->info.fs.uses_sample_shading ||
+             writes_z || writes_stencil ||
+             nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared ||
+             has_interlock || nir->info.fs.uses_fbfetch_output ||
+             gfx_state->no16_logical16 || gfx_state->tir_forced_samples != 0;
+   }
+
    const bool supports_vrs_with_sample_mask =
       !gfx_state->has_vrs_ds_export_bug ||
       !(nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared);
 
    return gfx_state->ms.sample_shading_enable || nir->info.fs.uses_sample_shading ||
           !supports_vrs_with_sample_mask ||
-          (compiler_info->ac->gfx_level == GFX10_3 && (nir->info.fs.sample_interlock_ordered ||
-                                    nir->info.fs.sample_interlock_unordered || nir->info.fs.pixel_interlock_ordered ||
-                                    nir->info.fs.pixel_interlock_unordered));
+          (compiler_info->ac->gfx_level == GFX10_3 && has_interlock);
 }
 
 static void
@@ -1151,25 +1168,27 @@ gather_shader_info_fs(const struct radv_compiler_info *compiler_info, const nir_
          ((gfx_level >= GFX11 && radv_ps_writes_mrtz(info)) || gfx_state->ms.alpha_to_one_enable);
    }
 
-   if (gfx_level >= GFX10_3) {
+   if (gfx_level >= GFX10_3 || compiler_info->hw.bc250_sw_vrs) {
       info->ps.force_disable_vrs = radv_force_disable_vrs(compiler_info, nir, gfx_state);
 
-      /* Disallow force_vrs when using sample mask or fully covered, as the hardware's sample coverage
-       * and shader rate won't have the correct value.
-       */
-      bool disallow_due_to_sample_coverage =
-         !gfx_state->has_vrs_ds_export_bug &&
-            (nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared);
+      if (gfx_level >= GFX10_3) {
+         /* Disallow force_vrs when using sample mask or fully covered, as the hardware's sample coverage
+          * and shader rate won't have the correct value.
+          */
+         bool disallow_due_to_sample_coverage =
+            !gfx_state->has_vrs_ds_export_bug &&
+               (nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared);
 
-      /* Do not enable if the PS uses gl_FragCoord because it breaks postprocessing in some games. */
-      info->ps.disallow_force_vrs_per_vertex =
-         gfx_state->ps.force_vrs_enabled &&
-         (info->ps.can_discard || BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_XY) ||
-          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_Z) ||
-          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_W_RCP) ||
-          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD) ||
-          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FULLY_COVERED) ||
-          disallow_due_to_sample_coverage);
+         /* Do not enable if the PS uses gl_FragCoord because it breaks postprocessing in some games. */
+         info->ps.disallow_force_vrs_per_vertex =
+            gfx_state->ps.force_vrs_enabled &&
+            (info->ps.can_discard || BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_XY) ||
+             BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_Z) ||
+             BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_W_RCP) ||
+             BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD) ||
+             BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FULLY_COVERED) ||
+             disallow_due_to_sample_coverage);
+      }
    }
 }
 

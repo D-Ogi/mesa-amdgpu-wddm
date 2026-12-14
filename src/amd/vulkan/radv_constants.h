@@ -147,6 +147,9 @@ enum radv_hit_object_record_dword {
  *
  * BC-250 (GFX1013) HW NGG mesh workgroup counter:
  *   offset 52 - number of HW NGG mesh workgroups (cancels IA/VS/GS stat leak)
+ *
+ * BC-250 (GFX1013) software VRS Tier 1 skipped fine-pixel PS invocation counter:
+ *   offset 56 - number of skipped fine PS invocations (subtracted from PSInvocations)
  */
 #define RADV_SHADER_QUERY_GS_PRIM_EMIT_OFFSET     0
 #define RADV_SHADER_QUERY_GS_INVOCATION_OFFSET    4
@@ -156,9 +159,10 @@ enum radv_hit_object_record_dword {
 #define RADV_SHADER_QUERY_MS_PRIM_GEN_OFFSET      44
 #define RADV_SHADER_QUERY_TS_INVOCATION_OFFSET    48
 #define RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET 52
+#define RADV_SHADER_QUERY_PS_VRS_SKIPPED_OFFSET   56
 
 /* Size of the buffer for emulated queries using SSBO atomics on GFX11+ and GDS-free GFX10/GFX10.3. */
-#define RADV_SHADER_QUERY_BUF_SIZE (RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET + 4)
+#define RADV_SHADER_QUERY_BUF_SIZE (RADV_SHADER_QUERY_PS_VRS_SKIPPED_OFFSET + 4)
 
 /* Number of samples for line smooth lowering (hw requirement). */
 #define RADV_NUM_SMOOTH_AA_SAMPLES 4

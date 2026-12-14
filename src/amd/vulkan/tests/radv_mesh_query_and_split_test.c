@@ -1061,7 +1061,7 @@ static void
 test_bc250_hw_wg_counter_and_abi(void)
 {
    CHECK(RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET == 52);
-   CHECK(RADV_SHADER_QUERY_BUF_SIZE == 56);
+   CHECK(RADV_SHADER_QUERY_BUF_SIZE >= RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET + 4);
    CHECK(RADV_SHADER_QUERY_BUF_SIZE <= 64);
 
    struct ac_compiler_info ac_gfx10 = {.gfx_level = GFX10, .wave64_vgpr_alloc_granularity = 4, .lds_size_per_workgroup = 65536};
@@ -1204,8 +1204,10 @@ test_query_pool_flags_stride_and_offsets(void)
    CHECK(!pool.uses_bc250_mesh_hw_wg);
    CHECK(!pool.uses_ace);
    CHECK(!pool.uses_shader_query_buf);
-   CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) == 0u);
-   CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) == 224u);
+   CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg,
+                                            pool.uses_bc250_ps_vrs_skipped) == 0u);
+   CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg,
+                                         pool.uses_bc250_ps_vrs_skipped) == 224u);
 
    /* Combo 2: (uses_emulated_queries=true, uses_bc250_mesh_hw_wg=false) */
    memset(&pool, 0, sizeof(pool));
@@ -1215,9 +1217,11 @@ test_query_pool_flags_stride_and_offsets(void)
    CHECK(!pool.uses_bc250_mesh_hw_wg);
    CHECK(!pool.uses_ace);
    CHECK(pool.uses_shader_query_buf);
-   CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) ==
+   CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg,
+                                            pool.uses_bc250_ps_vrs_skipped) ==
          RADV_PIPELINE_STAT_EMU_GS_PRIM_BIT);
-   CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) == 240u);
+   CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg,
+                                         pool.uses_bc250_ps_vrs_skipped) == 240u);
 
    /* Combo 3: (uses_emulated_queries=false, uses_bc250_mesh_hw_wg=true) for each leak bit individually */
    const VkQueryPipelineStatisticFlagBits leak_bits[] = {
@@ -1233,10 +1237,12 @@ test_query_pool_flags_stride_and_offsets(void)
       CHECK(pool.uses_bc250_mesh_hw_wg);
       CHECK(!pool.uses_ace);
       CHECK(pool.uses_shader_query_buf);
-      CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) ==
+      CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg,
+                                               pool.uses_bc250_ps_vrs_skipped) ==
             RADV_PIPELINE_STAT_EMU_BC250_HW_WG_BIT);
       CHECK(radv_pipeline_stat_query_hw_wg_offset(block_size, pool.uses_emulated_queries) == 224u);
-      CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) == 240u);
+      CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg,
+                                            pool.uses_bc250_ps_vrs_skipped) == 240u);
    }
 
    /* Combo 4: (uses_emulated_queries=true, uses_bc250_mesh_hw_wg=true) */
@@ -1251,10 +1257,12 @@ test_query_pool_flags_stride_and_offsets(void)
    CHECK(pool.uses_bc250_mesh_hw_wg);
    CHECK(!pool.uses_ace);
    CHECK(pool.uses_shader_query_buf);
-   CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) ==
+   CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg,
+                                            pool.uses_bc250_ps_vrs_skipped) ==
          (RADV_PIPELINE_STAT_EMU_GS_PRIM_BIT | RADV_PIPELINE_STAT_EMU_BC250_HW_WG_BIT));
    CHECK(radv_pipeline_stat_query_hw_wg_offset(block_size, pool.uses_emulated_queries) == 240u);
-   CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) == 256u);
+   CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg,
+                                         pool.uses_bc250_ps_vrs_skipped) == 256u);
 
    /* Standalone MESH_PRIMITIVES_GENERATED_EXT / PRIMITIVES_GENERATED_EXT / TRANSFORM_FEEDBACK_STREAM_EXT */
    const VkQueryType standalone_types[] = {

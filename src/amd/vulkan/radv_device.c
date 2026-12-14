@@ -1455,6 +1455,7 @@ radv_device_init_compiler_info(struct radv_device *device)
             .bc250_bary_no_ref = pdev->bc250_barycentrics &&
                BC250_ENV_BOOL(RADV_BC250_DIAG_BARY_NO_REF, false),
             .bc250_vrs_noop = pdev->bc250_vrs_noop,
+            .bc250_sw_vrs = pdev->bc250_sw_vrs,
             .bc250_mesh_cc_const = pdev->bc250_native_mesh &&
                BC250_ENV_BOOL(RADV_BC250_MESH_CLIPCULL_CONST, true),
             .bc250_mesh_culldist_cull = pdev->bc250_native_mesh &&
