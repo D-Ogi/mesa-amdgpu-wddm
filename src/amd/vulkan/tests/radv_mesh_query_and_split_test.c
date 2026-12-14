@@ -22,8 +22,11 @@
 #include "radv_constants.h"
 #include "radv_nir.h"
 #include "radv_physical_device.h"
+#include "radv_pipeline_query_suspend.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
+
+extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 
 static const nir_shader_compiler_options test_nir_options = {
    .lower_int64_options = 0,
@@ -767,6 +770,249 @@ test_ray_query_bvh_readonly_and_split_mesh(void)
    ralloc_free(fs);
 }
 
+static void
+test_pipeline_query_suspend_abi(void)
+{
+   CHECK(sizeof(Bc250PipelineQuerySuspendProcs) == 16);
+   CHECK(offsetof(Bc250PipelineQuerySuspendProcs, abi_version) == 0);
+   CHECK(offsetof(Bc250PipelineQuerySuspendProcs, reserved) == 4);
+   CHECK(offsetof(Bc250PipelineQuerySuspendProcs, cmd_set_pipeline_query_suspended) == 8);
+
+   PFN_bc250_get_pipeline_query_suspend_procs get_procs =
+      (PFN_bc250_get_pipeline_query_suspend_procs)vk_icdGetInstanceProcAddr(
+         NULL, BC250_PIPELINE_QUERY_SUSPEND_QUERY_NAME);
+   CHECK(get_procs != NULL);
+   CHECK(get_procs == radv_bc250_get_pipeline_query_suspend_procs);
+
+   VkDevice fake_dev = (VkDevice)(uintptr_t)0x5678;
+   Bc250PipelineQuerySuspendProcs procs;
+
+   /* Reject NULL device or NULL out_procs. */
+   memset(&procs, 0, sizeof(procs));
+   procs.abi_version = BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION;
+   CHECK(get_procs(VK_NULL_HANDLE, &procs) == VK_FALSE);
+   CHECK(get_procs(fake_dev, NULL) == VK_FALSE);
+
+   /* Reject mismatched ABI versions. */
+   procs.abi_version = 0u;
+   CHECK(get_procs(fake_dev, &procs) == VK_FALSE);
+   procs.abi_version = BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION + 1u;
+   CHECK(get_procs(fake_dev, &procs) == VK_FALSE);
+
+   /* Accept ABI version 1 and populate entrypoint. */
+   memset(&procs, 0xaa, sizeof(procs));
+   procs.abi_version = BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION;
+   CHECK(get_procs(fake_dev, &procs) == VK_TRUE);
+   CHECK(procs.abi_version == BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION);
+   CHECK(procs.reserved == 0u);
+   CHECK(procs.cmd_set_pipeline_query_suspended == radv_bc250_cmd_set_pipeline_query_suspended);
+
+   /* NULL commandBuffer must be a safe no-op. */
+   procs.cmd_set_pipeline_query_suspended(VK_NULL_HANDLE, VK_TRUE);
+   procs.cmd_set_pipeline_query_suspended(VK_NULL_HANDLE, VK_FALSE);
+}
+
+static nir_shader *
+build_atomic_read_mesh(bool readonly_global, bool add_ubo, bool add_writable_ssbo)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &test_nir_options, "atomic_read_mesh");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+   b.shader->info.mesh.max_vertices_out = 64;
+   b.shader->info.mesh.max_primitives_out = 128;
+
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_array_type(glsl_vec4_type(), 64, 0), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_variable *idx = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 3), 128, 0), "indices");
+   idx->data.location = VARYING_SLOT_PRIMITIVE_INDICES;
+   idx->data.per_primitive = true;
+
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 64), nir_imm_int(&b, 128), nir_undef(&b, 1, 32));
+   nir_def *lane = nir_load_local_invocation_index(&b);
+
+   /* Write-only external atomic (result unused). */
+   nir_global_atomic(&b, 32, nir_imm_int64(&b, 0x200000), nir_imm_int(&b, 1),
+                     .atomic_op = nir_atomic_op_iadd);
+
+   /* Global load: read-only BVH/SRV vs writable storage load. */
+   nir_def *val = nir_load_global(
+      &b, 1, 32, nir_imm_int64(&b, 0x100000), .align_mul = 4,
+      .access = readonly_global ? (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER) : 0);
+
+   if (add_ubo) {
+      nir_def *ubo = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                  .align_mul = 4, .range_base = 0, .range = 16);
+      val = nir_iadd(&b, val, ubo);
+   }
+
+   if (add_writable_ssbo) {
+      nir_def *ssbo = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 4);
+      val = nir_iadd(&b, val, ssbo);
+   }
+
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, pos), lane),
+                   nir_vec4(&b, nir_u2f32(&b, val), nir_imm_float(&b, 0.0f), nir_imm_float(&b, 0.0f),
+                            nir_imm_float(&b, 1.0f)),
+                   0xf);
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, idx), lane),
+                   nir_imm_ivec3(&b, 0, 1, 2), 0x7);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static void
+test_split_mesh_external_atomic_and_readonly_vs_storage_reads(void)
+{
+   nir_shader *fs = build_simple_fs(false, false, false, false);
+   struct radv_bc250_mesh_contract contract;
+   unsigned pieces = 0;
+
+   /* 1. Write-only external atomic + ACCESS_NON_WRITEABLE global load + UBO load: ADMITTED. */
+   nir_shader *mesh_ro = build_atomic_read_mesh(true, true, false);
+   radv_bc250_mesh_contract_init(mesh_ro, &contract);
+   CHECK((contract.memory_effects & RADV_BC250_EXTERNAL_READ) != 0);
+   CHECK((contract.memory_effects & RADV_BC250_STORAGE_READ) == 0);
+   CHECK(radv_bc250_split_mesh(mesh_ro, NULL, fs, true, false, true, false, true, true, 64, 0, &pieces));
+   CHECK(pieces == 2);
+   ralloc_free(mesh_ro);
+
+   /* 2. Write-only external atomic + writable global load: REJECTED. */
+   nir_shader *mesh_rw_global = build_atomic_read_mesh(false, false, false);
+   radv_bc250_mesh_contract_init(mesh_rw_global, &contract);
+   CHECK((contract.memory_effects & RADV_BC250_STORAGE_READ) != 0);
+   CHECK(!radv_bc250_split_mesh(mesh_rw_global, NULL, fs, true, false, true, false, true, true, 64, 0, &pieces));
+   ralloc_free(mesh_rw_global);
+
+   /* 3. Write-only external atomic + writable SSBO load: REJECTED. */
+   nir_shader *mesh_rw_ssbo = build_atomic_read_mesh(true, false, true);
+   radv_bc250_mesh_contract_init(mesh_rw_ssbo, &contract);
+   CHECK((contract.memory_effects & RADV_BC250_STORAGE_READ) != 0);
+   CHECK(!radv_bc250_split_mesh(mesh_rw_ssbo, NULL, fs, true, false, true, false, true, true, 64, 0, &pieces));
+   ralloc_free(mesh_rw_ssbo);
+
+   ralloc_free(fs);
+}
+
+static nir_shader *
+build_cull_generic_mesh(unsigned max_verts, unsigned max_prims, unsigned wg_size, bool read_back_cull)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &test_nir_options, "cull_generic_mesh");
+   b.shader->info.workgroup_size[0] = wg_size;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+   b.shader->info.mesh.max_vertices_out = max_verts;
+   b.shader->info.mesh.max_primitives_out = max_prims;
+
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_array_type(glsl_vec4_type(), max_verts, 0), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_variable *vattr = nir_variable_create(b.shader, nir_var_shader_out,
+                                             glsl_array_type(glsl_vec4_type(), max_verts, 0), "vattr");
+   vattr->data.location = VARYING_SLOT_VAR0;
+
+   nir_variable *idx = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 3), max_prims, 0),
+                                           "indices");
+   idx->data.location = VARYING_SLOT_PRIMITIVE_INDICES;
+   idx->data.per_primitive = true;
+
+   nir_variable *cull = nir_variable_create(b.shader, nir_var_shader_out,
+                                            glsl_array_type(glsl_bool_type(), max_prims, 0), "cull");
+   cull->data.location = VARYING_SLOT_CULL_PRIMITIVE;
+   cull->data.per_primitive = true;
+
+   nir_variable *pattr0 = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_array_type(glsl_vec4_type(), max_prims, 0), "pattr0");
+   pattr0->data.location = VARYING_SLOT_VAR1;
+   pattr0->data.per_primitive = true;
+
+   nir_variable *pattr1 = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_array_type(glsl_vec4_type(), max_prims, 0), "pattr1");
+   pattr1->data.location = VARYING_SLOT_VAR2;
+   pattr1->data.per_primitive = true;
+
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, max_verts), nir_imm_int(&b, max_prims),
+                                      nir_undef(&b, 1, 32));
+   nir_def *lane = nir_load_local_invocation_index(&b);
+
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, pos), lane),
+                   nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f), 0xf);
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, vattr), lane),
+                   nir_imm_vec4(&b, 1.0f, 0.0f, 0.0f, 1.0f), 0xf);
+
+   nir_def *is_odd = nir_i2b(&b, nir_iand_imm(&b, lane, 1));
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, cull), lane), is_odd, 0x1);
+   nir_def *p0_x = nir_imm_float(&b, 1.0f);
+   if (read_back_cull) {
+      nir_def *c = nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, cull), lane));
+      p0_x = nir_b2f32(&b, c);
+   }
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, idx), lane),
+                   nir_imm_ivec3(&b, 0, 1, 2), 0x7);
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, pattr0), lane),
+                   nir_vec4(&b, p0_x, nir_imm_float(&b, 2.0f), nir_imm_float(&b, 3.0f), nir_imm_float(&b, 4.0f)), 0xf);
+   nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, pattr1), lane),
+                   nir_imm_vec4(&b, 5.0f, 6.0f, 7.0f, 8.0f), 0xf);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static void
+test_split_mesh_cull_slice_staging_and_expansion(void)
+{
+   nir_shader *fs = build_simple_fs(false, false, false, false);
+   const struct {
+      unsigned max_verts;
+      unsigned max_prims;
+      unsigned expected_pieces;
+      unsigned full_prim_bytes;
+   } cases[] = {
+      {128, 126, 2, 126 * (12 + 4 + 32)},
+      {256, 222, 4, 222 * (12 + 4 + 32)},
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
+      for (unsigned par = 0; par < 2; par++) {
+         nir_shader *mesh = build_cull_generic_mesh(cases[c].max_verts, cases[c].max_prims, 64, false);
+         unsigned pieces = 0;
+         CHECK(radv_bc250_split_mesh(mesh, NULL, fs, true, false, true, par != 0, true, true, 63, 0, &pieces));
+         CHECK(pieces == cases[c].expected_pieces);
+         nir_validate_shader(mesh, "cull_slice_split");
+         /* Slice-sized shared staging must be far smaller than full declared-length arrays. */
+         CHECK(mesh->info.shared_size < cases[c].full_prim_bytes);
+         CHECK(mesh->info.shared_size < 4096);
+
+         bool over_budget = false;
+         bool dead_shared = false;
+         bool compact_map = false;
+         uint32_t index_staging[4] = {0};
+         CHECK(radv_bc250_expand_primitive_attributes(mesh, fs, false, true, 0, &over_budget, &dead_shared,
+                                                      index_staging, &compact_map, true));
+         CHECK(!over_budget);
+         nir_validate_shader(mesh, "cull_slice_expand");
+         ralloc_free(mesh);
+      }
+   }
+
+   /* Fallback path when shader reads back cull output: still splits and validates cleanly. */
+   nir_shader *mesh_rb = build_cull_generic_mesh(128, 126, 64, true);
+   unsigned pieces = 0;
+   CHECK(radv_bc250_split_mesh(mesh_rb, NULL, fs, true, false, true, true, true, true, 63, 0, &pieces));
+   CHECK(pieces == 2);
+   CHECK(mesh_rb->info.shared_size >= 126 * (12 + 4 + 32));
+   nir_validate_shader(mesh_rb, "cull_fallback_split");
+   ralloc_free(mesh_rb);
+
+   ralloc_free(fs);
+}
+
 int
 main(void)
 {
@@ -777,6 +1023,9 @@ main(void)
    test_split_mesh_primid_with_amplification();
    test_split_mesh_pieces_above_5_and_task_grid_fold();
    test_ray_query_bvh_readonly_and_split_mesh();
+   test_pipeline_query_suspend_abi();
+   test_split_mesh_external_atomic_and_readonly_vs_storage_reads();
+   test_split_mesh_cull_slice_staging_and_expansion();
    glsl_type_singleton_decref();
 
    printf("radv_mesh_query_and_split_test: %u checks, %u failures\n", checks, failures);

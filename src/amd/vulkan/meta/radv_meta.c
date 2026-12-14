@@ -19,16 +19,18 @@ radv_suspend_queries(struct radv_meta_saved_state *state, struct radv_cmd_buffer
 {
    const uint32_t num_pipeline_stat_queries = radv_get_num_pipeline_stat_queries(cmd_buffer);
 
-   if (num_pipeline_stat_queries > 0) {
-      cmd_buffer->state.flush_bits &= ~AC_BARRIER_PIPELINESTAT_START;
-      cmd_buffer->state.flush_bits |= AC_BARRIER_PIPELINESTAT_STOP;
-   }
+   if (!cmd_buffer->state.external_query_suspend_depth) {
+      if (num_pipeline_stat_queries > 0) {
+         cmd_buffer->state.flush_bits &= ~AC_BARRIER_PIPELINESTAT_START;
+         cmd_buffer->state.flush_bits |= AC_BARRIER_PIPELINESTAT_STOP;
+      }
 
-   /* Pipeline statistics queries. */
-   if (cmd_buffer->state.active_pipeline_queries > 0) {
-      state->active_emulated_pipeline_queries = cmd_buffer->state.active_emulated_pipeline_queries;
-      cmd_buffer->state.active_emulated_pipeline_queries = 0;
-      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
+      /* Pipeline statistics queries. */
+      if (cmd_buffer->state.active_pipeline_queries > 0) {
+         state->active_emulated_pipeline_queries = cmd_buffer->state.active_emulated_pipeline_queries;
+         cmd_buffer->state.active_emulated_pipeline_queries = 0;
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
+      }
    }
 
    /* Occlusion queries. */
@@ -64,15 +66,17 @@ radv_resume_queries(const struct radv_meta_saved_state *state, struct radv_cmd_b
 {
    const uint32_t num_pipeline_stat_queries = radv_get_num_pipeline_stat_queries(cmd_buffer);
 
-   if (num_pipeline_stat_queries > 0) {
-      cmd_buffer->state.flush_bits &= ~AC_BARRIER_PIPELINESTAT_STOP;
-      cmd_buffer->state.flush_bits |= AC_BARRIER_PIPELINESTAT_START;
-   }
+   if (!cmd_buffer->state.external_query_suspend_depth) {
+      if (num_pipeline_stat_queries > 0) {
+         cmd_buffer->state.flush_bits &= ~AC_BARRIER_PIPELINESTAT_STOP;
+         cmd_buffer->state.flush_bits |= AC_BARRIER_PIPELINESTAT_START;
+      }
 
-   /* Pipeline statistics queries. */
-   if (cmd_buffer->state.active_pipeline_queries > 0) {
-      cmd_buffer->state.active_emulated_pipeline_queries = state->active_emulated_pipeline_queries;
-      cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
+      /* Pipeline statistics queries. */
+      if (cmd_buffer->state.active_pipeline_queries > 0) {
+         cmd_buffer->state.active_emulated_pipeline_queries = state->active_emulated_pipeline_queries;
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
+      }
    }
 
    /* Occlusion queries. */
@@ -110,6 +114,7 @@ radv_meta_begin(struct radv_cmd_buffer *cmd_buffer)
    for (unsigned i = 0; i <= MESA_SHADER_MESH; i++)
       state->old_shader_objs[i] = cmd_buffer->state.shader_objs[i];
 
+   state->active_emulated_pipeline_queries = 0;
    state->active_occlusion_queries = 0;
    state->active_emulated_prims_gen_queries = 0;
    state->active_emulated_prims_xfb_queries = 0;

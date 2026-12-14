@@ -2202,6 +2202,10 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
       if (staging_bytes > 28 * 1024) {
          if (over_budget)
             *over_budget = true;
+         if (BC250_GETENV(BC250_TRACE_COMPILE))
+            fprintf(stderr, "BC250 expand over budget: shared=%u staging=%u V=%u P=%u\n",
+                    mesh->info.shared_size, staging_bytes, logical_vertices,
+                    mesh->info.mesh.max_primitives_out);
          return false;
       }
       source[count++] = var;
@@ -3232,8 +3236,11 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
     * write-only: it runs in the first piece only, exactly once per original
     * workgroup, with the operands that piece computes like the original
     * body. That holds only while no piece can observe it: refuse any body
-    * that also reads external memory (another piece may or may not see the
-    * first piece's write; bindings may alias).
+    * that reads storage memory (an image load, or an SSBO or global load that
+    * is not ACCESS_NON_WRITEABLE). UBO, sampled texture, and
+    * ACCESS_NON_WRITEABLE BVH/SRV loads are read-only bindings and cannot
+    * alias a write-only UAV atomic (matching external_stores below and
+    * bc250_fs_order_independent).
     *
     * RADV_BC250_MESH_SPLIT_STORES: a non-atomic image store is guarded the
     * same way, so it also runs exactly once per original workgroup, with the
@@ -3244,7 +3251,6 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
     */
    const bool split_stores = BC250_ENV_BOOL_P(RADV_BC250_MESH_SPLIT_STORES, false);
    bool external_atomics = false, external_stores = false;
-   const bool reads_external = contract.memory_effects & RADV_BC250_EXTERNAL_READ;
    const bool reads_storage = contract.memory_effects & RADV_BC250_STORAGE_READ;
    nir_foreach_function_impl(impl, mesh) {
       nir_foreach_block(block, impl) {
@@ -3302,8 +3308,8 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
          }
       }
    }
-   if (external_atomics && reads_external)
-      return bc250_split_reject("external atomic with external memory reads");
+   if (external_atomics && reads_storage)
+      return bc250_split_reject("external atomic with storage memory reads");
    if (external_stores && reads_storage)
       return bc250_split_reject("image store with storage memory reads");
 
@@ -3466,6 +3472,61 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
       old_cull->data.compact = false;
    }
    nir_fixup_deref_modes(mesh);
+
+   /* Simple per-primitive stores (and nested per-primitive stores when enabled)
+    * can target this slice directly. When old_cull is present, stage only the
+    * limit-sized slice in shared memory before compaction instead of keeping
+    * the full declared-length arrays in LDS. Keep the old full-array staging
+    * path when the shader reads or copies its per-primitive outputs. */
+   bool slice_stores = true;
+   /* RADV_BC250_MESH_NESTED_SLICE (default 0): stores into struct/array members of a primitive
+    * (e.g. loc[prim].elements[i] = v) also target the slice, so the full-size per-primitive
+    * arrays are never kept in LDS. */
+   const bool nested_slice = BC250_ENV_BOOL_P(RADV_BC250_MESH_NESTED_SLICE, false);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+         if (in->intrinsic != nir_intrinsic_store_deref &&
+             in->intrinsic != nir_intrinsic_load_deref &&
+             in->intrinsic != nir_intrinsic_copy_deref)
+            continue;
+         unsigned sources = in->intrinsic == nir_intrinsic_copy_deref ? 2 : 1;
+         for (unsigned j = 0; j < sources; j++) {
+            nir_deref_instr *d = nir_src_as_deref(in->src[j]);
+            nir_variable *var = nir_deref_instr_get_variable(d);
+            bool selected = var == old_indices || (old_cull && var == old_cull);
+            for (unsigned i = 0; i < attr_count; i++)
+               selected |= var == old_attrs[i];
+            const bool simple = d->deref_type == nir_deref_type_array &&
+                                nir_deref_instr_parent(d)->deref_type == nir_deref_type_var;
+            const bool nested = (nested_slice || compact_lds) && bc250_slice_prim_deref(d);
+            if (selected && (in->intrinsic != nir_intrinsic_store_deref || !(simple || nested)))
+               slice_stores = false;
+         }
+      }
+   }
+
+   nir_variable *slice_indices = NULL;
+   nir_variable *slice_cull = NULL;
+   nir_variable *slice_attrs[128] = {0};
+   if (old_cull && slice_stores) {
+      slice_indices = nir_variable_create(mesh, nir_var_mem_shared,
+                                          glsl_array_type(glsl_get_array_element(old_indices->type), limit, 0),
+                                          "bc250_slice_indices");
+      slice_cull = nir_variable_create(mesh, nir_var_mem_shared,
+                                       glsl_array_type(glsl_get_array_element(old_cull->type), limit, 0),
+                                       "bc250_slice_cull");
+      for (unsigned i = 0; i < attr_count; i++) {
+         slice_attrs[i] = nir_variable_create(mesh, nir_var_mem_shared,
+                                              glsl_array_type(glsl_get_array_element(old_attrs[i]->type), limit, 0),
+                                              "bc250_slice_attr");
+      }
+   }
+
+   const unsigned wg_size = MAX2(1u, mesh->info.workgroup_size[0] * mesh->info.workgroup_size[1] *
+                                     mesh->info.workgroup_size[2]);
    nir_variable *count = nir_variable_create(mesh, nir_var_mem_shared, glsl_uint_type(), "bc250_split_count");
    nir_variable *vertex_count = old_cull ?
       nir_variable_create(mesh, nir_var_mem_shared, glsl_uint_type(), "bc250_split_vertex_count") : NULL;
@@ -3480,6 +3541,27 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
    if (vertex_count)
       nir_store_var(&b, vertex_count, nir_imm_int(&b, 0), 1);
    nir_pop_if(&b, NULL);
+   if (slice_cull) {
+      /* Zero-initialize slice_cull[0..limit-1] across workgroup lanes and synchronize
+       * before the shader body writes any cull flags. */
+      nir_variable *init_idx = nir_local_variable_create(impl, glsl_uint_type(), "bc250_slice_cull_init");
+      nir_store_var(&b, init_idx, lane, 1);
+      nir_push_loop(&b);
+      nir_def *idx = nir_load_var(&b, init_idx);
+      nir_push_if(&b, nir_uge_imm(&b, idx, limit));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      const struct glsl_type *cull_elem = glsl_get_array_element(slice_cull->type);
+      nir_def *cull_zero = glsl_type_is_boolean(cull_elem)
+         ? nir_imm_false(&b)
+         : nir_imm_zero(&b, glsl_get_vector_elements(cull_elem), glsl_get_bit_size(cull_elem));
+      nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, slice_cull), idx),
+                      cull_zero, BITFIELD_MASK(glsl_get_vector_elements(cull_elem)));
+      nir_store_var(&b, init_idx, nir_iadd_imm(&b, idx, wg_size), 1);
+      nir_pop_loop(&b, NULL);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   }
 
    if (external_atomics || external_stores) {
       /* Write-only external atomics and image stores run in the first piece (base 0) only. */
@@ -3537,38 +3619,7 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
             nir_src_rewrite(&in->src[1], pc);
       }
    }
-   /* Simple per-primitive stores can target this slice directly. Keep the
-    * old staging/copy path for reads, copies, nested dereferences and culling. */
-   bool slice_stores = !old_cull;
-   /* RADV_BC250_MESH_NESTED_SLICE (default 0): stores into struct/array members of a primitive
-    * (e.g. loc[prim].elements[i] = v) also target the slice, so the full-size per-primitive
-    * arrays are never kept in LDS. */
-   const bool nested_slice = BC250_ENV_BOOL_P(RADV_BC250_MESH_NESTED_SLICE, false);
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_intrinsic)
-            continue;
-         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-         if (in->intrinsic != nir_intrinsic_store_deref &&
-             in->intrinsic != nir_intrinsic_load_deref &&
-             in->intrinsic != nir_intrinsic_copy_deref)
-            continue;
-         unsigned sources = in->intrinsic == nir_intrinsic_copy_deref ? 2 : 1;
-         for (unsigned j = 0; j < sources; j++) {
-            nir_deref_instr *d = nir_src_as_deref(in->src[j]);
-            nir_variable *var = nir_deref_instr_get_variable(d);
-            bool selected = var == old_indices;
-            for (unsigned i = 0; i < attr_count; i++)
-               selected |= var == old_attrs[i];
-            const bool simple = d->deref_type == nir_deref_type_array &&
-                                nir_deref_instr_parent(d)->deref_type == nir_deref_type_var;
-            const bool nested = nested_slice && bc250_slice_prim_deref(d);
-            if (selected && (in->intrinsic != nir_intrinsic_store_deref || !(simple || nested)))
-               slice_stores = false;
-         }
-      }
-   }
-   if (slice_stores && output_regions) {
+   if (slice_stores && output_regions && !old_cull) {
       nir_variable *sources[129], *targets[129];
       sources[0] = old_indices; targets[0] = indices;
       for (unsigned i = 0; i < attr_count; i++) {
@@ -3586,9 +3637,15 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
                continue;
             nir_deref_instr *d = nir_src_as_deref(in->src[0]);
             nir_variable *var = nir_deref_instr_get_variable(d);
-            nir_variable *target = var == old_indices ? indices : NULL;
-            for (unsigned i = 0; i < attr_count; i++)
-               if (var == old_attrs[i]) target = new_attrs[i];
+            nir_variable *target = NULL;
+            if (var == old_indices)
+               target = old_cull ? slice_indices : indices;
+            else if (old_cull && var == old_cull)
+               target = slice_cull;
+            else {
+               for (unsigned i = 0; i < attr_count; i++)
+                  if (var == old_attrs[i]) target = old_cull ? slice_attrs[i] : new_attrs[i];
+            }
             if (!target)
                continue;
             b.cursor = nir_before_instr(instr);
@@ -3619,15 +3676,16 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
        * its index tuple. Required expansion later moves these temporary output
        * writes to shared staging; actual exports follow the final output count.
        */
-      const unsigned wg_size = mesh->info.workgroup_size[0] * mesh->info.workgroup_size[1] *
-                               mesh->info.workgroup_size[2];
+      nir_variable *cull_src = slice_stores ? slice_cull : old_cull;
+      nir_variable *indices_src = slice_stores ? slice_indices : old_indices;
+      nir_variable **attrs_src = slice_stores ? slice_attrs : old_attrs;
       if (parallel_cull && wg_size >= limit) {
          nir_variable *ranks = nir_variable_create(mesh, nir_var_mem_shared,
             glsl_array_type(glsl_uint_type(), limit, 0), "bc250_cull_prefix");
          nir_push_if(&b, nir_ult_imm(&b, lane, limit));
          nir_push_if(&b, nir_ult(&b, lane, pc));
-         nir_def *flag = nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, old_cull),
-                                                               nir_iadd(&b, base, lane)));
+         nir_def *flag_idx = slice_stores ? lane : nir_iadd(&b, base, lane);
+         nir_def *flag = nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, cull_src), flag_idx));
          nir_def *live = nir_b2i32(&b, radv_bc250_primitive_survives(&b,
             radv_bc250_primitive_make(NULL, flag, NULL)));
          nir_push_else(&b, NULL);
@@ -3662,17 +3720,17 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
                         .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
          }
          nir_push_if(&b, nir_ult(&b, lane, pc));
-         nir_def *original = nir_iadd(&b, base, lane);
-         flag = nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, old_cull), original));
-         struct radv_bc250_primitive primitive = radv_bc250_primitive_make(NULL, flag, original);
+         nir_def *src_idx = slice_stores ? lane : nir_iadd(&b, base, lane);
+         flag = nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, cull_src), src_idx));
+         struct radv_bc250_primitive primitive = radv_bc250_primitive_make(NULL, flag, src_idx);
          nir_push_if(&b, radv_bc250_primitive_survives(&b, primitive));
          nir_def *dst = nir_iadd_imm(&b, nir_load_deref(&b,
             nir_build_deref_array(&b, nir_build_deref_var(&b, ranks), lane)), -1);
          nir_copy_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, indices), dst),
-                       nir_build_deref_array(&b, nir_build_deref_var(&b, old_indices), original));
+                       nir_build_deref_array(&b, nir_build_deref_var(&b, indices_src), src_idx));
          for (unsigned i = 0; i < attr_count; i++)
             nir_copy_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, new_attrs[i]), dst),
-                          nir_build_deref_array(&b, nir_build_deref_var(&b, old_attrs[i]), primitive.attributes));
+                          nir_build_deref_array(&b, nir_build_deref_var(&b, attrs_src[i]), primitive.attributes));
          nir_pop_if(&b, NULL);
          nir_pop_if(&b, NULL);
          nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
@@ -3690,16 +3748,16 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
       nir_push_if(&b, nir_uge(&b, p, pc));
       nir_jump(&b, nir_jump_break);
       nir_pop_if(&b, NULL);
-      nir_def *original = nir_iadd(&b, base, p);
-      nir_def *culled = nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, old_cull), original));
-      struct radv_bc250_primitive primitive = radv_bc250_primitive_make(NULL, culled, original);
+      nir_def *src_idx = slice_stores ? p : nir_iadd(&b, base, p);
+      nir_def *culled = nir_load_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, cull_src), src_idx));
+      struct radv_bc250_primitive primitive = radv_bc250_primitive_make(NULL, culled, src_idx);
       nir_push_if(&b, radv_bc250_primitive_survives(&b, primitive));
       nir_def *dst = nir_load_var(&b, dst_cursor);
       nir_copy_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, indices), dst),
-                    nir_build_deref_array(&b, nir_build_deref_var(&b, old_indices), original));
+                    nir_build_deref_array(&b, nir_build_deref_var(&b, indices_src), src_idx));
       for (unsigned i = 0; i < attr_count; i++) {
          nir_copy_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, new_attrs[i]), dst),
-                       nir_build_deref_array(&b, nir_build_deref_var(&b, old_attrs[i]), primitive.attributes));
+                       nir_build_deref_array(&b, nir_build_deref_var(&b, attrs_src[i]), primitive.attributes));
       }
       nir_store_var(&b, dst_cursor, nir_iadd_imm(&b, dst, 1), 1);
       nir_pop_if(&b, NULL);

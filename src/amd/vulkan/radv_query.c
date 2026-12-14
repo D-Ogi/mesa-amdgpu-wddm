@@ -24,6 +24,7 @@
 #include "radv_cs.h"
 #include "radv_entrypoints.h"
 #include "radv_perfcounter.h"
+#include "radv_pipeline_query_suspend.h"
 #include "radv_query.h"
 #include "radv_sdma.h"
 #include "sid.h"
@@ -675,6 +676,8 @@ radv_begin_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_q
             radv_get_pipelinestat_query_offset(VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
 
          gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
+         radeon_check_space(device->ws, cs->b, 6);
+         ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + task_invoc_offset + 4, 0x80000000);
       }
 
       /* Record that the command buffer needs GDS only when GDS is actually used. */
@@ -768,6 +771,8 @@ radv_end_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_que
             radv_get_pipelinestat_query_offset(VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
 
          gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
+         radeon_check_space(device->ws, cs->b, 6);
+         ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + task_invoc_offset + 4, 0x80000000);
       }
 
       cmd_buffer->state.active_emulated_pipeline_queries--;
@@ -2915,4 +2920,80 @@ radv_CmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer commandBuffer, 
    }
 
    assert(cs->b->cdw <= cdw_max);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+radv_bc250_cmd_set_pipeline_query_suspended(VkCommandBuffer commandBuffer, VkBool32 suspended)
+{
+   if (!commandBuffer)
+      return;
+
+   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+
+   if (suspended) {
+      if (cmd_buffer->state.external_query_suspend_depth == UINT32_MAX)
+         return;
+
+      if (cmd_buffer->state.external_query_suspend_depth++ == 0) {
+         if (radv_get_num_pipeline_stat_queries(cmd_buffer) > 0) {
+            /* Drain prior user shader waves before stopping hardware pipeline stats.
+             * ac_gfx10_emit_barrier emits PIPELINESTAT_STOP before SYNC_*, so the
+             * wave wait and PIPELINESTAT_STOP must be separate cache flushes. */
+            cmd_buffer->state.flush_bits |=
+               AC_BARRIER_SYNC_CS | (cmd_buffer->qf == RADV_QUEUE_GENERAL ? (AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS) : 0);
+            radv_emit_cache_flush(cmd_buffer, false);
+
+            cmd_buffer->state.flush_bits &= ~AC_BARRIER_PIPELINESTAT_START;
+            cmd_buffer->state.flush_bits |= AC_BARRIER_PIPELINESTAT_STOP;
+            radv_emit_cache_flush(cmd_buffer, false);
+            cmd_buffer->state.external_query_suspended_hw = true;
+         }
+
+         if (cmd_buffer->state.active_pipeline_queries > 0 &&
+             cmd_buffer->state.active_emulated_pipeline_queries > 0) {
+            cmd_buffer->state.external_saved_emulated_pipeline_queries =
+               cmd_buffer->state.active_emulated_pipeline_queries;
+            cmd_buffer->state.active_emulated_pipeline_queries = 0;
+            cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
+         }
+      }
+   } else {
+      if (cmd_buffer->state.external_query_suspend_depth == 0)
+         return;
+
+      if (--cmd_buffer->state.external_query_suspend_depth == 0) {
+         if (cmd_buffer->state.external_saved_emulated_pipeline_queries) {
+            cmd_buffer->state.active_emulated_pipeline_queries =
+               cmd_buffer->state.external_saved_emulated_pipeline_queries;
+            cmd_buffer->state.external_saved_emulated_pipeline_queries = 0;
+            cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
+         }
+
+         if (cmd_buffer->state.external_query_suspended_hw) {
+            cmd_buffer->state.external_query_suspended_hw = false;
+            if (radv_get_num_pipeline_stat_queries(cmd_buffer) > 0) {
+               /* Drain internal meta shader waves before re-enabling hardware pipeline stats. */
+               cmd_buffer->state.flush_bits |=
+                  AC_BARRIER_SYNC_CS |
+                  (cmd_buffer->qf == RADV_QUEUE_GENERAL ? (AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS) : 0);
+               radv_emit_cache_flush(cmd_buffer, false);
+
+               cmd_buffer->state.flush_bits &= ~AC_BARRIER_PIPELINESTAT_STOP;
+               cmd_buffer->state.flush_bits |= AC_BARRIER_PIPELINESTAT_START;
+               radv_emit_cache_flush(cmd_buffer, false);
+            }
+         }
+      }
+   }
+}
+
+VKAPI_ATTR VkBool32 VKAPI_CALL
+radv_bc250_get_pipeline_query_suspend_procs(VkDevice _device, Bc250PipelineQuerySuspendProcs *out_procs)
+{
+   if (!_device || !out_procs || out_procs->abi_version != BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION)
+      return VK_FALSE;
+
+   out_procs->reserved = 0;
+   out_procs->cmd_set_pipeline_query_suspended = radv_bc250_cmd_set_pipeline_query_suspended;
+   return VK_TRUE;
 }

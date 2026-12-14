@@ -380,6 +380,9 @@ struct radv_cmd_state {
    unsigned active_prims_xfb_queries;
    unsigned active_emulated_prims_gen_queries;
    unsigned active_emulated_prims_xfb_queries;
+   uint32_t external_query_suspend_depth;
+   uint32_t external_saved_emulated_pipeline_queries;
+   bool external_query_suspended_hw;
 
    uint32_t primitive_restart_index;
 

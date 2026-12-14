@@ -31,6 +31,7 @@
 #include "radv_bc250_memory.h"
 #include "radv_bc250_surface.h"
 #include "radv_rtas_tools_vis.h"
+#include "radv_pipeline_query_suspend.h"
 #include "radv_device.h"
 #include "radv_device_memory.h"
 
@@ -737,6 +738,8 @@ radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_get_image_surface;
    if (!_instance && pName && !strcmp(pName, BC250_RTAS_TOOLS_VISUALIZATION_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_rtas_tools_visualization_procs;
+   if (!_instance && pName && !strcmp(pName, BC250_PIPELINE_QUERY_SUSPEND_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_get_pipeline_query_suspend_procs;
    VK_FROM_HANDLE(vk_instance, instance, _instance);
    return vk_instance_get_proc_addr(instance, &radv_instance_entrypoints, pName);
 }

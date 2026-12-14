@@ -12418,6 +12418,10 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    uint32_t active_pipeline_queries_save = cmd_buffer->state.active_pipeline_queries;
    uint32_t active_emulated_pipeline_queries_save = cmd_buffer->state.active_emulated_pipeline_queries;
    uint32_t active_occlusion_queries_save = cmd_buffer->state.active_occlusion_queries;
+   uint64_t shader_query_buf_va_save = cmd_buffer->state.shader_query_buf_va;
+   uint32_t external_query_suspend_depth_save = cmd_buffer->state.external_query_suspend_depth;
+   uint32_t external_saved_emulated_pipeline_queries_save = cmd_buffer->state.external_saved_emulated_pipeline_queries;
+   bool external_query_suspended_hw_save = cmd_buffer->state.external_query_suspended_hw;
    bool cp_dma_realignment_busy = cmd_buffer->state.cp_dma_realignment_is_busy;
    uint32_t perfect_occlusion_queries_enabled_save = cmd_buffer->state.perfect_occlusion_queries_enabled;
    bool uses_draw_indirect = cmd_buffer->state.uses_draw_indirect;
@@ -12438,6 +12442,10 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    cmd_buffer->state.active_pipeline_queries = active_pipeline_queries_save;
    cmd_buffer->state.active_emulated_pipeline_queries = active_emulated_pipeline_queries_save;
    cmd_buffer->state.active_occlusion_queries = active_occlusion_queries_save;
+   cmd_buffer->state.shader_query_buf_va = shader_query_buf_va_save;
+   cmd_buffer->state.external_query_suspend_depth = external_query_suspend_depth_save;
+   cmd_buffer->state.external_saved_emulated_pipeline_queries = external_saved_emulated_pipeline_queries_save;
+   cmd_buffer->state.external_query_suspended_hw = external_query_suspended_hw_save;
    cmd_buffer->state.cp_dma_realignment_is_busy = cp_dma_realignment_busy;
    cmd_buffer->state.perfect_occlusion_queries_enabled = perfect_occlusion_queries_enabled_save;
    cmd_buffer->state.uses_draw_indirect = uses_draw_indirect;

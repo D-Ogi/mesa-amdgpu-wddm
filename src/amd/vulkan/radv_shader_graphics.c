@@ -2790,7 +2790,11 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       if (!bc250_expanded && (stages[MESA_SHADER_MESH].bc250_split_mesh ||
                               radv_bc250_mesh_needs_expansion(bc250_mesh))) {
          if (stages[MESA_SHADER_MESH].bc250_split_mesh)
-            fprintf(stderr, "BC250 mesh split rejected: required vertex expansion unavailable\n");
+            fprintf(stderr,
+                    "BC250 mesh split rejected: required vertex expansion unavailable "
+                    "(shared=%u V=%u P=%u over_budget=%u)\n",
+                    bc250_mesh->info.shared_size, bc250_mesh->info.mesh.max_vertices_out,
+                    bc250_mesh->info.mesh.max_primitives_out, bc250_over_budget);
          /* Output staging over the LDS budget: smaller pieces stage less. */
          stages[MESA_SHADER_MESH].bc250_lds_refused = bc250_over_budget;
          return VK_ERROR_FEATURE_NOT_PRESENT;
