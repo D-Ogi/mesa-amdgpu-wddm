@@ -27,8 +27,11 @@
 /* Push data of VK_EXT_descriptor_heap (maxPushDataSize). Push constants and push data are one space of the command
  * buffer, so it has this size, and push constants (maxPushConstantsSize) use the first MAX_PUSH_CONSTANTS_SIZE bytes
  * of it.
+ * A D3D12 driver must accept root signatures of up to 128 DWORDs: 64 for the application and up to 64 more that the
+ * system adds for instrumentation. A D3D12 implementation on descriptor heaps keeps the root arguments in push data,
+ * so the push data holds 512 bytes.
  */
-#define MAX_PUSH_DATA_SIZE             MAX_PUSH_CONSTANTS_SIZE
+#define MAX_PUSH_DATA_SIZE             512
 #if MAX_PUSH_DATA_SIZE < MAX_PUSH_CONSTANTS_SIZE
 #error "maxPushDataSize must be at least maxPushConstantsSize"
 #endif

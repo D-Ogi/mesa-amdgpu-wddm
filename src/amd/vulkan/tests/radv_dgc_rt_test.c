@@ -7,6 +7,10 @@
  *    sets need_upload = true while RT shaders use 0 or fewer push constants.
  * 3. radv_prepare_dgc_rt clamps *upload_size to at least 16 before radv_cmd_buffer_upload_alloc
  *    across GFX10-GFX13 so push_constant_mask == 0 on a fresh cmdbuf never requests a 0-byte alloc.
+ * 4. The push map of a layout whose tokens write push data past the push constants (a D3D12 root
+ *    signature of 128 DWORDs): radv_dgc_init_push_map records dwords 96 to 127 without aliasing them
+ *    to dwords 32 to 63, the copy of the command buffer's push data skips exactly the dwords that a
+ *    token writes, the token stores reach them, and only the first 64 dwords can be inline.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -620,11 +624,138 @@ test_prepare_dgc_rt_min_upload_size(void)
    printf("ok  test_prepare_dgc_rt_min_upload_size (GFX10/10.3/11/12/13)\n");
 }
 
+/* A layout whose tokens write the push data of a root signature of 128 DWORDs past the push constants: a push data
+ * token at bytes 384 to 391 (dwords 96 and 97, values at bytes 8 and 12 of the sequence), one at bytes 0 to 3
+ * (dword 0, value at byte 0) and the sequence index at bytes 504 to 507 (dword 126). The dwords 32, 33 and 62 are
+ * the dwords that 96, 97 and 126 become in a map of 64 bits.
+ */
+static void
+init_root_signature_layout(struct radv_indirect_command_layout *layout,
+                           struct vk_indirect_command_push_constant_layout *pcs)
+{
+   memset(layout, 0, sizeof(*layout));
+   pcs[0] = (struct vk_indirect_command_push_constant_layout){.dst_offset_B = 384, .src_offset_B = 8, .size_B = 8};
+   pcs[1] = (struct vk_indirect_command_push_constant_layout){.dst_offset_B = 0, .src_offset_B = 0, .size_B = 4};
+   layout->vk.n_pc_layouts = 2;
+   layout->vk.pc_layouts = pcs;
+   layout->vk.dgc_info = BITFIELD_BIT(MESA_VK_DGC_PC) | BITFIELD_BIT(MESA_VK_DGC_SI);
+   layout->vk.si_layout.dst_offset_B = 504;
+   layout->vk.si_layout.size_B = 4;
+   radv_dgc_init_push_map(layout);
+}
+
+static bool
+push_map_has(const BITSET_WORD *map, unsigned dw)
+{
+   return dw < RADV_DGC_PUSH_DWORDS && BITSET_TEST(map, dw);
+}
+
+static void
+test_dgc_push_map_past_push_constants(void)
+{
+   CHECK(RADV_DGC_PUSH_DWORDS >= ROOT_SIGNATURE_DWORDS);
+
+   struct radv_indirect_command_layout layout;
+   struct vk_indirect_command_push_constant_layout pcs[2];
+   init_root_signature_layout(&layout, pcs);
+
+   CHECK(push_map_has(layout.push_constant_mask, 0));
+   CHECK(push_map_has(layout.push_constant_mask, 96));
+   CHECK(push_map_has(layout.push_constant_mask, 97));
+   CHECK(push_map_has(layout.push_constant_mask, 126));
+   CHECK(!push_map_has(layout.push_constant_mask, 32));
+   CHECK(!push_map_has(layout.push_constant_mask, 33));
+   CHECK(!push_map_has(layout.push_constant_mask, 62));
+   CHECK(!push_map_has(layout.push_constant_mask, 98));
+   CHECK(push_map_has(layout.sequence_index_mask, 126));
+   CHECK(!push_map_has(layout.sequence_index_mask, 62));
+   CHECK(!push_map_has(layout.sequence_index_mask, 96));
+   if (RADV_DGC_PUSH_DWORDS >= ROOT_SIGNATURE_DWORDS) {
+      CHECK(layout.push_constant_offsets[96] == 8);
+      CHECK(layout.push_constant_offsets[97] == 12);
+   }
+   CHECK(layout.push_constant_offsets[32] == 0);
+
+   /* Only dword 0 can be an inline push constant: the inline SGPR writes and their command size count it alone. */
+   CHECK(radv_dgc_push_map_inline(layout.push_constant_mask) == BITFIELD64_BIT(0));
+
+   printf("ok  test_dgc_push_map_past_push_constants\n");
+}
+
+/* The value of dgc_push_map_test for a constant dword, folded. */
+static bool
+fold_push_map_test(const BITSET_WORD *map, unsigned dw)
+{
+   const nir_shader_compiler_options nir_options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &nir_options, "dgc_push_map_test");
+   nir_store_global(&b, nir_b2i32(&b, dgc_push_map_test(&b, map, nir_imm_int(&b, dw))), nir_imm_int64(&b, 0x1000),
+                    .align_mul = 4);
+
+   bool progress;
+   do {
+      progress = false;
+      progress |= nir_opt_constant_folding(b.shader);
+      progress |= nir_opt_dce(b.shader);
+   } while (progress);
+
+   bool value = false;
+   nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_store_global)
+            continue;
+         nir_src *src = &nir_instr_as_intrinsic(instr)->src[0];
+         CHECK(nir_src_is_const(*src));
+         value = nir_src_is_const(*src) && nir_src_as_uint(*src) != 0;
+      }
+   }
+   ralloc_free(b.shader);
+   return value;
+}
+
+static void
+test_dgc_push_data_copy_and_tokens(void)
+{
+   struct radv_indirect_command_layout layout;
+   struct vk_indirect_command_push_constant_layout pcs[2];
+   init_root_signature_layout(&layout, pcs);
+
+   /* The copy of the command buffer's push data skips exactly the dwords that a token writes. */
+   CHECK(fold_push_map_test(layout.push_constant_mask, 0));
+   CHECK(fold_push_map_test(layout.push_constant_mask, 96));
+   CHECK(fold_push_map_test(layout.push_constant_mask, 97));
+   CHECK(fold_push_map_test(layout.push_constant_mask, 126));
+   CHECK(!fold_push_map_test(layout.push_constant_mask, 1));
+   CHECK(!fold_push_map_test(layout.push_constant_mask, 32));
+   CHECK(!fold_push_map_test(layout.push_constant_mask, 33));
+   CHECK(!fold_push_map_test(layout.push_constant_mask, 62));
+   CHECK(!fold_push_map_test(layout.push_constant_mask, 64));
+   CHECK(!fold_push_map_test(layout.push_constant_mask, 95));
+   CHECK(!fold_push_map_test(layout.push_constant_mask, 127));
+
+   /* A shader that reads all 128 dwords: the tokens write dwords 0, 96, 97 and 126 of the upload. */
+   BITSET_DECLARE(written, ROOT_SIGNATURE_DWORDS);
+   CHECK(count_dgc_token_stores(&layout, ROOT_SIGNATURE_DWORDS, written) == 4);
+   CHECK(BITSET_TEST(written, 0) && BITSET_TEST(written, 96) && BITSET_TEST(written, 97) &&
+         BITSET_TEST(written, 126));
+   CHECK(!BITSET_TEST(written, 32) && !BITSET_TEST(written, 33) && !BITSET_TEST(written, 62));
+
+   /* A shader that reads 100 dwords: the sequence index at dword 126 is past its upload. */
+   CHECK(count_dgc_token_stores(&layout, 100, written) == 3);
+   CHECK(BITSET_TEST(written, 96) && !BITSET_TEST(written, 126));
+
+   printf("ok  test_dgc_push_data_copy_and_tokens\n");
+}
+
 int
 main(void)
 {
+   printf("push map %u dwords, struct radv_indirect_command_layout %zu bytes\n", RADV_DGC_PUSH_DWORDS,
+          sizeof(struct radv_indirect_command_layout));
    test_pc_layout_info_alignment();
    test_dgc_alloc_push_constant_bounds_guard();
+   test_dgc_push_map_past_push_constants();
+   test_dgc_push_data_copy_and_tokens();
    test_prepare_dgc_rt_min_upload_size();
 
    printf("radv_dgc_rt_test: checks=%u, failures=%u\n", checks, failures);
