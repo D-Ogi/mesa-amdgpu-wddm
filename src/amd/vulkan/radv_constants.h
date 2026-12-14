@@ -144,6 +144,9 @@ enum radv_hit_object_record_dword {
  *
  * Task shader GDS counter:
  *   offset 48 - number of task shader invocations
+ *
+ * BC-250 (GFX1013) HW NGG mesh workgroup counter:
+ *   offset 52 - number of HW NGG mesh workgroups (cancels IA/VS/GS stat leak)
  */
 #define RADV_SHADER_QUERY_GS_PRIM_EMIT_OFFSET     0
 #define RADV_SHADER_QUERY_GS_INVOCATION_OFFSET    4

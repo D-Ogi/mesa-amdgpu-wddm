@@ -2759,6 +2759,10 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
             return VK_ERROR_FEATURE_NOT_PRESENT;
          stages[MESA_SHADER_MESH].bc250_split_mesh = true;
          stages[MESA_SHADER_MESH].bc250_split_pieces = pieces;
+         stages[MESA_SHADER_MESH].bc250_split_pre_cull_prims_lds =
+            radv_bc250_split_pre_cull_prims_lds != UINT32_MAX;
+         stages[MESA_SHADER_MESH].bc250_split_pre_cull_prims_lds_addr =
+            radv_bc250_split_pre_cull_prims_lds != UINT32_MAX ? radv_bc250_split_pre_cull_prims_lds : 0;
       }
       bool bc250_over_budget = false;
       /* The per-primitive outputs the expansion turns into flat per-vertex outputs. */
