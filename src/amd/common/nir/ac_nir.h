@@ -376,6 +376,12 @@ typedef struct {
    bool bc250_split_flat_index;
    bool bc250_split_piece_zero_lds;
    uint32_t bc250_split_piece_zero_lds_addr;
+   /* Split Mesh pre-cull primitive count stored in LDS by radv_bc250_split_mesh when old_cull != NULL. */
+   bool bc250_split_pre_cull_prims_lds;
+   uint32_t bc250_split_pre_cull_prims_lds_addr;
+   /* BC250 (GFX1013): count every HW NGG mesh workgroup (including every split piece and
+    * ordered-export workgroup) so pipeline-statistics resolve cancels HW IA/VS/GS leakage. */
+   bool bc250_count_hw_wg;
    bool multiview;
    /* RADV_BC250_MESH_MULTIVIEW_VTX: the inserted multiview layer is a per-vertex output (GFX10.1 has no
     * layer field in the primitive export). */

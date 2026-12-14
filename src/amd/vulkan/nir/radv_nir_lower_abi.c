@@ -371,7 +371,8 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
    case nir_intrinsic_atomic_add_gs_emit_prim_count_amd:
    case nir_intrinsic_atomic_add_gen_prim_count_amd:
    case nir_intrinsic_atomic_add_xfb_prim_count_amd:
-   case nir_intrinsic_atomic_add_shader_invocation_count_amd: {
+   case nir_intrinsic_atomic_add_shader_invocation_count_amd:
+   case nir_intrinsic_atomic_add_bc250_mesh_hw_wg_count_amd: {
       uint32_t offset;
 
       if (intrin->intrinsic == nir_intrinsic_atomic_add_gs_emit_prim_count_amd) {
@@ -381,6 +382,9 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
                                             : RADV_SHADER_QUERY_PRIM_GEN_OFFSET(nir_intrinsic_stream_id(intrin));
       } else if (intrin->intrinsic == nir_intrinsic_atomic_add_xfb_prim_count_amd) {
          offset = RADV_SHADER_QUERY_PRIM_XFB_OFFSET(nir_intrinsic_stream_id(intrin));
+      } else if (intrin->intrinsic == nir_intrinsic_atomic_add_bc250_mesh_hw_wg_count_amd) {
+         assert(stage == MESA_SHADER_MESH);
+         offset = RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET;
       } else {
          assert(intrin->intrinsic == nir_intrinsic_atomic_add_shader_invocation_count_amd);
 

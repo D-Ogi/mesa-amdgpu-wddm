@@ -192,6 +192,7 @@ radv_lower_ngg(const struct radv_compiler_info *compiler_info, struct radv_shade
 
       options.has_gen_prim_query = info->ms.has_query;
       options.has_ms_gs_invocations_query = info->ms.has_query;
+      options.bc250_count_hw_wg = info->ms.bc250_count_hw_wg;
       options.multiview = ngg_stage->key.multiview;
       options.multiview_layer_per_vertex = compiler_info->bc250x.mesh_multiview_vtx;
       options.bc250_cull_compact = compiler_info->key.bc250_cull_compact;
@@ -261,6 +262,8 @@ radv_lower_ngg(const struct radv_compiler_info *compiler_info, struct radv_shade
       options.bc250_split_flat_index = ngg_stage->bc250_split_flat_index;
       options.bc250_split_piece_zero_lds = ngg_stage->bc250_split_piece_zero_lds;
       options.bc250_split_piece_zero_lds_addr = ngg_stage->bc250_split_piece_zero_lds_addr;
+      options.bc250_split_pre_cull_prims_lds = ngg_stage->bc250_split_pre_cull_prims_lds;
+      options.bc250_split_pre_cull_prims_lds_addr = ngg_stage->bc250_split_pre_cull_prims_lds_addr;
       options.bc250_safe_parallel = options.bc250_safe_fast || ngg_stage->bc250_safe_owned || (compiler_info->key.bc250_mesh_safe_parallel &&
                                    nir->info.mesh.max_primitives_out <= 85);
       if (ngg_stage->bc250_ordered_export) {

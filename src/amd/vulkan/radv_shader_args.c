@@ -599,7 +599,7 @@ declare_shader_args(const struct radv_compiler_info *compiler_info, struct radv_
    const bool use_shader_query_buf = gfx_level >= GFX11 || compiler_info->key.use_shader_query_buf;
    bool has_shader_query = info->has_prim_query || info->has_xfb_query ||
                            (stage == MESA_SHADER_GEOMETRY && info->gs.has_pipeline_stat_query) ||
-                           (stage == MESA_SHADER_MESH && info->ms.has_query) ||
+                           (stage == MESA_SHADER_MESH && (info->ms.has_query || info->ms.bc250_count_hw_wg)) ||
                            (stage == MESA_SHADER_TASK && info->cs.has_query);
    bool has_ngg_provoking_vtx =
       (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY) && gfx_state->dynamic_provoking_vtx_mode;

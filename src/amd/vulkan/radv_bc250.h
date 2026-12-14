@@ -225,6 +225,8 @@ extern RADV_BC250_THREAD bool radv_bc250_split_task_grid_fold;
 extern RADV_BC250_THREAD bool radv_bc250_split_folded;
 /* Output of radv_bc250_split_mesh: LDS byte offset of piece-0 flag when piece_select && pieces > 1 (UINT32_MAX otherwise). */
 extern RADV_BC250_THREAD uint32_t radv_bc250_split_piece_zero_lds;
+/* Output of radv_bc250_split_mesh: LDS byte offset of pre-cull slice primitive count when old_cull != NULL (UINT32_MAX otherwise). */
+extern RADV_BC250_THREAD uint32_t radv_bc250_split_pre_cull_prims_lds;
 /* bound_luid: the adapter LUID of a hosted instance (bc250_host.adapter_luid), whose board alone decides; NULL
  * for any other instance. */
 void radv_bc250_directmesh_env(const uint64_t *bound_luid);

@@ -16,6 +16,17 @@
 #include "vk_query_pool.h"
 
 struct radv_cmd_buffer;
+struct radv_physical_device;
+
+#define RADV_BC250_MESH_HW_WG_LEAK_STATS                                                                               \
+   (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |                                                          \
+    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |                                                        \
+    VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |                                                        \
+    VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT)
+
+/* Push-constant bitmask in slot 8 (offset 32) of pipeline_statistics_query shader. */
+#define RADV_PIPELINE_STAT_EMU_GS_PRIM_BIT     (1u << 0)
+#define RADV_PIPELINE_STAT_EMU_BC250_HW_WG_BIT (1u << 1)
 
 struct radv_query_pool {
    struct vk_query_pool vk;
@@ -25,6 +36,7 @@ struct radv_query_pool {
    uint64_t size;
    char *ptr;
    bool uses_emulated_queries;
+   bool uses_bc250_mesh_hw_wg; /* BC250: subtract HW NGG mesh workgroup count from IA/VS/GS stats */
    bool uses_ace;              /* For task shader invocations on GFX10.3+ */
    bool uses_shader_query_buf; /* For emulated shader queries on GFX11+ and GDS-free GFX10/GFX10.3 */
 
@@ -34,6 +46,29 @@ struct radv_query_pool {
       bool needs_skip;
    } encode_feedback;
 };
+
+static inline uint32_t
+radv_pipeline_stat_query_hw_wg_offset(uint32_t pipelinestat_block_size, bool uses_emulated_queries)
+{
+   return pipelinestat_block_size * 2 + (uses_emulated_queries ? 16u : 0u);
+}
+
+static inline uint32_t
+radv_pipeline_stat_query_stride(uint32_t pipelinestat_block_size, bool uses_emulated_queries,
+                                bool uses_bc250_mesh_hw_wg)
+{
+   return pipelinestat_block_size * 2 + (uses_emulated_queries ? 16u : 0u) + (uses_bc250_mesh_hw_wg ? 16u : 0u);
+}
+
+static inline uint32_t
+radv_pipeline_stat_query_emu_flags(bool uses_emulated_queries, bool uses_bc250_mesh_hw_wg)
+{
+   return (uses_emulated_queries ? RADV_PIPELINE_STAT_EMU_GS_PRIM_BIT : 0u) |
+          (uses_bc250_mesh_hw_wg ? RADV_PIPELINE_STAT_EMU_BC250_HW_WG_BIT : 0u);
+}
+
+void radv_init_query_pool_flags(const struct radv_physical_device *pdev, VkQueryType query_type,
+                                VkQueryPipelineStatisticFlags pipeline_statistics, struct radv_query_pool *pool);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(radv_query_pool, vk.base, VkQueryPool, VK_OBJECT_TYPE_QUERY_POOL)
 

@@ -36,7 +36,7 @@
 static void radv_query_shader(struct radv_cmd_buffer *cmd_buffer, VkQueryType query_type,
                               struct radeon_winsys_bo *src_bo, uint64_t src_offset, uint64_t dst_va,
                               uint32_t src_stride, uint32_t dst_stride, uint32_t count, uint32_t flags,
-                              uint32_t pipeline_stats_mask, uint32_t avail_offset, bool uses_emulated_queries);
+                              uint32_t pipeline_stats_mask, uint32_t avail_offset, uint32_t emu_flags);
 
 static enum ac_barrier_flags
 get_query_flush_bits(VkQueryType query_type)
@@ -404,7 +404,7 @@ radv_copy_occlusion_query_result(struct radv_cmd_buffer *cmd_buffer, struct radv
                                  uint32_t query_count, uint64_t dst_va, uint64_t stride, VkQueryResultFlags flags)
 {
    radv_query_shader(cmd_buffer, VK_QUERY_TYPE_OCCLUSION, pool->bo, first_query * pool->stride, dst_va, pool->stride,
-                     stride, query_count, flags, 0, 0, false);
+                     stride, query_count, flags, 0, 0, 0);
 }
 
 /**
@@ -491,13 +491,16 @@ build_pipeline_statistics_query_shader(uint32_t pipelinestat_block_size, bool em
    nir_def *flags = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 16), .range = 20);
    nir_def *stats_mask = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 24), .range = 28);
    nir_def *avail_offset = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 28), .range = 32);
-   nir_def *uses_emulated_queries = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 32), .range = 36);
+   nir_def *emu_flags = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 32), .range = 36);
+   nir_def *uses_emulated_queries = nir_test_mask(&b, emu_flags, RADV_PIPELINE_STAT_EMU_GS_PRIM_BIT);
+   nir_def *uses_bc250_mesh_hw_wg = nir_test_mask(&b, emu_flags, RADV_PIPELINE_STAT_EMU_BC250_HW_WG_BIT);
 
    nir_def *global_id = radv_meta_nir_get_global_ids(&b, 1);
 
+   nir_def *emu_extra = nir_bcsel(&b, uses_emulated_queries, nir_imm_int(&b, 16), nir_imm_int(&b, 0));
+   nir_def *hw_wg_extra = nir_bcsel(&b, uses_bc250_mesh_hw_wg, nir_imm_int(&b, 16), nir_imm_int(&b, 0));
    nir_def *input_stride =
-      nir_bcsel(&b, nir_ine_imm(&b, uses_emulated_queries, 0), nir_imm_int(&b, pipelinestat_block_size * 2 + 8 * 2),
-                nir_imm_int(&b, pipelinestat_block_size * 2));
+      nir_iadd(&b, nir_iadd_imm(&b, emu_extra, pipelinestat_block_size * 2), hw_wg_extra);
    nir_def *input_base = nir_imul(&b, input_stride, global_id);
 
    nir_def *output_stride = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 20), .range = 24);
@@ -537,6 +540,23 @@ build_pipeline_statistics_query_shader(uint32_t pipelinestat_block_size, bool em
 
    nir_push_if(&b, nir_load_var(&b, available));
 
+   nir_variable *hw_wg_delta = nir_local_variable_create(b.impl, glsl_uint64_t_type(), "hw_wg_delta");
+   nir_store_var(&b, hw_wg_delta, nir_imm_int64(&b, 0), 0x1);
+   nir_push_if(&b, uses_bc250_mesh_hw_wg);
+   {
+      /* BC250: 32-bit wrap-safe delta of HW NGG mesh workgroup snapshots at hw_wg_offset (+0 begin, +8 end). */
+      nir_def *hw_wg_offset = nir_iadd_imm(&b, emu_extra, pipelinestat_block_size * 2);
+      nir_def *hw_wg_start_off = nir_iadd(&b, input_base, hw_wg_offset);
+      nir_def *hw_wg_end_off = nir_iadd_imm(&b, hw_wg_start_off, 8);
+      nir_def *hw_wg_start =
+         nir_load_global(&b, 1, 32, nir_iadd(&b, src_va, nir_u2u64(&b, hw_wg_start_off)), .align_mul = 4);
+      nir_def *hw_wg_end =
+         nir_load_global(&b, 1, 32, nir_iadd(&b, src_va, nir_u2u64(&b, hw_wg_end_off)), .align_mul = 4);
+
+      nir_store_var(&b, hw_wg_delta, nir_u2u64(&b, nir_isub(&b, hw_wg_end, hw_wg_start)), 0x1);
+   }
+   nir_pop_if(&b, NULL);
+
    nir_store_var(&b, output_offset, output_base, 0x1);
    for (int i = 0; i < ARRAY_SIZE(pipeline_statistics_indices); ++i) {
       nir_push_if(&b, nir_test_mask(&b, stats_mask, BITFIELD64_BIT(i)));
@@ -550,7 +570,7 @@ build_pipeline_statistics_query_shader(uint32_t pipelinestat_block_size, bool em
       nir_store_var(&b, result, nir_isub(&b, end, start), 0x1);
 
       nir_push_if(&b,
-                  nir_iand(&b, nir_i2b(&b, uses_emulated_queries),
+                  nir_iand(&b, uses_emulated_queries,
                            nir_imm_bool(&b, 1u << i == VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT)));
       {
          /* Compute the emulated result if needed. */
@@ -565,6 +585,17 @@ build_pipeline_statistics_query_shader(uint32_t pipelinestat_block_size, bool em
          nir_store_var(&b, result, nir_iadd(&b, nir_load_var(&b, result), ngg_emu_result), 0x1);
       }
       nir_pop_if(&b, NULL);
+
+      if ((1u << i) & RADV_BC250_MESH_HW_WG_LEAK_STATS) {
+         nir_push_if(&b, uses_bc250_mesh_hw_wg);
+         {
+            nir_def *cur = nir_load_var(&b, result);
+            nir_def *delta = nir_load_var(&b, hw_wg_delta);
+            nir_def *sub = nir_bcsel(&b, nir_ult(&b, delta, cur), nir_isub(&b, cur, delta), nir_imm_int64(&b, 0));
+            nir_store_var(&b, result, sub, 0x1);
+         }
+         nir_pop_if(&b, NULL);
+      }
 
       /* Store result */
       nir_push_if(&b, result_is_64bit);
@@ -635,6 +666,7 @@ radv_begin_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_q
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
+   const uint64_t base_va = va;
 
    radeon_check_space(device->ws, cs->b, 4);
 
@@ -654,11 +686,12 @@ radv_begin_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_q
    radv_emit_event_write(&pdev->info, cs, RADV_EVENT_WRITE_PIPELINE_STAT, va);
 
    const bool use_gds = !radv_use_shader_query_buf(pdev);
+   const bool snapshot_hw_wg = pool->uses_bc250_mesh_hw_wg && !cmd_buffer->is_mec;
 
    if (pool->uses_emulated_queries) {
       if (pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT) {
          const unsigned pipelinestat_block_size = radv_get_pipelinestat_query_size(device);
-         const uint64_t prim_va = va + pipelinestat_block_size * 2;
+         const uint64_t prim_va = base_va + pipelinestat_block_size * 2;
 
          gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_GS_PRIM_EMIT_OFFSET, prim_va);
       }
@@ -667,7 +700,8 @@ radv_begin_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_q
          uint32_t mesh_invoc_offset =
             radv_get_pipelinestat_query_offset(VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT);
 
-         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_MS_INVOCATION_OFFSET, va + mesh_invoc_offset);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_MS_INVOCATION_OFFSET,
+                                     base_va + mesh_invoc_offset);
       }
 
       if (pdev->bc250_native_mesh &&
@@ -675,11 +709,22 @@ radv_begin_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_q
          uint32_t task_invoc_offset =
             radv_get_pipelinestat_query_offset(VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
 
-         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET,
+                                     base_va + task_invoc_offset);
          radeon_check_space(device->ws, cs->b, 6);
-         ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + task_invoc_offset + 4, 0x80000000);
+         ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, base_va + task_invoc_offset + 4, 0x80000000);
       }
+   }
 
+   if (snapshot_hw_wg) {
+      const unsigned pipelinestat_block_size = radv_get_pipelinestat_query_size(device);
+      const uint64_t hw_wg_va =
+         base_va + radv_pipeline_stat_query_hw_wg_offset(pipelinestat_block_size, pool->uses_emulated_queries);
+
+      gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET, hw_wg_va);
+   }
+
+   if (pool->uses_emulated_queries || snapshot_hw_wg) {
       /* Record that the command buffer needs GDS only when GDS is actually used. */
       if (use_gds)
          cmd_buffer->queue_state.gds_needed = true;
@@ -729,6 +774,7 @@ radv_end_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_que
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
    unsigned pipelinestat_block_size = radv_get_pipelinestat_query_size(device);
+   const uint64_t base_va = va;
 
    radeon_check_space(device->ws, cs->b, 16);
 
@@ -750,10 +796,11 @@ radv_end_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_que
    radv_emit_event_write(&pdev->info, cs, RADV_EVENT_WRITE_PIPELINE_STAT, va);
 
    const bool use_gds = !radv_use_shader_query_buf(pdev);
+   const bool snapshot_hw_wg = pool->uses_bc250_mesh_hw_wg && !cmd_buffer->is_mec;
 
    if (pool->uses_emulated_queries) {
       if (pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT) {
-         const uint64_t prim_va = va + pipelinestat_block_size + 8;
+         const uint64_t prim_va = base_va + pipelinestat_block_size * 2 + 8;
 
          gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_GS_PRIM_EMIT_OFFSET, prim_va);
       }
@@ -762,7 +809,8 @@ radv_end_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_que
          uint32_t mesh_invoc_offset =
             radv_get_pipelinestat_query_offset(VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT);
 
-         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_MS_INVOCATION_OFFSET, va + mesh_invoc_offset);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_MS_INVOCATION_OFFSET,
+                                     base_va + pipelinestat_block_size + mesh_invoc_offset);
       }
 
       if (pdev->bc250_native_mesh &&
@@ -770,11 +818,22 @@ radv_end_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_que
          uint32_t task_invoc_offset =
             radv_get_pipelinestat_query_offset(VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT);
 
-         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET, va + task_invoc_offset);
+         gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_TS_INVOCATION_OFFSET,
+                                     base_va + pipelinestat_block_size + task_invoc_offset);
          radeon_check_space(device->ws, cs->b, 6);
-         ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + task_invoc_offset + 4, 0x80000000);
+         ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE,
+                                   base_va + pipelinestat_block_size + task_invoc_offset + 4, 0x80000000);
       }
+   }
 
+   if (snapshot_hw_wg) {
+      const uint64_t hw_wg_va =
+         base_va + radv_pipeline_stat_query_hw_wg_offset(pipelinestat_block_size, pool->uses_emulated_queries);
+
+      gfx10_copy_shader_query_gfx(cmd_buffer, use_gds, RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET, hw_wg_va + 8);
+   }
+
+   if (pool->uses_emulated_queries || snapshot_hw_wg) {
       cmd_buffer->state.active_emulated_pipeline_queries--;
 
       if (!cmd_buffer->state.active_emulated_pipeline_queries)
@@ -817,9 +876,12 @@ radv_copy_pipeline_stat_query_result(struct radv_cmd_buffer *cmd_buffer, struct 
                                      uint32_t first_query, uint32_t query_count, uint64_t dst_va, uint64_t stride,
                                      VkQueryResultFlags flags)
 {
+   const uint32_t emu_flags =
+      radv_pipeline_stat_query_emu_flags(pool->uses_emulated_queries, pool->uses_bc250_mesh_hw_wg);
+
    radv_query_shader(cmd_buffer, VK_QUERY_TYPE_PIPELINE_STATISTICS, pool->bo, first_query * pool->stride, dst_va,
                      pool->stride, stride, query_count, flags, pool->vk.pipeline_statistics,
-                     pool->availability_offset + 4 * first_query, pool->uses_emulated_queries);
+                     pool->availability_offset + 4 * first_query, emu_flags);
 }
 
 /**
@@ -1055,7 +1117,7 @@ radv_copy_tfb_query_result(struct radv_cmd_buffer *cmd_buffer, struct radv_query
                            uint32_t query_count, uint64_t dst_va, uint64_t stride, VkQueryResultFlags flags)
 {
    radv_query_shader(cmd_buffer, VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT, pool->bo, first_query * pool->stride,
-                     dst_va, pool->stride, stride, query_count, flags, 0, 0, false);
+                     dst_va, pool->stride, stride, query_count, flags, 0, 0, 0);
 }
 
 /**
@@ -1169,7 +1231,7 @@ radv_copy_timestamp_query_result(struct radv_cmd_buffer *cmd_buffer, struct radv
                                  uint32_t query_count, uint64_t dst_va, uint64_t stride, VkQueryResultFlags flags)
 {
    radv_query_shader(cmd_buffer, VK_QUERY_TYPE_TIMESTAMP, pool->bo, first_query * pool->stride, dst_va, pool->stride,
-                     stride, query_count, flags, 0, 0, false);
+                     stride, query_count, flags, 0, 0, 0);
 }
 
 /**
@@ -1438,7 +1500,7 @@ radv_copy_pg_query_result(struct radv_cmd_buffer *cmd_buffer, struct radv_query_
 
    radv_query_shader(cmd_buffer, VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT, pool->bo, first_query * pool->stride, dst_va,
                      pool->stride, stride, query_count, flags, 0, 0,
-                     pool->uses_emulated_queries && pdev->info.gfx_level < GFX11);
+                     (pool->uses_emulated_queries && pdev->info.gfx_level < GFX11) ? 1u : 0u);
 }
 
 /**
@@ -1652,7 +1714,7 @@ radv_copy_ms_prim_query_result(struct radv_cmd_buffer *cmd_buffer, struct radv_q
    }
 
    radv_query_shader(cmd_buffer, query_type, pool->bo, first_query * pool->stride, dst_va, pool->stride, stride,
-                     query_count, flags, pipeline_stats_mask, avail_offset, false);
+                     query_count, flags, pipeline_stats_mask, avail_offset, 0);
 }
 
 static VkResult
@@ -1761,7 +1823,7 @@ get_pipeline(struct radv_device *device, VkQueryType query_type, VkPipeline *pip
 static void
 radv_query_shader(struct radv_cmd_buffer *cmd_buffer, VkQueryType query_type, struct radeon_winsys_bo *src_bo,
                   uint64_t src_offset, uint64_t dst_va, uint32_t src_stride, uint32_t dst_stride, uint32_t count,
-                  uint32_t flags, uint32_t pipeline_stats_mask, uint32_t avail_offset, bool uses_emulated_queries)
+                  uint32_t flags, uint32_t pipeline_stats_mask, uint32_t avail_offset, uint32_t emu_flags)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
@@ -1788,8 +1850,8 @@ radv_query_shader(struct radv_cmd_buffer *cmd_buffer, VkQueryType query_type, st
    const uint64_t src_va = radv_buffer_get_va(src_bo) + src_offset;
 
    const uint32_t push_constants[9] = {
-      src_va,     src_va >> 32,        dst_va,       dst_va >> 32,          flags,
-      dst_stride, pipeline_stats_mask, avail_offset, uses_emulated_queries,
+      src_va,     src_va >> 32,        dst_va,       dst_va >> 32, flags,
+      dst_stride, pipeline_stats_mask, avail_offset, emu_flags,
    };
 
    radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants),
@@ -1870,6 +1932,48 @@ radv_destroy_query_pool(struct radv_device *device, const VkAllocationCallbacks 
    vk_free2(&device->vk.alloc, pAllocator, pool);
 }
 
+void
+radv_init_query_pool_flags(const struct radv_physical_device *pdev, VkQueryType query_type,
+                           VkQueryPipelineStatisticFlags pipeline_statistics, struct radv_query_pool *pool)
+{
+   const VkQueryPipelineStatisticFlags stats =
+      query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS ? pipeline_statistics : 0;
+
+   /* The number of primitives generated by geometry shader invocations is only counted by the
+    * hardware if GS uses the legacy path. When NGG GS is used, the hardware can't know the number
+    * of generated primitives and we have to increment it from the shader using a plain GDS/VRAM atomic.
+    */
+   pool->uses_emulated_queries =
+      (pdev->emulate_ngg_gs_query_pipeline_stat &&
+       (stats & VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT)) ||
+      (pdev->use_ngg && query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) ||
+      (pdev->emulate_mesh_shader_queries &&
+       (query_type == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT ||
+        (stats & VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT))) ||
+      /* BC250 has no ACE queue: its MESH/TASK invocation counters live in shader_query_buf/GDS
+       * and are snapshotted on the graphics queue like the emulated GS path. */
+      (pdev->bc250_native_mesh &&
+       (stats &
+        (VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
+         VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT)));
+
+   pool->uses_bc250_mesh_hw_wg = pdev->bc250_native_mesh && query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS &&
+                                 (stats & RADV_BC250_MESH_HW_WG_LEAK_STATS);
+
+   /* The number of task shader invocations needs to be queried on ACE; BC250
+    * emulates it through GFX snapshots instead. */
+   pool->uses_ace = (stats & VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT) && !pdev->bc250_native_mesh;
+
+   pool->uses_shader_query_buf =
+      (pdev->info.gfx_level >= GFX11 && (query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
+                                         query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)) ||
+      (pdev->info.gfx_level < GFX11 && radv_use_shader_query_buf(pdev) &&
+       (pool->uses_emulated_queries || pool->uses_bc250_mesh_hw_wg || pool->uses_ace ||
+        query_type == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT ||
+        query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
+        query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT));
+}
+
 static VkResult
 radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *pCreateInfo,
                        const VkAllocationCallbacks *pAllocator, VkQueryPool *pQueryPool)
@@ -1888,47 +1992,15 @@ radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *
 
    vk_query_pool_init(&device->vk, &pool->vk, pCreateInfo);
 
-   /* The number of primitives generated by geometry shader invocations is only counted by the
-    * hardware if GS uses the legacy path. When NGG GS is used, the hardware can't know the number
-    * of generated primitives and we have to increment it from the shader using a plain GDS atomic.
-    */
-   pool->uses_emulated_queries =
-      (pdev->emulate_ngg_gs_query_pipeline_stat &&
-       (pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT)) ||
-      (pdev->use_ngg && pCreateInfo->queryType == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT) ||
-      (pdev->emulate_mesh_shader_queries &&
-       (pCreateInfo->queryType == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT ||
-        pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT)) ||
-      /* BC250 has no ACE queue: its MESH/TASK invocation counters live in GDS
-       * and are snapshotted on the graphics queue like the emulated GS path. */
-      (pdev->bc250_native_mesh &&
-       (pool->vk.pipeline_statistics &
-        (VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
-         VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT)));
-
-   /* The number of task shader invocations needs to be queried on ACE; BC250
-    * emulates it through GDS snapshots instead. */
-   pool->uses_ace = (pool->vk.pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT) &&
-                    !pdev->bc250_native_mesh;
-
-   pool->uses_shader_query_buf =
-      (pdev->info.gfx_level >= GFX11 && (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
-                                         pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)) ||
-      (pdev->info.gfx_level < GFX11 && radv_use_shader_query_buf(pdev) &&
-       (pool->uses_emulated_queries || pool->uses_ace));
+   radv_init_query_pool_flags(pdev, pool->vk.query_type, pool->vk.pipeline_statistics, pool);
 
    switch (pCreateInfo->queryType) {
    case VK_QUERY_TYPE_OCCLUSION:
       pool->stride = 16 * pdev->info.max_render_backends;
       break;
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
-      pool->stride = radv_get_pipelinestat_query_size(device) * 2;
-      if (pool->uses_emulated_queries) {
-         /* When the query pool uses emulated queries (for counting the number of primitives
-          * generated by a geometry shader with NGG), allocate 2x64-bit values for begin/end.
-          */
-         pool->stride += 8 * 2;
-      }
+      pool->stride = radv_pipeline_stat_query_stride(radv_get_pipelinestat_query_size(device),
+                                                     pool->uses_emulated_queries, pool->uses_bc250_mesh_hw_wg);
       break;
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
@@ -2176,6 +2248,7 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
          unsigned pipelinestat_block_size = radv_get_pipelinestat_query_size(device);
          const uint32_t *avail_ptr = (const uint32_t *)(pool->ptr + pool->availability_offset + 4 * query);
          uint64_t ngg_emu_result = 0;
+         uint64_t bc250_hw_wg_delta = 0;
 
          do {
             available = p_atomic_read(avail_ptr);
@@ -2205,6 +2278,15 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
             ngg_emu_result = emu_stop[0] - emu_start[0];
          }
 
+         if (pool->uses_bc250_mesh_hw_wg) {
+            const uint32_t hw_wg_off =
+               radv_pipeline_stat_query_hw_wg_offset(pipelinestat_block_size, pool->uses_emulated_queries);
+            const uint32_t hw_wg_start = *(const uint32_t *)(src + hw_wg_off);
+            const uint32_t hw_wg_stop = *(const uint32_t *)(src + hw_wg_off + 8);
+
+            bc250_hw_wg_delta = (uint64_t)(uint32_t)(hw_wg_stop - hw_wg_start);
+         }
+
          const uint64_t *start = (uint64_t *)src;
          const uint64_t *stop = (uint64_t *)(src + pipelinestat_block_size);
          if (flags & VK_QUERY_RESULT_64_BIT) {
@@ -2213,11 +2295,16 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
             for (int i = 0; i < ARRAY_SIZE(pipeline_statistics_indices); ++i) {
                if (pool->vk.pipeline_statistics & (1u << i)) {
                   if (available) {
-                     *dst = stop[pipeline_statistics_indices[i]] - start[pipeline_statistics_indices[i]];
+                     uint64_t val = stop[pipeline_statistics_indices[i]] - start[pipeline_statistics_indices[i]];
 
                      if (pool->uses_emulated_queries &&
                          (1u << i) == VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT)
-                        *dst += ngg_emu_result;
+                        val += ngg_emu_result;
+
+                     if (pool->uses_bc250_mesh_hw_wg && ((1u << i) & RADV_BC250_MESH_HW_WG_LEAK_STATS))
+                        val = val > bc250_hw_wg_delta ? val - bc250_hw_wg_delta : 0;
+
+                     *dst = val;
                   } else if (flags & VK_QUERY_RESULT_PARTIAL_BIT) {
                      *dst = 0;
                   }
@@ -2231,11 +2318,16 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
             for (int i = 0; i < ARRAY_SIZE(pipeline_statistics_indices); ++i) {
                if (pool->vk.pipeline_statistics & (1u << i)) {
                   if (available) {
-                     *dst = stop[pipeline_statistics_indices[i]] - start[pipeline_statistics_indices[i]];
+                     uint64_t val = stop[pipeline_statistics_indices[i]] - start[pipeline_statistics_indices[i]];
 
                      if (pool->uses_emulated_queries &&
                          (1u << i) == VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT)
-                        *dst += ngg_emu_result;
+                        val += ngg_emu_result;
+
+                     if (pool->uses_bc250_mesh_hw_wg && ((1u << i) & RADV_BC250_MESH_HW_WG_LEAK_STATS))
+                        val = val > bc250_hw_wg_delta ? val - bc250_hw_wg_delta : 0;
+
+                     *dst = (uint32_t)val;
                   } else if (flags & VK_QUERY_RESULT_PARTIAL_BIT) {
                      *dst = 0;
                   }
@@ -2929,6 +3021,9 @@ radv_bc250_cmd_set_pipeline_query_suspended(VkCommandBuffer commandBuffer, VkBoo
       return;
 
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+
+   if (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE)
+      return;
 
    if (suspended) {
       if (cmd_buffer->state.external_query_suspend_depth == UINT32_MAX)

@@ -32,6 +32,7 @@
 #include "radv_pipeline_layout.h"
 #include "radv_pipeline_rt.h"
 #include "radv_ps_front_face.h"
+#include "radv_query.h"
 #include "radv_radeon_winsys.h"
 #include "radv_sdma.h"
 #include "radv_shader.h"
@@ -10158,7 +10159,9 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
           (pdev->emulate_mesh_shader_queries &&
            (cmd_buffer->state.inherited_pipeline_statistics &
             (VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
-             VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT))))
+             VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT))) ||
+          (pdev->bc250_native_mesh &&
+           (cmd_buffer->state.inherited_pipeline_statistics & RADV_BC250_MESH_HW_WG_LEAK_STATS)))
          cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
 
       cmd_buffer->state.inherited_occlusion_queries = pBeginInfo->pInheritanceInfo->occlusionQueryEnable;
@@ -15220,7 +15223,9 @@ radv_get_ngg_state_query(struct radv_cmd_buffer *cmd_buffer)
    if (cmd_buffer->state.active_emulated_pipeline_queries ||
        (cmd_buffer->state.inherited_pipeline_statistics & VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT) ||
        (pdev->emulate_mesh_shader_queries && (cmd_buffer->state.inherited_pipeline_statistics &
-                                              VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT)))
+                                              VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT)) ||
+       (pdev->bc250_native_mesh &&
+        (cmd_buffer->state.inherited_pipeline_statistics & RADV_BC250_MESH_HW_WG_LEAK_STATS)))
       shader_query_state |= radv_shader_query_pipeline_stat;
 
    if (cmd_buffer->state.active_emulated_prims_gen_queries)

@@ -868,6 +868,7 @@ gather_shader_info_mesh(const struct radv_compiler_info *compiler_info, const ni
    }
 
    info->ms.has_query = compiler_info->key.mesh_shader_queries;
+   info->ms.bc250_count_hw_wg = compiler_info->key.bc250_native_mesh;
    info->ms.has_task = stage_key->has_task_shader;
    info->ms.bc250_api_vertices = MIN2(nir->info.mesh.max_vertices_out, 65535);
    info->ms.bc250_api_primitives = MIN2(nir->info.mesh.max_primitives_out, 65535);

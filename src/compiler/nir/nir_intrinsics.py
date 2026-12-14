@@ -2470,6 +2470,10 @@ intrinsic("atomic_add_xfb_prim_count_amd", [1], indices=[STREAM_ID])
 # src[] = { invocation_count }.
 intrinsic("atomic_add_shader_invocation_count_amd", [1])
 
+# BC250 (GFX1013): atomically add HW NGG mesh workgroup count to cancel IA/VS/GS stat leak.
+# src[] = { wg_count }.
+intrinsic("atomic_add_bc250_mesh_hw_wg_count_amd", [1])
+
 # LDS offset for NGG GS shader vertex emit
 system_value("lds_ngg_gs_out_vertex_base_amd", 1)
 

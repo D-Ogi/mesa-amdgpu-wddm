@@ -152,9 +152,10 @@ enum radv_hit_object_record_dword {
 #define RADV_SHADER_QUERY_MS_INVOCATION_OFFSET    40
 #define RADV_SHADER_QUERY_MS_PRIM_GEN_OFFSET      44
 #define RADV_SHADER_QUERY_TS_INVOCATION_OFFSET    48
+#define RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET 52
 
-/* Size of the buffer for emulated queries using SSBO atomics on GFX11+. */
-#define RADV_SHADER_QUERY_BUF_SIZE (RADV_SHADER_QUERY_TS_INVOCATION_OFFSET + 4)
+/* Size of the buffer for emulated queries using SSBO atomics on GFX11+ and GDS-free GFX10/GFX10.3. */
+#define RADV_SHADER_QUERY_BUF_SIZE (RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET + 4)
 
 /* Number of samples for line smooth lowering (hw requirement). */
 #define RADV_NUM_SMOOTH_AA_SAMPLES 4

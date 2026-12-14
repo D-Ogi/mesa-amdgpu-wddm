@@ -3083,7 +3083,14 @@ RADV_BC250_THREAD bool radv_bc250_split_piece_primid;
 RADV_BC250_THREAD bool radv_bc250_split_task_grid_fold;
 RADV_BC250_THREAD bool radv_bc250_split_folded;
 RADV_BC250_THREAD uint32_t radv_bc250_split_piece_zero_lds = UINT32_MAX;
+RADV_BC250_THREAD uint32_t radv_bc250_split_pre_cull_prims_lds = UINT32_MAX;
 RADV_BC250_THREAD bool radv_bc250_owned_lds_direct;
+
+static bool
+bc250_split_can_remove_shared(nir_variable *var, void *data)
+{
+   return var != data;
+}
 
 /* RADV_BC250_MESH_PIECE_PRIMID: the Mesh shader writes PrimitiveId, Layer or ViewportIndex as one
  * scalar 32-bit integer per primitive. The split slices it like any other per-primitive output, so
@@ -3324,6 +3331,7 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
    bool fold = false;
    radv_bc250_split_folded = false;
    radv_bc250_split_piece_zero_lds = UINT32_MAX;
+   radv_bc250_split_pre_cull_prims_lds = UINT32_MAX;
    if (task) {
       struct hash_table *ranges = _mesa_pointer_hash_table_create(NULL);
       bool launch_ok = true, has_launch = false, all_z_const_one = true;
@@ -3530,6 +3538,8 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
    nir_variable *count = nir_variable_create(mesh, nir_var_mem_shared, glsl_uint_type(), "bc250_split_count");
    nir_variable *vertex_count = old_cull ?
       nir_variable_create(mesh, nir_var_mem_shared, glsl_uint_type(), "bc250_split_vertex_count") : NULL;
+   nir_variable *pre_cull_count = old_cull ?
+      nir_variable_create(mesh, nir_var_mem_shared, glsl_uint_type(), "bc250_split_pre_cull_prims") : NULL;
    b.cursor = nir_before_cf_list(&impl->body);
    nir_def *raw_x = direct_split ? bc250_split_flat_index(&b, pieces, piece_select) :
                     fold ? nir_load_workgroup_index(&b) :
@@ -3671,6 +3681,13 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
                .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
    nir_def *pc = nir_load_var(&b, count);
    if (old_cull) {
+      /* Preserve pre-cull slice primitive count (0 when vertex_count == 0) in an explicit LDS dword
+       * so ac_nir_lower_ngg_mesh::ms_prim_gen_query counts pre-cull primitives across all slices. */
+      nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
+      nir_def *pre_cull = nir_bcsel(&b, nir_ieq_imm(&b, nir_load_var(&b, vertex_count), 0),
+                                    nir_imm_int(&b, 0), pc);
+      nir_store_var(&b, pre_cull_count, pre_cull, 1);
+      nir_pop_if(&b, NULL);
       /* Consume cull flags in shared memory rather than exporting native null
        * primitives. Preserve source order and move every generic attribute with
        * its index tuple. Required expansion later moves these temporary output
@@ -3793,12 +3810,18 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
    NIR_PASS(_, mesh, nir_lower_var_copies);
    if (slice_stores) {
       NIR_PASS(_, mesh, nir_remove_dead_derefs);
-      NIR_PASS(_, mesh, nir_remove_dead_variables, nir_var_mem_shared, NULL);
+      const nir_remove_dead_variables_options split_remove = {
+         .can_remove_var = bc250_split_can_remove_shared,
+         .can_remove_var_data = pre_cull_count,
+      };
+      NIR_PASS(_, mesh, nir_remove_dead_variables, nir_var_mem_shared, &split_remove);
    }
    NIR_PASS(_, mesh, nir_lower_vars_to_explicit_types, nir_var_mem_shared, bc250_shared_type);
+   const uint32_t pre_cull_lds = pre_cull_count ? pre_cull_count->data.driver_location : UINT32_MAX;
    NIR_PASS(_, mesh, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
    nir_foreach_variable_with_modes(var, mesh, nir_var_mem_shared)
       assert(var->data.driver_location >= application_shared);
+   radv_bc250_split_pre_cull_prims_lds = pre_cull_lds;
    if (pieces > 1 && piece_select) {
       /* Record piece_zero in an explicit LDS dword before radv_nir_lower_descriptors() so
        * ac_nir_lower_ngg_mesh() can guard MS invocation queries without emitting load_push_constant. */
@@ -4951,6 +4974,7 @@ bc250_prepare_safe_pieces(struct radv_device *device, struct radv_graphics_pipel
       radv_bc250_split_mesh(mesh, NULL, fragment, true, false, true, false,
                             device->compiler_info.key.bc250_output_regions, true, 64,
                             ms->bc250_fit_min_pieces, &pieces);
+   const uint32_t piece_pre_cull_lds = piece_split ? radv_bc250_split_pre_cull_prims_lds : UINT32_MAX;
    radv_bc250_split_piece_primid = false;
    if (!piece_split ||
        pieces < 2 || (owned_corners ?
@@ -4988,6 +5012,8 @@ bc250_prepare_safe_pieces(struct radv_device *device, struct radv_graphics_pipel
    ms->bc250_split_flat_index = true;
    ms->bc250_split_piece_zero_lds = false;
    ms->bc250_split_piece_zero_lds_addr = 0;
+   ms->bc250_split_pre_cull_prims_lds = piece_pre_cull_lds != UINT32_MAX;
+   ms->bc250_split_pre_cull_prims_lds_addr = piece_pre_cull_lds != UINT32_MAX ? piece_pre_cull_lds : 0;
    pipeline->bc250_direct_split_pieces = pieces;
    pipeline->bc250_split_order_free = false;
    return true;
@@ -5974,6 +6000,10 @@ radv_bc250_prepare_task(struct radv_device *device,
                return VK_ERROR_FEATURE_NOT_PRESENT;
             stages[MESA_SHADER_MESH].bc250_split_mesh = true;
             stages[MESA_SHADER_MESH].bc250_split_pieces = single;
+            stages[MESA_SHADER_MESH].bc250_split_pre_cull_prims_lds =
+               radv_bc250_split_pre_cull_prims_lds != UINT32_MAX;
+            stages[MESA_SHADER_MESH].bc250_split_pre_cull_prims_lds_addr =
+               radv_bc250_split_pre_cull_prims_lds != UINT32_MAX ? radv_bc250_split_pre_cull_prims_lds : 0;
             if (BC250_GETENV(BC250_TRACE_COMPILE))
                fprintf(stderr, "BC250 single piece: native dispatch, no setup helper\n");
             return VK_SUCCESS;
@@ -6004,6 +6034,10 @@ radv_bc250_prepare_task(struct radv_device *device,
          stages[MESA_SHADER_MESH].bc250_split_piece_zero_lds = radv_bc250_split_piece_zero_lds != UINT32_MAX;
          stages[MESA_SHADER_MESH].bc250_split_piece_zero_lds_addr =
             radv_bc250_split_piece_zero_lds != UINT32_MAX ? radv_bc250_split_piece_zero_lds : 0;
+         stages[MESA_SHADER_MESH].bc250_split_pre_cull_prims_lds =
+            radv_bc250_split_pre_cull_prims_lds != UINT32_MAX;
+         stages[MESA_SHADER_MESH].bc250_split_pre_cull_prims_lds_addr =
+            radv_bc250_split_pre_cull_prims_lds != UINT32_MAX ? radv_bc250_split_pre_cull_prims_lds : 0;
          pipeline->bc250_direct_split_pieces = pieces;
          pipeline->bc250_split_order_free = order_free_fs;
          if (device->compiler_info.key.bc250_split_prep_free && device->bc250_env.trace_compile)
@@ -6164,6 +6198,10 @@ radv_bc250_prepare_task(struct radv_device *device,
       stages[MESA_SHADER_MESH].bc250_split_flat_index = radv_bc250_split_folded;
       stages[MESA_SHADER_MESH].bc250_split_piece_zero_lds = false;
       stages[MESA_SHADER_MESH].bc250_split_piece_zero_lds_addr = 0;
+      stages[MESA_SHADER_MESH].bc250_split_pre_cull_prims_lds =
+         radv_bc250_split_pre_cull_prims_lds != UINT32_MAX;
+      stages[MESA_SHADER_MESH].bc250_split_pre_cull_prims_lds_addr =
+         radv_bc250_split_pre_cull_prims_lds != UINT32_MAX ? radv_bc250_split_pre_cull_prims_lds : 0;
    }
    if (task->info.task_payload_size > 16384 || mesh->info.task_payload_size > 16384) {
       if (BC250_GETENV(BC250_TRACE_COMPILE))

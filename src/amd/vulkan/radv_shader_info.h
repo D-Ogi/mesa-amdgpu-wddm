@@ -291,6 +291,7 @@ struct radv_shader_info {
       bool needs_ms_scratch_ring;
       bool has_task; /* If mesh shader is used together with a task shader. */
       bool has_query;
+      bool bc250_count_hw_wg; /* BC250: count every HW NGG mesh workgroup to cancel IA/VS/GS stat leak. */
       bool bc250_safe_direct;
       bool bc250_safe_fast;
       uint8_t bc250_pp_direct; /* RADV_BC250_MESH_PP_DIRECT (radv_shader_stage::bc250_pp_direct). */

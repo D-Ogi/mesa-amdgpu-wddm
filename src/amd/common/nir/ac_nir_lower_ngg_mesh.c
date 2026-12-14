@@ -1243,7 +1243,14 @@ ms_prim_gen_query(nir_builder *b,
    {
       nir_if *if_shader_query = nir_push_if(b, nir_load_prim_gen_query_enabled_amd(b));
       {
-         nir_atomic_add_gen_prim_count_amd(b, num_prm, .stream_id = 0);
+         nir_def *count = num_prm;
+         if (s->options->bc250_split_pre_cull_prims_lds) {
+            assert(s->options->bc250_split_pre_cull_prims_lds_addr + 4 <= b->shader->info.shared_size);
+            count = nir_load_shared(b, 1, 32, nir_imm_int(b, 0),
+                                    .base = s->options->bc250_split_pre_cull_prims_lds_addr,
+                                    .align_mul = 4);
+         }
+         nir_atomic_add_gen_prim_count_amd(b, count, .stream_id = 0);
       }
       nir_pop_if(b, if_shader_query);
    }
@@ -1255,50 +1262,62 @@ ms_invocation_query(nir_builder *b,
                     nir_def *invocation_index,
                     lower_ngg_ms_state *s)
 {
-   if (!s->options->has_ms_gs_invocations_query)
+   if (!s->options->has_ms_gs_invocations_query && !s->options->bc250_count_hw_wg)
       return;
 
    nir_if *if_invocation_index_zero = nir_push_if(b, nir_ieq_imm(b, invocation_index, 0));
    {
-      nir_def *cond = nir_load_pipeline_stat_query_enabled_amd(b);
-      if (s->options->bc250_split_pieces > 1) {
-         nir_def *piece_zero;
-         if (s->options->bc250_split_piece_zero_lds) {
-            /* Prep-free piece_select: lane 0 stored piece_zero into LDS before descriptor lowering. */
-            assert(s->options->bc250_split_piece_zero_lds_addr + 4 <= b->shader->info.shared_size);
-            nir_def *flag = nir_load_shared(b, 1, 32, nir_imm_int(b, 0),
-                                            .base = s->options->bc250_split_piece_zero_lds_addr,
-                                            .align_mul = 4);
-            piece_zero = nir_ine_imm(b, flag, 0);
-         } else {
-            /* Read the already-lowered workgroup index (populated by ms_emit_legacy_workgroup_index
-             * on !fast_launch_2). For non-folded Task+Mesh (x * pieces, y, z), workgroup_index % pieces
-             * equals workgroup_id.x % pieces because every higher-dimension stride is a multiple of pieces.
-             * On fast_launch_2 (s->workgroup_index == NULL), derive from native workgroup_id/num_workgroups. */
-            nir_def *wg_idx = s->workgroup_index;
-            if (!wg_idx) {
-               nir_def *wg_id = nir_load_workgroup_id(b);
-               if (!s->options->bc250_split_flat_index) {
-                  wg_idx = nir_channel(b, wg_id, 0);
-               } else {
-                  nir_def *num_wg = nir_load_num_workgroups(b);
-                  nir_def *nx = nir_channel(b, num_wg, 0);
-                  nir_def *ny = nir_channel(b, num_wg, 1);
-                  wg_idx = nir_iadd(b, nir_channel(b, wg_id, 0),
-                                    nir_imul(b, nx,
-                                             nir_iadd(b, nir_channel(b, wg_id, 1),
-                                                      nir_imul(b, nir_channel(b, wg_id, 2), ny))));
-               }
-            }
-            piece_zero = nir_ieq_imm(b, nir_umod_imm(b, wg_idx, s->options->bc250_split_pieces), 0);
-         }
-         cond = nir_iand(b, cond, piece_zero);
-      }
-
-      nir_if *if_pipeline_query = nir_push_if(b, cond);
+      nir_if *if_pipeline_query = nir_push_if(b, nir_load_pipeline_stat_query_enabled_amd(b));
       {
-         /* Count API shader invocations; extra hardware waves are bookkeeping. */
-         nir_atomic_add_shader_invocation_count_amd(b, nir_imm_int(b, s->api_workgroup_size));
+         if (s->options->bc250_count_hw_wg) {
+            /* BC250: count every HW NGG mesh workgroup (before piece_zero filtering) so
+             * pipeline-statistics resolve cancels HW IA/VS/GS counts from PKT3_DRAW_INDEX_AUTO. */
+            nir_atomic_add_bc250_mesh_hw_wg_count_amd(b, nir_imm_int(b, 1));
+         }
+
+         if (s->options->has_ms_gs_invocations_query) {
+            if (s->options->bc250_split_pieces > 1) {
+               nir_def *piece_zero;
+               if (s->options->bc250_split_piece_zero_lds) {
+                  /* Prep-free piece_select: lane 0 stored piece_zero into LDS before descriptor lowering. */
+                  assert(s->options->bc250_split_piece_zero_lds_addr + 4 <= b->shader->info.shared_size);
+                  nir_def *flag = nir_load_shared(b, 1, 32, nir_imm_int(b, 0),
+                                                  .base = s->options->bc250_split_piece_zero_lds_addr,
+                                                  .align_mul = 4);
+                  piece_zero = nir_ine_imm(b, flag, 0);
+               } else {
+                  /* Read the already-lowered workgroup index (populated by ms_emit_legacy_workgroup_index
+                   * on !fast_launch_2). For non-folded Task+Mesh (x * pieces, y, z), workgroup_index % pieces
+                   * equals workgroup_id.x % pieces because every higher-dimension stride is a multiple of pieces.
+                   * On fast_launch_2 (s->workgroup_index == NULL), derive from native workgroup_id/num_workgroups. */
+                  nir_def *wg_idx = s->workgroup_index;
+                  if (!wg_idx) {
+                     nir_def *wg_id = nir_load_workgroup_id(b);
+                     if (!s->options->bc250_split_flat_index) {
+                        wg_idx = nir_channel(b, wg_id, 0);
+                     } else {
+                        nir_def *num_wg = nir_load_num_workgroups(b);
+                        nir_def *nx = nir_channel(b, num_wg, 0);
+                        nir_def *ny = nir_channel(b, num_wg, 1);
+                        wg_idx = nir_iadd(b, nir_channel(b, wg_id, 0),
+                                          nir_imul(b, nx,
+                                                   nir_iadd(b, nir_channel(b, wg_id, 1),
+                                                            nir_imul(b, nir_channel(b, wg_id, 2), ny))));
+                     }
+                  }
+                  piece_zero = nir_ieq_imm(b, nir_umod_imm(b, wg_idx, s->options->bc250_split_pieces), 0);
+               }
+               nir_if *if_piece_zero = nir_push_if(b, piece_zero);
+               {
+                  /* Count API shader invocations; extra hardware waves are bookkeeping. */
+                  nir_atomic_add_shader_invocation_count_amd(b, nir_imm_int(b, s->api_workgroup_size));
+               }
+               nir_pop_if(b, if_piece_zero);
+            } else {
+               /* Count API shader invocations; extra hardware waves are bookkeeping. */
+               nir_atomic_add_shader_invocation_count_amd(b, nir_imm_int(b, s->api_workgroup_size));
+            }
+         }
       }
       nir_pop_if(b, if_pipeline_query);
    }
@@ -3163,7 +3182,9 @@ emit_ms_epilogue(nir_builder *b, lower_ngg_ms_state *s)
    nir_def *num_prm;
    nir_def *num_vtx;
 
-   nir_def *query_primitives = nir_load_var(b, s->primitive_count_var);
+   nir_def *orig_vtx = nir_load_var(b, s->vertex_count_var);
+   nir_def *orig_prm = nir_load_var(b, s->primitive_count_var);
+   nir_def *query_primitives = nir_bcsel(b, nir_ieq_imm(b, orig_vtx, 0), nir_imm_int(b, 0), orig_prm);
    if (s->autocull)
       ms_autocull_compact(b, s);
    else if (s->compact_cull)
@@ -3186,8 +3207,7 @@ emit_ms_epilogue(nir_builder *b, lower_ngg_ms_state *s)
 
    nir_def *invocation_index = nir_load_local_invocation_index(b);
 
-   ms_prim_gen_query(b, invocation_index, s->safe_query_prims ? s->safe_query_prims :
-                     s->compact_cull ? query_primitives : num_prm, s);
+   ms_prim_gen_query(b, invocation_index, s->safe_query_prims ? s->safe_query_prims : query_primitives, s);
 
    nir_def *row_start = NULL;
    if (s->ac->gfx_level >= GFX11)

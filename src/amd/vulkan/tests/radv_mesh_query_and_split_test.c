@@ -19,10 +19,12 @@
 #include "nir_builder.h"
 #include "radv_bc250.h"
 #include "radv_bc250_mesh_contract.h"
+#include "radv_cmd_buffer.h"
 #include "radv_constants.h"
 #include "radv_nir.h"
 #include "radv_physical_device.h"
 #include "radv_pipeline_query_suspend.h"
+#include "radv_query.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
 
@@ -95,6 +97,8 @@ count_query_atomics(nir_shader *shader, unsigned *gds_count, unsigned *global_co
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
             if (in->intrinsic == nir_intrinsic_gds_atomic_add_amd) {
+               if (*gds_count < max_offsets && nir_src_is_const(in->src[1]))
+                  offsets[*gds_count] = nir_src_as_uint(in->src[1]);
                (*gds_count)++;
             } else if (in->intrinsic == nir_intrinsic_global_atomic_amd) {
                if (*global_count < max_offsets && nir_src_is_const(in->src[2]))
@@ -323,6 +327,7 @@ strip_push_constants_for_test(nir_shader *shader)
 
 struct lowered_mesh_audit {
    unsigned invoc_atomic;
+   unsigned hw_wg_atomic;
    unsigned prim_atomic;
    unsigned load_wg_index;
    unsigned load_wg_id;
@@ -343,6 +348,9 @@ audit_lowered_mesh(nir_shader *mesh, unsigned expected_mod, uint32_t expected_ld
                switch (in->intrinsic) {
                case nir_intrinsic_atomic_add_shader_invocation_count_amd:
                   a.invoc_atomic++;
+                  break;
+               case nir_intrinsic_atomic_add_bc250_mesh_hw_wg_count_amd:
+                  a.hw_wg_atomic++;
                   break;
                case nir_intrinsic_atomic_add_gen_prim_count_amd:
                   a.prim_atomic++;
@@ -810,6 +818,30 @@ test_pipeline_query_suspend_abi(void)
    /* NULL commandBuffer must be a safe no-op. */
    procs.cmd_set_pipeline_query_suspended(VK_NULL_HANDLE, VK_TRUE);
    procs.cmd_set_pipeline_query_suspended(VK_NULL_HANDLE, VK_FALSE);
+
+   /* Non-GFX / non-Compute queue families (Transfer, Video Dec/Enc) must be a safe no-op. */
+   const enum radv_queue_family ignored_qfs[] = {
+      RADV_QUEUE_TRANSFER,
+      RADV_QUEUE_VIDEO_DEC,
+      RADV_QUEUE_VIDEO_ENC,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(ignored_qfs); i++) {
+      struct radv_cmd_buffer fake_cmd = {0};
+      fake_cmd.qf = ignored_qfs[i];
+      fake_cmd.state.active_pipeline_queries = 1;
+      fake_cmd.state.active_emulated_pipeline_queries = 1;
+      fake_cmd.state.external_query_suspend_depth = 0;
+      VkCommandBuffer h = radv_cmd_buffer_to_handle(&fake_cmd);
+
+      procs.cmd_set_pipeline_query_suspended(h, VK_TRUE);
+      CHECK(fake_cmd.state.external_query_suspend_depth == 0);
+      CHECK(fake_cmd.state.active_emulated_pipeline_queries == 1);
+      CHECK(!fake_cmd.state.external_query_suspended_hw);
+
+      procs.cmd_set_pipeline_query_suspended(h, VK_FALSE);
+      CHECK(fake_cmd.state.external_query_suspend_depth == 0);
+      CHECK(fake_cmd.state.active_emulated_pipeline_queries == 1);
+   }
 }
 
 static nir_shader *
@@ -1013,6 +1045,437 @@ test_split_mesh_cull_slice_staging_and_expansion(void)
    ralloc_free(fs);
 }
 
+static unsigned
+cf_nesting_depth(nir_cf_node *node)
+{
+   unsigned depth = 0;
+   while (node && node->type != nir_cf_node_function) {
+      if (node->type == nir_cf_node_if)
+         depth++;
+      node = node->parent;
+   }
+   return depth;
+}
+
+static void
+test_bc250_hw_wg_counter_and_abi(void)
+{
+   CHECK(RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET == 52);
+   CHECK(RADV_SHADER_QUERY_BUF_SIZE == 56);
+   CHECK(RADV_SHADER_QUERY_BUF_SIZE <= 64);
+
+   struct ac_compiler_info ac_gfx10 = {.gfx_level = GFX10, .wave64_vgpr_alloc_granularity = 4, .lds_size_per_workgroup = 65536};
+   struct radv_graphics_state_key gfx_state = {0};
+   struct radv_compiler_info ci = {.ac = &ac_gfx10};
+
+   /* 1. bc250_count_hw_wg alone (even when ms.has_query == false) must allocate ngg_state and
+    *    ngg_query_buf_va (when use_shader_query_buf == true), and lower to global_atomic_amd at offset 52. */
+   ci.key.use_shader_query_buf = 1;
+   struct radv_shader_stage stage = {.stage = MESA_SHADER_MESH};
+   stage.info.stage = MESA_SHADER_MESH;
+   stage.info.is_ngg = true;
+   stage.info.ms.has_query = false;
+   stage.info.ms.bc250_count_hw_wg = true;
+   radv_declare_shader_args(&ci, &gfx_state, &stage, MESA_SHADER_NONE, NULL);
+   CHECK(stage.args.ngg_state.used);
+   CHECK(stage.args.ngg_query_buf_va.used);
+
+   nir_builder b_vram = nir_builder_init_simple_shader(MESA_SHADER_MESH, &test_nir_options, "hw_wg_vram");
+   nir_atomic_add_bc250_mesh_hw_wg_count_amd(&b_vram, nir_imm_int(&b_vram, 1));
+   CHECK(radv_nir_lower_abi(b_vram.shader, GFX10, &stage, &gfx_state, 0xffff8000u, true));
+   unsigned gds_cnt = 0, global_cnt = 0;
+   uint32_t offsets[4] = {0};
+   count_query_atomics(b_vram.shader, &gds_cnt, &global_cnt, offsets, ARRAY_SIZE(offsets));
+   CHECK(gds_cnt == 0);
+   CHECK(global_cnt == 1);
+   CHECK(offsets[0] == RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET);
+   ralloc_free(b_vram.shader);
+
+   /* 2. With use_shader_query_buf == false (Linux GDS), lowers to gds_atomic_add_amd at offset 52. */
+   ci.key.use_shader_query_buf = 0;
+   memset(&stage.args, 0, sizeof(stage.args));
+   radv_declare_shader_args(&ci, &gfx_state, &stage, MESA_SHADER_NONE, NULL);
+   CHECK(stage.args.ngg_state.used);
+   CHECK(!stage.args.ngg_query_buf_va.used);
+
+   nir_builder b_gds = nir_builder_init_simple_shader(MESA_SHADER_MESH, &test_nir_options, "hw_wg_gds");
+   nir_atomic_add_bc250_mesh_hw_wg_count_amd(&b_gds, nir_imm_int(&b_gds, 1));
+   CHECK(radv_nir_lower_abi(b_gds.shader, GFX10, &stage, &gfx_state, 0xffff8000u, false));
+   memset(offsets, 0, sizeof(offsets));
+   count_query_atomics(b_gds.shader, &gds_cnt, &global_cnt, offsets, ARRAY_SIZE(offsets));
+   CHECK(gds_cnt == 1);
+   CHECK(global_cnt == 0);
+   CHECK(offsets[0] == RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET);
+   ralloc_free(b_gds.shader);
+
+   /* 3. Split mesh with bc250_count_hw_wg=true: hw_wg atomic MUST be emitted BEFORE the piece_zero
+    *    branch (lower if-nesting depth than MS invocation atomic). */
+   ac_nir_lower_ngg_options opts = {
+      .compiler_info = &ac_gfx10,
+      .max_workgroup_size = 64,
+      .wave_size = 32,
+      .has_gen_prim_query = true,
+      .has_ms_gs_invocations_query = true,
+      .bc250_count_hw_wg = true,
+      .bc250_split_pieces = 4,
+      .bc250_split_flat_index = true,
+   };
+   nir_shader *mesh = build_simple_mesh(32, 32, false, false, false);
+   radv_nir_lower_io(mesh);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   bool scratch_ring = false;
+   CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+   struct lowered_mesh_audit a = audit_lowered_mesh(mesh, 4, UINT32_MAX);
+   CHECK(a.hw_wg_atomic == 1);
+   CHECK(a.invoc_atomic == 1);
+   CHECK(a.prim_atomic == 1);
+
+   unsigned hw_wg_depth = 0, invoc_depth = 0;
+   nir_foreach_function_impl (impl, mesh) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_atomic_add_bc250_mesh_hw_wg_count_amd) {
+               CHECK(nir_src_is_const(in->src[0]) && nir_src_as_uint(in->src[0]) == 1);
+               hw_wg_depth = cf_nesting_depth(&block->cf_node);
+            } else if (in->intrinsic == nir_intrinsic_atomic_add_shader_invocation_count_amd) {
+               invoc_depth = cf_nesting_depth(&block->cf_node);
+            }
+         }
+      }
+   }
+   CHECK(hw_wg_depth == 2); /* if (lane == 0) -> if (query_enabled) */
+   CHECK(invoc_depth == 3); /* if (lane == 0) -> if (query_enabled) -> if (piece == 0) */
+   ralloc_free(mesh);
+
+   /* 4. Ordered-export mesh (has_ms_gs_invocations_query=false, has_gen_prim_query=false,
+    *    bc250_count_hw_wg=true): still emits hw_wg atomic, zero MS invoc/prim atomics. */
+   opts.has_gen_prim_query = false;
+   opts.has_ms_gs_invocations_query = false;
+   opts.bc250_split_pieces = 0;
+   mesh = build_simple_mesh(32, 32, false, false, false);
+   radv_nir_lower_io(mesh);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+   a = audit_lowered_mesh(mesh, 0, UINT32_MAX);
+   CHECK(a.hw_wg_atomic == 1);
+   CHECK(a.invoc_atomic == 0);
+   CHECK(a.prim_atomic == 0);
+   ralloc_free(mesh);
+
+   /* 5. Non-BC250 (bc250_count_hw_wg=false): zero hw_wg atomics. */
+   opts.has_gen_prim_query = true;
+   opts.has_ms_gs_invocations_query = true;
+   opts.bc250_count_hw_wg = false;
+   mesh = build_simple_mesh(32, 32, false, false, false);
+   radv_nir_lower_io(mesh);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+   a = audit_lowered_mesh(mesh, 0, UINT32_MAX);
+   CHECK(a.hw_wg_atomic == 0);
+   CHECK(a.invoc_atomic == 1);
+   CHECK(a.prim_atomic == 1);
+   ralloc_free(mesh);
+}
+
+static void
+test_query_pool_flags_stride_and_offsets(void)
+{
+   struct radeon_winsys ws_nogds = {.supports_gds = false};
+   struct radeon_winsys ws_gds = {.supports_gds = true};
+   struct radv_physical_device pdev = {0};
+   pdev.info.gfx_level = GFX10;
+   pdev.ws = &ws_nogds;
+   pdev.use_ngg = true;
+   pdev.bc250_native_mesh = true;
+   pdev.emulate_mesh_shader_queries = true;
+   pdev.emulate_ngg_gs_query_pipeline_stat = true;
+
+   const uint32_t block_size = 14 * 8; /* 112 bytes on BC250 / GFX10.3+ */
+   struct radv_query_pool pool;
+
+   /* Combo 1: (uses_emulated_queries=false, uses_bc250_mesh_hw_wg=false) */
+   memset(&pool, 0, sizeof(pool));
+   radv_init_query_pool_flags(&pdev, VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                              VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT, &pool);
+   CHECK(!pool.uses_emulated_queries);
+   CHECK(!pool.uses_bc250_mesh_hw_wg);
+   CHECK(!pool.uses_ace);
+   CHECK(!pool.uses_shader_query_buf);
+   CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) == 0u);
+   CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) == 224u);
+
+   /* Combo 2: (uses_emulated_queries=true, uses_bc250_mesh_hw_wg=false) */
+   memset(&pool, 0, sizeof(pool));
+   radv_init_query_pool_flags(&pdev, VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                              VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT, &pool);
+   CHECK(pool.uses_emulated_queries);
+   CHECK(!pool.uses_bc250_mesh_hw_wg);
+   CHECK(!pool.uses_ace);
+   CHECK(pool.uses_shader_query_buf);
+   CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) ==
+         RADV_PIPELINE_STAT_EMU_GS_PRIM_BIT);
+   CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) == 240u);
+
+   /* Combo 3: (uses_emulated_queries=false, uses_bc250_mesh_hw_wg=true) for each leak bit individually */
+   const VkQueryPipelineStatisticFlagBits leak_bits[] = {
+      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT,
+      VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(leak_bits); i++) {
+      memset(&pool, 0, sizeof(pool));
+      radv_init_query_pool_flags(&pdev, VK_QUERY_TYPE_PIPELINE_STATISTICS, leak_bits[i], &pool);
+      CHECK(!pool.uses_emulated_queries);
+      CHECK(pool.uses_bc250_mesh_hw_wg);
+      CHECK(!pool.uses_ace);
+      CHECK(pool.uses_shader_query_buf);
+      CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) ==
+            RADV_PIPELINE_STAT_EMU_BC250_HW_WG_BIT);
+      CHECK(radv_pipeline_stat_query_hw_wg_offset(block_size, pool.uses_emulated_queries) == 224u);
+      CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) == 240u);
+   }
+
+   /* Combo 4: (uses_emulated_queries=true, uses_bc250_mesh_hw_wg=true) */
+   memset(&pool, 0, sizeof(pool));
+   radv_init_query_pool_flags(&pdev, VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                              VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
+                                 VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT |
+                                 VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
+                                 VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT,
+                              &pool);
+   CHECK(pool.uses_emulated_queries);
+   CHECK(pool.uses_bc250_mesh_hw_wg);
+   CHECK(!pool.uses_ace);
+   CHECK(pool.uses_shader_query_buf);
+   CHECK(radv_pipeline_stat_query_emu_flags(pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) ==
+         (RADV_PIPELINE_STAT_EMU_GS_PRIM_BIT | RADV_PIPELINE_STAT_EMU_BC250_HW_WG_BIT));
+   CHECK(radv_pipeline_stat_query_hw_wg_offset(block_size, pool.uses_emulated_queries) == 240u);
+   CHECK(radv_pipeline_stat_query_stride(block_size, pool.uses_emulated_queries, pool.uses_bc250_mesh_hw_wg) == 256u);
+
+   /* Standalone MESH_PRIMITIVES_GENERATED_EXT / PRIMITIVES_GENERATED_EXT / TRANSFORM_FEEDBACK_STREAM_EXT */
+   const VkQueryType standalone_types[] = {
+      VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT,
+      VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT,
+      VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(standalone_types); i++) {
+      memset(&pool, 0, sizeof(pool));
+      radv_init_query_pool_flags(&pdev, standalone_types[i], 0, &pool);
+      CHECK(!pool.uses_bc250_mesh_hw_wg);
+      CHECK(pool.uses_shader_query_buf);
+   }
+
+   /* Linux GDS (supports_gds=true): uses_shader_query_buf must remain false on GFX10. */
+   pdev.ws = &ws_gds;
+   memset(&pool, 0, sizeof(pool));
+   radv_init_query_pool_flags(&pdev, VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                              VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT, &pool);
+   CHECK(pool.uses_bc250_mesh_hw_wg);
+   CHECK(!pool.uses_shader_query_buf);
+
+   /* Non-BC250 (GFX10.3 / GFX11 / GFX12): uses_bc250_mesh_hw_wg is always false. */
+   const enum amd_gfx_level non_bc250[] = {GFX10_3, GFX11, GFX11_5, GFX12};
+   pdev.bc250_native_mesh = false;
+   pdev.ws = &ws_nogds;
+   for (unsigned i = 0; i < ARRAY_SIZE(non_bc250); i++) {
+      pdev.info.gfx_level = non_bc250[i];
+      memset(&pool, 0, sizeof(pool));
+      radv_init_query_pool_flags(&pdev, VK_QUERY_TYPE_PIPELINE_STATISTICS,
+                                 RADV_BC250_MESH_HW_WG_LEAK_STATS |
+                                    VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT,
+                                 &pool);
+      CHECK(!pool.uses_bc250_mesh_hw_wg);
+   }
+}
+
+static void
+test_ms_prim_gen_query_discard_autocull_and_split(void)
+{
+   struct ac_compiler_info ac = {.gfx_level = GFX10, .lds_size_per_workgroup = 65536};
+   bool scratch_ring = false;
+
+   /* 1. rasterizer_discard=true with SetMeshOutputsEXT(3, 2): prim query MUST add 2, not 0. */
+   nir_shader *mesh = build_simple_mesh(3, 2, false, false, false);
+   radv_nir_lower_io(mesh);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   ac_nir_lower_ngg_options opts = {
+      .compiler_info = &ac,
+      .max_workgroup_size = 32,
+      .wave_size = 32,
+      .has_gen_prim_query = true,
+      .has_ms_gs_invocations_query = true,
+      .rasterizer_discard = true,
+   };
+   CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+   NIR_PASS(_, mesh, nir_opt_intrinsics);
+   NIR_PASS(_, mesh, nir_opt_constant_folding);
+   unsigned prim_atomics = 0;
+   nir_foreach_function_impl (impl, mesh) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_atomic_add_gen_prim_count_amd) {
+               prim_atomics++;
+               CHECK(nir_src_is_const(in->src[0]) && nir_src_as_uint(in->src[0]) == 2);
+            }
+         }
+      }
+   }
+   CHECK(prim_atomics == 1);
+   ralloc_free(mesh);
+
+   /* 2. rasterizer_discard=true with SetMeshOutputsEXT(0, 2) (vertex_count == 0): prim query MUST add 0. */
+   mesh = build_simple_mesh(3, 2, false, false, false);
+   nir_foreach_block (block, nir_shader_get_entrypoint(mesh)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_set_vertex_and_primitive_count) {
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_src_rewrite(&in->src[0], nir_imm_int(&b, 0));
+            }
+         }
+      }
+   }
+   radv_nir_lower_io(mesh);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   CHECK(ac_nir_lower_ngg_mesh(mesh, &opts, &scratch_ring));
+   NIR_PASS(_, mesh, nir_opt_intrinsics);
+   NIR_PASS(_, mesh, nir_opt_constant_folding);
+   prim_atomics = 0;
+   nir_foreach_function_impl (impl, mesh) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_atomic_add_gen_prim_count_amd) {
+               prim_atomics++;
+               CHECK(nir_src_is_const(in->src[0]) && nir_src_as_uint(in->src[0]) == 0);
+            }
+         }
+      }
+   }
+   CHECK(prim_atomics == 1);
+   ralloc_free(mesh);
+
+   /* 3. bc250_autocull=true with SetMeshOutputsEXT(6, 2): every prim query (both cull & non-cull
+    *    epilogue branches) MUST report pre-cull 2, not compacted post-cull survivor count. */
+   mesh = build_simple_mesh(6, 2, false, false, false);
+   radv_nir_lower_io(mesh);
+   nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
+   ac_nir_lower_ngg_options auto_opts = {
+      .compiler_info = &ac,
+      .max_workgroup_size = 32,
+      .wave_size = 32,
+      .has_gen_prim_query = true,
+      .has_ms_gs_invocations_query = true,
+      .bc250_autocull = true,
+   };
+   CHECK(ac_nir_lower_ngg_mesh(mesh, &auto_opts, &scratch_ring));
+   NIR_PASS(_, mesh, nir_opt_intrinsics);
+   NIR_PASS(_, mesh, nir_opt_constant_folding);
+   prim_atomics = 0;
+   nir_foreach_function_impl (impl, mesh) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->intrinsic == nir_intrinsic_atomic_add_gen_prim_count_amd) {
+               prim_atomics++;
+               CHECK(nir_src_is_const(in->src[0]) && nir_src_as_uint(in->src[0]) == 2);
+            }
+         }
+      }
+   }
+   CHECK(prim_atomics >= 1);
+   ralloc_free(mesh);
+
+   /* 4. radv_bc250_split_mesh with old_cull != NULL: stores pre-cull slice count in explicit LDS
+    *    dword (not pruned by nir_remove_dead_variables), and ac_nir_lower_ngg_mesh loads that
+    *    exact LDS dword for atomic_add_gen_prim_count_amd. */
+   nir_shader *fs = build_simple_fs(false, false, false, false);
+   nir_shader *cull_mesh = build_cull_generic_mesh(128, 126, 64, false);
+   unsigned pieces = 0;
+   CHECK(radv_bc250_split_mesh(cull_mesh, NULL, fs, true, false, true, true, true, true, 63, 0, &pieces));
+   CHECK(pieces == 2);
+   CHECK(radv_bc250_split_pre_cull_prims_lds != UINT32_MAX);
+   const uint32_t pre_cull_lds = radv_bc250_split_pre_cull_prims_lds;
+   CHECK(pre_cull_lds + 4 <= cull_mesh->info.shared_size);
+
+   unsigned pre_cull_stores = 0;
+   nir_foreach_function_impl (impl, cull_mesh) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_store_shared && nir_src_is_const(in->src[1]) &&
+                   nir_intrinsic_base(in) + nir_src_as_uint(in->src[1]) == pre_cull_lds)
+                  pre_cull_stores++;
+            }
+         }
+      }
+   }
+   CHECK(pre_cull_stores == 1);
+
+   bool over_budget = false, dead_shared = false, compact_map = false;
+   uint32_t index_staging[4] = {0};
+   CHECK(radv_bc250_expand_primitive_attributes(cull_mesh, fs, false, true, 0, &over_budget, &dead_shared,
+                                                index_staging, &compact_map, true));
+   CHECK(!over_budget);
+   strip_push_constants_for_test(cull_mesh);
+   radv_nir_lower_io(cull_mesh);
+   nir_shader_gather_info(cull_mesh, nir_shader_get_entrypoint(cull_mesh));
+
+   ac_nir_lower_ngg_options split_opts = {
+      .compiler_info = &ac,
+      .max_workgroup_size = 256,
+      .wave_size = 64,
+      .has_gen_prim_query = true,
+      .has_ms_gs_invocations_query = true,
+      .bc250_count_hw_wg = true,
+      .bc250_split_pieces = pieces,
+      .bc250_split_flat_index = true,
+      .bc250_split_pre_cull_prims_lds = true,
+      .bc250_split_pre_cull_prims_lds_addr = pre_cull_lds,
+   };
+   CHECK(ac_nir_lower_ngg_mesh(cull_mesh, &split_opts, &scratch_ring));
+   bool prim_reads_pre_cull_lds = false;
+   nir_foreach_function_impl (impl, cull_mesh) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_atomic_add_gen_prim_count_amd) {
+                  nir_instr *src_instr = nir_def_instr(in->src[0].ssa);
+                  if (src_instr->type == nir_instr_type_intrinsic) {
+                     nir_intrinsic_instr *ld = nir_instr_as_intrinsic(src_instr);
+                     if (ld->intrinsic == nir_intrinsic_load_shared && nir_intrinsic_base(ld) == pre_cull_lds)
+                        prim_reads_pre_cull_lds = true;
+                  }
+               }
+            }
+         }
+      }
+   }
+   CHECK(prim_reads_pre_cull_lds);
+   ralloc_free(cull_mesh);
+
+   /* 5. Split without old_cull must NOT set radv_bc250_split_pre_cull_prims_lds. */
+   nir_shader *nocull_mesh = build_simple_mesh(64, 128, false, false, false);
+   CHECK(radv_bc250_split_mesh(nocull_mesh, NULL, fs, true, false, true, false, true, true, 64, 0, &pieces));
+   CHECK(radv_bc250_split_pre_cull_prims_lds == UINT32_MAX);
+   ralloc_free(nocull_mesh);
+   ralloc_free(fs);
+}
+
 int
 main(void)
 {
@@ -1026,6 +1489,9 @@ main(void)
    test_pipeline_query_suspend_abi();
    test_split_mesh_external_atomic_and_readonly_vs_storage_reads();
    test_split_mesh_cull_slice_staging_and_expansion();
+   test_bc250_hw_wg_counter_and_abi();
+   test_query_pool_flags_stride_and_offsets();
+   test_ms_prim_gen_query_discard_autocull_and_split();
    glsl_type_singleton_decref();
 
    printf("radv_mesh_query_and_split_test: %u checks, %u failures\n", checks, failures);
