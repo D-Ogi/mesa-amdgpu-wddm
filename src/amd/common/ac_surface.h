@@ -641,8 +641,9 @@ bool ac_surface_supports_dcc_image_stores(enum amd_gfx_level gfx_level,
 void ac_compute_surface_modifier(const struct radeon_info *info, struct radeon_surf *surf,
                                  unsigned samples);
 
-/* amdgpu-wddm fork (BD-430): the address equations of a device and the layout of a GFX10 or GFX10.3 surface, as
- * addrlib computes them, for a D3D12 driver that describes the swizzle of a texture to the runtime. */
+/* amdgpu-wddm fork (BD-430): the address equations of a device and the layout of a GFX10+ surface, as
+ * addrlib computes them (Addr2 on GFX10..GFX11.x, Addr3 on GFX12+), for a D3D12 driver that describes the
+ * swizzle of a texture to the runtime. */
 #define AC_SURFACE_EQUATION_BITS  20 /* ADDR_MAX_EQUATION_BIT */
 #define AC_SURFACE_EQUATION_TERMS 5  /* ADDR_MAX_EQUATION_COMP: the address bit and four XOR terms */
 #define AC_SURFACE_NO_EQUATION    0xffffffffu
@@ -661,8 +662,8 @@ struct ac_surface_equation {
    struct ac_surface_equation_term terms[AC_SURFACE_EQUATION_TERMS][AC_SURFACE_EQUATION_BITS];
 };
 
-/* ADDR2_MIP_INFO of one mip level. */
-struct ac_surface_gfx10_level {
+/* ADDR2_MIP_INFO / ADDR3_MIP_INFO of one mip level. */
+struct ac_surface_level {
    uint64_t offset;             /* of the level in the surface (LINEAR) */
    uint64_t macro_block_offset; /* of the swizzle block that holds the level, or of its mip tail */
    uint32_t pitch;              /* in elements */
@@ -674,8 +675,8 @@ struct ac_surface_gfx10_level {
    uint32_t mip_tail_z;
 };
 
-struct ac_surface_gfx10_layout {
-   unsigned swizzle_mode;      /* AddrSwizzleMode */
+struct ac_surface_layout {
+   unsigned swizzle_mode;      /* AddrSwizzleMode / Addr3SwizzleMode (0 is LINEAR) */
    unsigned resource_type;     /* AddrResourceType */
    unsigned bpe;               /* bytes of one element */
    unsigned blk_w, blk_h;      /* texels of one element */
@@ -688,19 +689,20 @@ struct ac_surface_gfx10_layout {
    unsigned slices;            /* array layers, or the depth of a 3D surface */
    uint64_t surf_size;
    uint64_t slice_size;
-   struct ac_surface_gfx10_level level[RADEON_SURF_MAX_LEVELS];
+   struct ac_surface_level level[RADEON_SURF_MAX_LEVELS];
 };
 
 /* The equation table of AddrCreate. */
 unsigned ac_addrlib_num_equations(const struct ac_addrlib *addrlib);
 bool ac_addrlib_get_equation(const struct ac_addrlib *addrlib, unsigned index, struct ac_surface_equation *out);
 
-/* The layout of the main surface of a colour surf (not stencil, not metadata) on GFX10 or GFX10.3, from the config
- * that ac_compute_surface laid it out with. False when addrlib does not give the layout that surf has, when a mode
- * other than LINEAR has no equation, and for a depth or stencil surface or another generation. */
-bool ac_surface_get_gfx10_layout(struct ac_addrlib *addrlib, const struct radeon_info *info,
-                                 const struct radeon_surf *surf, const struct ac_surf_config *config,
-                                 struct ac_surface_gfx10_layout *out);
+/* The layout of one colour plane surface (not depth/stencil, not metadata) on GFX10+ (Addr2 on GFX10..GFX11.x,
+ * Addr3 on GFX12+), from the config that ac_compute_surface laid it out with. False when addrlib does not give
+ * the layout that surf has, when a mode other than LINEAR has no equation, and for a depth or stencil surface
+ * or an unsupported generation. */
+bool ac_surface_get_layout(struct ac_addrlib *addrlib, const struct radeon_info *info,
+                           const struct radeon_surf *surf, const struct ac_surf_config *config,
+                           struct ac_surface_layout *out);
 
 bool ac_surface_is_meta_pipe_misaligned(const struct radeon_info *info, unsigned bpe,
                                         unsigned num_samples, unsigned num_layers, bool is_depth);

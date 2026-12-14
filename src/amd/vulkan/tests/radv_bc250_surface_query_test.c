@@ -45,6 +45,7 @@
 #include "radv_device.h"
 #include "radv_image.h"
 #include "radv_physical_device.h"
+#include "vk_format.h"
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL radv_GetInstanceProcAddr(VkInstance instance, const char *pName);
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
@@ -67,6 +68,7 @@ static struct radv_physical_device *pdev;
 static struct radv_device *device;
 static PFN_bc250_get_surface_equations get_equations;
 static PFN_bc250_get_image_surface get_surface;
+static PFN_bc250_get_image_plane_surface get_plane_surface;
 static struct bc250_surface_equation *equations;
 static uint32_t equation_count;
 
@@ -220,25 +222,34 @@ find_element(const uint8_t *memory, size_t size, const uint8_t *e, unsigned bpe)
    return -1;
 }
 
-/* Checks every element of every level and layer. Returns false at the first mismatch of the surface. */
+/* Checks every element of every level and layer of one plane. Returns false at the first mismatch. */
 static bool
-check_addresses(struct radv_image *image, const struct bc250_image_surface *q, const char *name)
+check_plane_addresses(struct radv_image *image, unsigned plane, const struct bc250_image_surface *q, const char *name)
 {
-   const struct radeon_surf *surf = &image->planes[0].surface;
+   const struct radeon_surf *surf = &image->planes[plane].surface;
    const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
    const unsigned blk = surf->blk_w;
+   const unsigned plane_w = image->plane_count > 1
+                               ? vk_format_get_plane_width(image->vk.format, plane, image->vk.extent.width)
+                               : image->vk.extent.width;
+   const unsigned plane_h = image->plane_count > 1
+                               ? vk_format_get_plane_height(image->vk.format, plane, image->vk.extent.height)
+                               : image->vk.extent.height;
    struct ac_surf_info info = radv_get_ac_surf_info(device, image);
+   info.width = plane_w;
+   info.height = plane_h;
    /* A guard of one more surface after the surface: a copy that writes outside the surface is seen there and
     * counted, not a heap corruption. */
-   const size_t guarded = (size_t)surf->surf_size * 2 + 65536;
+   const size_t total_alloc = (size_t)(surf->u.gfx9.surf_offset + surf->surf_size);
+   const size_t guarded = total_alloc + (size_t)surf->surf_size + 65536;
    uint8_t *memory = calloc(1, guarded);
    ADDR_HANDLE addrlib = ac_addrlib_get_handle(pdev->addrlib);
    bool ok = true;
 
    surfaces++;
    for (unsigned level = 0; ok && level < image->vk.mip_levels; level++) {
-      const unsigned ew = DIV_ROUND_UP(level_dim(image->vk.extent.width, level), blk);
-      const unsigned eh = DIV_ROUND_UP(level_dim(image->vk.extent.height, level), blk);
+      const unsigned ew = DIV_ROUND_UP(level_dim(plane_w, level), blk);
+      const unsigned eh = DIV_ROUND_UP(level_dim(plane_h, level), blk);
       const unsigned ed = is_3d ? level_dim(image->vk.extent.depth, level) : 1;
       const unsigned layers = is_3d ? 1 : image->vk.array_layers;
 
@@ -247,13 +258,14 @@ check_addresses(struct radv_image *image, const struct bc250_image_surface *q, c
          for (unsigned z = 0; z < ed; z++)
             for (unsigned y = 0; y < eh; y++)
                for (unsigned x = 0; x < ew; x++) {
-                  const uint32_t id = ((level * 64u + layer) * 4096u + z) * 4096u * 4096u + y * 4096u + x + 1u;
+                  const uint32_t id =
+                     (((plane * 32u + level) * 64u + layer) * 4096u + z) * 4096u * 4096u + y * 4096u + x + 1u;
                   uint8_t *e = &host[(((size_t)z * eh + y) * ew + x) * q->bpe];
                   for (unsigned b = 0; b < q->bpe; b++)
                      e[b] = tag_byte(id, b);
                }
          const struct ac_surface_copy_region region = {
-            .surf_ptr = memory,
+            .surf_ptr = memory + surf->u.gfx9.surf_offset,
             .host_ptr = host,
             .extent = {ew, eh, ed},
             .level = level,
@@ -263,16 +275,16 @@ check_addresses(struct radv_image *image, const struct bc250_image_surface *q, c
             .mem_slice_pitch = (uint64_t)ew * eh * q->bpe,
          };
          if (!ac_surface_copy_mem_to_surface(pdev->addrlib, &pdev->info, surf, &info, &region)) {
-            printf("FAIL %s: ac_surface_copy_mem_to_surface level %u layer %u\n", name, level, layer);
+            printf("FAIL %s: ac_surface_copy_mem_to_surface plane %u level %u layer %u\n", name, plane, level, layer);
             free(host);
             ok = false;
             break;
          }
-         for (size_t i = (size_t)surf->surf_size; !surf->tile_swizzle && i < guarded; i++) {
+         for (size_t i = total_alloc; !surf->tile_swizzle && i < guarded; i++) {
             if (memory[i]) {
                copy_outside++;
-               printf("FAIL %s: level %u layer %u: the copy wrote at %llu, outside the surface of %llu bytes\n", name,
-                      level, layer, (unsigned long long)i, (unsigned long long)surf->surf_size);
+               printf("FAIL %s: plane %u level %u layer %u: the copy wrote at %llu, outside the surface of %llu bytes\n",
+                      name, plane, level, layer, (unsigned long long)i, (unsigned long long)total_alloc);
                ok = false;
                break;
             }
@@ -280,38 +292,63 @@ check_addresses(struct radv_image *image, const struct bc250_image_surface *q, c
          for (unsigned z = 0; ok && z < ed; z++)
             for (unsigned y = 0; ok && y < eh; y++)
                for (unsigned x = 0; ok && x < ew; x++) {
-                  ADDR2_COMPUTE_SURFACE_ADDRFROMCOORD_INPUT in = {0};
-                  ADDR2_COMPUTE_SURFACE_ADDRFROMCOORD_OUTPUT out = {0};
-                  in.size = sizeof(in);
-                  out.size = sizeof(out);
-                  in.x = x;
-                  in.y = y;
-                  in.slice = is_3d ? z : layer;
-                  in.mipId = level;
-                  in.swizzleMode = surf->u.gfx9.swizzle_mode;
-                  in.flags.value = surf->u.gfx9.flags;
-                  in.resourceType = (AddrResourceType)surf->u.gfx9.resource_type;
-                  in.bpp = surf->bpe * 8;
-                  in.unalignedWidth = DIV_ROUND_UP(image->vk.extent.width, blk);
-                  in.unalignedHeight = DIV_ROUND_UP(image->vk.extent.height, blk);
-                  in.numSlices = is_3d ? image->vk.extent.depth : q->slice_count;
-                  in.numMipLevels = image->vk.mip_levels;
-                  in.numSamples = 1;
-                  in.numFrags = 1;
-                  in.pipeBankXor = surf->tile_swizzle;
-                  const bool a_ok = Addr2ComputeSurfaceAddrFromCoord(addrlib, &in, &out) == ADDR_OK;
+                  bool a_ok = false;
+                  uint64_t expected_addr = 0;
+                  if (pdev->info.gfx_level >= GFX12) {
+                     ADDR3_COMPUTE_SURFACE_ADDRFROMCOORD_INPUT in = {0};
+                     ADDR3_COMPUTE_SURFACE_ADDRFROMCOORD_OUTPUT out = {0};
+                     in.size = sizeof(in);
+                     out.size = sizeof(out);
+                     in.x = x;
+                     in.y = y;
+                     in.slice = is_3d ? z : layer;
+                     in.mipId = level;
+                     in.swizzleMode = (Addr3SwizzleMode)surf->u.gfx9.swizzle_mode;
+                     in.flags.value = surf->u.gfx9.flags;
+                     in.resourceType = (AddrResourceType)surf->u.gfx9.resource_type;
+                     in.bpp = surf->bpe * 8;
+                     in.unAlignedDims.width = DIV_ROUND_UP(plane_w, blk);
+                     in.unAlignedDims.height = DIV_ROUND_UP(plane_h, blk);
+                     in.unAlignedDims.depth = is_3d ? image->vk.extent.depth : q->slice_count;
+                     in.numMipLevels = image->vk.mip_levels;
+                     in.numSamples = 1;
+                     if (surf->u.gfx9.uses_custom_pitch && in.swizzleMode == ADDR3_LINEAR)
+                        in.pitchInElement = surf->u.gfx9.surf_pitch;
+                     a_ok = Addr3ComputeSurfaceAddrFromCoord(addrlib, &in, &out) == ADDR_OK;
+                     expected_addr = surf->u.gfx9.surf_offset + out.addr;
+                     if (surf->tile_swizzle && in.swizzleMode != ADDR3_LINEAR)
+                        expected_addr ^= ((uint64_t)surf->tile_swizzle << 8);
+                  } else {
+                     ADDR2_COMPUTE_SURFACE_ADDRFROMCOORD_INPUT in = {0};
+                     ADDR2_COMPUTE_SURFACE_ADDRFROMCOORD_OUTPUT out = {0};
+                     in.size = sizeof(in);
+                     out.size = sizeof(out);
+                     in.x = x;
+                     in.y = y;
+                     in.slice = is_3d ? z : layer;
+                     in.mipId = level;
+                     in.swizzleMode = surf->u.gfx9.swizzle_mode;
+                     in.flags.value = surf->u.gfx9.flags;
+                     in.resourceType = (AddrResourceType)surf->u.gfx9.resource_type;
+                     in.bpp = surf->bpe * 8;
+                     in.unalignedWidth = DIV_ROUND_UP(plane_w, blk);
+                     in.unalignedHeight = DIV_ROUND_UP(plane_h, blk);
+                     in.numSlices = is_3d ? image->vk.extent.depth : q->slice_count;
+                     in.numMipLevels = image->vk.mip_levels;
+                     in.numSamples = 1;
+                     in.numFrags = 1;
+                     in.pipeBankXor = surf->tile_swizzle;
+                     a_ok = Addr2ComputeSurfaceAddrFromCoord(addrlib, &in, &out) == ADDR_OK;
+                     expected_addr = surf->u.gfx9.surf_offset + out.addr;
+                  }
                   const uint64_t address = surface_address(q, level, x, y, is_3d ? z : layer);
                   const uint8_t *e = &host[(((size_t)z * eh + y) * ew + x) * q->bpe];
-                  /* The copy oracle holds for a surface without a tile swizzle only: RADV never gives one to an
-                   * image that it copies on the host (use_tile_swizzle of ac_surface.c leaves out
-                   * RADEON_SURF_HOST_TRANSFER), and ac_surface gives addrlib's copy the tile swizzle in 256-byte
-                   * units, which the copy XORs into the byte offset (addrswizzler.cpp). */
                   const bool copy_ok = surf->tile_swizzle ||
-                                       (address + q->bpe <= surf->surf_size && !memcmp(&memory[address], e, q->bpe));
+                                       (address + q->bpe <= total_alloc && !memcmp(&memory[address], e, q->bpe));
                   if (surf->tile_swizzle)
                      copies_not_compared++;
                   elements++;
-                  if (!a_ok || out.addr != address) {
+                  if (!a_ok || expected_addr != address) {
                      address_mismatches++;
                      ok = false;
                   }
@@ -321,16 +358,18 @@ check_addresses(struct radv_image *image, const struct bc250_image_surface *q, c
                   }
                   if (!ok) {
                      const struct bc250_surface_level *l = &q->levels[level];
-                     printf("FAIL %s: level %u layer %u element (%u,%u,%u): addrlib %llu%s, answer %llu, copy %s "
-                            "(the element's bytes first at %lld); level: macro block %llu, tail (%u,%u,%u), pitch %u; "
-                            "surface: equation %u of %u bits, block %ux%ux%u, first in tail %u, size %llu\n",
-                            name, level, layer, x, y, z, (unsigned long long)out.addr, a_ok ? "" : " (error)",
-                            (unsigned long long)address, copy_ok ? "there" : "not there",
+                     printf("FAIL %s: plane %u level %u layer %u element (%u,%u,%u): addrlib %llu%s, answer %llu, "
+                            "copy %s (the element's bytes first at %lld); level: macro block %llu, tail (%u,%u,%u), "
+                            "pitch %u; surface: equation %u of %u bits, block %ux%ux%u, first in tail %u, size %llu, "
+                            "offset %llu\n",
+                            name, plane, level, layer, x, y, z, (unsigned long long)expected_addr,
+                            a_ok ? "" : " (error)", (unsigned long long)address, copy_ok ? "there" : "not there",
                             copy_ok ? (long long)address : find_element(memory, guarded, e, q->bpe),
                             (unsigned long long)l->macro_block_offset, l->mip_tail_x, l->mip_tail_y, l->mip_tail_z,
-                            l->pitch, q->equation_index, equations[q->equation_index].num_bits, q->block_width,
-                            q->block_height, q->block_slices, q->first_mip_in_tail,
-                            (unsigned long long)q->surface_size);
+                            l->pitch, q->equation_index,
+                            q->equation_index < equation_count ? equations[q->equation_index].num_bits : 0u,
+                            q->block_width, q->block_height, q->block_slices, q->first_mip_in_tail,
+                            (unsigned long long)q->surface_size, (unsigned long long)q->surface_offset);
                   }
                }
          free(host);
@@ -340,6 +379,12 @@ check_addresses(struct radv_image *image, const struct bc250_image_surface *q, c
    return ok;
 }
 
+static bool
+check_addresses(struct radv_image *image, const struct bc250_image_surface *q, const char *name)
+{
+   return check_plane_addresses(image, 0, q, name);
+}
+
 static VkResult
 query(struct radv_image *image, struct bc250_image_surface *q)
 {
@@ -347,6 +392,15 @@ query(struct radv_image *image, struct bc250_image_surface *q)
    q->revision = BC250_SURFACE_REVISION;
    q->size = sizeof(*q);
    return get_surface(radv_device_to_handle(device), radv_image_to_handle(image), q);
+}
+
+static VkResult
+query_plane(struct radv_image *image, uint32_t plane, uint32_t *out_plane_count, struct bc250_image_surface *q)
+{
+   memset(q, 0xa5, sizeof(*q));
+   q->revision = BC250_SURFACE_REVISION;
+   q->size = sizeof(*q);
+   return get_plane_surface(radv_device_to_handle(device), radv_image_to_handle(image), plane, out_plane_count, q);
 }
 
 static bool
@@ -360,17 +414,87 @@ zeroed_outputs(const struct bc250_image_surface *q)
 }
 
 static bool
-answer_matches_surface(const struct radv_image *image, const struct bc250_image_surface *q)
+answer_matches_plane_surface(const struct radv_image *image, unsigned plane, const struct bc250_image_surface *q)
 {
-   const struct radeon_surf *surf = &image->planes[0].surface;
+   const struct radeon_surf *surf = &image->planes[plane].surface;
    return q->revision == BC250_SURFACE_REVISION && q->size == sizeof(*q) &&
           q->swizzle_mode == surf->u.gfx9.swizzle_mode && q->resource_type == surf->u.gfx9.resource_type &&
           q->bpe == surf->bpe && q->element_width == surf->blk_w && q->element_height == surf->blk_h &&
           q->tile_swizzle == surf->tile_swizzle && q->level_count == image->vk.mip_levels &&
           q->surface_size == surf->surf_size && q->slice_size == surf->u.gfx9.surf_slice_size &&
           q->surface_offset == surf->u.gfx9.surf_offset && q->metadata == 0 &&
-          (q->swizzle_mode == ADDR_SW_LINEAR ? q->equation_index == BC250_SURFACE_NO_EQUATION
-                                             : q->equation_index < equation_count);
+          (q->swizzle_mode == 0 ? q->equation_index == BC250_SURFACE_NO_EQUATION
+                                : q->equation_index < equation_count);
+}
+
+static bool
+answer_matches_surface(const struct radv_image *image, const struct bc250_image_surface *q)
+{
+   return answer_matches_plane_surface(image, 0, q);
+}
+
+static struct radv_image *
+make_planar_image(VkFormat format, unsigned w, unsigned h, unsigned layers, unsigned levels,
+                  enum radeon_surf_mode mode, uint64_t flags, bool disjoint)
+{
+   const unsigned plane_count = vk_format_get_plane_count(format);
+   struct radv_image *image = calloc(1, sizeof(*image) + plane_count * sizeof(struct radv_image_plane));
+   image->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   image->vk.image_type = VK_IMAGE_TYPE_2D;
+   image->vk.format = format;
+   image->vk.extent = (VkExtent3D){w, h, 1};
+   image->vk.mip_levels = levels;
+   image->vk.array_layers = layers;
+   image->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   image->vk.tiling = mode == RADEON_SURF_MODE_LINEAR_ALIGNED ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+   image->vk.aspects = VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT |
+                       (plane_count > 2 ? VK_IMAGE_ASPECT_PLANE_2_BIT : 0);
+#if DETECT_OS_LINUX || DETECT_OS_BSD
+   image->vk.drm_format_mod = DRM_FORMAT_MOD_INVALID;
+#endif
+   image->plane_count = plane_count;
+   image->disjoint = disjoint;
+
+   const unsigned type = layers > 1 ? RADEON_SURF_TYPE_2D_ARRAY : RADEON_SURF_TYPE_2D;
+   uint64_t running_size = 0;
+   for (unsigned p = 0; p < plane_count; p++) {
+      const VkFormat pfmt = vk_format_get_plane_format(format, p);
+      image->planes[p].format = pfmt;
+      struct radeon_surf *surf = &image->planes[p].surface;
+      surf->blk_w = vk_format_get_blockwidth(pfmt);
+      surf->blk_h = vk_format_get_blockheight(pfmt);
+      surf->bpe = vk_format_get_blocksize(pfmt);
+      surf->modifier = DRM_FORMAT_MOD_INVALID;
+      surf->flags = RADEON_SURF_SET(type, TYPE) | RADEON_SURF_SET(mode, MODE) | RADEON_SURF_DISABLE_DCC | flags;
+
+      struct ac_surf_config config = {0};
+      config.info.width = vk_format_get_plane_width(format, p, w);
+      config.info.height = vk_format_get_plane_height(format, p, h);
+      config.info.depth = 1;
+      config.info.samples = 1;
+      config.info.storage_samples = 1;
+      config.info.array_size = layers;
+      config.info.levels = levels;
+      config.info.num_channels = vk_format_get_nr_components(pfmt);
+      config.is_array = layers > 1;
+      config.blk_w = surf->blk_w;
+      config.blk_h = surf->blk_h;
+      config.bpe = surf->bpe;
+      config.surf_flags = surf->flags;
+      config.modifier = surf->modifier;
+      if (ac_compute_surface(pdev->addrlib, &pdev->info, &config, mode, surf)) {
+         free(image);
+         return NULL;
+      }
+      const uint64_t offset = disjoint ? 0 : align64(running_size, 1ull << surf->alignment_log2);
+      if (!ac_surface_override_offset_stride(&pdev->info, surf, layers, levels, offset, 0)) {
+         free(image);
+         return NULL;
+      }
+      running_size = MAX2(running_size, offset + surf->total_size);
+   }
+   image->size = running_size;
+   return image;
 }
 
 static long long images_checked, images_failed, modes_refused_by_addrlib, refused_without_equation;
@@ -381,6 +505,8 @@ static long long images_checked, images_failed, modes_refused_by_addrlib, refuse
 static bool
 addrlib_has_no_equation(const struct radv_image *image, const struct shape *s)
 {
+   if (pdev->info.gfx_level >= GFX12)
+      return false;
    const struct radeon_surf *surf = &image->planes[0].surface;
    ADDR2_COMPUTE_SURFACE_INFO_INPUT in = {0};
    ADDR2_COMPUTE_SURFACE_INFO_OUTPUT out = {0};
@@ -508,13 +634,38 @@ check_arguments(void)
          "image: a recorded size that addrlib does not give refused");
    image->planes[0].surface.surf_size -= 65536;
    const enum amd_gfx_level level = pdev->info.gfx_level;
-   pdev->info.gfx_level = GFX11;
-   check(query(image, &q) == VK_ERROR_FEATURE_NOT_PRESENT && zeroed_outputs(&q), "image: a GFX11 device refused");
+   pdev->info.gfx_level = GFX9;
+   check(query(image, &q) == VK_ERROR_FEATURE_NOT_PRESENT && zeroed_outputs(&q), "image: a GFX9 device refused");
    struct bc250_surface_equations other = info;
    other.count = 77;
    check(get_equations(pd, &other, NULL) == VK_ERROR_FEATURE_NOT_PRESENT && other.count == 0,
-         "equations: a GFX11 device refused, count 0");
+         "equations: a GFX9 device refused, count 0");
    pdev->info.gfx_level = level;
+
+   /* Per-plane query argument validation and planar refusals. */
+   uint32_t pcount = 99;
+   check(get_plane_surface(VK_NULL_HANDLE, radv_image_to_handle(image), 0, &pcount, &q) ==
+               VK_ERROR_INITIALIZATION_FAILED &&
+            pcount == 99,
+         "plane: NULL device refused, nothing written");
+   check(query_plane(image, 0, &pcount, &q) == VK_SUCCESS && pcount == 1 && answer_matches_surface(image, &q),
+         "plane: 1-plane image plane 0 succeeds with plane_count=1");
+   pcount = 99;
+   check(query_plane(image, 1, &pcount, &q) == VK_ERROR_FEATURE_NOT_PRESENT && pcount == 0 && zeroed_outputs(&q),
+         "plane: out-of-range plane 1 on 1-plane image refused with zeroed outputs");
+
+   /* Disjoint multi-plane image refused. */
+   struct radv_image *disjoint_nv12 =
+      make_planar_image(VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 64, 64, 1, 1, RADEON_SURF_MODE_2D, RADEON_SURF_ALIASED,
+                        true);
+   check(disjoint_nv12 != NULL, "plane: constructed disjoint NV12 image");
+   if (disjoint_nv12) {
+      pcount = 99;
+      check(query_plane(disjoint_nv12, 0, &pcount, &q) == VK_ERROR_FEATURE_NOT_PRESENT && pcount == 0 &&
+               zeroed_outputs(&q),
+            "plane: disjoint NV12 refused with zeroed outputs");
+      free(disjoint_nv12);
+   }
 
    /* Metadata is reported, not refused. */
    image->planes[0].surface.meta_offset = 0x10000;
@@ -525,6 +676,221 @@ check_arguments(void)
    free(image);
 }
 
+struct gen_spec {
+   const char *name;
+   enum amd_gfx_level gfx_level;
+   enum radeon_family family;
+   uint32_t family_id;
+   uint32_t chip_external_rev;
+   uint32_t gb_addr_config;
+};
+
+static bool
+setup_device_for_gen(const struct gen_spec *g)
+{
+   if (equations) {
+      free(equations);
+      equations = NULL;
+      equation_count = 0;
+   }
+   if (pdev) {
+      if (pdev->addrlib)
+         ac_addrlib_destroy(pdev->addrlib);
+      free(pdev);
+   }
+   free(device);
+
+   pdev = calloc(1, sizeof(*pdev));
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->info.gfx_level = g->gfx_level;
+   pdev->info.family = g->family;
+   pdev->info.family_id = g->family_id;
+   pdev->info.chip_external_rev = g->chip_external_rev;
+   pdev->info.gb_addr_config = g->gb_addr_config;
+   pdev->info.has_graphics = true;
+   pdev->info.has_image_opcodes = true;
+   pdev->addrlib = ac_addrlib_create(&pdev->info, NULL);
+   if (!pdev->addrlib)
+      return false;
+
+   device = calloc(1, sizeof(*device));
+   device->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   device->vk.physical = &pdev->vk;
+
+   struct bc250_surface_equations info = {BC250_SURFACE_REVISION, sizeof(info), 0, 0};
+   if (get_equations(radv_physical_device_to_handle(pdev), &info, NULL) != VK_INCOMPLETE || !info.count)
+      return false;
+   equation_count = info.count;
+   equations = calloc(equation_count, sizeof(*equations));
+   info.capacity = equation_count;
+   if (get_equations(radv_physical_device_to_handle(pdev), &info, equations) != VK_SUCCESS ||
+       info.count != equation_count)
+      return false;
+   for (uint32_t i = 0; i < equation_count; i++) {
+      if (equations[i].num_bits == 0 || equations[i].num_bits > BC250_SURFACE_EQUATION_BITS ||
+          !equations[i].terms[0][0].valid)
+         return false;
+   }
+   return true;
+}
+
+static void
+check_planar_suite(const char *gen_name)
+{
+   static const struct {
+      const char *name;
+      VkFormat format;
+      uint32_t expected_planes;
+      unsigned bpe[3];
+   } planar_formats[] = {
+      {"NV12", VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 2, {1, 2, 0}},
+      {"P010", VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, 2, {2, 4, 0}},
+      {"P016", VK_FORMAT_G16_B16R16_2PLANE_420_UNORM, 2, {2, 4, 0}},
+      {"I420", VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM, 3, {1, 1, 1}},
+   };
+   static const struct {
+      unsigned w, h, layers, levels;
+   } dims[] = {
+      {64, 64, 1, 1},
+      {128, 96, 1, 1},
+      {64, 64, 3, 1},
+      {64, 64, 1, 4},
+      {34, 22, 1, 1},
+   };
+   static const enum radeon_surf_mode modes[] = {
+      RADEON_SURF_MODE_2D,
+      RADEON_SURF_MODE_LINEAR_ALIGNED,
+   };
+
+   unsigned planar_ok = 0, planar_fail = 0;
+   for (unsigned fi = 0; fi < ARRAY_SIZE(planar_formats); fi++) {
+      for (unsigned di = 0; di < ARRAY_SIZE(dims); di++) {
+         for (unsigned mi = 0; mi < ARRAY_SIZE(modes); mi++) {
+            struct radv_image *img =
+               make_planar_image(planar_formats[fi].format, dims[di].w, dims[di].h, dims[di].layers, dims[di].levels,
+                                 modes[mi], RADEON_SURF_ALIASED, false);
+            if (!img) {
+               planar_fail++;
+               continue;
+            }
+            /* Legacy 1-plane query MUST still refuse multi-plane images for ABI safety. */
+            struct bc250_image_surface legacy_q;
+            if (query(img, &legacy_q) != VK_ERROR_FEATURE_NOT_PRESENT || !zeroed_outputs(&legacy_q)) {
+               printf("FAIL %s %s: legacy 1-plane query did not refuse multi-plane image\n", gen_name,
+                      planar_formats[fi].name);
+               planar_fail++;
+               free(img);
+               continue;
+            }
+            uint64_t prev_end = 0;
+            bool ok = true;
+            for (uint32_t p = 0; ok && p < planar_formats[fi].expected_planes; p++) {
+               struct bc250_image_surface q;
+               uint32_t pcount = 0;
+               const VkResult r = query_plane(img, p, &pcount, &q);
+               char label[160];
+               snprintf(label, sizeof(label), "%s %s %ux%u layers %u levels %u %s plane %u", gen_name,
+                        planar_formats[fi].name, dims[di].w, dims[di].h, dims[di].layers, dims[di].levels,
+                        modes[mi] == RADEON_SURF_MODE_LINEAR_ALIGNED ? "linear" : "tiled", p);
+               if (r != VK_SUCCESS || pcount != planar_formats[fi].expected_planes ||
+                   !answer_matches_plane_surface(img, p, &q) || q.bpe != planar_formats[fi].bpe[p] ||
+                   q.tile_swizzle != 0 || (p == 0 && q.surface_offset != 0) ||
+                   (p > 0 && q.surface_offset < prev_end)) {
+                  printf("FAIL %s: r=%d pcount=%u bpe=%u offset=%llu prev_end=%llu\n", label, r, pcount, q.bpe,
+                         (unsigned long long)q.surface_offset, (unsigned long long)prev_end);
+                  ok = false;
+                  break;
+               }
+               prev_end = q.surface_offset + q.surface_size;
+               ok = check_plane_addresses(img, p, &q, label);
+            }
+            /* Plane index == expected_planes must be refused. */
+            struct bc250_image_surface oob_q;
+            uint32_t oob_count = 77;
+            if (ok && (query_plane(img, planar_formats[fi].expected_planes, &oob_count, &oob_q) !=
+                          VK_ERROR_FEATURE_NOT_PRESENT ||
+                       oob_count != 0 || !zeroed_outputs(&oob_q))) {
+               ok = false;
+            }
+            if (ok)
+               planar_ok++;
+            else
+               planar_fail++;
+            free(img);
+         }
+      }
+   }
+   char msg[128];
+   snprintf(msg, sizeof(msg), "%s planar YUV (NV12/P010/P016/I420, tiled+linear): %u checked, %u failed", gen_name,
+            planar_ok, planar_fail);
+   check(planar_ok > 0 && planar_fail == 0, msg);
+}
+
+static void
+check_multigen_matrix(void)
+{
+   static const struct gen_spec extra_gens[] = {
+      {"gfx1030 (GFX10.3)", GFX10_3, CHIP_NAVI21, 0x8f, 0x29, 0x00000444},
+      {"gfx1100 (GFX11)", GFX11, CHIP_NAVI31, 0x91, 0x01, 0x00000545},
+      {"strix1 (GFX11.5)", GFX11_5, CHIP_STRIX1, 0x96, 0x01, 0x00000242},
+      {"gfx1201 (GFX12)", GFX12, CHIP_GFX1201, 0x98, 0x51, 0x08200545},
+   };
+   static const struct shape gen_shapes[] = {
+      {VK_IMAGE_TYPE_2D, false, 64, 64, 1, 1, 1},
+      {VK_IMAGE_TYPE_2D, false, 129, 67, 1, 1, 8},
+      {VK_IMAGE_TYPE_2D, false, 64, 64, 1, 3, 7},
+      {VK_IMAGE_TYPE_2D, true, 32, 32, 1, 6, 6},
+      {VK_IMAGE_TYPE_1D, false, 128, 1, 1, 2, 5},
+      {VK_IMAGE_TYPE_3D, false, 16, 16, 16, 1, 5},
+   };
+
+   for (unsigned gi = 0; gi < ARRAY_SIZE(extra_gens); gi++) {
+      const struct gen_spec *g = &extra_gens[gi];
+      char msg[160];
+      const bool init_ok = setup_device_for_gen(g);
+      snprintf(msg, sizeof(msg), "%s: addrlib + equations (%u)", g->name, equation_count);
+      check(init_ok, msg);
+      if (!init_ok)
+         continue;
+
+      long long before_fail = images_failed;
+      long long before_addr = address_mismatches;
+      long long before_copy = copy_mismatches;
+      long long before_out = copy_outside;
+      long long before_checked = images_checked;
+
+      for (unsigned fi = 0; fi < ARRAY_SIZE(formats); fi++) {
+         for (unsigned si = 0; si < ARRAY_SIZE(gen_shapes); si++) {
+            const struct shape *s = &gen_shapes[si];
+            if (formats[fi].blk > 1 && s->type == VK_IMAGE_TYPE_1D)
+               continue;
+            check_image(&formats[fi], s, RADEON_SURF_MODE_2D, RADEON_SURF_DISABLE_DCC | RADEON_SURF_ALIASED, -1);
+            if (formats[fi].blk == 1 && s->type != VK_IMAGE_TYPE_3D)
+               check_image(&formats[fi], s, RADEON_SURF_MODE_LINEAR_ALIGNED, RADEON_SURF_DISABLE_DCC, -1);
+         }
+      }
+
+      /* On GFX12, verify page-table DCC (gfx12_enable_dcc) sets BC250_SURFACE_METADATA_DCC. */
+      if (g->gfx_level >= GFX12) {
+         struct radv_image *dcc_img =
+            make_image(&formats[2], &(struct shape){VK_IMAGE_TYPE_2D, false, 64, 64, 1, 1, 1}, RADEON_SURF_MODE_2D,
+                       RADEON_SURF_ALIASED, -1);
+         struct bc250_image_surface q;
+         check(dcc_img != NULL && dcc_img->planes[0].surface.u.gfx9.gfx12_enable_dcc && query(dcc_img, &q) == VK_SUCCESS &&
+                  (q.metadata & BC250_SURFACE_METADATA_DCC) != 0,
+               "gfx1201 (GFX12): gfx12_enable_dcc reports BC250_SURFACE_METADATA_DCC");
+         free(dcc_img);
+      }
+
+      snprintf(msg, sizeof(msg), "%s single-plane matrix (%lld checked)", g->name, images_checked - before_checked);
+      check(images_checked > before_checked && images_failed == before_fail && address_mismatches == before_addr &&
+               copy_mismatches == before_copy && copy_outside == before_out,
+            msg);
+
+      check_planar_suite(g->name);
+   }
+}
+
 int
 main(void)
 {
@@ -532,12 +898,16 @@ main(void)
 
    get_equations = (PFN_bc250_get_surface_equations)vk_icdGetInstanceProcAddr(NULL, BC250_SURFACE_EQUATIONS_QUERY_NAME);
    get_surface = (PFN_bc250_get_image_surface)vk_icdGetInstanceProcAddr(NULL, BC250_IMAGE_SURFACE_QUERY_NAME);
+   get_plane_surface =
+      (PFN_bc250_get_image_plane_surface)vk_icdGetInstanceProcAddr(NULL, BC250_IMAGE_PLANE_SURFACE_QUERY_NAME);
    check(get_equations != NULL, "vk_icdGetInstanceProcAddr(NULL, \"" BC250_SURFACE_EQUATIONS_QUERY_NAME "\")");
    check(get_surface != NULL, "vk_icdGetInstanceProcAddr(NULL, \"" BC250_IMAGE_SURFACE_QUERY_NAME "\")");
+   check(get_plane_surface != NULL, "vk_icdGetInstanceProcAddr(NULL, \"" BC250_IMAGE_PLANE_SURFACE_QUERY_NAME "\")");
    check((void *)radv_GetInstanceProcAddr(NULL, BC250_SURFACE_EQUATIONS_QUERY_NAME) == (void *)get_equations &&
-            (void *)radv_GetInstanceProcAddr(NULL, BC250_IMAGE_SURFACE_QUERY_NAME) == (void *)get_surface,
+            (void *)radv_GetInstanceProcAddr(NULL, BC250_IMAGE_SURFACE_QUERY_NAME) == (void *)get_surface &&
+            (void *)radv_GetInstanceProcAddr(NULL, BC250_IMAGE_PLANE_SURFACE_QUERY_NAME) == (void *)get_plane_surface,
          "radv_GetInstanceProcAddr gives the same entries");
-   if (!get_equations || !get_surface) {
+   if (!get_equations || !get_surface || !get_plane_surface) {
       printf("radv_bc250_surface_query_test: checks=%d, failures=%d\n", checks, failures);
       return 1;
    }
@@ -634,6 +1004,9 @@ main(void)
          "images: every element at the address of the answer");
    check(copies_not_compared > 0 && copies_not_compared < elements,
          "images: surfaces with and without a tile swizzle among them");
+
+   check_planar_suite("gfx1013 (GFX10)");
+   check_multigen_matrix();
 
    printf("radv_bc250_surface_query_test: checks=%d, failures=%d\n", checks, failures);
    return failures ? 1 : 0;

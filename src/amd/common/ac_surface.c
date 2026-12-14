@@ -5792,24 +5792,16 @@ ac_addrlib_get_equation(const struct ac_addrlib *addrlib, unsigned index, struct
    return true;
 }
 
-/* amdgpu-wddm fork (BD-430). The input is the one that gfx9_compute_surface gave Addr2ComputeSurfaceInfo for the
- * main surface: the flags, the mode, the resource type and the format that it kept in surf->u.gfx9, the element
- * size and the extent and slices of config (as gfx9_compute_surface takes them), plus needEquation and
- * allowExtEquation for the equation index. In Gfx10Lib the two flags change no layout value: needEquation is read
- * only for the equation index and in the filter of the preferred mode, which a given mode skips. The surface and
- * slice sizes must still be the ones that surf has, and a mode other than LINEAR must have an equation. */
-bool
-ac_surface_get_gfx10_layout(struct ac_addrlib *addrlib, const struct radeon_info *info,
-                            const struct radeon_surf *surf, const struct ac_surf_config *config,
-                            struct ac_surface_gfx10_layout *out)
+/* amdgpu-wddm fork (BD-430, generalized across GFX10/10.3/11/11.5/12+):
+ * Recompute one colour plane surface layout through Addr2 (GFX10..GFX11.x) or Addr3 (GFX12+) from the exact
+ * flags, swizzle mode, resource type, format, element size and extent kept in surf->u.gfx9 and config. The
+ * surface and slice sizes must match surf, and any non-LINEAR mode must have a valid equation index in the
+ * device's equation table. */
+static bool
+ac_surface_get_layout_addr2(struct ac_addrlib *addrlib, const struct radeon_surf *surf,
+                            const struct ac_surf_config *config, struct ac_surface_layout *out)
 {
    const struct ac_surf_info *surf_info = &config->info;
-
-   memset(out, 0, sizeof(*out));
-   if ((info->gfx_level != GFX10 && info->gfx_level != GFX10_3) || !surf_info->levels ||
-       surf_info->levels > RADEON_SURF_MAX_LEVELS || (surf->flags & RADEON_SURF_Z_OR_SBUFFER))
-      return false;
-
    const bool compressed = surf->blk_w == 4 && surf->blk_h == 4;
    ADDR2_MIP_INFO mip_info[RADEON_SURF_MAX_LEVELS] = {0};
    ADDR2_COMPUTE_SURFACE_INFO_INPUT in = {0};
@@ -5835,6 +5827,8 @@ ac_surface_get_gfx10_layout(struct ac_addrlib *addrlib, const struct radeon_info
    in.numMipLevels = surf_info->levels;
    in.numSamples = MAX2(1, surf_info->samples);
    in.numFrags = MAX2(1, surf_info->storage_samples);
+   if (surf->u.gfx9.uses_custom_pitch && in.swizzleMode == ADDR_SW_LINEAR)
+      in.pitchInElement = surf->u.gfx9.surf_pitch;
 
    result.size = sizeof(result);
    result.pMipInfo = mip_info;
@@ -5872,6 +5866,91 @@ ac_surface_get_gfx10_layout(struct ac_addrlib *addrlib, const struct radeon_info
       out->level[i].mip_tail_z = mip_info[i].mipTailCoordZ;
    }
    return true;
+}
+
+static bool
+ac_surface_get_layout_addr3(struct ac_addrlib *addrlib, const struct radeon_surf *surf,
+                            const struct ac_surf_config *config, struct ac_surface_layout *out)
+{
+   const struct ac_surf_info *surf_info = &config->info;
+   const bool compressed = surf->blk_w == 4 && surf->blk_h == 4;
+   ADDR3_MIP_INFO mip_info[RADEON_SURF_MAX_LEVELS] = {0};
+   ADDR3_COMPUTE_SURFACE_INFO_INPUT in = {0};
+   ADDR3_COMPUTE_SURFACE_INFO_OUTPUT result = {0};
+
+   in.size = sizeof(in);
+   in.flags.value = surf->u.gfx9.flags;
+   in.swizzleMode = (Addr3SwizzleMode)surf->u.gfx9.swizzle_mode;
+   in.resourceType = (AddrResourceType)surf->u.gfx9.resource_type;
+   in.format = (AddrFormat)surf->u.gfx9.format;
+   if (!compressed)
+      in.bpp = surf->bpe * 8;
+   in.width = surf_info->width;
+   in.height = surf_info->height;
+   if (config->is_3d)
+      in.numSlices = surf_info->depth;
+   else if (config->is_cube)
+      in.numSlices = 6;
+   else
+      in.numSlices = surf_info->array_size;
+   in.numMipLevels = surf_info->levels;
+   in.numSamples = MAX2(1, surf_info->samples);
+   if (surf->u.gfx9.uses_custom_pitch && in.swizzleMode == ADDR3_LINEAR)
+      in.pitchInElement = surf->u.gfx9.surf_pitch;
+
+   result.size = sizeof(result);
+   result.pMipInfo = mip_info;
+   if (Addr3ComputeSurfaceInfo(addrlib->handle, &in, &result) != ADDR_OK)
+      return false;
+   if (result.surfSize != surf->surf_size || result.sliceSize != surf->u.gfx9.surf_slice_size)
+      return false;
+   const unsigned eq = mip_info[0].equationIndex;
+   if (in.swizzleMode != ADDR3_LINEAR &&
+       (eq == ADDR_INVALID_EQUATION_INDEX || eq >= addrlib->num_equations))
+      return false;
+
+   out->swizzle_mode = in.swizzleMode;
+   out->resource_type = in.resourceType;
+   out->bpe = surf->bpe;
+   out->blk_w = surf->blk_w;
+   out->blk_h = surf->blk_h;
+   out->equation_index = in.swizzleMode == ADDR3_LINEAR ? AC_SURFACE_NO_EQUATION : eq;
+   out->block_width = result.blockExtent.width;
+   out->block_height = result.blockExtent.height;
+   out->block_slices = result.blockExtent.depth;
+   out->first_mip_in_tail = MIN2(result.firstMipIdInTail, surf_info->levels);
+   out->levels = surf_info->levels;
+   out->slices = in.numSlices;
+   out->surf_size = result.surfSize;
+   out->slice_size = result.sliceSize;
+   for (unsigned i = 0; i < surf_info->levels; i++) {
+      out->level[i].offset = mip_info[i].offset;
+      out->level[i].macro_block_offset = mip_info[i].macroBlockOffset;
+      out->level[i].pitch = mip_info[i].pitch;
+      out->level[i].height = mip_info[i].height;
+      out->level[i].depth = mip_info[i].depth;
+      out->level[i].mip_tail_offset = mip_info[i].mipTailOffset;
+      out->level[i].mip_tail_x = mip_info[i].mipTailCoordX;
+      out->level[i].mip_tail_y = mip_info[i].mipTailCoordY;
+      out->level[i].mip_tail_z = mip_info[i].mipTailCoordZ;
+   }
+   return true;
+}
+
+bool
+ac_surface_get_layout(struct ac_addrlib *addrlib, const struct radeon_info *info,
+                      const struct radeon_surf *surf, const struct ac_surf_config *config,
+                      struct ac_surface_layout *out)
+{
+   memset(out, 0, sizeof(*out));
+   if (!addrlib || !info || !surf || !config || !out || info->gfx_level < GFX10 ||
+       !config->info.levels || config->info.levels > RADEON_SURF_MAX_LEVELS ||
+       (surf->flags & RADEON_SURF_Z_OR_SBUFFER))
+      return false;
+
+   if (info->gfx_level >= GFX12)
+      return ac_surface_get_layout_addr3(addrlib, surf, config, out);
+   return ac_surface_get_layout_addr2(addrlib, surf, config, out);
 }
 
 /* Return whether CB/DB and TC access the metadata of a surface with the given layout through

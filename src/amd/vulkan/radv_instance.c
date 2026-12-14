@@ -752,6 +752,8 @@ radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_get_surface_equations;
    if (!_instance && pName && !strcmp(pName, BC250_IMAGE_SURFACE_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_image_surface;
+   if (!_instance && pName && !strcmp(pName, BC250_IMAGE_PLANE_SURFACE_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_get_image_plane_surface;
    if (!_instance && pName && !strcmp(pName, BC250_RTAS_TOOLS_VISUALIZATION_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_rtas_tools_visualization_procs;
    if (!_instance && pName && !strcmp(pName, BC250_PIPELINE_QUERY_SUSPEND_QUERY_NAME))

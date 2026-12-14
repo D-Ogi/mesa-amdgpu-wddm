@@ -12,12 +12,14 @@
 #include "radv_device.h"
 #include "radv_image.h"
 #include "radv_physical_device.h"
+#include "vk_format.h"
 
-/* Gfx10Lib of addrlib: the generations whose equations the D3D12 driver was checked against. */
+/* GFX10+ (Addr2 on GFX10/10.3/11/11.5, Addr3 on GFX12/13+): every generation whose addrlib exposes
+ * swizzle equations. */
 static bool
 radv_bc250_surface_generation(const struct radv_physical_device *pdev)
 {
-   return (pdev->info.gfx_level == GFX10 || pdev->info.gfx_level == GFX10_3) && pdev->addrlib;
+   return pdev->info.gfx_level >= GFX10 && pdev->addrlib && ac_addrlib_num_equations(pdev->addrlib) > 0;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -57,31 +59,35 @@ radv_bc250_get_surface_equations(VkPhysicalDevice physical_device, struct bc250_
    return copied < count ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-radv_bc250_get_image_surface(VkDevice _device, VkImage _image, struct bc250_image_surface *out)
+static VkResult
+radv_bc250_fill_image_plane_surface(struct radv_device *device, const struct radv_image *image, uint32_t plane,
+                                    struct bc250_image_surface *out)
 {
-   if (!_device || !_image || !out || out->revision != BC250_SURFACE_REVISION || out->size != sizeof(*out))
-      return VK_ERROR_INITIALIZATION_FAILED;
-
-   VK_FROM_HANDLE(radv_device, device, _device);
-   VK_FROM_HANDLE(radv_image, image, _image);
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
-   memset((uint8_t *)out + offsetof(struct bc250_image_surface, swizzle_mode), 0,
-          sizeof(*out) - offsetof(struct bc250_image_surface, swizzle_mode));
-
-   if (!radv_bc250_surface_generation(pdev) || image->plane_count != 1 || image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+   if (!radv_bc250_surface_generation(pdev) || image->plane_count == 0 ||
+       image->plane_count > BC250_SURFACE_MAX_PLANES || plane >= image->plane_count ||
+       (image->plane_count > 1 && image->disjoint) || image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        (image->vk.aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ||
-       image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
-       (image->planes[0].surface.flags & RADEON_SURF_Z_OR_SBUFFER))
+       image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
       return VK_ERROR_FEATURE_NOT_PRESENT;
 
-   /* The config that radv_surface_init (radv_image.c) gave ac_compute_surface for this surface. */
-   const struct radeon_surf *surf = &image->planes[0].surface;
+   const struct radeon_surf *surf = &image->planes[plane].surface;
+   if (surf->flags & RADEON_SURF_Z_OR_SBUFFER)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   if (image->plane_count > 1 && plane >= vk_format_get_plane_count(image->vk.format))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   /* The config that radv_surface_init (radv_image.c) gave ac_compute_surface for this plane. */
    const uint32_t type = RADEON_SURF_GET(surf->flags, TYPE);
    struct ac_surf_config config;
    memset(&config, 0, sizeof(config));
    config.info = radv_get_ac_surf_info(device, image);
+   if (image->plane_count > 1) {
+      config.info.width = vk_format_get_plane_width(image->vk.format, plane, config.info.width);
+      config.info.height = vk_format_get_plane_height(image->vk.format, plane, config.info.height);
+   }
    config.is_1d = type == RADEON_SURF_TYPE_1D || type == RADEON_SURF_TYPE_1D_ARRAY;
    config.is_3d = type == RADEON_SURF_TYPE_3D;
    config.is_cube = type == RADEON_SURF_TYPE_CUBEMAP;
@@ -92,9 +98,16 @@ radv_bc250_get_image_surface(VkDevice _device, VkImage _image, struct bc250_imag
    config.surf_flags = surf->flags;
    config.modifier = surf->modifier;
 
-   struct ac_surface_gfx10_layout layout;
-   if (!ac_surface_get_gfx10_layout(pdev->addrlib, &pdev->info, surf, &config, &layout))
+   struct ac_surface_layout layout;
+   if (!ac_surface_get_layout(pdev->addrlib, &pdev->info, surf, &config, &layout))
       return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   const bool has_dcc = pdev->info.gfx_level >= GFX12
+                           ? surf->u.gfx9.gfx12_enable_dcc
+                           : (!(surf->flags & RADEON_SURF_Z_OR_SBUFFER) && surf->meta_offset != 0);
+   const bool has_cmask = surf->cmask_offset != 0;
+   const bool has_fmask = surf->fmask_offset != 0;
+   const bool has_htile = (surf->flags & RADEON_SURF_Z_OR_SBUFFER) && surf->meta_size != 0;
 
    out->swizzle_mode = layout.swizzle_mode;
    out->resource_type = layout.resource_type;
@@ -110,10 +123,10 @@ radv_bc250_get_image_surface(VkDevice _device, VkImage _image, struct bc250_imag
    out->first_mip_in_tail = layout.first_mip_in_tail;
    out->level_count = layout.levels;
    out->slice_count = layout.slices;
-   out->metadata = (radv_image_has_dcc(image) ? BC250_SURFACE_METADATA_DCC : 0) |
-                   (radv_image_has_cmask(image) ? BC250_SURFACE_METADATA_CMASK : 0) |
-                   (radv_image_has_fmask(image) ? BC250_SURFACE_METADATA_FMASK : 0) |
-                   (radv_image_has_htile(image) ? BC250_SURFACE_METADATA_HTILE : 0);
+   out->metadata = (has_dcc ? BC250_SURFACE_METADATA_DCC : 0) |
+                   (has_cmask ? BC250_SURFACE_METADATA_CMASK : 0) |
+                   (has_fmask ? BC250_SURFACE_METADATA_FMASK : 0) |
+                   (has_htile ? BC250_SURFACE_METADATA_HTILE : 0);
    out->surface_size = layout.surf_size;
    out->slice_size = layout.slice_size;
    out->surface_offset = surf->u.gfx9.surf_offset;
@@ -129,4 +142,43 @@ radv_bc250_get_image_surface(VkDevice _device, VkImage _image, struct bc250_imag
       out->levels[i].mip_tail_z = layout.level[i].mip_tail_z;
    }
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_get_image_surface(VkDevice _device, VkImage _image, struct bc250_image_surface *out)
+{
+   if (!_device || !_image || !out || out->revision != BC250_SURFACE_REVISION || out->size != sizeof(*out))
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   VK_FROM_HANDLE(radv_device, device, _device);
+   VK_FROM_HANDLE(radv_image, image, _image);
+
+   memset((uint8_t *)out + offsetof(struct bc250_image_surface, swizzle_mode), 0,
+          sizeof(*out) - offsetof(struct bc250_image_surface, swizzle_mode));
+
+   if (image->plane_count != 1)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   return radv_bc250_fill_image_plane_surface(device, image, 0, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_get_image_plane_surface(VkDevice _device, VkImage _image, uint32_t plane, uint32_t *out_plane_count,
+                                   struct bc250_image_surface *out)
+{
+   if (!_device || !_image || !out || out->revision != BC250_SURFACE_REVISION || out->size != sizeof(*out))
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   VK_FROM_HANDLE(radv_device, device, _device);
+   VK_FROM_HANDLE(radv_image, image, _image);
+
+   if (out_plane_count)
+      *out_plane_count = 0;
+   memset((uint8_t *)out + offsetof(struct bc250_image_surface, swizzle_mode), 0,
+          sizeof(*out) - offsetof(struct bc250_image_surface, swizzle_mode));
+
+   const VkResult r = radv_bc250_fill_image_plane_surface(device, image, plane, out);
+   if (r == VK_SUCCESS && out_plane_count)
+      *out_plane_count = image->plane_count;
+   return r;
 }

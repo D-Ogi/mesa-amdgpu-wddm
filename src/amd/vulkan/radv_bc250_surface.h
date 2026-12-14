@@ -14,28 +14,34 @@
  *   may be NULL when info->capacity is 0. info->count receives the number of equations of the device.
  *   VK_SUCCESS                      every equation was copied.
  *   VK_INCOMPLETE                   info->capacity is smaller than info->count; capacity equations were copied.
- *   VK_ERROR_FEATURE_NOT_PRESENT    the device is not GFX10 or GFX10.3; info->count is 0.
+ *   VK_ERROR_FEATURE_NOT_PRESENT    the device is below GFX10 or has no addrlib equations; info->count is 0.
  *   VK_ERROR_INITIALIZATION_FAILED  a NULL argument (equations only when info->capacity is not 0), or
  *                                   info->revision or info->size other than BC250_SURFACE_REVISION and
  *                                   sizeof(*info). Nothing is written.
  *
  * bc250GetImageSurface(device, image, out):
- *   The layout of the main surface of the image as addrlib computes it for the image: the swizzle mode, the
+ *   The layout of the single-plane colour surface of the image as addrlib computes it: the swizzle mode, the
  *   swizzle block, the equation (an index into the table of bc250GetSurfaceEquations), the pipe and bank XOR,
- *   the ADDR2_MIP_INFO of each mip level, and the compression metadata that the image has.
+ *   the ADDR2_MIP_INFO / ADDR3_MIP_INFO of each mip level, and the compression metadata that the image has.
  *   Address bit b of an element in its swizzle block is the XOR of the valid terms of bit b, with X in bytes
  *   (x times bpe), Y in element rows and Z the array layer or the depth slice.
  *   VK_SUCCESS                      out is the layout of the image.
  *   VK_ERROR_FEATURE_NOT_PRESENT    the image has more than one plane, a depth or stencil aspect, more than one
  *                                   sample or a DRM format modifier; or addrlib does not give the layout that
  *                                   the image has, or no equation for a mode other than LINEAR; or the device
- *                                   is not GFX10 or GFX10.3. The outputs are 0.
+ *                                   is below GFX10. The outputs are 0.
  *   VK_ERROR_INITIALIZATION_FAILED  a NULL argument, or out->revision or out->size other than
  *                                   BC250_SURFACE_REVISION and sizeof(*out). Nothing is written.
  *
- * GFX10 and GFX10.3 only: those two use Gfx10Lib of addrlib, whose equations and needEquation behaviour were
- * checked against addrlib's own addresses (BD-430). Both queries read state only: no kernel call, no lock that a
- * submission holds.
+ * bc250GetImagePlaneSurface(device, image, plane, out_plane_count, out):
+ *   Per-plane extension of bc250GetImageSurface supporting 1..BC250_SURFACE_MAX_PLANES contiguous colour planes
+ *   (e.g. NV12, P010, P016, 3-plane YUV, as well as single-plane formats). Uses the identical bc250_image_surface
+ *   structure (revision 1, 904 bytes) with per-plane surface_offset, dimensions, swizzle, equation and metadata.
+ *   When out_plane_count is non-NULL it receives image->plane_count on VK_SUCCESS and 0 on failure.
+ *   Refuses disjoint multi-plane images and plane >= image->plane_count with VK_ERROR_FEATURE_NOT_PRESENT.
+ *
+ * Supported across GFX10, GFX10.3, GFX11, GFX11.5, GFX12 and newer (Addr2 on GFX10..GFX11.x, Addr3 on GFX12+).
+ * All three queries read state only: no kernel call, no lock that a submission holds.
  */
 #ifndef RADV_BC250_SURFACE_H
 #define RADV_BC250_SURFACE_H
@@ -44,13 +50,15 @@
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
 
-#define BC250_SURFACE_EQUATIONS_QUERY_NAME "bc250GetSurfaceEquations"
-#define BC250_IMAGE_SURFACE_QUERY_NAME     "bc250GetImageSurface"
-#define BC250_SURFACE_REVISION             1u
-#define BC250_SURFACE_EQUATION_BITS        20u /* ADDR_MAX_EQUATION_BIT */
-#define BC250_SURFACE_EQUATION_TERMS       5u  /* ADDR_MAX_EQUATION_COMP: the address bit and four XOR terms */
-#define BC250_SURFACE_MAX_LEVELS           17u /* RADEON_SURF_MAX_LEVELS */
-#define BC250_SURFACE_NO_EQUATION          0xffffffffu
+#define BC250_SURFACE_EQUATIONS_QUERY_NAME   "bc250GetSurfaceEquations"
+#define BC250_IMAGE_SURFACE_QUERY_NAME       "bc250GetImageSurface"
+#define BC250_IMAGE_PLANE_SURFACE_QUERY_NAME "bc250GetImagePlaneSurface"
+#define BC250_SURFACE_REVISION               1u
+#define BC250_SURFACE_EQUATION_BITS          20u /* ADDR_MAX_EQUATION_BIT */
+#define BC250_SURFACE_EQUATION_TERMS         5u  /* ADDR_MAX_EQUATION_COMP: the address bit and four XOR terms */
+#define BC250_SURFACE_MAX_LEVELS             17u /* RADEON_SURF_MAX_LEVELS */
+#define BC250_SURFACE_MAX_PLANES             3u  /* 1..3 contiguous colour planes (e.g. NV12, P010, P016, I420) */
+#define BC250_SURFACE_NO_EQUATION            0xffffffffu
 
 #define BC250_SURFACE_EQUATION_STACKED_DEPTH_SLICES 0x1u
 
@@ -136,12 +144,18 @@ typedef VkResult (VKAPI_PTR *PFN_bc250_get_surface_equations)(VkPhysicalDevice p
                                                               struct bc250_surface_equation *equations);
 typedef VkResult (VKAPI_PTR *PFN_bc250_get_image_surface)(VkDevice device, VkImage image,
                                                           struct bc250_image_surface *out);
+typedef VkResult (VKAPI_PTR *PFN_bc250_get_image_plane_surface)(VkDevice device, VkImage image, uint32_t plane,
+                                                                uint32_t *out_plane_count,
+                                                                struct bc250_image_surface *out);
 
-/* RADV's entries (radv_bc250_surface.c), which radv_GetInstanceProcAddr gives for the two names. */
+/* RADV's entries (radv_bc250_surface.c), which radv_GetInstanceProcAddr gives for the three names. */
 VKAPI_ATTR VkResult VKAPI_CALL radv_bc250_get_surface_equations(VkPhysicalDevice physical_device,
                                                                 struct bc250_surface_equations *info,
                                                                 struct bc250_surface_equation *equations);
 VKAPI_ATTR VkResult VKAPI_CALL radv_bc250_get_image_surface(VkDevice device, VkImage image,
                                                             struct bc250_image_surface *out);
+VKAPI_ATTR VkResult VKAPI_CALL radv_bc250_get_image_plane_surface(VkDevice device, VkImage image, uint32_t plane,
+                                                                  uint32_t *out_plane_count,
+                                                                  struct bc250_image_surface *out);
 
 #endif
