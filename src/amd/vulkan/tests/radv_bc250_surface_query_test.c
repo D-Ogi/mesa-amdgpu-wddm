@@ -870,7 +870,8 @@ check_multigen_matrix(void)
          }
       }
 
-      /* On GFX12, verify page-table DCC (gfx12_enable_dcc) sets BC250_SURFACE_METADATA_DCC. */
+      /* On GFX12, verify page-table DCC (gfx12_enable_dcc) sets BC250_SURFACE_METADATA_DCC,
+       * and exercise non-aliased GFX12 tiled images so surf->tile_swizzle != 0 is tested. */
       if (g->gfx_level >= GFX12) {
          struct radv_image *dcc_img =
             make_image(&formats[2], &(struct shape){VK_IMAGE_TYPE_2D, false, 64, 64, 1, 1, 1}, RADEON_SURF_MODE_2D,
@@ -880,6 +881,25 @@ check_multigen_matrix(void)
                   (q.metadata & BC250_SURFACE_METADATA_DCC) != 0,
                "gfx1201 (GFX12): gfx12_enable_dcc reports BC250_SURFACE_METADATA_DCC");
          free(dcc_img);
+
+         bool saw_nonzero_tile_swizzle = false;
+         bool swizzle_addrs_ok = true;
+         const struct shape swiz_shape = {VK_IMAGE_TYPE_2D, false, 128, 128, 1, 1, 1};
+         for (unsigned attempt = 0; attempt < 4 && !saw_nonzero_tile_swizzle; attempt++) {
+            struct radv_image *swiz_img =
+               make_image(&formats[2], &swiz_shape, RADEON_SURF_MODE_2D, RADEON_SURF_DISABLE_DCC, -1);
+            if (!swiz_img)
+               continue;
+            if (swiz_img->planes[0].surface.tile_swizzle != 0) {
+               saw_nonzero_tile_swizzle = true;
+               swizzle_addrs_ok = query(swiz_img, &q) == VK_SUCCESS && answer_matches_surface(swiz_img, &q) &&
+                                  q.tile_swizzle == swiz_img->planes[0].surface.tile_swizzle &&
+                                  check_addresses(swiz_img, &q, "gfx1201 non-aliased tile_swizzle");
+            }
+            free(swiz_img);
+         }
+         check(saw_nonzero_tile_swizzle && swizzle_addrs_ok,
+               "gfx1201 (GFX12): non-aliased tiled image with tile_swizzle != 0 matches address oracle");
       }
 
       snprintf(msg, sizeof(msg), "%s single-plane matrix (%lld checked)", g->name, images_checked - before_checked);

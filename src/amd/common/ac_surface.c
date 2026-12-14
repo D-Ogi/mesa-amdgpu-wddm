@@ -5942,8 +5942,10 @@ ac_surface_get_layout(struct ac_addrlib *addrlib, const struct radeon_info *info
                       const struct radeon_surf *surf, const struct ac_surf_config *config,
                       struct ac_surface_layout *out)
 {
+   if (!out)
+      return false;
    memset(out, 0, sizeof(*out));
-   if (!addrlib || !info || !surf || !config || !out || info->gfx_level < GFX10 ||
+   if (!addrlib || !info || !surf || !config || info->gfx_level < GFX10 ||
        !config->info.levels || config->info.levels > RADEON_SURF_MAX_LEVELS ||
        (surf->flags & RADEON_SURF_Z_OR_SBUFFER))
       return false;

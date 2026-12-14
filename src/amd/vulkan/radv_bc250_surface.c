@@ -76,7 +76,7 @@ radv_bc250_fill_image_plane_surface(struct radv_device *device, const struct rad
    if (surf->flags & RADEON_SURF_Z_OR_SBUFFER)
       return VK_ERROR_FEATURE_NOT_PRESENT;
 
-   if (image->plane_count > 1 && plane >= vk_format_get_plane_count(image->vk.format))
+   if (image->plane_count > 1 && image->plane_count != vk_format_get_plane_count(image->vk.format))
       return VK_ERROR_FEATURE_NOT_PRESENT;
 
    /* The config that radv_surface_init (radv_image.c) gave ac_compute_surface for this plane. */

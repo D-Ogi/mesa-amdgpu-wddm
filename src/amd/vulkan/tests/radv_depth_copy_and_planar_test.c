@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "ac_gpu_info.h"
@@ -158,34 +159,41 @@ test_planar_texture_descriptor_plane_id(void)
    const enum amd_gfx_level levels[] = { GFX10, GFX10_3, GFX11, GFX12 };
 
    for (unsigned i = 0; i < ARRAY_SIZE(levels); i++) {
-      struct radv_physical_device pdev = {0};
-      pdev.info.gfx_level = levels[i];
-      pdev.info.compiler_info.has_desc_resource_level = levels[i] < GFX12;
+      struct radv_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct radv_device *device = calloc(1, sizeof(*device));
+      struct radv_image *image = calloc(1, sizeof(*image) + 2 * sizeof(struct radv_image_plane));
+      CHECK(pdev && device && image);
+      if (!pdev || !device || !image) {
+         free(image);
+         free(device);
+         free(pdev);
+         continue;
+      }
 
-      struct radv_device device = {0};
-      device.vk.physical = &pdev.vk;
+      pdev->info.gfx_level = levels[i];
+      pdev->info.compiler_info.has_desc_resource_level = levels[i] < GFX12;
+      device->vk.physical = &pdev->vk;
 
-      struct radv_image image = {0};
-      image.vk.image_type = VK_IMAGE_TYPE_2D;
-      image.vk.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-      image.vk.extent = (VkExtent3D){ 64, 64, 1 };
-      image.vk.mip_levels = 1;
-      image.vk.array_layers = 1;
-      image.vk.samples = 1;
-      image.plane_count = 2;
+      image->vk.image_type = VK_IMAGE_TYPE_2D;
+      image->vk.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+      image->vk.extent = (VkExtent3D){ 64, 64, 1 };
+      image->vk.mip_levels = 1;
+      image->vk.array_layers = 1;
+      image->vk.samples = 1;
+      image->plane_count = 2;
 
       /* Enable DCC metadata on GFX10/10.3/11 so desc[6] carries MAX_COMPRESSED_BLOCK_SIZE;
        * on GFX12 ac_build_gfx12_texture_descriptor reads it unconditionally from state->surf.
        */
-      image.planes[0].format = VK_FORMAT_R8_UNORM;
-      image.planes[0].surface.meta_offset = 4096;
-      image.planes[0].surface.num_meta_levels = 1;
-      image.planes[0].surface.u.gfx9.color.dcc.max_compressed_block_size = V_028C78_MAX_BLOCK_SIZE_64B;
+      image->planes[0].format = VK_FORMAT_R8_UNORM;
+      image->planes[0].surface.meta_offset = 4096;
+      image->planes[0].surface.num_meta_levels = 1;
+      image->planes[0].surface.u.gfx9.color.dcc.max_compressed_block_size = V_028C78_MAX_BLOCK_SIZE_64B;
 
-      image.planes[1].format = VK_FORMAT_R8G8_UNORM;
-      image.planes[1].surface.meta_offset = 8192;
-      image.planes[1].surface.num_meta_levels = 1;
-      image.planes[1].surface.u.gfx9.color.dcc.max_compressed_block_size = V_028C78_MAX_BLOCK_SIZE_256B;
+      image->planes[1].format = VK_FORMAT_R8G8_UNORM;
+      image->planes[1].surface.meta_offset = 8192;
+      image->planes[1].surface.num_meta_levels = 1;
+      image->planes[1].surface.u.gfx9.color.dcc.max_compressed_block_size = V_028C78_MAX_BLOCK_SIZE_256B;
 
       const VkComponentMapping identity = {
          VK_COMPONENT_SWIZZLE_IDENTITY,
@@ -196,10 +204,10 @@ test_planar_texture_descriptor_plane_id(void)
       uint32_t desc_p0[8] = {0};
       uint32_t desc_p1[8] = {0};
 
-      radv_make_texture_descriptor(&device, &image, false, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8_UNORM,
+      radv_make_texture_descriptor(device, image, false, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8_UNORM,
                                    &identity, 0, 0, 0, 0, 0, 64, 64, 1, 0.0f, desc_p0, NULL, NULL,
                                    NULL, false, false, false, false, false);
-      radv_make_texture_descriptor(&device, &image, false, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8_UNORM,
+      radv_make_texture_descriptor(device, image, false, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8_UNORM,
                                    &identity, 1, 0, 0, 0, 0, 32, 32, 1, 0.0f, desc_p1, NULL, NULL,
                                    NULL, false, false, false, false, false);
 
@@ -208,6 +216,10 @@ test_planar_texture_descriptor_plane_id(void)
       CHECK(mcb_p0 == V_028C78_MAX_BLOCK_SIZE_64B);
       CHECK(mcb_p1 == V_028C78_MAX_BLOCK_SIZE_256B);
       CHECK(mcb_p0 != mcb_p1);
+
+      free(image);
+      free(device);
+      free(pdev);
    }
 
    printf("ok  test_planar_texture_descriptor_plane_id (GFX10/10.3/11/12)\n");
