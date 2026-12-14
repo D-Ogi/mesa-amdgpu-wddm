@@ -103,6 +103,10 @@ struct sw_vrs_state {
 
    /* Tracked color outputs redirected to local vars and broadcast after reconvergence. */
    struct util_dynarray output_slots;
+
+   /* 32-bit VGPR flag tracking leader discard BEFORE demote so epilogue can broadcast
+    * via 32-bit WQM DPP (quad_swap_horizontal + quad_swap_vertical). */
+   nir_variable *discarded_var;
 };
 
 static bool
@@ -737,9 +741,9 @@ static void
 emit_epilogue_discard_and_outputs(nir_builder *b, struct sw_vrs_state *s)
 {
    if (s->has_discard) {
-      nir_def *leader_discarded = nir_iand(b, s->active, nir_is_helper_invocation(b, 1));
-      nir_def *group_discarded = sw_vrs_broadcast_scalar(b, s, leader_discarded);
-      nir_demote_if(b, group_discarded);
+      nir_def *leader_d32 = nir_load_var(b, s->discarded_var);
+      nir_def *group_d32 = sw_vrs_broadcast_scalar(b, s, leader_d32);
+      nir_demote_if(b, nir_ine_imm(b, group_d32, 0));
    }
 
    util_dynarray_foreach (&s->output_slots, struct sw_vrs_output_slot, slot) {
@@ -992,11 +996,21 @@ rewrite_full_mode_body(struct sw_vrs_state *s, nir_if *if_leader)
 
             switch (intr->intrinsic) {
             case nir_intrinsic_terminate:
+            case nir_intrinsic_demote:
+               b.cursor = nir_before_instr(instr);
+               nir_store_var(&b, s->discarded_var, nir_imm_int(&b, 1), 0x1);
                intr->intrinsic = nir_intrinsic_demote;
                break;
             case nir_intrinsic_terminate_if:
+            case nir_intrinsic_demote_if: {
+               b.cursor = nir_before_instr(instr);
+               nir_def *cond = intr->src[0].ssa;
+               nir_def *prev = nir_load_var(&b, s->discarded_var);
+               nir_store_var(&b, s->discarded_var,
+                             nir_bcsel(&b, cond, nir_imm_int(&b, 1), prev), 0x1);
                intr->intrinsic = nir_intrinsic_demote_if;
                break;
+            }
             case nir_intrinsic_store_output:
                redirect_color_store(&b, s, intr);
                break;
@@ -1069,16 +1083,19 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
                scale = nir_f2fN(&b, scale, intr->def.bit_size);
             nir_def *scaled = nir_fmul(&b, &intr->def, scale);
             nir_def_rewrite_uses_after(&intr->def, scaled);
-         } else if (intr->intrinsic == nir_intrinsic_terminate || intr->intrinsic == nir_intrinsic_demote) {
+         } else if (intr->intrinsic == nir_intrinsic_terminate || intr->intrinsic == nir_intrinsic_demote ||
+                    intr->intrinsic == nir_intrinsic_terminate_if || intr->intrinsic == nir_intrinsic_demote_if) {
             /* In fallback mode the body executes on all lanes: gate discard strictly to the leader
-             * so a non-leader lane cannot kill itself independently; the epilogue broadcasts the
-             * leader's discard state across the coarse group. */
+             * so a non-leader lane cannot kill itself independently; record discard in the 32-bit
+             * local var BEFORE demote_if so the epilogue broadcasts it via 32-bit WQM DPP. */
+            bool is_cond = (intr->intrinsic == nir_intrinsic_terminate_if ||
+                            intr->intrinsic == nir_intrinsic_demote_if);
             b.cursor = nir_before_instr(instr);
-            nir_demote_if(&b, s->is_leader);
-            nir_instr_remove(instr);
-         } else if (intr->intrinsic == nir_intrinsic_terminate_if || intr->intrinsic == nir_intrinsic_demote_if) {
-            b.cursor = nir_before_instr(instr);
-            nir_demote_if(&b, nir_iand(&b, s->is_leader, intr->src[0].ssa));
+            nir_def *cond = is_cond ? nir_iand(&b, s->is_leader, intr->src[0].ssa) : s->is_leader;
+            nir_def *prev = nir_load_var(&b, s->discarded_var);
+            nir_store_var(&b, s->discarded_var,
+                          nir_bcsel(&b, cond, nir_imm_int(&b, 1), prev), 0x1);
+            nir_demote_if(&b, cond);
             nir_instr_remove(instr);
          } else if (intr->intrinsic == nir_intrinsic_store_output) {
             redirect_color_store(&b, s, intr);
@@ -1151,6 +1168,11 @@ radv_nir_lower_sw_vrs(nir_shader *nir)
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
    emit_common_prologue(&b, &s);
+
+   if (s.has_discard) {
+      s.discarded_var = nir_local_variable_create(impl, glsl_uint_type(), "sw_vrs_discarded");
+      nir_store_var(&b, s.discarded_var, nir_imm_int(&b, 0), 0x1);
+   }
 
    if (!s.has_non_hoistable_deriv) {
       s.fine_clone_map = _mesa_pointer_hash_table_create(NULL);

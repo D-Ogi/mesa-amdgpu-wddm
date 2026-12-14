@@ -468,35 +468,50 @@ test_nir_discard_propagation(void)
 
    CHECK(radv_nir_lower_sw_vrs(b.shader));
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs discard");
+
+   /* Verify 32-bit sw_vrs_discarded local var was created before lowering to SSA. */
+   bool has_discard_var = false;
+   nir_foreach_function_temp_variable (var, nir_shader_get_entrypoint(b.shader)) {
+      if (var->name && strcmp(var->name, "sw_vrs_discarded") == 0 && var->type == glsl_uint_type())
+         has_discard_var = true;
+   }
+   CHECK(has_discard_var);
+
    nir_lower_vars_to_ssa(b.shader);
    nir_validate_shader(b.shader, "after vars_to_ssa discard");
 
-   /* terminate_if rewritten to demote_if + post-body group demote_if. */
+   /* terminate_if rewritten to demote_if + post-body group demote_if via 32-bit DPP broadcast. */
    CHECK(count_intrinsic(b.shader, nir_intrinsic_terminate) == 0);
    CHECK(count_intrinsic(b.shader, nir_intrinsic_terminate_if) == 0);
    CHECK(count_intrinsic(b.shader, nir_intrinsic_demote_if) == 2);
-   /* Two is_helper_invocation calls: entry active mask + post-body leader_discarded. */
-   CHECK(count_intrinsic(b.shader, nir_intrinsic_is_helper_invocation) == 2);
-   /* 3 quad_broadcast from entry leader election + 4 pure-SALU 1-bit quad_broadcast for leader_discarded. */
-   CHECK(count_intrinsic(b.shader, nir_intrinsic_quad_broadcast) == 7);
+   /* Single is_helper_invocation at entry (discard tracked in 32-bit VGPR before demote). */
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_is_helper_invocation) == 1);
+   CHECK(count_intrinsic(b.shader, nir_intrinsic_quad_broadcast) == 3);
    CHECK(all_quad_broadcasts_const(b.shader));
 
-   /* Regression (live Unit A 1x2/2x2 discard bug): 1-bit leader_discarded must NEVER use
-    * VALU quad_swap_horizontal/quad_swap_vertical (which fails on demoted leader lanes). */
-   unsigned bool_quad_swaps = 0;
+   /* 32-bit DPP broadcast for discard flag + 4 MRT channels (>= 5 each), zero 1-bit quad_swap_*. */
+   unsigned dpp32_h = 0, dpp32_v = 0, bool_quad_swaps = 0;
    nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
       nir_foreach_instr (instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if ((intr->intrinsic == nir_intrinsic_quad_swap_horizontal ||
-              intr->intrinsic == nir_intrinsic_quad_swap_vertical) &&
-             intr->def.bit_size == 1) {
-            bool_quad_swaps++;
+         if (intr->intrinsic == nir_intrinsic_quad_swap_horizontal) {
+            if (intr->def.bit_size == 1)
+               bool_quad_swaps++;
+            else if (intr->def.bit_size == 32)
+               dpp32_h++;
+         } else if (intr->intrinsic == nir_intrinsic_quad_swap_vertical) {
+            if (intr->def.bit_size == 1)
+               bool_quad_swaps++;
+            else if (intr->def.bit_size == 32)
+               dpp32_v++;
          }
       }
    }
    CHECK(bool_quad_swaps == 0);
+   CHECK(dpp32_h >= 5);
+   CHECK(dpp32_v >= 5);
 
    ralloc_free(b.shader);
 }
@@ -609,6 +624,12 @@ test_nir_fallback_with_discard_and_global_load(void)
 
       CHECK(radv_nir_lower_sw_vrs(b.shader));
       nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs fb_discard");
+      bool has_fb_discard_var = false;
+      nir_foreach_function_temp_variable (var, nir_shader_get_entrypoint(b.shader)) {
+         if (var->name && strcmp(var->name, "sw_vrs_discarded") == 0 && var->type == glsl_uint_type())
+            has_fb_discard_var = true;
+      }
+      CHECK(has_fb_discard_var);
       nir_lower_vars_to_ssa(b.shader);
       nir_opt_dce(b.shader);
       nir_validate_shader(b.shader, "after vars_to_ssa fb_discard");
@@ -617,9 +638,9 @@ test_nir_fallback_with_discard_and_global_load(void)
       CHECK(count_intrinsic(b.shader, nir_intrinsic_terminate) == 0);
       CHECK(count_intrinsic(b.shader, nir_intrinsic_terminate_if) == 0);
       CHECK(count_intrinsic(b.shader, nir_intrinsic_demote) == 0);
-      /* 2 gated body demote_if + 1 epilogue group broadcast demote_if = 3. */
+      /* 2 gated body demote_if + 1 epilogue 32-bit DPP group broadcast demote_if = 3. */
       CHECK(count_intrinsic(b.shader, nir_intrinsic_demote_if) == 3);
-      CHECK(count_intrinsic(b.shader, nir_intrinsic_is_helper_invocation) == 2);
+      CHECK(count_intrinsic(b.shader, nir_intrinsic_is_helper_invocation) == 1);
       ralloc_free(b.shader);
    }
 
