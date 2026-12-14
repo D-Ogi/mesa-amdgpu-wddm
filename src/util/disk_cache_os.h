@@ -59,7 +59,8 @@ struct disk_cache {
    /* Thread queue for compressing and writing cache entries to disk */
    struct util_queue cache_queue;
 
-   struct foz_db foz_db;
+   /* The single-file database, which the caches of one directory in a process share (foz_open). */
+   struct foz_db *foz_db;
 
    struct mesa_cache_db_multipart cache_db;
 

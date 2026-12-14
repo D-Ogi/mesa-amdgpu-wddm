@@ -2052,7 +2052,7 @@ disk_cache_load_item_foz(struct disk_cache *cache, const cache_key key,
                          size_t *size)
 {
    size_t cache_tem_size = 0;
-   void *cache_item = foz_read_entry(&cache->foz_db, key, &cache_tem_size);
+   void *cache_item = foz_read_entry(cache->foz_db, key, &cache_tem_size);
    if (!cache_item)
       return NULL;
 
@@ -2072,7 +2072,7 @@ disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *dc_job)
    if (!create_cache_item_header_and_blob(dc_job, &cache_blob))
       return false;
 
-   bool r = foz_write_entry(&dc_job->cache->foz_db, dc_job->key,
+   bool r = foz_write_entry(dc_job->cache->foz_db, dc_job->key,
                             cache_blob.data, cache_blob.size);
 
    blob_finish(&cache_blob);
@@ -2082,8 +2082,11 @@ disk_cache_write_item_to_disk_foz(struct disk_cache_put_job *dc_job)
 bool
 disk_cache_load_cache_index_foz(void *mem_ctx, struct disk_cache *cache)
 {
-   /* Load cache index into a hash map (from fossilise files) */
-   return foz_prepare(&cache->foz_db, cache->path);
+   /* Load cache index into a hash map (from fossilise files), or share the one that another cache of the same
+    * directory in this process has loaded.
+    */
+   cache->foz_db = foz_open(cache->path, cache->max_size);
+   return cache->foz_db != NULL;
 }
 
 #if DETECT_OS_WINDOWS

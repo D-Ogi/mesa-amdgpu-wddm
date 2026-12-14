@@ -83,8 +83,8 @@
  *   Windows is mandatory, not advisory, so a lock inside the file would refuse the reads of other processes; past
  *   the end it guards nothing but itself. Like flock(), it excludes another handle of the same process too.
  * - The upstream format has no eviction. Here the database has a size bound (foz_db::max_size): foz_write_entry()
- *   adds nothing past it and leaves a marker file at the first refusal, and foz_prepare() empties a full database
- *   while no other process has it open.
+ *   adds nothing past it and leaves a marker file at the first refusal, and the first open of a process empties a
+ *   full database while no other process has it open.
  */
 #define ftell(f) _ftelli64(f)
 #define fseek(f, offset, whence) _fseeki64(f, offset, whence)
@@ -567,7 +567,7 @@ load_foz_dbs_ro(struct foz_db *foz_db, const char *foz_dbs_ro)
       free(idx_filename);
 
       if (!check_files_opened_successfully(foz_db->file[file_idx], db_idx)) {
-         /* Prevent foz_destroy from destroying it a second time. */
+         /* Prevent foz_free from closing it a second time. */
          foz_db->file[file_idx] = NULL;
 
          continue; /* Ignore invalid user provided filename and continue */
@@ -754,31 +754,19 @@ foz_dbs_list_updater_init(struct foz_db *foz_db, const char *list_filename)
  * db into a hash table. The index db contains the offsets needed to later
  * read cache entries from the foz db containing the actual cache entries.
  */
-bool
-foz_prepare(struct foz_db *foz_db, char *cache_path)
+static bool
+foz_load(struct foz_db *foz_db)
 {
    char *filename = NULL;
    char *idx_filename = NULL;
 
-   simple_mtx_init(&foz_db->mtx, mtx_plain);
-   simple_mtx_init(&foz_db->flock_mtx, mtx_plain);
-   foz_db->mem_ctx = ralloc_context(NULL);
-   foz_db->index_db = _mesa_hash_table_create(foz_db->mem_ctx, _mesa_hash_u64, _mesa_key_u64_equal);
-   foz_db->cache_path = cache_path;
-
    /* Open the default foz dbs for read/write. If the files didn't already exist
     * create them.
     */
-#if DETECT_OS_WINDOWS
-   /* amdgpu-wddm BD-216: the single-file database is the cache type the Windows driver chooses itself
-    * (disk_cache_create), not one a variable selects; every cache that gets here has a writable database. */
-   if (true) {
-#else
-   if (debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", false)) {
-#endif
-      if (!create_foz_db_filenames(cache_path, "foz_cache",
+   if (foz_db->writable) {
+      if (!create_foz_db_filenames(foz_db->cache_path, "foz_cache",
                                    &filename, &idx_filename))
-         goto fail;
+         return false;
 
 #if DETECT_OS_WINDOWS
       foz_reset_if_full(filename, idx_filename, foz_db->max_size);
@@ -791,41 +779,25 @@ foz_prepare(struct foz_db *foz_db, char *cache_path)
       free(idx_filename);
 
       if (foz_db->file[0] == NULL || foz_db->db_idx == NULL)
-         goto fail;
+         return false;
 
       if (!load_foz_dbs(foz_db, foz_db->db_idx, 0, false))
-         goto fail;
+         return false;
    }
 
-#ifdef AMDGPU_WDDM_LAB_FLAVOUR
-   const char *foz_dbs_ro = os_get_option("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS");
-#else
-   const char *foz_dbs_ro = NULL;   /* amdgpu-wddm BD-167: no read-only databases from the environment */
-#endif
-   if (foz_dbs_ro)
-      load_foz_dbs_ro(foz_db, foz_dbs_ro);
+   if (foz_db->ro_dbs)
+      load_foz_dbs_ro(foz_db, foz_db->ro_dbs);
 
 #ifdef FOZ_DB_UTIL_DYNAMIC_LIST
-#ifdef AMDGPU_WDDM_LAB_FLAVOUR
-   const char *foz_dbs_list =
-      os_get_option("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST");
-#else
-   const char *foz_dbs_list = NULL;   /* amdgpu-wddm BD-167: no database list from the environment */
-#endif
-   if (foz_dbs_list)
-      foz_dbs_list_updater_init(foz_db, foz_dbs_list);
+   if (foz_db->dbs_list)
+      foz_dbs_list_updater_init(foz_db, foz_db->dbs_list);
 #endif
 
    return true;
-
-fail:
-   foz_destroy(foz_db);
-
-   return false;
 }
 
-void
-foz_destroy(struct foz_db *foz_db)
+static void
+foz_free(struct foz_db *foz_db)
 {
 #ifdef FOZ_DB_UTIL_DYNAMIC_LIST
    struct foz_dbs_list_updater *updater = &foz_db->updater;
@@ -846,13 +818,130 @@ foz_destroy(struct foz_db *foz_db)
          fclose(foz_db->file[i]);
    }
 
+   ralloc_free(foz_db->mem_ctx);
+   simple_mtx_destroy(&foz_db->flock_mtx);
+   simple_mtx_destroy(&foz_db->mtx);
+   free(foz_db);
+}
+
+static struct foz_db *
+foz_create(const char *cache_path, uint64_t max_size, bool writable,
+           const char *ro_dbs, const char *dbs_list)
+{
+   struct foz_db *foz_db = calloc(1, sizeof(*foz_db));
+   if (!foz_db)
+      return NULL;
+
+   simple_mtx_init(&foz_db->mtx, mtx_plain);
+   simple_mtx_init(&foz_db->flock_mtx, mtx_plain);
+   foz_db->mem_ctx = ralloc_context(NULL);
+   foz_db->max_size = max_size;
+   foz_db->writable = writable;
+   foz_db->refcount = 1;
+
+   /* The database can outlive the cache whose open created it: it keeps its own copies of the strings. */
    if (foz_db->mem_ctx) {
-      ralloc_free(foz_db->mem_ctx);
-      simple_mtx_destroy(&foz_db->flock_mtx);
-      simple_mtx_destroy(&foz_db->mtx);
+      foz_db->index_db = _mesa_hash_table_create(foz_db->mem_ctx, _mesa_hash_u64, _mesa_key_u64_equal);
+      foz_db->cache_path = ralloc_strdup(foz_db->mem_ctx, cache_path);
+      foz_db->ro_dbs = ro_dbs ? ralloc_strdup(foz_db->mem_ctx, ro_dbs) : NULL;
+      foz_db->dbs_list = dbs_list ? ralloc_strdup(foz_db->mem_ctx, dbs_list) : NULL;
    }
 
-   memset(foz_db, 0, sizeof(*foz_db));
+   if (!foz_db->index_db || !foz_db->cache_path || (ro_dbs && !foz_db->ro_dbs) ||
+       (dbs_list && !foz_db->dbs_list) || !foz_load(foz_db)) {
+      foz_free(foz_db);
+      return NULL;
+   }
+
+   return foz_db;
+}
+
+/* The databases that this process has open. A process can create many caches of one directory: RADV creates them
+ * for each physical device of each Vulkan instance, and a D3D12 runtime on Vulkan can create an instance for each
+ * device and each query. Each separate database would read the whole index of the directory again and hold its
+ * own copy of it.
+ *
+ * The lock also covers the load of a new database and the close of the last reference: an open of a path that
+ * another thread is loading waits and shares that database, and an open after the last close finds the files
+ * closed (on Windows, foz_reset_if_full() can then empty a full database).
+ */
+static simple_mtx_t foz_dbs_mtx = SIMPLE_MTX_INITIALIZER;
+static struct foz_db *foz_dbs;
+
+static bool
+same_option(const char *a, const char *b)
+{
+   return a == b || (a && b && strcmp(a, b) == 0);
+}
+
+struct foz_db *
+foz_open(const char *cache_path, uint64_t max_size)
+{
+#if DETECT_OS_WINDOWS
+   /* amdgpu-wddm BD-216: the single-file database is the cache type the Windows driver chooses itself
+    * (disk_cache_create), not one a variable selects; every cache that gets here has a writable database. */
+   bool writable = true;
+#else
+   bool writable = debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", false);
+#endif
+
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   const char *ro_dbs = os_get_option("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS");
+#else
+   const char *ro_dbs = NULL;   /* amdgpu-wddm BD-167: no read-only databases from the environment */
+#endif
+
+   /* amdgpu-wddm BD-167: no database list from the environment in the release flavour */
+   const char *dbs_list = NULL;
+#if defined(FOZ_DB_UTIL_DYNAMIC_LIST) && defined(AMDGPU_WDDM_LAB_FLAVOUR)
+   dbs_list = os_get_option("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST");
+#endif
+
+   simple_mtx_lock(&foz_dbs_mtx);
+
+   struct foz_db *foz_db;
+   for (foz_db = foz_dbs; foz_db; foz_db = foz_db->next) {
+      if (strcmp(foz_db->cache_path, cache_path) == 0 && foz_db->max_size == max_size &&
+          foz_db->writable == writable && same_option(foz_db->ro_dbs, ro_dbs) &&
+          same_option(foz_db->dbs_list, dbs_list))
+         break;
+   }
+
+   if (foz_db) {
+      foz_db->refcount++;
+   } else {
+      foz_db = foz_create(cache_path, max_size, writable, ro_dbs, dbs_list);
+      if (foz_db) {
+         foz_db->next = foz_dbs;
+         foz_dbs = foz_db;
+      }
+   }
+
+   simple_mtx_unlock(&foz_dbs_mtx);
+
+   return foz_db;
+}
+
+void
+foz_close(struct foz_db *foz_db)
+{
+   if (!foz_db)
+      return;
+
+   simple_mtx_lock(&foz_dbs_mtx);
+
+   assert(foz_db->refcount > 0);
+   if (--foz_db->refcount == 0) {
+      for (struct foz_db **link = &foz_dbs; *link; link = &(*link)->next) {
+         if (*link == foz_db) {
+            *link = foz_db->next;
+            break;
+         }
+      }
+      foz_free(foz_db);
+   }
+
+   simple_mtx_unlock(&foz_dbs_mtx);
 }
 
 /* Here we lookup a cache entry in the index hash table. If an entry is found
@@ -1043,17 +1132,17 @@ fail_file:
 }
 #else
 
-bool
-foz_prepare(struct foz_db *foz_db, char *filename)
+struct foz_db *
+foz_open(const char *cache_path, uint64_t max_size)
 {
    fprintf(stderr, "Warning: Mesa single file cache selected but Mesa wasn't "
            "built with single cache file support. Shader cache will be disabled"
            "!\n");
-   return false;
+   return NULL;
 }
 
 void
-foz_destroy(struct foz_db *foz_db)
+foz_close(struct foz_db *foz_db)
 {
 }
 

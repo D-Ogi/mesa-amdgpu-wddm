@@ -40,7 +40,9 @@
  * - the size bound: no entry past MESA_SHADER_CACHE_MAX_SIZE, and a full
  *   database emptied at the next start when no other instance has it open;
  * - an index of many records opens without an allocation for each record,
- *   and a lookup that misses reads the records that others added since.
+ *   and a lookup that misses reads the records that others added since;
+ * - the caches of one directory in a process share one database, also when
+ *   threads open and close them at the same time.
  *
  * Every test works in a directory of its own under the current directory.
  */
@@ -513,7 +515,7 @@ copy_as_rebuilt(const fs::path &from, const fs::path &to, bool pdb_guid)
 struct foz_db *
 foz_of(struct disk_cache *cache)
 {
-   return &cache->foz_db;
+   return cache->foz_db;
 }
 
 /* The blocks of the process heap, which the C runtime's malloc() uses, that are in use now. */
@@ -1458,6 +1460,130 @@ TEST_F(CacheWin32SingleFile, IndexRecordsAddedWhileOpen)
    EXPECT_TRUE(foz_file::holds_entry(db, 100)) << "the entries before it stay";
 
    disk_cache_destroy(cache);
+}
+
+/* RADV opens a cache for each physical device of each Vulkan instance, and the D3D12 driver on it creates an instance
+ * for each device and each adapter query: one process opens the same directory many times, often at the same time.
+ * Those opens share one database, whose files open once and whose index loads once.
+ */
+TEST_F(CacheWin32SingleFile, CachesOfAProcessShareTheDatabase)
+{
+   ASSERT_TRUE(open_counter::install()) << "no CreateFileW import in this executable to count";
+   std::error_code ec;
+   fs::create_directories(sf_dir(), ec);
+   foz_file::append(sf_dir(), 0, 20000);
+   const fs::path data_file = sf_dir() / "foz_cache.foz", index_file = sf_dir() / "foz_cache_idx.foz";
+
+   open_counter::start(sf_dir());
+   struct disk_cache *a = disk_cache_create(gpu_name, driver_id, 0);
+   unsigned first_opens = open_counter::stop();
+   ASSERT_TRUE(a && !a->path_init_failed);
+
+   open_counter::start(sf_dir());
+   struct disk_cache *b = disk_cache_create(gpu_name, driver_id, 0);
+   std::string second_paths = open_counter::paths();
+   unsigned second_opens = open_counter::stop();
+   ASSERT_TRUE(b && !b->path_init_failed);
+
+   EXPECT_EQ(first_opens, 3u) << "foz_cache.foz, foz_cache_idx.foz and index";
+   EXPECT_EQ(second_opens, 1u) << "only the index that each cache maps; opened:\n" << second_paths;
+   EXPECT_EQ(foz_of(a), foz_of(b)) << "one database";
+   EXPECT_TRUE(foz_file::holds_entry(foz_of(b), 19999));
+
+   /* The entries of one cache are the other's at once. */
+   std::vector<uint8_t> data = make_data(0xD000, 3000);
+   cache_key key;
+   put(a, data, key);
+   disk_cache_wait_for_idle(a);
+   EXPECT_TRUE(holds(b, key, data));
+
+   /* The database stays open for the caches that still hold it. */
+   disk_cache_destroy(a);
+   std::vector<uint8_t> data2 = make_data(0xD001, 3000);
+   cache_key key2;
+   put(b, data2, key2);
+   disk_cache_wait_for_idle(b);
+   EXPECT_TRUE(holds(b, key2, data2));
+   EXPECT_TRUE(holds(b, key, data));
+   EXPECT_FALSE(nobody_has_open(index_file)) << "the check's positive control: the open cache holds the file";
+
+   /* The last close closes the files, and the next open loads the database again. */
+   disk_cache_destroy(b);
+   EXPECT_TRUE(nobody_has_open(index_file)) << "foz_cache_idx.foz still open";
+   EXPECT_TRUE(nobody_has_open(data_file)) << "foz_cache.foz still open";
+
+   open_counter::start(sf_dir());
+   struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+   unsigned third_opens = open_counter::stop();
+   ASSERT_TRUE(c && !c->path_init_failed);
+   EXPECT_EQ(third_opens, 3u) << "an open after the last close";
+   EXPECT_TRUE(holds(c, key, data));
+   EXPECT_TRUE(holds(c, key2, data2));
+
+   /* A cache with another bound has a database of its own. */
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "1G", true);
+   struct disk_cache *same_bound = disk_cache_create(gpu_name, driver_id, 0);
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "1M", true);
+   struct disk_cache *other_bound = disk_cache_create(gpu_name, driver_id, 0);
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+   ASSERT_TRUE(same_bound && !same_bound->path_init_failed && other_bound && !other_bound->path_init_failed);
+   EXPECT_EQ(foz_of(same_bound), foz_of(c)) << "the default bound, given by its value";
+   EXPECT_NE(foz_of(other_bound), foz_of(c));
+   EXPECT_EQ(foz_of(other_bound)->max_size, 1024u * 1024);
+   EXPECT_TRUE(holds(other_bound, key, data));
+
+   disk_cache_destroy(other_bound);
+   disk_cache_destroy(same_bound);
+   disk_cache_destroy(c);
+   EXPECT_TRUE(nobody_has_open(index_file));
+}
+
+/* Threads that open and close caches of one directory at the same time, as instances of several threads do. */
+TEST_F(CacheWin32SingleFile, ThreadsOpenAndCloseOneDatabase)
+{
+   const unsigned num_threads = 8, rounds = 20;
+   std::atomic<unsigned> failures { 0 };
+   std::vector<std::thread> threads;
+   for (unsigned t = 0; t < num_threads; t++) {
+      threads.emplace_back([&, t] {
+         cache_key key;
+         for (unsigned r = 0; r < rounds; r++) {
+            struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
+            if (!cache || cache->path_init_failed) {
+               failures++;
+               disk_cache_destroy(cache);
+               continue;
+            }
+            std::vector<uint8_t> data = make_data(0xC000 + t * rounds + r, 700 + r * 13);
+            put(cache, data, key);
+            disk_cache_wait_for_idle(cache);
+            if (!holds(cache, key, data))
+               failures++;
+            disk_cache_destroy(cache);
+         }
+      });
+   }
+   for (std::thread &thread : threads)
+      thread.join();
+   EXPECT_EQ(failures.load(), 0u);
+
+   struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(cache && !cache->path_init_failed);
+   unsigned missing = 0;
+   cache_key key;
+   for (unsigned t = 0; t < num_threads; t++) {
+      for (unsigned r = 0; r < rounds; r++) {
+         std::vector<uint8_t> data = make_data(0xC000 + t * rounds + r, 700 + r * 13);
+         disk_cache_compute_key(cache, data.data(), data.size(), key);
+         if (!holds(cache, key, data))
+            missing++;
+      }
+   }
+   EXPECT_EQ(missing, 0u);
+   EXPECT_EQ(size_on_disk(sf_dir() / "foz_cache_idx.foz"), foz_magic_size + num_threads * rounds * foz_index_record_size)
+      << "each entry written once";
+   disk_cache_destroy(cache);
+   EXPECT_TRUE(nobody_has_open(sf_dir() / "foz_cache_idx.foz")) << "a reference that no close dropped";
 }
 
 TEST_F(CacheWin32, DefaultDirectoryForUserAccountsOnly)

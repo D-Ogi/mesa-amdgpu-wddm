@@ -100,19 +100,32 @@ struct foz_db {
    struct hash_table *index_db;      /* All foz db entries, by &foz_db_entry::hash */
    bool alive;
    const char *cache_path;
-   /* amdgpu-wddm BD-216: the size bound of the writable database on Windows (0: none). The caller sets it
-    * before foz_prepare(). A full database takes no new entry (writes_refused_full counts them), and a later
-    * foz_prepare() empties it when no other process has it open. */
+   /* amdgpu-wddm BD-216: the size bound of the writable database on Windows (0: none), from foz_open(). A full
+    * database takes no new entry (writes_refused_full counts them), and a later first open empties it when no
+    * other process has it open. */
    uint64_t max_size;
    unsigned writes_refused_full;
    struct foz_dbs_list_updater updater;
+
+   /* What the open read from the environment besides the path and the bound. Opens share a database only when
+    * all of it is the same. */
+   bool writable;
+   const char *ro_dbs;
+   const char *dbs_list;
+
+   unsigned refcount;                /* The foz_open() calls that hold this database */
+   struct foz_db *next;              /* The next database that this process has open */
 };
 
-bool
-foz_prepare(struct foz_db *foz_db, char *cache_path);
+/* Opens the database in cache_path. The opens of a process share one database for the same path, bound and
+ * environment: the first open loads the index, and every later open takes a reference to it until the last
+ * foz_close(). Returns NULL on failure.
+ */
+struct foz_db *
+foz_open(const char *cache_path, uint64_t max_size);
 
 void
-foz_destroy(struct foz_db *foz_db);
+foz_close(struct foz_db *foz_db);
 
 void *
 foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,

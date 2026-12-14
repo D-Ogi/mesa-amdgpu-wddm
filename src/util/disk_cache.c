@@ -165,8 +165,10 @@ disk_cache_type_create(const char *gpu_name,
    if (strcmp(driver_id, "make_check_uncompressed") == 0)
       cache->compression_disabled = true;
 
+   /* amdgpu-wddm BD-216: also the bound of the Windows single-file database, which its open takes */
+   cache->max_size = max_size;
+
    if (cache_type == DISK_CACHE_SINGLE_FILE) {
-      cache->foz_db.max_size = max_size;   /* amdgpu-wddm BD-216: the bound of the Windows database */
       if (!disk_cache_load_cache_index_foz(local, cache))
          goto path_fail;
    } else if (cache_type == DISK_CACHE_DATABASE) {
@@ -188,8 +190,6 @@ disk_cache_type_create(const char *gpu_name,
 
    if (!disk_cache_mmap_cache_index(local, cache))
       goto path_fail;
-
-   cache->max_size = max_size;
 
    if (cache->type == DISK_CACHE_DATABASE)
       mesa_cache_db_multipart_set_size_limit(&cache->cache_db, cache->max_size);
@@ -241,6 +241,8 @@ disk_cache_type_create(const char *gpu_name,
    return cache;
 
  fail:
+   if (cache)
+      foz_close(cache->foz_db);
    ralloc_free(cache);
    ralloc_free(local);
 
@@ -394,14 +396,15 @@ disk_cache_destroy(struct disk_cache *cache)
       if (cache->foz_ro_cache)
          disk_cache_destroy(cache->foz_ro_cache);
 
-      if (cache->type == DISK_CACHE_SINGLE_FILE)
-         foz_destroy(&cache->foz_db);
-
       if (cache->type == DISK_CACHE_DATABASE)
          mesa_cache_db_multipart_close(&cache->cache_db);
 
       disk_cache_destroy_mmap(cache);
    }
+
+   /* Also the database of a cache whose set-up stopped after the open: its reference keeps the files open. */
+   if (cache)
+      foz_close(cache->foz_db);
 
    ralloc_free(cache);
 }
