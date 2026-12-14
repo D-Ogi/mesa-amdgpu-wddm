@@ -2609,7 +2609,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .samplerDescriptorAlignment = 4,
       .imageDescriptorAlignment = 4,
       .bufferDescriptorAlignment = 4,
-      .maxPushDataSize = MAX_PUSH_CONSTANTS_SIZE,
+      .maxPushDataSize = MAX_PUSH_DATA_SIZE,
       .imageCaptureReplayOpaqueDataSize = 8,
       .maxDescriptorHeapEmbeddedSamplers = 2048,
       .samplerYcbcrConversionCount = 3,

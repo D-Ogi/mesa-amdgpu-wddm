@@ -168,6 +168,7 @@ radv_meta_save(struct radv_cmd_buffer *cmd_buffer, uint32_t flags)
       state->compute_descriptors.old_descriptor_heaps_dirty = descriptors_state->dirty_heaps;
    }
 
+   /* Meta pipelines write only push constants, so the push data past them stays as it is. */
    if (save_flags & RADV_META_SAVE_CONSTANTS)
       memcpy(state->push_constants, cmd_buffer->push_constants, MAX_PUSH_CONSTANTS_SIZE);
 }

@@ -977,6 +977,9 @@ void radv_shader_stage_init(VkShaderStageFlagBits stage, const char *entrypoint,
 nir_shader *radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
                                      const struct radv_spirv_to_nir_options *options, bool is_internal);
 
+bool radv_shader_lower_descriptor_heaps(nir_shader *nir, const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping,
+                                        struct vk_sampler_state_array *embedded_samplers);
+
 void radv_init_shader_arenas(struct radv_device *device);
 void radv_destroy_shader_arenas(struct radv_device *device);
 VkResult radv_init_shader_upload_queue(struct radv_device *device);

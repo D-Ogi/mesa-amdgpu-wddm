@@ -4146,6 +4146,8 @@ radv_bc250_split_mesh(nir_shader *mesh, nir_shader *task, nir_shader *fs, bool d
 
 /* Private constants point to per-draw storage. Application push constants are
  * copied intact to that storage and lowered to global reads in each stage. */
+static_assert(BC250_APPLICATION_CONSTANT_BYTES == sizeof(((struct radv_cmd_buffer *)0)->push_constants),
+              "the application constant table is the push space of the command buffer");
 struct bc250_constants {
    uint64_t xyz;
    uint64_t payload;
@@ -7459,7 +7461,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
    unsigned app_offset = align(payload_offset + (pipeline->bc250_ordered ? 0 : payload_bytes), 256);
    /* After the push-constant copy: the full-size slot, and for indirect draws
     * the setup shader's sub-record table after it. */
-   unsigned slots_base = app_offset + MAX_PUSH_CONSTANTS_SIZE;
+   unsigned slots_base = app_offset + BC250_APPLICATION_CONSTANT_BYTES;
    unsigned bytes = slots_base + (unsigned)sizeof(struct bc250_task_slot) +
       (indirect_va ? BC250_INDIRECT_CHUNKS * 16u : 0);
    uint64_t address = shared_address ? *shared_address : 0;
@@ -7468,7 +7470,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
       if (!bc250_alloc_scratch(cmd_buffer, bytes, &address, &mapped))
          return;
       memset(mapped, 0, bytes);
-      memcpy((char *)mapped + app_offset, cmd_buffer->push_constants, MAX_PUSH_CONSTANTS_SIZE);
+      memcpy((char *)mapped + app_offset, cmd_buffer->push_constants, BC250_APPLICATION_CONSTANT_BYTES);
       if (shared_address)
          *shared_address = address;
    } else {
@@ -8012,9 +8014,9 @@ bc250_draw_split_prep_free(struct radv_cmd_buffer *cmd_buffer, struct radv_graph
 {
    uint64_t app_va;
    void *app_map;
-   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, MAX_PUSH_CONSTANTS_SIZE, 4, &app_va, &app_map))
+   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, BC250_APPLICATION_CONSTANT_BYTES, 4, &app_va, &app_map))
       return;
-   memcpy(app_map, cmd_buffer->push_constants, MAX_PUSH_CONSTANTS_SIZE);
+   memcpy(app_map, cmd_buffer->push_constants, BC250_APPLICATION_CONSTANT_BYTES);
    struct bc250_constants cc = {.input = input, .stride = stride,
       .application_constants = cmd_buffer->bc250_dgc_application_va ? cmd_buffer->bc250_dgc_application_va : app_va};
    uint8_t saved[sizeof(cc)];
@@ -8095,9 +8097,9 @@ radv_bc250_draw_split_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_t inpu
    }
    uint64_t app_va;
    void *app_map;
-   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, MAX_PUSH_CONSTANTS_SIZE, 4, &app_va, &app_map))
+   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, BC250_APPLICATION_CONSTANT_BYTES, 4, &app_va, &app_map))
       return;
-   memcpy(app_map, cmd_buffer->push_constants, MAX_PUSH_CONSTANTS_SIZE);
+   memcpy(app_map, cmd_buffer->push_constants, BC250_APPLICATION_CONSTANT_BYTES);
    struct bc250_constants cc = {.input = input, .stride = stride,
       .application_constants = cmd_buffer->bc250_dgc_application_va ? cmd_buffer->bc250_dgc_application_va : app_va};
    uint8_t saved[sizeof(cc)];
@@ -8130,18 +8132,18 @@ radv_bc250_draw_split(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y
    struct radv_graphics_pipeline *pipeline = radv_bc250_mesh_pipeline(cmd_buffer);
    uint64_t address;
    void *mapped;
-   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, MAX_PUSH_CONSTANTS_SIZE + 16, 4, &address, &mapped))
+   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, BC250_APPLICATION_CONSTANT_BYTES + 16, 4, &address, &mapped))
       return;
-   memcpy(mapped, cmd_buffer->push_constants, MAX_PUSH_CONSTANTS_SIZE);
+   memcpy(mapped, cmd_buffer->push_constants, BC250_APPLICATION_CONSTANT_BYTES);
    uint32_t dims[4] = {x, y, z, 0};
-   memcpy((char *)mapped + MAX_PUSH_CONSTANTS_SIZE, dims, sizeof(dims));
+   memcpy((char *)mapped + BC250_APPLICATION_CONSTANT_BYTES, dims, sizeof(dims));
    if (cmd_buffer->bc250_trace_chain)
       radv_bc250_chain_event(radv_cmd_buffer_device(cmd_buffer), "CPU_DIMENSIONS_WRITE",
          "cmd=%p epoch=%llu chain=%llu va=%llx x=%u y=%u z=%u bytes=16 private_compute_producer=NONE external_resource_generation=UNKNOWN",
          (void *)cmd_buffer, (unsigned long long)cmd_buffer->bc250_trace_epoch,
          (unsigned long long)cmd_buffer->bc250_trace_chain,
-         (unsigned long long)(address + MAX_PUSH_CONSTANTS_SIZE), x, y, z);
-   struct bc250_constants cc = {.input = address + MAX_PUSH_CONSTANTS_SIZE, .stride = 16,
+         (unsigned long long)(address + BC250_APPLICATION_CONSTANT_BYTES), x, y, z);
+   struct bc250_constants cc = {.input = address + BC250_APPLICATION_CONSTANT_BYTES, .stride = 16,
       .application_constants = cmd_buffer->bc250_dgc_application_va ? cmd_buffer->bc250_dgc_application_va : address};
    uint8_t saved[sizeof(cc)];
    memcpy(saved, cmd_buffer->push_constants, sizeof(saved));
@@ -9389,9 +9391,9 @@ radv_bc250_draw_idx_indirect(struct radv_cmd_buffer *cmd_buffer, struct radv_gra
    const uint64_t dims = table + prefix_bytes, draws = dims + dims_bytes, mesh = draws + draws_bytes;
    uint64_t cva;
    void *cmap;
-   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, MAX_PUSH_CONSTANTS_SIZE, 256, &cva, &cmap))
+   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, BC250_APPLICATION_CONSTANT_BYTES, 256, &cva, &cmap))
       return true;
-   memcpy(cmap, cmd_buffer->push_constants, MAX_PUSH_CONSTANTS_SIZE);
+   memcpy(cmap, cmd_buffer->push_constants, BC250_APPLICATION_CONSTANT_BYTES);
    const struct bc250_idx_setup_args args = {
       .records = records, .count = count_va, .table = table, .dims = dims, .draws = draws, .mesh = mesh, .pool = pool,
       .stride = stride, .max_count = max_count, .capacity = cmd_buffer->bc250_idx_pool_capacity, .prims = P,
@@ -9521,18 +9523,18 @@ radv_bc250_draw_idx(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pip
          fprintf(stderr, "BC250 IDX: direct Mesh fallback (storage unavailable)\n");
       return false;
    }
-   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, MAX_PUSH_CONSTANTS_SIZE + sizeof(struct bc250_task_slot), 256, &cva,
-                                     &cmap))
+   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, BC250_APPLICATION_CONSTANT_BYTES + sizeof(struct bc250_task_slot), 256,
+                                     &cva, &cmap))
       return true;
-   memcpy(cmap, cmd_buffer->push_constants, MAX_PUSH_CONSTANTS_SIZE);
+   memcpy(cmap, cmd_buffer->push_constants, BC250_APPLICATION_CONSTANT_BYTES);
    struct bc250_task_slot slot = {.full_x = x, .full_y = y, .full_z = z};
-   memcpy((char *)cmap + MAX_PUSH_CONSTANTS_SIZE, &slot, sizeof(slot));
+   memcpy((char *)cmap + BC250_APPLICATION_CONSTANT_BYTES, &slot, sizeof(slot));
    struct bc250_constants constants = {
       .payload = ib_va,
       .input = pipeline->bc250_idx_output_bytes ? ib_va + groups * P * 12 : 0,
       .stride = P * 12,
       .application_constants = cva,
-      .task_slot = cva + MAX_PUSH_CONSTANTS_SIZE,
+      .task_slot = cva + BC250_APPLICATION_CONSTANT_BYTES,
    };
 
    /* Index pass: batched with the other passes before this draw, or inline followed by a wait. */

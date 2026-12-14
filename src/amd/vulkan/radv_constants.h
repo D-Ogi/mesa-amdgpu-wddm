@@ -24,6 +24,14 @@
 #define MAX_DISCARD_RECTANGLES         4
 #define MAX_SAMPLE_LOCATIONS           32
 #define MAX_PUSH_CONSTANTS_SIZE        256
+/* Push data of VK_EXT_descriptor_heap (maxPushDataSize). Push constants and push data are one space of the command
+ * buffer, so it has this size, and push constants (maxPushConstantsSize) use the first MAX_PUSH_CONSTANTS_SIZE bytes
+ * of it.
+ */
+#define MAX_PUSH_DATA_SIZE             MAX_PUSH_CONSTANTS_SIZE
+#if MAX_PUSH_DATA_SIZE < MAX_PUSH_CONSTANTS_SIZE
+#error "maxPushDataSize must be at least maxPushConstantsSize"
+#endif
 #define MAX_PUSH_DESCRIPTORS           32
 #define MAX_DYNAMIC_UNIFORM_BUFFERS    16
 #define MAX_DYNAMIC_STORAGE_BUFFERS    8

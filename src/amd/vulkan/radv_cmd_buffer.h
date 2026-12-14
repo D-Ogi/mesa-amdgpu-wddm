@@ -611,7 +611,8 @@ struct radv_cmd_buffer {
    enum radv_queue_family qf;
    bool is_mec;
 
-   uint8_t push_constants[MAX_PUSH_CONSTANTS_SIZE];
+   /* Push constants and the push data of VK_EXT_descriptor_heap. */
+   uint8_t push_constants[MAX_PUSH_DATA_SIZE];
    VkShaderStageFlags push_constant_stages;
 
    struct radv_descriptor_state descriptors[MAX_BIND_POINTS];

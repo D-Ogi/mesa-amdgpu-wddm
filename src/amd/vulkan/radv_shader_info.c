@@ -215,7 +215,8 @@ gather_push_constant_info(const nir_shader *nir, const nir_intrinsic_instr *inst
       const uint32_t start_dw = offset / 4;
       const uint32_t size_dw = DIV_ROUND_UP(size + offset % 4, 4);
 
-      if (start_dw + size_dw <= (MAX_PUSH_CONSTANTS_SIZE / 4u)) {
+      /* The mask has one bit per dword: push data past it is read through the upload pointer. */
+      if (start_dw + size_dw <= sizeof(info->inline_push_constant_mask) * 8) {
          info->inline_push_constant_mask |= BITFIELD64_RANGE(start_dw, size_dw);
          return;
       }

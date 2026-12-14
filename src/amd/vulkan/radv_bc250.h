@@ -5,6 +5,12 @@
 #include <stdbool.h>
 #include "radv_bc250_route.h"
 #include "radv_bc250_pipeline_plan.h"
+#include "radv_constants.h"
+/* The application constant table of a lowered mesh or task draw and of a DGC sequence. A lowered stage reads the
+ * application push constants and push data from it with global loads at any offset that the application can write,
+ * so it holds the whole push space.
+ */
+#define BC250_APPLICATION_CONSTANT_BYTES MAX_PUSH_DATA_SIZE
 struct radv_device;
 struct radv_pipeline_layout;
 struct radv_graphics_pipeline;

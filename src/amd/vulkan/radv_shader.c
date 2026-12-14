@@ -551,6 +551,27 @@ radv_shader_stage_init(VkShaderStageFlagBits stage, const char *entrypoint, cons
    out_stage->layout.mapping = vk_find_struct_const(pNext, SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT);
 }
 
+/* Lowers the descriptor heap accesses of an application shader with the mappings of its stage. An unsized array in
+ * push data can reach the end of the push data space.
+ */
+bool
+radv_shader_lower_descriptor_heaps(nir_shader *nir, const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping,
+                                   struct vk_sampler_state_array *embedded_samplers)
+{
+   const vk_nir_lower_descriptor_heaps_options heap_options = {
+      .max_push_data_size = MAX_PUSH_DATA_SIZE,
+      .lower_shader_record_index_to_non_uniform = true,
+   };
+   bool progress = false;
+
+   NIR_PASS(progress, nir, vk_nir_lower_descriptor_heaps, mapping, &heap_options, embedded_samplers);
+   if (progress) {
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image, NULL);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+   return progress;
+}
+
 nir_shader *
 radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
                          const struct radv_spirv_to_nir_options *options, bool is_internal)
@@ -964,19 +985,8 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
       return NULL;
    }
 
-   if (stage->key.descriptor_heap && !stage->internal_nir) {
-      const vk_nir_lower_descriptor_heaps_options heap_options = {
-         .max_push_data_size = MAX_PUSH_CONSTANTS_SIZE,
-         .lower_shader_record_index_to_non_uniform = true,
-      };
-
-      progress = false;
-      NIR_PASS(progress, nir, vk_nir_lower_descriptor_heaps, stage->layout.mapping, &heap_options, &embedded_samplers);
-      if (progress) {
-         NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image, NULL);
-         NIR_PASS(_, nir, nir_opt_dce);
-      }
-   }
+   if (stage->key.descriptor_heap && !stage->internal_nir)
+      radv_shader_lower_descriptor_heaps(nir, stage->layout.mapping, &embedded_samplers);
 
    /* The lowering of descriptors reads the set layout and binding of every descriptor that the shader names by set
     * and binding. An application shader that names one which the layout does not have is refused here, before any
