@@ -6738,7 +6738,9 @@ test_split_gpu_write(void)
    const int wait = find_naming(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu, w.handle);
    const int publish = find_op(mark, BC250_HOST_PUBLISH_PROGRESS, 0);
    const int signal = find_naming(mark, SIGNAL, f1.handle);
-   check(wait >= 0 && wait < first && event_names(wait, w.handle, 3), "the application's wait for 3 comes before part 1");
+   check(wait >= 0 && wait < first && event_names(wait, w.handle, 3) &&
+            find_op(first, BC250_HOST_WaitForSynchronizationObjectFromGpu, 0) < 0,
+         "the application's wait for 3 comes before part 1, and no GPU wait comes after it");
    check(second >= 0 && publish > second && signal > publish && event_names(signal, f1.handle, 1) &&
             count_op(mark, SIGNAL) == 1 && find_naming(mark, SIGNAL, q->bc250_progress.handle) < 0,
          "after part 2: the publication of progress %" PRIu64 ", then the one signal call, f1 = 1", value);
@@ -6853,9 +6855,10 @@ test_split_gfx_nested(void)
 }
 
 /* BD-207 with a busy ring (BD-254): a part after the first can find its slot still in use by a job that has not
- * retired. That slot takes another BO, as the caller does for the first part, and nothing waits: the busy IB1
- * stays as it is until its job retires. Fifteen submissions, none retired, leave the queue at slot 15 of 16; a
- * split of two parts then takes slot 15 and slot 0, whose IB1 still holds the write of progress 1. */
+ * retired. That slot takes another BO, as the caller does for the first part, and the CPU does not wait for the
+ * progress fence (the CPU waits of the two new BOs are their own): the busy IB1 stays as it is until its job
+ * retires. Fifteen submissions, none retired, leave the queue at slot 15 of 16; a split of two parts then takes
+ * slot 15 and slot 0, whose IB1 still holds the write of progress 1. */
 static void
 test_split_busy_slot(void)
 {
