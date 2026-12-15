@@ -130,9 +130,10 @@ struct radv_wddm2_winsys {
       uint64_t gather_busy;       /* gather slots whose job had not retired at their reuse (BD-254) */
       uint64_t gather_spares;     /* of them, the BO kept as a spare until its job retires */
       uint64_t gather_dropped;    /* of them, the BO released at once because the spares were full */
-      /* BD-564: submissions above the IB_SIZE field sent as several IB1s, the IB1s they took, and those
-       * refused before the kernel saw a part: no split at command buffer boundaries fits, or the gather
-       * BO of a part could not be made. */
+      /* BD-564: submissions above the IB_SIZE field sent as several IB1s, the parts of their plans (also the
+       * parts after a part that the kernel refused), and those refused before the kernel saw a part: no
+       * split at command buffer boundaries fits, the parts are more than the gather slots, or the gather BO
+       * of a part could not be made. */
       uint64_t splits, split_parts, split_refused;
    } submit_stats;
 
