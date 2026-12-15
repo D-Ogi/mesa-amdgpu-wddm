@@ -347,6 +347,35 @@ find_foz_db_entry(struct foz_db *foz_db, uint64_t hash)
    return found ? found->data : NULL;
 }
 
+uint64_t
+foz_index_records_to_parse(uint64_t offset, uint64_t len)
+{
+   /* A record that is not complete yet stays for a later call: another process may still be writing it, or ours
+    * may have been killed before it could write all data.
+    */
+   uint64_t records = len > offset ? (len - offset) / FOZ_INDEX_RECORD_SIZE : 0;
+
+   /* The entries of one parse are one allocation, whose count is an unsigned int. A cache does not write an index
+    * that large (256 GiB of records), and none of it is parsed.
+    */
+   return records <= UINT32_MAX ? records : 0;
+}
+
+/* Gives the payload of an index record: the offset of the entry's payload header in the data file. Returns false for
+ * a corrupt record, whose payload is not an offset.
+ */
+static bool
+foz_index_record_offset(const uint8_t *record, uint64_t *cache_offset)
+{
+   struct foz_payload_header header;
+   memcpy(&header, record + FOSSILIZE_BLOB_HASH_LENGTH, sizeof(header));
+   if (header.payload_size != sizeof(uint64_t))
+      return false;
+
+   memcpy(cache_offset, record + FOSSILIZE_BLOB_HASH_LENGTH + sizeof(header), sizeof(*cache_offset));
+   return true;
+}
+
 /* This looks at stuff that was added to the index since the last time we looked at it. This is safe
  * to do without locking the file as we assume the file is append only.
  *
@@ -363,11 +392,21 @@ update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx)
    uint64_t len = ftell(db_idx);
    uint64_t parsed_offset = offset;
 
-   /* A record that is not complete yet stays for a later call: another process may still be writing it, or ours
-    * may have been killed before it could write all data.
-    */
-   uint64_t records = len > offset ? (len - offset) / FOZ_INDEX_RECORD_SIZE : 0;
+   uint64_t records = foz_index_records_to_parse(offset, len);
    if (!records) {
+      fseek(db_idx, parsed_offset, SEEK_SET);
+      return;
+   }
+
+   /* A corrupt record stops the parse, and the next call starts at it again. A process that was killed while it
+    * wrote a record leaves a part of it, and every record that is appended after the part is out of step, so in that
+    * state each lookup that misses comes here. The first record is checked before the buffer and the entries for the
+    * records after it are allocated: such a call reads one record.
+    */
+   uint8_t first[FOZ_INDEX_RECORD_SIZE];
+   uint64_t first_offset;
+   if (fseek(db_idx, offset, SEEK_SET) != 0 || fread(first, sizeof(first), 1, db_idx) != 1 ||
+       !foz_index_record_offset(first, &first_offset)) {
       fseek(db_idx, parsed_offset, SEEK_SET);
       return;
    }
@@ -400,18 +439,14 @@ update_foz_index(struct foz_db *foz_db, FILE *db_idx, unsigned file_idx)
        */
       for (size_t i = 0; i < got; i++) {
          const uint8_t *record = buffer + i * FOZ_INDEX_RECORD_SIZE;
-         struct foz_payload_header header;
          uint64_t cache_offset;
 
-         memcpy(&header, record + FOSSILIZE_BLOB_HASH_LENGTH, sizeof(header));
-
-         /* Corrupt entry: the payload of an index record is a file offset. Nothing after it is read. */
-         if (header.payload_size != sizeof(uint64_t)) {
+         /* Corrupt entry: nothing after it is read. */
+         if (!foz_index_record_offset(record, &cache_offset)) {
             corrupt = true;
             break;
          }
 
-         memcpy(&cache_offset, record + FOSSILIZE_BLOB_HASH_LENGTH + sizeof(header), sizeof(cache_offset));
          init_foz_db_entry(&entries[parsed++], (const char *)record, cache_offset, file_idx);
          parsed_offset += FOZ_INDEX_RECORD_SIZE;
       }

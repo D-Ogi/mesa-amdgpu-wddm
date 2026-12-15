@@ -41,6 +41,9 @@
  *   database emptied at the next start when no other instance has it open;
  * - an index of many records opens without an allocation for each record,
  *   and a lookup that misses reads the records that others added since;
+ * - after the part of a record that a killed writer left, a lookup that
+ *   misses reads one record and allocates nothing, and an index with more
+ *   records than one allocation can count is refused;
  * - the caches of one directory in a process share one database, also when
  *   threads open and close them at the same time.
  *
@@ -430,6 +433,88 @@ stop()
 
 } /* namespace open_counter */
 
+/* Counts the heap bytes that this process asks for and the file bytes that it reads between start() and stop(): the
+ * HeapAlloc, HeapReAlloc and ReadFile calls of this executable, which malloc(), realloc() and fread() of the static
+ * CRT make (see open_counter). Calls of every thread count.
+ */
+namespace work_counter {
+
+std::atomic<bool> counting { false };
+std::atomic<uint64_t> heap_bytes { 0 }, read_bytes { 0 };
+
+decltype(&HeapAlloc) real_heap_alloc;
+decltype(&HeapReAlloc) real_heap_re_alloc;
+decltype(&ReadFile) real_read_file;
+
+LPVOID WINAPI
+heap_alloc(HANDLE heap, DWORD flags, SIZE_T bytes)
+{
+   if (counting)
+      heap_bytes += bytes;
+   return real_heap_alloc(heap, flags, bytes);
+}
+
+LPVOID WINAPI
+heap_re_alloc(HANDLE heap, DWORD flags, LPVOID memory, SIZE_T bytes)
+{
+   if (counting)
+      heap_bytes += bytes;
+   return real_heap_re_alloc(heap, flags, memory, bytes);
+}
+
+BOOL WINAPI
+read_file(HANDLE file, LPVOID buffer, DWORD bytes, LPDWORD bytes_read, LPOVERLAPPED overlapped)
+{
+   BOOL ok = real_read_file(file, buffer, bytes, bytes_read, overlapped);
+   if (counting && ok && bytes_read)
+      read_bytes += *bytes_read;
+   return ok;
+}
+
+/* Returns false unless all three imports were found. */
+bool
+install()
+{
+   static std::once_flag once;
+   static bool installed = false;
+
+   std::call_once(once, [] {
+      std::vector<void *> heap_alloc_targets, heap_re_alloc_targets, read_file_targets;
+      for (const wchar_t *module : { L"kernel32.dll", L"kernelbase.dll" }) {
+         HMODULE handle = GetModuleHandleW(module);
+         if (!handle)
+            continue;
+         heap_alloc_targets.push_back((void *)GetProcAddress(handle, "HeapAlloc"));
+         heap_re_alloc_targets.push_back((void *)GetProcAddress(handle, "HeapReAlloc"));
+         read_file_targets.push_back((void *)GetProcAddress(handle, "ReadFile"));
+      }
+      real_heap_alloc = (decltype(&HeapAlloc))heap_alloc_targets.front();
+      real_heap_re_alloc = (decltype(&HeapReAlloc))heap_re_alloc_targets.front();
+      real_read_file = (decltype(&ReadFile))read_file_targets.front();
+
+      installed = open_counter::patch(heap_alloc_targets, (void *)heap_alloc) > 0 &&
+                  open_counter::patch(heap_re_alloc_targets, (void *)heap_re_alloc) > 0 &&
+                  open_counter::patch(read_file_targets, (void *)read_file) > 0;
+   });
+   return installed;
+}
+
+void
+start()
+{
+   heap_bytes = 0;
+   read_bytes = 0;
+   counting = true;
+}
+
+void
+stop()
+{
+   counting = false;
+}
+
+} /* namespace work_counter */
+
 const unsigned num_shared = 200;
 const unsigned num_unique = 50;
 
@@ -667,6 +752,21 @@ holds_entry(struct foz_db *db, uint64_t i)
    if (!same)
       return ::testing::AssertionFailure() << "entry " << i << " differs (" << size << " bytes)";
    return ::testing::AssertionSuccess();
+}
+
+/* Whether the database finds the key of entry i, with no allocation besides the lookup's own. */
+bool
+finds(struct foz_db *db, uint64_t i)
+{
+   key k = key_of(i);
+   uint8_t cache_key[BLAKE3_KEY_LEN] = {};
+   memcpy(cache_key, k.data(), k.size());
+
+   size_t size = 0;
+   void *data = foz_read_entry(db, cache_key, &size);
+   bool found = data != NULL;
+   free(data);
+   return found;
 }
 
 } /* namespace foz_file */
@@ -1460,6 +1560,86 @@ TEST_F(CacheWin32SingleFile, IndexRecordsAddedWhileOpen)
    EXPECT_TRUE(foz_file::holds_entry(db, 100)) << "the entries before it stay";
 
    disk_cache_destroy(cache);
+}
+
+/* A process killed while it writes an index record leaves a part of the record, and the records that later writers
+ * append after it are out of step: the parse stops at the part, and every lookup that misses starts the parse there
+ * again. Each such lookup reads one record, as before the index loaded in blocks, and allocates nothing.
+ */
+TEST_F(CacheWin32SingleFile, DamagedIndexKeepsLookupsCheap)
+{
+   ASSERT_TRUE(work_counter::install()) << "no HeapAlloc, HeapReAlloc or ReadFile import in this executable to count";
+   std::error_code ec;
+   fs::create_directories(sf_dir(), ec);
+   foz_file::append(sf_dir(), 0, 100);
+   struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(cache && !cache->path_init_failed);
+   struct foz_db *db = foz_of(cache);
+
+   /* The positive control of the counter: a lookup that misses reads the records that another writer added, and
+    * their entries.
+    */
+   const uint64_t added = 2048;
+   foz_file::append(sf_dir(), 100, added);
+   work_counter::start();
+   bool found = foz_file::finds(db, 1000000);
+   work_counter::stop();
+   EXPECT_FALSE(found);
+   EXPECT_GE(work_counter::heap_bytes.load(), added * sizeof(struct foz_db_entry));
+   EXPECT_GE(work_counter::read_bytes.load(), added * foz_index_record_size);
+   EXPECT_TRUE(foz_file::holds_entry(db, 100 + added - 1));
+
+   /* The part of a record, and many records after it. */
+   const uint64_t first_after = 100 + added + 1, num_after = 20000;
+   std::string record;
+   foz_file::append(sf_dir(), 100 + added, 1, &record);
+   foz_file::append_index_bytes(sf_dir(), record.substr(0, 30));
+   foz_file::append(sf_dir(), first_after, num_after);
+
+   const unsigned misses = 50;
+   unsigned hits = 0;
+   work_counter::start();
+   for (unsigned i = 0; i < misses; i++)
+      hits += foz_file::finds(db, 2000000 + i);
+   work_counter::stop();
+   const uint64_t miss_heap = work_counter::heap_bytes, miss_read = work_counter::read_bytes;
+   RecordProperty("heap_bytes_per_miss", std::to_string(miss_heap / misses));
+   RecordProperty("read_bytes_per_miss", std::to_string(miss_read / misses));
+   EXPECT_EQ(hits, 0u);
+   EXPECT_LT(miss_heap, misses * 1024ull) << "heap bytes of " << misses << " lookups that miss";
+   EXPECT_LT(miss_read, misses * 8192ull) << "bytes read from the index by " << misses << " lookups that miss";
+
+   EXPECT_TRUE(foz_file::holds_entry(db, 0)) << "the entries before the part stay";
+   EXPECT_FALSE(foz_file::holds_entry(db, first_after)) << "the records after the part are out of step";
+
+   /* A write starts with the same parse. */
+   const std::array<uint64_t, 2> blob = { 1, 2 };
+   const foz_file::key k = foz_file::key_of(3000000);
+   uint8_t cache_key[BLAKE3_KEY_LEN] = {};
+   memcpy(cache_key, k.data(), k.size());
+   work_counter::start();
+   bool written = foz_write_entry(db, cache_key, blob.data(), sizeof(blob));
+   work_counter::stop();
+   EXPECT_TRUE(written);
+   EXPECT_LT(work_counter::heap_bytes.load(), 512u * 1024) << "heap bytes of a write";
+   EXPECT_LT(work_counter::read_bytes.load(), 64u * 1024) << "bytes read by a write";
+
+   disk_cache_destroy(cache);
+}
+
+/* The entries of one parse of the index are one allocation, whose count is an unsigned int. A count past it, which
+ * needs 256 GiB of records after the parse position, is refused.
+ */
+TEST(CacheWin32FozIndex, RecordCountFitsOneAllocation)
+{
+   const uint64_t start = foz_magic_size, record = foz_index_record_size;
+   EXPECT_EQ(foz_index_records_to_parse(start, start), 0u);
+   EXPECT_EQ(foz_index_records_to_parse(start, start + 5 * record + 30), 5u) << "a record without its end waits";
+   EXPECT_EQ(foz_index_records_to_parse(start + record, start), 0u) << "a position past the end";
+   EXPECT_EQ(foz_index_records_to_parse(start, start + UINT32_MAX * record), (uint64_t)UINT32_MAX);
+   EXPECT_EQ(foz_index_records_to_parse(start, start + (UINT32_MAX + 1ull) * record), 0u);
+   EXPECT_EQ(foz_index_records_to_parse(start, start + (UINT32_MAX + 6ull) * record), 0u)
+      << "a count that an unsigned int would hold as 5";
 }
 
 /* RADV opens a cache for each physical device of each Vulkan instance, and the D3D12 driver on it creates an instance

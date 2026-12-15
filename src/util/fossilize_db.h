@@ -135,6 +135,12 @@ bool
 foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
                 const void *blob, size_t size);
 
+/* The index records that a read of the index from offset to len parses: the complete ones, or none when there are
+ * more than the count of one allocation (an unsigned int) holds.
+ */
+uint64_t
+foz_index_records_to_parse(uint64_t offset, uint64_t len);
+
 #ifdef __cplusplus
 }
 #endif
