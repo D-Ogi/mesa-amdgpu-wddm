@@ -9,6 +9,19 @@
  * 4. Another site has its own budget.
  * 5. With no amdgpu-wddm log stream (radv_bc250_device_env::refusal_lines false) a refusal writes nothing and the
  *    command buffer still fails.
+ * vkEndCommandBuffer of a recording that failed writes one line with its result, and tells if a radv/bc250 site
+ * line decided that result:
+ * 6. A failure at an upstream site (the winsys refuses the allocation of the upload buffer) gives the end line with
+ *    site_line=none and no site line.
+ * 7. A BC-250 refusal gives the site line and the end line with site_line=written and the site.
+ * 8. A BC-250 refusal at a site that used its line budget gives no site line and the end line with
+ *    site_line=budget_used and the site.
+ * 9. A recording that does not fail writes nothing.
+ * 10. A reset starts a new recording: the refusal of the old recording is not named at the end of the new one.
+ * 11. With no amdgpu-wddm log stream the end writes nothing and returns the result.
+ * 12. A device that is not a BC-250 (another family) has no refusal lines, even with a log stream.
+ * 13. The end lines with site_line=none stop after 16 lines and one line that says so; the end lines after a site
+ *     refusal have their own budget.
  * A test executable keeps its stderr, and stderr is the stream of the amdgpu-wddm lines in such a process
  * (u_amdgpu_wddm_stdio.c), so the test points file descriptor 2 at a file and reads the file back.
  */
@@ -32,6 +45,7 @@
 #include "radv_bc250_indirect.h"
 #include "radv_cmd_buffer.h"
 #include "radv_device.h"
+#include "radv_entrypoints.h"
 #include "radv_physical_device.h"
 
 static unsigned checks, failures;
@@ -50,6 +64,7 @@ static unsigned checks, failures;
 #define TASK_SITE "radv_bc250_draw_task_indirect"
 #define SPLIT_SITE "radv_bc250_draw_split_indirect"
 #define DRAW_COUNT_REASON "draw count over maxDrawIndirectCount with no count buffer"
+#define END_LINES 16
 
 static const char capture_path[] = "radv_bc250_refusal_test.out";
 static char captured[64 * 1024];
@@ -117,13 +132,87 @@ count_text(const char *text, const char *needle)
 static struct radv_physical_device *pdev;
 static struct radv_device *device;
 
-/* A command buffer in the recording state, as far as a refusal site reads it. */
+/* The winsys of the test devices. It refuses every allocation, which is the upstream failure of the test: an upload
+ * buffer that cannot grow (radv_cmd_buffer_resize_linear_suballoc_buf). */
+static enum radeon_bo_domain
+fake_cs_domain(const struct radeon_winsys *ws)
+{
+   (void)ws;
+   return RADEON_DOMAIN_GTT;
+}
+
+static VkResult
+fake_buffer_create(struct radeon_winsys *ws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
+                   enum radeon_bo_flag flags, unsigned priority, uint64_t address, struct radv_image *image,
+                   struct radeon_winsys_bo **out_bo)
+{
+   (void)ws;
+   (void)size;
+   (void)alignment;
+   (void)domain;
+   (void)flags;
+   (void)priority;
+   (void)address;
+   (void)image;
+   *out_bo = NULL;
+   return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+static struct radeon_winsys refusing_ws = {
+   .buffer_create = fake_buffer_create,
+   .cs_domain = fake_cs_domain,
+};
+
+/* A command buffer of a device in the recording state, as far as a refusal site, an upload allocation and
+ * radv_EndCommandBuffer read it. */
+static struct radv_cmd_buffer *
+fake_cmd_buffer_of(struct radv_device *dev)
+{
+   struct radv_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+   return cmd;
+}
+
 static struct radv_cmd_buffer *
 fake_cmd_buffer(void)
 {
-   struct radv_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
-   cmd->vk.base.device = &device->vk;
-   return cmd;
+   return fake_cmd_buffer_of(device);
+}
+
+/* An upstream site fails the recording: the upload buffer cannot grow, because the winsys refuses the allocation. */
+static void
+fail_upstream(struct radv_cmd_buffer *cmd)
+{
+   uint64_t va = 0;
+   void *ptr = NULL;
+   CHECK(!radv_cmd_buffer_upload_alloc(cmd, 64, 64, &va, &ptr));
+   CHECK(cmd->vk.record_result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+}
+
+/* vkEndCommandBuffer of the recording. The command buffer goes to the sparse queue first: radv_EndCommandBuffer then
+ * has no command stream to finalize, and returns the result of the recording as it does on every queue. */
+static VkResult
+end_recording(struct radv_cmd_buffer *cmd)
+{
+   cmd->qf = RADV_QUEUE_SPARSE;
+   return radv_EndCommandBuffer(radv_cmd_buffer_to_handle(cmd));
+}
+
+/* The end line of a recording (radv_bc250.h). site is NULL for site_line=none. */
+static const char *
+end_line(const struct radv_cmd_buffer *cmd, VkResult result, const char *site_line, const char *site)
+{
+   static char line[512];
+   if (site) {
+      snprintf(line, sizeof(line), "radv/bc250: command buffer %p end: result=%d site_line=%s site=%s\n",
+               (const void *)&cmd->vk, (int)result, site_line, site);
+   } else {
+      snprintf(line, sizeof(line), "radv/bc250: command buffer %p end: result=%d site_line=none\n",
+               (const void *)&cmd->vk, (int)result);
+   }
+   return line;
 }
 
 static void
@@ -201,12 +290,160 @@ test_no_stream(void)
    free(cmd);
 }
 
+static void
+test_end_upstream(void)
+{
+   struct radv_cmd_buffer *cmd = fake_cmd_buffer();
+   capture_begin();
+   fail_upstream(cmd);
+   const VkResult result = end_recording(cmd);
+   const char *text = capture_end();
+   CHECK(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   CHECK(count_text(text, end_line(cmd, result, NULL, NULL)) == 1);
+   CHECK(count_text(text, " refused: site=") == 0);
+   CHECK(count_text(text, "radv/bc250: ") == 1);
+   free(cmd);
+}
+
+static void
+test_end_site_line(void)
+{
+   struct radv_cmd_buffer *cmd = fake_cmd_buffer();
+   capture_begin();
+   refuse_split(cmd);
+   const VkResult result = end_recording(cmd);
+   const char *text = capture_end();
+   CHECK(result == RADV_BC250_CMD_REFUSED);
+   CHECK(count_text(text, " refused: site=" SPLIT_SITE " reason=" DRAW_COUNT_REASON " result=") == 1);
+   CHECK(count_text(text, end_line(cmd, result, "written", SPLIT_SITE)) == 1);
+   CHECK(count_text(text, "radv/bc250: ") == 2);
+   free(cmd);
+}
+
+static void
+test_end_site_budget_used(void)
+{
+   /* test_site_budget used the line budget of this site. */
+   struct radv_cmd_buffer *cmd = fake_cmd_buffer();
+   capture_begin();
+   refuse_task(cmd);
+   const VkResult result = end_recording(cmd);
+   const char *text = capture_end();
+   CHECK(result == RADV_BC250_CMD_REFUSED);
+   CHECK(count_text(text, " refused: site=") == 0);
+   CHECK(count_text(text, end_line(cmd, result, "budget_used", TASK_SITE)) == 1);
+   CHECK(count_text(text, "radv/bc250: ") == 1);
+   free(cmd);
+}
+
+static void
+test_end_success(void)
+{
+   struct radv_cmd_buffer *cmd = fake_cmd_buffer();
+   capture_begin();
+   const VkResult result = end_recording(cmd);
+   const char *text = capture_end();
+   CHECK(result == VK_SUCCESS);
+   CHECK(count_text(text, "radv/bc250: ") == 0);
+   free(cmd);
+}
+
+static void
+test_end_reset(void)
+{
+   struct radv_cmd_buffer *cmd = fake_cmd_buffer();
+   refuse_split(cmd);
+   /* vkResetCommandBuffer, then the next recording (vkBeginCommandBuffer sets the recording state). */
+   cmd->qf = RADV_QUEUE_SPARSE;
+   radv_cmd_buffer_ops.reset(&cmd->vk, 0);
+   CHECK(cmd->vk.record_result == VK_SUCCESS);
+   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+   capture_begin();
+   fail_upstream(cmd);
+   const VkResult result = end_recording(cmd);
+   const char *text = capture_end();
+   CHECK(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   CHECK(count_text(text, end_line(cmd, result, NULL, NULL)) == 1);
+   CHECK(count_text(text, "radv/bc250: ") == 1);
+   free(cmd);
+}
+
+static void
+test_end_no_stream(void)
+{
+   device->bc250_env.refusal_lines = false;
+   struct radv_cmd_buffer *upstream = fake_cmd_buffer(), *site = fake_cmd_buffer();
+   capture_begin();
+   fail_upstream(upstream);
+   const VkResult upstream_result = end_recording(upstream);
+   refuse_split(site);
+   const VkResult site_result = end_recording(site);
+   const char *text = capture_end();
+   CHECK(upstream_result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   CHECK(site_result == RADV_BC250_CMD_REFUSED);
+   CHECK(count_text(text, "radv/bc250: ") == 0);
+   device->bc250_env.refusal_lines = true;
+   free(upstream);
+   free(site);
+}
+
+static void
+test_other_device(void)
+{
+   struct radv_physical_device *other_pdev = calloc(1, sizeof(*other_pdev));
+   struct radv_device *other = calloc(1, sizeof(*other));
+   other_pdev->info.family = CHIP_NAVI21;
+   other_pdev->info.smem_cache_line_size = 64;
+   other->vk.physical = &other_pdev->vk;
+   other->ws = &refusing_ws;
+   radv_bc250_device_env_init(other, other_pdev);
+   /* The process has a log stream (main checks it), but the device is not a BC-250. */
+   CHECK(!other->bc250_env.refusal_lines);
+   struct radv_cmd_buffer *cmd = fake_cmd_buffer_of(other);
+   capture_begin();
+   fail_upstream(cmd);
+   const VkResult result = end_recording(cmd);
+   const char *text = capture_end();
+   CHECK(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   CHECK(count_text(text, "radv/bc250: ") == 0);
+   free(cmd);
+   free(other);
+   free(other_pdev);
+}
+
+static void
+test_end_budget(void)
+{
+   /* test_end_upstream and test_end_reset wrote 2 end lines with site_line=none. */
+   const unsigned used = 2, calls = END_LINES - used + 2;
+   capture_begin();
+   for (unsigned i = 0; i < calls; i++) {
+      struct radv_cmd_buffer *cmd = fake_cmd_buffer();
+      fail_upstream(cmd);
+      CHECK(end_recording(cmd) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      free(cmd);
+   }
+   /* The end lines after a site refusal have their own budget. */
+   struct radv_cmd_buffer *site = fake_cmd_buffer();
+   refuse_split(site);
+   const VkResult site_result = end_recording(site);
+   const char *text = capture_end();
+   CHECK(count_text(text, " end: result=-2 site_line=none\n") == END_LINES - used);
+   CHECK(count_text(text, "radv/bc250: end lines with site_line=none: 16 written; later ones are not written\n") == 1);
+   CHECK(count_text(text, end_line(site, site_result, "written", SPLIT_SITE)) == 1);
+   CHECK(count_text(text, "radv/bc250: ") == END_LINES - used + 1 + 2);
+   free(site);
+}
+
 int
 main(void)
 {
    pdev = calloc(1, sizeof(*pdev));
    device = calloc(1, sizeof(*device));
+   pdev->info.family = CHIP_GFX1013;
+   pdev->info.smem_cache_line_size = 64;
    device->vk.physical = &pdev->vk;
+   device->ws = &refusing_ws;
    radv_bc250_device_env_init(device, pdev);
    /* A test executable keeps its stderr as the stream of the amdgpu-wddm lines. */
    CHECK(device->bc250_env.refusal_lines);
@@ -215,6 +452,14 @@ main(void)
    test_site_budget();
    test_other_site();
    test_no_stream();
+   test_end_upstream();
+   test_end_site_line();
+   test_end_site_budget_used();
+   test_end_success();
+   test_end_reset();
+   test_end_no_stream();
+   test_other_device();
+   test_end_budget();
 
    if (failures) {
       fprintf(stderr, "radv_bc250_refusal_test: %u/%u checks failed\n", failures, checks);
