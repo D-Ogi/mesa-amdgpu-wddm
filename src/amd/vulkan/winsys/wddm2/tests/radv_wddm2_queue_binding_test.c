@@ -7219,6 +7219,61 @@ test_split_slots_exceeded(void)
    compute_end(ws, c, 5, bo);
 }
 
+/* BD-564: the slot bound in both flavours, with the default ring of BC250_GATHER_SLOTS_DEFAULT (16) slots and no
+ * knob. Sixteen streams of 0x80000 dwords are sixteen parts and fit; seventeen cannot go. Thirty-three are more
+ * parts than the plan array holds (BC250_GATHER_SLOTS_MAX, 32): the plan still counts them all, and the refusal
+ * names 33. A refused split makes no SubmitCommand and no gather BO, and split_refused counts it. */
+static void
+test_split_slots_default(void)
+{
+   enum { STREAMS = 33 };
+   clear_deferred_env();
+   struct radv_wddm2_winsys *ws = make_compute_ws();
+   check(ws->bc250_gather_slots == BC250_GATHER_SLOTS_DEFAULT, "no BC250_GATHER_SLOTS: a ring of %u slots (%u)",
+         BC250_GATHER_SLOTS_DEFAULT, ws->bc250_gather_slots);
+   struct radeon_winsys_ctx *c = device_ctx(ws);
+   struct radeon_winsys_bo *bo[1];
+   if (!big_pattern_bo(ws, 0x80000, 1, &bo[0])) {
+      check(false, "a mapped command BO of 0x80000 dwords");
+      return;
+   }
+   check(submit_compute_one(ws, c) == VK_SUCCESS, "a first COMPUTE submission makes the node 2 context");
+   struct radv_wddm2_queue *q = compute(c);
+   const unsigned index = q->bc250_gather_index;
+   struct fake_cs f[STREAMS];
+   struct ac_cmdbuf *cs[STREAMS];
+   for (unsigned i = 0; i < STREAMS; i++)
+      cs[i] = fake_cs(&f[i], bo[0], bo[0]->va, 0x80000);
+
+   /* The positive control: as many parts as slots. */
+   unsigned mark = h.n_ev;
+   VkResult result = submit_ip(ws, c, AMD_IP_COMPUTE, BC250_GATHER_SLOTS_DEFAULT, cs, 0, NULL, 0, NULL);
+   check(result == VK_SUCCESS && count_op(mark, BC250_HOST_SubmitCommand) == BC250_GATHER_SLOTS_DEFAULT &&
+            split_counts(ws, 1, BC250_GATHER_SLOTS_DEFAULT, 0) && q->bc250_gather_index == index,
+         "%u parts fit the ring of %u: one SubmitCommand each, the ring index goes round (result %d)",
+         BC250_GATHER_SLOTS_DEFAULT, BC250_GATHER_SLOTS_DEFAULT, result);
+
+   const unsigned counts[2] = {BC250_GATHER_SLOTS_DEFAULT + 1, STREAMS};
+   for (unsigned t = 0; t < 2; t++) {
+      mark = h.n_ev;
+      const bool captured = stderr_begin();
+      result = submit_ip(ws, c, AMD_IP_COMPUTE, counts[t], cs, 0, NULL, 0, NULL);
+      stderr_end();
+      check(result == VK_ERROR_DEVICE_LOST && !count_op(mark, BC250_HOST_SubmitCommand) &&
+               !count_op(mark, BC250_HOST_CreateAllocation2) &&
+               split_counts(ws, 1, BC250_GATHER_SLOTS_DEFAULT, t + 1) && q->bc250_gather_index == index,
+            "%u parts on the ring of %u: device lost, no SubmitCommand, no gather BO, split_refused %u (result %d)",
+            counts[t], BC250_GATHER_SLOTS_DEFAULT, t + 1, result);
+      char line[512], want[128];
+      snprintf(want, sizeof(want), "bc250: a split of %u dwords needs %u gather slots, the ring has %u",
+               counts[t] * 0x80000u, counts[t], BC250_GATHER_SLOTS_DEFAULT);
+      const unsigned refusals = stderr_lines("gather slots", line, sizeof(line));
+      check(captured && refusals == 1 && has(line, want) && !stderr_lines("split into", NULL, 0),
+            "the refusal line, once: \"%s\" (%u lines: %s)", want, refusals, line);
+   }
+   compute_end(ws, c, 1, bo);
+}
+
 /* BD-564: BC250_IB_DWORDS (a lab knob) clamps the IB that the CP runs on the one-IB1 path. A split does not
  * clamp its parts: each part is a whole IB1 below the IB_SIZE field. With the knob set, the split line says so
  * once, with the end ", BC250_IB_DWORDS not applied", and no "IB clamped" line comes. The release flavour reads
@@ -7541,6 +7596,7 @@ static const struct {
    {"split_slot_refused", test_split_slot_refused},
    {"split_primaries", test_split_primaries},
    {"split_slots_exceeded", test_split_slots_exceeded},
+   {"split_slots_default", test_split_slots_default},
    {"split_cap_note", test_split_cap_note},
 };
 
