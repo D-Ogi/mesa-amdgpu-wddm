@@ -1816,6 +1816,21 @@ bc250_split_line(void)
    return line <= BC250_SPLIT_LINES;
 }
 
+/* The end of the split line. A split never clamps its parts to BC250_IB_DWORDS (each part is a whole IB1 below
+ * the IB_SIZE field), and with the knob set the line says so. Only the lab flavour reads the knob, and only the
+ * lab flavour may hold its name: the flavour gate refuses BC250_IB_DWORDS in a release binary (BD-167,
+ * tools/quality/flavour_gate.json in bc250-win). */
+static const char *
+bc250_split_cap_note(const struct radv_wddm2_winsys *ws)
+{
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+   return ws->bc250_ib_dwords_cap ? ", BC250_IB_DWORDS not applied" : "";
+#else
+   (void)ws;
+   return "";
+#endif
+}
+
 /* BD-564: one IB1 of a split submission. It holds the IBs [first, end) of the collection, then the postamble
  * IBs, its padding (pad dwords) and, in the last part only, the progress write: share.dw dwords in all, with
  * the calls and copies of its IBs. */
@@ -1953,8 +1968,7 @@ bc250_submit_split(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
    p_atomic_add(&ws->submit_stats.split_parts, (uint64_t)k);
    if (bc250_split_line())
       amdgpu_wddm_log("bc250: submission of %" PRIu64 " dwords split into %u parts (%s) on ip %u%s\n", total, k,
-                      sizes, (unsigned)queue->hw_ip,
-                      ws->bc250_ib_dwords_cap ? ", BC250_IB_DWORDS not applied" : "");
+                      sizes, (unsigned)queue->hw_ip, bc250_split_cap_note(ws));
    for (unsigned j = 0; j < k; j++) {
       const uint32_t bytes = (uint32_t)(parts[j].share.dw * 4);
       const unsigned part_ibs = parts[j].end - parts[j].first + (n - post);

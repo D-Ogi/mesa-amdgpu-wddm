@@ -6343,17 +6343,23 @@ test_flavour_defaults(void)
    contract();
 }
 
-/* make_ib_ws with the caps of a board whose KMD offers node 2: one COMPUTE queue with the IB rules of
- * the GFX queue (ac_fill_hw_ip_info). */
+/* The caps of a board whose KMD offers node 2: one COMPUTE queue with the IB rules of the GFX queue
+ * (ac_fill_hw_ip_info). */
 static struct radv_wddm2_winsys *
-make_compute_ws(void)
+with_compute(struct radv_wddm2_winsys *ws)
 {
-   clear_ib_env();
-   struct radv_wddm2_winsys *ws = make_ib_ws();
    ws->gpu_info.ip[AMD_IP_COMPUTE].num_queues = 1;
    ws->gpu_info.ip[AMD_IP_COMPUTE].ib_pad_dw_mask = 7;
    ws->gpu_info.ip[AMD_IP_COMPUTE].ib_alignment = 256;
    return ws;
+}
+
+/* make_ib_ws with no IB knob and the caps of with_compute. */
+static struct radv_wddm2_winsys *
+make_compute_ws(void)
+{
+   clear_ib_env();
+   return with_compute(make_ib_ws());
 }
 
 /* An unbound device context: ctx_create, as RADV makes device->hw_ctx outside an embedder. */
@@ -7213,6 +7219,58 @@ test_split_slots_exceeded(void)
    compute_end(ws, c, 5, bo);
 }
 
+/* BD-564: BC250_IB_DWORDS (a lab knob) clamps the IB that the CP runs on the one-IB1 path. A split does not
+ * clamp its parts: each part is a whole IB1 below the IB_SIZE field. With the knob set, the split line says so
+ * once, with the end ", BC250_IB_DWORDS not applied", and no "IB clamped" line comes. The release flavour reads
+ * no knob, and its binary must not hold the name (the flavour gate of bc250-win). */
+static void
+test_split_cap_note(void)
+{
+   LAB_FLAVOUR_ONLY();
+   const unsigned half = 0x80000;
+   clear_deferred_env();
+   clear_ib_env();
+   _putenv_s("BC250_IB_DWORDS", "4096");
+   struct radv_wddm2_winsys *ws = with_compute(make_ib_ws());
+   clear_ib_env();
+   check(ws->bc250_ib_dwords_cap == 4096, "BC250_IB_DWORDS=4096 sets the cap (%lu)", ws->bc250_ib_dwords_cap);
+   struct radeon_winsys_ctx *c = device_ctx(ws);
+   struct radeon_winsys_bo *bo[2];
+   const uint32_t *map[2];
+   map[0] = big_pattern_bo(ws, half, 1, &bo[0]);
+   map[1] = big_pattern_bo(ws, half, 2, &bo[1]);
+   if (!map[0] || !map[1]) {
+      check(false, "two mapped command BOs");
+      return;
+   }
+   struct fake_cs fa, fb;
+   struct ac_cmdbuf *cs[2];
+   cs[0] = fake_cs(&fa, bo[0], bo[0]->va, half);
+   cs[1] = fake_cs(&fb, bo[1], bo[1]->va, half);
+   const unsigned mark = h.n_ev;
+   const bool captured = stderr_begin();
+   const VkResult result = submit_ip(ws, c, AMD_IP_COMPUTE, 2, cs, 0, NULL, 0, NULL);
+   stderr_end();
+   char line[512], want[160];
+   snprintf(want, sizeof(want),
+            "bc250: submission of 1048576 dwords split into 2 parts (524288/524288) on ip %u, BC250_IB_DWORDS not "
+            "applied",
+            (unsigned)AMD_IP_COMPUTE);
+   const unsigned split_lines = stderr_lines("split into", line, sizeof(line));
+   check(result == VK_SUCCESS && captured && split_lines == 1 && has(line, want) &&
+            !stderr_lines("IB clamped", NULL, 0),
+         "the split line ends with the note, once, and no IB is clamped: \"%s\" (%u lines, result %d)", line,
+         split_lines, result);
+   int first, second;
+   const unsigned submits = two_submits(mark, &first, &second);
+   const struct radv_wddm2_queue *q = compute(c);
+   const uint32_t *part1 = part_ib1(q, first), *part2 = part_ib1(q, second);
+   check(submits == 2 && part1 && part2 && h.ev[first].bytes == half * 4 && h.ev[second].bytes == half * 4 &&
+            !memcmp(part1, map[0], half * 4) && !memcmp(part2, map[1], half * 4),
+         "both parts go whole, 0x80000 dwords each, not 4096 (%u SubmitCommand)", submits);
+   compute_end(ws, c, 2, bo);
+}
+
 /* bc250kmd refuses the node 2 context: the COMPUTE submission is lost, nothing is left behind, a
  * later COMPUTE submission tries again, and the GFX queue continues. */
 static void
@@ -7483,6 +7541,7 @@ static const struct {
    {"split_slot_refused", test_split_slot_refused},
    {"split_primaries", test_split_primaries},
    {"split_slots_exceeded", test_split_slots_exceeded},
+   {"split_cap_note", test_split_cap_note},
 };
 
 int
