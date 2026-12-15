@@ -109,6 +109,9 @@ const struct vk_sync_type vk_wddm2_monitored_fence_hosted_bound_type = {0};
 #define MAX_OBJ          256
 #define MAX_EV           4096
 #define LOCK_BYTES       (256 * 1024)
+/* Lock2 memory of an allocation above LOCK_BYTES: its BC2A size, up to this bound (the BD-207 split tests
+ * map command and gather BOs of 2 and 4 MiB). */
+#define LOCK_BYTES_MAX   (16 * 1024 * 1024)
 
 struct obj {
    uint32_t handle;
@@ -121,6 +124,7 @@ struct obj {
    uint64_t queued;   /* syncs: the largest value a GPU signal queued */
    void *mem;         /* allocations: Lock2 memory */
    bool locked;       /* allocations: a Lock2 the host has not seen unlocked */
+   uint64_t bytes;    /* allocations: the alloc_size of their BC2A blob, 0 without one */
 };
 
 struct event {
@@ -637,6 +641,13 @@ fake_dispatch(void *userdata, uint32_t op, void *arg)
       D3DKMT_CREATEALLOCATION *c = arg;
       struct obj *o = new_obj(h.allocs, &h.n_allocs, 0x3000);
       c->pAllocationInfo2[0].hAllocation = o->handle;
+      struct bc250_alloc_blob blob;
+      if (c->pAllocationInfo2[0].pPrivateDriverData &&
+          c->pAllocationInfo2[0].PrivateDriverDataSize >= sizeof(blob)) {
+         memcpy(&blob, c->pAllocationInfo2[0].pPrivateDriverData, sizeof(blob));
+         if (blob.magic == BC250_ALLOC_MAGIC)
+            o->bytes = blob.alloc_size;
+      }
       record(op, 0, 0, o->handle, NULL);
       return 0;
    }
@@ -702,7 +713,7 @@ fake_dispatch(void *userdata, uint32_t op, void *arg)
          h.unexpected++; /* the ICD keeps one lock per allocation */
       o->locked = true;
       if (!o->mem)
-         o->mem = calloc(1, LOCK_BYTES);
+         o->mem = calloc(1, (size_t)MAX2((uint64_t)LOCK_BYTES, MIN2(o->bytes, (uint64_t)LOCK_BYTES_MAX)));
       l->pData = o->mem;
       record(op, 0, 0, o->handle, NULL);
       return 0;
@@ -6425,6 +6436,92 @@ test_compute_wait_before_signal(void)
    compute_end(ws, c, 1, bo);
 }
 
+/* A mapped command BO of dwords dwords (below 2^20): dword j is 0xB0000000 | tag << 24 | j. */
+static uint32_t *
+big_pattern_bo(struct radv_wddm2_winsys *ws, unsigned dwords, unsigned tag, struct radeon_winsys_bo **bo)
+{
+   uint32_t *map = NULL;
+   *bo = NULL;
+   ws->base.buffer_create(&ws->base, (uint64_t)dwords * 4, 4096, RADEON_DOMAIN_GTT,
+                          RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING, 0, 0, NULL, bo);
+   if (!*bo || !(map = ws->base.buffer_map(&ws->base, *bo, false, NULL)))
+      return NULL;
+   for (unsigned j = 0; j < dwords; j++)
+      map[j] = 0xB0000000u | (tag << 24) | j;
+   return map;
+}
+
+/* The IB1 at the address that a SubmitCommand named, in the gather slot of the queue that holds it. */
+static const uint32_t *
+ib1_at(const struct radv_wddm2_queue *q, uint64_t va)
+{
+   for (unsigned i = 0; i < BC250_GATHER_SLOTS_MAX; i++) {
+      if (q->bc250_gather[i].bo && q->bc250_gather[i].bo->va == va)
+         return (const uint32_t *)q->bc250_gather[i].map;
+   }
+   return NULL;
+}
+
+/* BD-207: a COMPUTE submission copies every IB into its IB1 (the compute ring runs no IB2), so the IB1 is the
+ * sum of the streams. At exactly the IB_SIZE field, 0xFFFFF dwords, it is one kernel submission. One dword over,
+ * the winsys splits it at the CS boundary into two kernel submissions on the same context, in order, each the
+ * copy of one stream. Before the split the winsys refused it ("gather exceeds IB_SIZE field") and the
+ * application lost its device. */
+static void
+test_split_compute_limit(void)
+{
+   const unsigned half = 0x80000;
+   struct radv_wddm2_winsys *ws = make_compute_ws();
+   struct radeon_winsys_ctx *c = device_ctx(ws);
+   struct radeon_winsys_bo *bo[2];
+   const uint32_t *map[2];
+   map[0] = big_pattern_bo(ws, half, 1, &bo[0]);
+   map[1] = big_pattern_bo(ws, half, 2, &bo[1]);
+   if (!map[0] || !map[1]) {
+      check(false, "two mapped command BOs of 0x80000 dwords");
+      return;
+   }
+   struct fake_cs fa, fb;
+   struct ac_cmdbuf *cs[2];
+
+   /* The positive control: 0x80000 + 0x7FFFF dwords, the largest IB1, is one kernel submission. */
+   cs[0] = fake_cs(&fa, bo[0], bo[0]->va, half);
+   cs[1] = fake_cs(&fb, bo[1], bo[1]->va, half - 1);
+   unsigned mark = h.n_ev;
+   const VkResult control = submit_ip(ws, c, AMD_IP_COMPUTE, 2, cs, 0, NULL, 0, NULL);
+   const unsigned control_submits = count_op(mark, BC250_HOST_SubmitCommand);
+   check(control == VK_SUCCESS && control_submits == 1 && one_ib1(compute(c), 0xFFFFF),
+         "0x80000 + 0x7FFFF dwords on COMPUTE: one IB1 of 0xFFFFF dwords (result %d, %u SubmitCommand, %u bytes)",
+         control, control_submits, h.submit_bytes);
+   const uint32_t *ib1 = last_ib1(compute(c));
+   check(ib1 && !memcmp(ib1, map[0], half * 4) && !memcmp(ib1 + half, map[1], (half - 1) * 4),
+         "both streams are copied whole, in order");
+
+   /* One dword over: 0x80000 + 0x80000 dwords. */
+   cs[0] = fake_cs(&fa, bo[0], bo[0]->va, half);
+   cs[1] = fake_cs(&fb, bo[1], bo[1]->va, half);
+   mark = h.n_ev;
+   const long lm = log_mark();
+   const VkResult result = submit_ip(ws, c, AMD_IP_COMPUTE, 2, cs, 0, NULL, 0, NULL);
+   char line[512];
+   log_lines(lm, "bc250: gather exceeds", line, sizeof(line));
+   check(result == VK_SUCCESS,
+         "BD-207: 0x80000 + 0x80000 dwords on COMPUTE, one dword over IB_SIZE, is accepted (result %d%s%s)", result,
+         line[0] ? "; log: " : "", line);
+   const uint32_t compute_h = compute(c)->context_h;
+   const unsigned submits = count_op(mark, BC250_HOST_SubmitCommand);
+   const int first = find_op(mark, BC250_HOST_SubmitCommand, 0);
+   const int second = first >= 0 ? find_op(first + 1, BC250_HOST_SubmitCommand, 0) : -1;
+   check(submits == 2 && second > first && h.ev[first].context == compute_h && h.ev[second].context == compute_h,
+         "it becomes two kernel submissions, in order, on the node 2 context (%u SubmitCommand)", submits);
+   const uint32_t *part1 = first >= 0 ? ib1_at(compute(c), h.ev[first].value) : NULL;
+   const uint32_t *part2 = second >= 0 ? ib1_at(compute(c), h.ev[second].value) : NULL;
+   check(part1 && part2 && part1 != part2 && !memcmp(part1, map[0], half * 4) && !memcmp(part2, map[1], half * 4) &&
+            h.submit_bytes == half * 4,
+         "part 1 is the copy of the first stream and part 2, of 0x80000 dwords, the copy of the second");
+   compute_end(ws, c, 2, bo);
+}
+
 /* bc250kmd refuses the node 2 context: the COMPUTE submission is lost, nothing is left behind, a
  * later COMPUTE submission tries again, and the GFX queue continues. */
 static void
@@ -6685,6 +6782,7 @@ static const struct {
    {"compute_bound", test_compute_bound},
    {"compute_wait_before_signal", test_compute_wait_before_signal},
    {"preamble_destroy_defers", test_preamble_destroy_defers},
+   {"split_compute_limit", test_split_compute_limit},
 };
 
 int
