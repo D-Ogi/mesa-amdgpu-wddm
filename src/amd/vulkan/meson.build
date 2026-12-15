@@ -935,6 +935,7 @@ if with_tests
     timeout : 10,
   )
   test(
+<<<<<<< HEAD
     'radv_tc_compat_htile_test',
     executable(
       'radv_tc_compat_htile_test',
@@ -975,6 +976,12 @@ if with_tests
     executable(
       'radv_barrier_track_cp_write_test',
       files('tests/radv_barrier_track_cp_write_test.c'),
+=======
+    'radv_bc250_refusal_test',
+    executable(
+      'radv_bc250_refusal_test',
+      files('tests/radv_bc250_refusal_test.c'),
+>>>>>>> 09f1886c9dca... radv: Test the log line of a BC-250 command buffer refusal on the host
       objects : libvulkan_radeon.extract_all_objects(recursive : false),
       c_args : [radv_flags, c_msvc_compat_args],
       include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,
@@ -1043,6 +1050,24 @@ if with_tests
     ),
     suite : ['compiler', 'nir', 'amd'],
     timeout : 120,
+  )
+  test(
+    'radv_bc250_refusal_test',
+    executable(
+      'radv_bc250_refusal_test',
+      files('tests/radv_bc250_refusal_test.c'),
+      objects : libvulkan_radeon.extract_all_objects(recursive : false),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,
+                             inc_compiler, inc_util, include_directories('.', 'nir', '../compiler')],
+      link_with : [libamd_common, libamd_common_llvm, libamd_common_rdp, libamdgpu_addrlib],
+      dependencies : [dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
+                      dep_valgrind, radv_deps, idep_aco,
+                      idep_mesautil, idep_nir, idep_vulkan_util, idep_vulkan_wsi,
+                      idep_vulkan_runtime, idep_amd_generated_headers, idep_xmlconfig],
+    ),
+    suite : ['amd', 'bc250'],
+    timeout : 10,
   )
   # The CPU NIR interpreter reports unsupported operations with exceptions.
   bc250_test_cpp_args = cpp_msvc_compat_args
