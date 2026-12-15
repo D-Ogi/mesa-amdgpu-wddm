@@ -22,7 +22,7 @@
 #include "util/u_debug.h"
 
 #ifdef _WIN32
-#include <process.h>
+#include <windows.h>
 #else
 #include <spawn.h>
 #include <sys/wait.h>
@@ -151,20 +151,57 @@ child(bool bc250)
 static int
 run_child(const char *self, const char *mode)
 {
-   const char *args[] = {self, "--child", mode, NULL};
    /* A fresh process whose environment holds nothing but what the C runtime needs to start. */
 #ifdef _WIN32
-   char root[512];
-   const char *sr = getenv("SystemRoot");
-   snprintf(root, sizeof(root), "SystemRoot=%s", sr ? sr : "C:\\Windows");
-   const char *env[] = {root, NULL};
-   intptr_t rc = _spawnve(_P_WAIT, self, args, env);
-   if (rc < 0) {
-      perror("_spawnve");
+   /* Start the child with CreateProcessW and an environment block of its own, not with _spawnve. With an
+    * environment argument, the UCRT's _spawnve looks for the drive current-directory strings ("=C:=...") in the
+    * environment of this process. When there is none, it reads past the end of the environment. This occurs under
+    * meson test, which starts the test with an environment of its own (BD-551). The image is this executable
+    * (GetModuleFileNameW), not argv[0]. */
+   (void)self;
+   static wchar_t image[32768];
+   static wchar_t cmd[32768 + 64];
+   wchar_t root[1024];
+   wchar_t block[1024 + 16];
+   DWORD n = GetModuleFileNameW(NULL, image, ARRAY_SIZE(image));
+   if (n == 0 || n >= ARRAY_SIZE(image)) {
+      fprintf(stderr, "GetModuleFileNameW: error %lu\n", GetLastError());
       return 1;
    }
-   return (int)rc;
+   n = GetEnvironmentVariableW(L"SystemRoot", root, ARRAY_SIZE(root));
+   if (n == 0 || n >= ARRAY_SIZE(root))
+      wcscpy(root, L"C:\\Windows");
+   /* "SystemRoot=<value>" and the second null that ends the block. */
+   int len = swprintf(block, ARRAY_SIZE(block) - 1, L"SystemRoot=%ls", root);
+   if (len < 0 || swprintf(cmd, ARRAY_SIZE(cmd), L"\"%ls\" --child %hs", image, mode) < 0)
+      return 1;
+   block[len + 1] = L'\0';
+
+   STARTUPINFOW si = {.cb = sizeof(si), .dwFlags = STARTF_USESTDHANDLES};
+   si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+   si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+   si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+   PROCESS_INFORMATION pi;
+   fflush(stdout);
+   fflush(stderr);
+   if (!CreateProcessW(image, cmd, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, block, NULL, &si, &pi)) {
+      fprintf(stderr, "CreateProcessW: error %lu\n", GetLastError());
+      return 1;
+   }
+   DWORD code = 1;
+   if (WaitForSingleObject(pi.hProcess, INFINITE) != WAIT_OBJECT_0) {
+      fprintf(stderr, "child %s: WaitForSingleObject: error %lu\n", mode, GetLastError());
+   } else if (!GetExitCodeProcess(pi.hProcess, &code)) {
+      fprintf(stderr, "child %s: GetExitCodeProcess: error %lu\n", mode, GetLastError());
+      code = 1;
+   } else if (code != 0) {
+      fprintf(stderr, "child %s: exit 0x%08lx\n", mode, code);
+   }
+   CloseHandle(pi.hThread);
+   CloseHandle(pi.hProcess);
+   return code == 0 ? 0 : 1;
 #else
+   const char *args[] = {self, "--child", mode, NULL};
    char *env[] = {NULL};
    pid_t pid;
    int status;
