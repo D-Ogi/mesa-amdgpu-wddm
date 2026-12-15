@@ -1799,8 +1799,9 @@ bc250_trace_ib1(uint64_t va, uint32_t bytes, unsigned n, const uint32_t *dw, boo
    }
 }
 
-/* BD-207: the lines of a split and of a refused split, 16 per process. The 17th says that only the counters
- * (submit_stats splits, split_parts, split_refused) go on. */
+/* BD-207: the lines of a split, 16 per process. The 17th says that only the counters (submit_stats splits,
+ * split_parts, split_refused) go on. A refused split always writes its line: it loses the device, and the line
+ * says why. */
 #define BC250_SPLIT_LINES 16u
 static uint32_t bc250_split_lines;
 
@@ -1856,10 +1857,9 @@ bc250_plan_parts(struct radv_wddm2_winsys *ws, const struct radv_wddm2_queue *qu
          bc250_share_add(&unit, &ibs[i], copy_all);
       const uint64_t alone = bc250_ib1_padded(unit.dw + tail.dw + write_dw, padded, pad_mask, NULL);
       if (alone > limit) {
-         if (bc250_split_line())
-            amdgpu_wddm_log("bc250: CS %u of %u needs an IB1 of %" PRIu64 " dwords, above the IB_SIZE field (%" PRIu64
-                            "): a split at CS boundaries cannot help\n",
-                            c + 1, submit->cs_count, alone, limit);
+         amdgpu_wddm_log("bc250: CS %u of %u needs an IB1 of %" PRIu64 " dwords, above the IB_SIZE field (%" PRIu64
+                         "): a split at CS boundaries cannot help\n",
+                         c + 1, submit->cs_count, alone, limit);
          return 0;
       }
       if (at > part.first &&
@@ -1881,9 +1881,8 @@ bc250_plan_parts(struct radv_wddm2_winsys *ws, const struct radv_wddm2_queue *qu
       parts[k] = part;
    k++;
    if (k > ws->bc250_gather_slots) {
-      if (bc250_split_line())
-         amdgpu_wddm_log("bc250: a split of %" PRIu64 " dwords needs %u gather slots, the ring has %u\n", total, k,
-                         ws->bc250_gather_slots);
+      amdgpu_wddm_log("bc250: a split of %" PRIu64 " dwords needs %u gather slots, the ring has %u\n", total, k,
+                      ws->bc250_gather_slots);
       return 0;
    }
    for (unsigned j = 0; j < k; j++) {
@@ -1974,6 +1973,23 @@ bc250_submit_split(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
    return STATUS_SUCCESS;
 }
 
+/* The IB2 fallback of a submission that calls IB2s: copies of its n IBs went into its IB1 instead of calls (an
+ * IB that calls an IB2 itself, nested of them, or one outside IB_BASE/IB_SIZE), copied_dw dwords. Counted in
+ * bc250_inline_submits, with a notice for the first 16 and then for each power of two. radv_wddm2_bc250_submit
+ * notes it once its IB1 is written, or once the kernel has accepted every part of a split. */
+static void
+bc250_note_fallback(struct radv_wddm2_winsys *ws, bool copy_all, unsigned copies, unsigned n, unsigned nested,
+                    uint64_t copied_dw)
+{
+   if (copy_all || !copies)
+      return;
+   const uint64_t count = p_atomic_inc_return(&ws->bc250_inline_submits);
+   if (count <= 16 || util_is_power_of_two_or_zero64(count))
+      radv_wddm2_notice("IB2 fallback: %u of %u IBs copied into the IB1 (%u call an IB2 themselves, %u"
+                        " outside IB_BASE/IB_SIZE), %" PRIu64 " dwords; %" PRIu64 " such submissions so far",
+                        copies, n, nested, copies - nested, copied_dw, count);
+}
+
 /* The IB1 of one submission (see the comment before bc250_collect_written_primaries). The caller retired the
  * gather slot at the queue's index. *slots_used is the number of gather slots the submission takes from that
  * index on: 1, or the parts of a split (bc250_submit_split); 0 when the kernel accepted nothing. */
@@ -2051,11 +2067,15 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
       /* Match the GFX INDIRECT_BUFFER IB_SIZE field, not an arbitrary 1 MiB staging limit. Above it the
        * submission goes as several IB1s, split where a CS starts (BD-207). The caller retired the selected
        * gather slot before any write or resize. */
-      if (total > G_3F3_IB_SIZE(UINT32_MAX))
-         return bc250_submit_split(ws, queue, submit, ibs, n, copy_all, progress_value, observed, total,
-                                   slots_used);
+      if (total > G_3F3_IB_SIZE(UINT32_MAX)) {
+         status = bc250_submit_split(ws, queue, submit, ibs, n, copy_all, progress_value, observed, total,
+                                     slots_used);
+         if (NT_SUCCESS(status))
+            bc250_note_fallback(ws, copy_all, copies, n, nested, copied_dw);
+         return status;
+      }
       if (total == 0) {
-         amdgpu_wddm_log("bc250: gather exceeds IB_SIZE field: %" PRIu64 " dwords\n", total);
+         amdgpu_wddm_log("bc250: a gather IB1 of 0 dwords: the submission has no IB to call or copy\n");
          return STATUS_INVALID_PARAMETER;
       }
       bc250_gather_max(queue, total, n, calls, copies, nested);
@@ -2067,14 +2087,7 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
       bc250_emit_tail(queue, bc250_emit_ibs(ws, ibs, 0, n, copy_all, slot->map), pad, progress_value);
       va = slot->bo->va;
       trace_dw = (const uint32_t *)slot->map;
-
-      if (!copy_all && copies) {
-         const uint64_t count = p_atomic_inc_return(&ws->bc250_inline_submits);
-         if (count <= 16 || util_is_power_of_two_or_zero64(count))
-            radv_wddm2_notice("IB2 fallback: %u of %u IBs copied into the IB1 (%u call an IB2 themselves, %u"
-                              " outside IB_BASE/IB_SIZE), %" PRIu64 " dwords; %" PRIu64 " such submissions so far",
-                              copies, n, nested, copies - nested, copied_dw, count);
-      }
+      bc250_note_fallback(ws, copy_all, copies, n, nested, copied_dw);
    }
 
    /* BC250_IB_DWORDS cuts the IB the CP executes. 5 is CONTEXT_CONTROL plus

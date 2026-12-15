@@ -5421,6 +5421,7 @@ test_progress_gpu_cost(void)
                                          "2 streams, 2 signals"};
    double ns[2][4];
    double calls[2][4];
+   bool no_split = true;
    for (unsigned mode = 0; mode < 2; mode++) {
       _putenv_s("BC250_PROGRESS_FENCE", mode ? "kernel" : "gpu");
       struct radv_wddm2_winsys *ws = make_gpu_ws(1);
@@ -5462,6 +5463,7 @@ test_progress_gpu_cost(void)
          /* SubmitCommand, the application's call, a progress call of its own. */
          calls[mode][shape] = 1.0 + (double)(ws->submit_stats.signal_calls - sig0 + ws->submit_stats.progress_separate - sep0) / N;
       }
+      no_split &= split_counts(ws, 0, 0, 0);
       h.recycle = false;
       h.n_ev = 0;
       unbind(ws, c, cookie);
@@ -5478,6 +5480,7 @@ test_progress_gpu_cost(void)
          "GPU write: SubmitCommand alone without application signals, plus one call with them");
    check(calls[1][0] == 2.0 && calls[1][1] == 2.0 && calls[1][2] == 2.0 && calls[1][3] == 2.0,
          "kernel signal: always SubmitCommand and one signal call (the progress value merged or on its own)");
+   check(no_split, "BD-207: no submission of the cost loops splits, so each is one SubmitCommand");
    contract();
 }
 
@@ -6452,7 +6455,8 @@ test_compute_wait_before_signal(void)
    compute_end(ws, c, 1, bo);
 }
 
-/* A mapped command BO of dwords dwords (at most 2^24; tag below 16): dword j is 0xB0000000 | tag << 24 | j. */
+/* A mapped command BO of dwords dwords (at most LOCK_BYTES_MAX / 4, what the fake Lock2 buffer holds; tag below
+ * 16): dword j is 0xB0000000 | tag << 24 | j. */
 static uint32_t *
 big_pattern_bo(struct radv_wddm2_winsys *ws, unsigned dwords, unsigned tag, struct radeon_winsys_bo **bo)
 {
@@ -6843,7 +6847,69 @@ test_split_gfx_nested(void)
             is_ib2_call(part2 + half, bo[2]->va, 16) && part2[half + 4] == NOP_4DW && !part2[half + 5] &&
             !part2[half + 6] && !part2[half + 7],
          "part 2: the copy of the second, the IB2 call of the plain stream, the 4-dword NOP: 0x80008 dwords");
+   check(ws->bc250_inline_submits == 1, "the split submission is counted once as an IB2 fallback (%" PRIu64 ")",
+         ws->bc250_inline_submits);
    compute_end(ws, c, 3, bo);
+}
+
+/* BD-207 with a busy ring (BD-254): a part after the first can find its slot still in use by a job that has not
+ * retired. That slot takes another BO, as the caller does for the first part, and nothing waits: the busy IB1
+ * stays as it is until its job retires. Fifteen submissions, none retired, leave the queue at slot 15 of 16; a
+ * split of two parts then takes slot 15 and slot 0, whose IB1 still holds the write of progress 1. */
+static void
+test_split_busy_slot(void)
+{
+   const unsigned half = 0x80000;
+   struct radv_wddm2_winsys *ws = make_compute_ws();
+   h.gpu_va_mode = 1;
+   struct radeon_winsys_ctx *c = device_ctx(ws);
+   struct radv_wddm2_queue *q = compute(c);
+   watch(q);
+   struct radeon_winsys_bo *bo[3];
+   if (!big_pattern_bo(ws, half, 1, &bo[0]) || !big_pattern_bo(ws, half, 2, &bo[1]) ||
+       !big_pattern_bo(ws, 64, 3, &bo[2])) {
+      check(false, "three mapped command BOs");
+      return;
+   }
+   struct fake_cs fa, fb;
+   struct ac_cmdbuf *cs[2];
+   const unsigned slots = ws->bc250_gather_slots;
+   bool accepted = true;
+   for (unsigned i = 0; i + 1 < slots; i++) {
+      cs[0] = fake_cs(&fa, bo[2], bo[2]->va, 64);
+      accepted &= submit_ip(ws, c, AMD_IP_COMPUTE, 1, cs, 0, NULL, 0, NULL) == VK_SUCCESS;
+   }
+   const struct bc250_gather_slot old = q->bc250_gather[0];
+   check(accepted && q->bc250_gather_index == slots - 1 && old.bo && old.map && old.retire_value == 1 &&
+            !fence_value(q->bc250_progress.handle),
+         "%u submissions, none retired: the queue is at slot %u, slot 0 holds the IB1 of progress 1", slots - 1,
+         q->bc250_gather_index);
+   if (!old.bo || !old.map)
+      return;
+   uint32_t before[72];
+   memcpy(before, old.map, sizeof(before));
+   const uint64_t busy = ws->submit_stats.gather_busy, spares = ws->submit_stats.gather_spares;
+
+   cs[0] = fake_cs(&fa, bo[0], bo[0]->va, half);
+   cs[1] = fake_cs(&fb, bo[1], bo[1]->va, half);
+   const unsigned mark = h.n_ev;
+   const VkResult result = submit_ip(ws, c, AMD_IP_COMPUTE, 2, cs, 0, NULL, 0, NULL);
+   int first, second;
+   const unsigned submits = two_submits(mark, &first, &second);
+   check(result == VK_SUCCESS && submits == 2 && split_counts(ws, 1, 2, 0) &&
+            find_op(mark, BC250_HOST_WaitForSynchronizationObjectFromCpu, q->bc250_progress.handle) < 0,
+         "a split of two parts, with no CPU wait for progress (result %d, %u SubmitCommand)", result, submits);
+   check(ws->submit_stats.gather_busy == busy + 1 && ws->submit_stats.gather_spares == spares + 1 && second >= 0 &&
+            h.ev[second].value != old.bo->va && q->bc250_gather[0].bo != old.bo,
+         "part 2 finds slot 0 busy: the slot takes a new BO and the busy one goes to the spares (%" PRIu64
+         " busy, %" PRIu64 " spares)",
+         ws->submit_stats.gather_busy - busy, ws->submit_stats.gather_spares - spares);
+   check(!memcmp(old.map, before, sizeof(before)), "the IB1 of progress 1 is untouched");
+   check(gpu_run(64) && fence_value(q->bc250_progress.handle) == q->bc250_progress.wait_value,
+         "the fake GPU runs every write, up to progress %" PRIu64, q->bc250_progress.wait_value);
+   compute_end(ws, c, 3, bo);
+   check(!live(h.allocs, h.n_allocs, false), "no gather BO and no spare is left (%u live)",
+         live(h.allocs, h.n_allocs, false));
 }
 
 /* Three COMPUTE streams of 0x80000 dwords, a split into three parts, behind a first submission that made the
@@ -7314,6 +7380,7 @@ static const struct {
    {"split_gpu_write", test_split_gpu_write},
    {"split_preambles", test_split_preambles},
    {"split_gfx_nested", test_split_gfx_nested},
+   {"split_busy_slot", test_split_busy_slot},
    {"split_kmd_refuses", test_split_kmd_refuses},
    {"split_slot_refused", test_split_slot_refused},
    {"split_primaries", test_split_primaries},
