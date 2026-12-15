@@ -592,7 +592,7 @@ typedef struct {
     * FP16_ABGR export the round-toward-zero pack alone can store one step low: each channel with a
     * width is rounded to its grid before the pack. 0: not rounded.
     */
-   uint16_t color_round_unorm_bits[8];
+   uint16_t color_round_unorm_bits[MAX_DRAW_BUFFERS];
    bool no_color_export;
    bool no_depth_export;
 } ac_nir_lower_ps_late_options;

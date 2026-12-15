@@ -1663,8 +1663,9 @@ radv_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info, cons
           * fp16 ulp is a large part of a step (0.6 -> 613 of 1023, 218/255 -> 26 of 31); the export
           * rounds R, G and B to the target's grid first (ac_nir_lower_ps_late). Not with blending,
           * which needs the unrounded source, and not with RB+, where the SX converts the export and
-          * this has not been measured. Alpha keeps the plain pack: MRT0's alpha can also drive alpha
-          * to coverage.
+          * this has not been measured. Alpha keeps the plain pack on every MRT: on MRT0 it can drive
+          * alpha to coverage, and the alpha of these formats has 1, 2 or 4 bits, where 2^n - 1 divides
+          * 255, so an alpha of c/255 is stored exactly.
           */
          if (fmt_info->unorm_round_bits && !blend_enable && cf == V_028714_SPI_SHADER_FP16_ABGR &&
              !compiler_info->hw.rbplus_allowed)
