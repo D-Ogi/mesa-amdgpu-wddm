@@ -3,9 +3,21 @@
 #define RADV_BC250_H
 #include "vulkan/vulkan_core.h"
 #include <stdbool.h>
+#include "amd_family.h"
 #include "radv_bc250_route.h"
 #include "radv_bc250_pipeline_plan.h"
 #include "radv_constants.h"
+
+/* The one rule that identifies a BC-250 device (Cyan Skillfish, GFX1013) after the device is open. Every BC-250
+ * switch of a physical device, a device or a command buffer calls it with pdev->info.family; no switch compares the
+ * family itself. Before a device is open, radv_bc250_present() in radv_bc250.c identifies the board from its PCI ids,
+ * and the wddm2 winsys confirms it from the bc250kmd caps blob (ws->bc250).
+ */
+static inline bool
+radv_bc250_family(enum radeon_family family)
+{
+   return family == CHIP_GFX1013;
+}
 /* The application constant table of a lowered mesh or task draw and of a DGC sequence. A lowered stage reads the
  * application push constants and push data from it with global loads at any offset that the application can write,
  * so it holds the whole push space.

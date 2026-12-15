@@ -119,11 +119,11 @@ radv_bc250_device_env_init(struct radv_device *device, const struct radv_physica
    struct radv_bc250_device_env *env = &device->bc250_env;
    simple_mtx_init(&device->bc250_idx_spare_mtx, mtx_plain);
    env->pipeline_plan = pdev->bc250_native_mesh && !pdev->bc250_native_task &&
-      pdev->info.family == CHIP_GFX1013 && BC250_ENV_BOOL(RADV_BC250_PIPELINE_PLAN, false);
+      radv_bc250_family(pdev->info.family) && BC250_ENV_BOOL(RADV_BC250_PIPELINE_PLAN, false);
    env->gpl_source_link = env->pipeline_plan && BC250_ENV_BOOL(RADV_BC250_GPL_SOURCE_LINK, false);
    env->gpl_binary_link = env->pipeline_plan && BC250_ENV_BOOL(RADV_BC250_GPL_BINARY_LINK, false);
    env->shader_object_plan = env->pipeline_plan && BC250_ENV_BOOL(RADV_BC250_SHADER_OBJECT_PLAN, false);
-   env->chain_trace = pdev->info.family == CHIP_GFX1013 && BC250_ENV_BOOL(BC250_CHAIN_TRACE, false);
+   env->chain_trace = radv_bc250_family(pdev->info.family) && BC250_ENV_BOOL(BC250_CHAIN_TRACE, false);
    env->chain_shader_only = BC250_ENV_BOOL(BC250_CHAIN_SHADER_ONLY, false);
    env->chain_arguments_only = BC250_ENV_BOOL(BC250_CHAIN_ARGUMENTS_ONLY, false);
    env->chain_sample_output = BC250_ENV_BOOL(BC250_CHAIN_SAMPLE_OUTPUT, false);
@@ -146,7 +146,7 @@ radv_bc250_device_env_init(struct radv_device *device, const struct radv_physica
    env->split_prep_free = pdev->bc250_native_mesh && BC250_ENV_BOOL(RADV_BC250_SPLIT_PREP_FREE, false);
    env->mesh_no_split = pdev->bc250_native_mesh && BC250_ENV_BOOL(RADV_BC250_MESH_NO_SPLIT, false);
    /* Submission-cost switches (GFX1013 only, default off). */
-   const bool bc250 = pdev->info.family == CHIP_GFX1013;
+   const bool bc250 = radv_bc250_family(pdev->info.family);
    env->local_bos = bc250 && BC250_ENV_BOOL_P(RADV_BC250_LOCAL_BOS, false);
    /* RADV_BC250_SUBMIT_PROFILE and RADV_BC250_SUBMIT_KNOWN_SIGNALS are not ported: their counters
     * live in the amdgpu winsys and in vk_queue/vk_sync, which this port leaves alone (our Win32
@@ -8323,8 +8323,8 @@ radv_bc250_draw_merge_indirect(struct radv_cmd_buffer *cmd_buffer, unsigned merg
 
 /* The two PCI device ids of the BC-250 board (Cyan Skillfish, GFX1013). Nothing here is a
  * capability of "an AMD GPU": the preset only applies to a positively identified BC-250, every
- * other adapter keeps the stock driver, and each switch checks CHIP_GFX1013 again at device
- * creation. */
+ * other adapter keeps the stock driver, and each switch checks radv_bc250_family() again at
+ * device creation. */
 #define BC250_PCI_VENDOR_AMD 0x1002
 #define BC250_PCI_DEVICE_13FE 0x13fe
 #define BC250_PCI_DEVICE_143F 0x143f
@@ -8348,8 +8348,8 @@ radv_bc250_adapter_probe(const struct vk_dx_adapter_info *info, void *adapter, v
  * (BD-331). A hosted instance (bound_luid set: the adapter its host opened) reads only that adapter, as the
  * instance's own enumeration does. Any other instance reads every adapter of D3DKMTEnumAdapters2.
  * The winsys confirms the board a second time at device creation, from the bc250kmd caps blob
- * (radv_wddm2_winsys.c, ws->bc250), and radv_physical_device.c keys every switch on
- * info.family == CHIP_GFX1013. */
+ * (radv_wddm2_winsys.c, ws->bc250), and every switch of a physical device, a device or a command buffer calls
+ * radv_bc250_family() (radv_bc250.h), the one device-level identity rule. */
 static bool
 radv_bc250_present(const uint64_t *bound_luid)
 {
@@ -8803,7 +8803,7 @@ static VkResult
 bc250_idx_create_storage(struct radv_device *device, uint64_t size, bool cpu, const char *kind,
                          struct radeon_winsys_bo **bo)
 {
-   const bool gtt = cpu || radv_device_physical(device)->info.family == CHIP_GFX1013;
+   const bool gtt = cpu || radv_bc250_family(radv_device_physical(device)->info.family);
    const enum radeon_bo_domain domain = gtt ? RADEON_DOMAIN_GTT : RADEON_DOMAIN_VRAM;
    const enum radeon_bo_flag flags = RADEON_FLAG_NO_INTERPROCESS_SHARING |
       (cpu ? RADEON_FLAG_CPU_ACCESS : RADEON_FLAG_NO_CPU_ACCESS | (gtt ? RADEON_FLAG_GTT_WC : 0));

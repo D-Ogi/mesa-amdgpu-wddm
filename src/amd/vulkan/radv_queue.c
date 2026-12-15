@@ -49,7 +49,7 @@ enum radeon_ctx_priority
 radv_bc250_compute_priority_option(const struct radv_physical_device *pdev)
 {
    const char *v = BC250_OS_OPTION(RADV_BC250_COMPUTE_QUEUE_PRIORITY);
-   if (!v || !v[0] || pdev->info.family != CHIP_GFX1013 || !radv_compute_queue_enabled(pdev))
+   if (!v || !v[0] || !radv_bc250_family(pdev->info.family) || !radv_compute_queue_enabled(pdev))
       return RADEON_CTX_PRIORITY_INVALID;
    if (!strcmp(v, "low"))
       return RADEON_CTX_PRIORITY_LOW;

@@ -4261,7 +4261,7 @@ radv_emit_ps_inputs(struct radv_cmd_buffer *cmd_buffer)
 
    /* Only GFX10.3+ support per-primitive params, except for validated BC250
     * native mesh pipelines. */
-   const bool bc250_native_mesh = pdev->info.family == CHIP_GFX1013 &&
+   const bool bc250_native_mesh = radv_bc250_family(pdev->info.family) &&
                                   pdev->info.gfx_level == GFX10 &&
                                   cmd_buffer->state.shaders[MESA_SHADER_MESH];
    assert(pdev->info.gfx_level >= GFX10_3 || bc250_native_mesh || num_per_primitive_params == 0);

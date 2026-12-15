@@ -234,7 +234,7 @@ radv_bc250_compute_queue_count(const struct radv_physical_device *pdev)
    if (radv_bound_queues_enabled(pdev))
       return RADV_BC250_BOUND_COMPUTE_QUEUES;
    const uint32_t n = pdev->info.ip[AMD_IP_COMPUTE].num_queues;
-   if (pdev->info.family != CHIP_GFX1013)
+   if (!radv_bc250_family(pdev->info.family))
       return n;
    const uint32_t v = BC250_ENV_NUM(RADV_BC250_COMPUTE_QUEUE_COUNT, 0);
    return v ? MIN2(n, v) : n;
@@ -3134,7 +3134,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
       (pdev->info.gfx_level >= GFX10 && pdev->info.family != CHIP_NAVI14 && !(RADV_DEBUG(instance, NO_NGG))) ||
       pdev->info.gfx_level >= GFX11;
 
-   pdev->bc250_native_mesh = pdev->info.family == CHIP_GFX1013 && pdev->use_ngg &&
+   pdev->bc250_native_mesh = radv_bc250_family(pdev->info.family) && pdev->use_ngg &&
                              !pdev->use_llvm && !RADV_DEBUG(instance, NO_MESH_SHADER);
    pdev->bc250_native_task = pdev->bc250_native_mesh &&
       radv_compute_queue_enabled(pdev) &&
@@ -3161,18 +3161,18 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     * recovers the API vertex order from a position reference exported by the
     * last pre-rasterization stage (radv_nir_bc250_lower_bary_rotation). On by
     * default: without it vkd3d-proton hides mesh shaders (UE5 workaround). */
-   pdev->bc250_barycentrics = pdev->info.family == CHIP_GFX1013 &&
+   pdev->bc250_barycentrics = radv_bc250_family(pdev->info.family) &&
       !BC250_ENV_BOOL(RADV_BC250_NO_BARYCENTRICS, false);
    /* NOT a capability this driver claims: GFX10.1 has no VRS hardware, so exposing
     * VK_KHR_fragment_shading_rate with shading always 1x1 only makes vkd3d-proton report DX12
     * Ultimate. DirectMesh has this on by default; here it is off and only an explicit
     * RADV_BC250_VRS_NOOP=1 turns it on, for measurement. */
-   pdev->bc250_vrs_noop = pdev->info.family == CHIP_GFX1013 &&
+   pdev->bc250_vrs_noop = radv_bc250_family(pdev->info.family) &&
       BC250_ENV_BOOL(RADV_BC250_VRS_NOOP, false);
-   pdev->bc250_sw_vrs = pdev->info.family == CHIP_GFX1013 && !pdev->use_llvm &&
+   pdev->bc250_sw_vrs = radv_bc250_family(pdev->info.family) && !pdev->use_llvm &&
       !pdev->bc250_vrs_noop && BC250_ENV_BOOL(RADV_BC250_SW_VRS, true);
    if (pdev->bc250_native_mesh) {
-      assert(pdev->info.family == CHIP_GFX1013);
+      assert(radv_bc250_family(pdev->info.family));
       assert(pdev->info.gfx_level == GFX10);
       assert(pdev->info.gfx_level < GFX11);
       assert(!pdev->use_llvm);
