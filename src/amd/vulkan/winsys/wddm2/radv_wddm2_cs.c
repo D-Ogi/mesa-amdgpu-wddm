@@ -1447,7 +1447,7 @@ bc250_collect_submit(const struct radv_winsys_submit_info *submit,
    return true;
 }
 
-/* BD-207: the IBs that bc250_collect_submit puts in for CS i of the submission, its preambles first: the unit
+/* BD-564: the IBs that bc250_collect_submit puts in for CS i of the submission, its preambles first: the unit
  * that a split never cuts. */
 static unsigned
 bc250_unit_ibs(const struct radv_winsys_submit_info *submit, unsigned i)
@@ -1546,7 +1546,7 @@ bc250_emit_progress_write(uint8_t *dst, uint64_t va, uint64_t value)
  *
  * The IB1 of a submission holds at most the IB_SIZE field of INDIRECT_BUFFER, 0xFFFFF dwords. Above it the
  * submission goes to the kernel as several IB1s, one SubmitCommand each, split where a CS starts, as the
- * amdgpu winsys splits a submission into several kernel submissions (BD-207, bc250_submit_split). At or
+ * amdgpu winsys splits a submission into several kernel submissions (BD-564, bc250_submit_split). At or
  * below it nothing changes: one IB1, one slot, one SubmitCommand.
  */
 static void
@@ -1799,7 +1799,7 @@ bc250_trace_ib1(uint64_t va, uint32_t bytes, unsigned n, const uint32_t *dw, boo
    }
 }
 
-/* BD-207: the lines of a split, 16 per process. The 17th says that only the counters (submit_stats splits,
+/* BD-564: the lines of a split, 16 per process. The 17th says that only the counters (submit_stats splits,
  * split_parts, split_refused) go on. A refused split always writes its line: it loses the device, and the line
  * says why. */
 #define BC250_SPLIT_LINES 16u
@@ -1816,7 +1816,7 @@ bc250_split_line(void)
    return line <= BC250_SPLIT_LINES;
 }
 
-/* BD-207: one IB1 of a split submission. It holds the IBs [first, end) of the collection, then the postamble
+/* BD-564: one IB1 of a split submission. It holds the IBs [first, end) of the collection, then the postamble
  * IBs, its padding (pad dwords) and, in the last part only, the progress write: share.dw dwords in all, with
  * the calls and copies of its IBs. */
 struct bc250_part {
@@ -1824,7 +1824,7 @@ struct bc250_part {
    struct bc250_share share;
 };
 
-/* BD-207: the parts of a submission whose one IB1 (total dwords) would be above the IB_SIZE field. A part
+/* BD-564: the parts of a submission whose one IB1 (total dwords) would be above the IB_SIZE field. A part
  * starts only where a CS starts, with the preamble that bc250_collect_submit put before that CS: inside one CS
  * the state of an IB carries over to the next, and another context can run on the node between two kernel
  * submissions. Greedy, in order: a part takes whole CS units while its IB1, with the postamble (which every
@@ -1900,7 +1900,7 @@ bc250_plan_parts(struct radv_wddm2_winsys *ws, const struct radv_wddm2_queue *qu
 static void radv_wddm2_gather_replace_busy(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
                                            struct bc250_gather_slot *slot, uint64_t observed);
 
-/* BD-207: a submission whose one IB1 (total dwords) would be above the IB_SIZE field goes to the kernel as
+/* BD-564: a submission whose one IB1 (total dwords) would be above the IB_SIZE field goes to the kernel as
  * several IB1s, one SubmitCommand each, in order, on the queue's context: the parts of bc250_plan_parts. Each
  * part takes a gather slot: part 0 the slot the caller retired, part j the j-th after it. Everything the host
  * can refuse before the kernel is done for every part first: the plan, each slot retired (or replaced, as the
@@ -2065,7 +2065,7 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
       total = bc250_ib1_padded(copied_dw + 4ull * calls + (gpu_progress ? BC250_PROGRESS_WRITE_DW : 0),
                                !copy_all || gpu_progress, ws->gpu_info.ip[queue->hw_ip].ib_pad_dw_mask, &pad);
       /* Match the GFX INDIRECT_BUFFER IB_SIZE field, not an arbitrary 1 MiB staging limit. Above it the
-       * submission goes as several IB1s, split where a CS starts (BD-207). The caller retired the selected
+       * submission goes as several IB1s, split where a CS starts (BD-564). The caller retired the selected
        * gather slot before any write or resize. */
       if (total > G_3F3_IB_SIZE(UINT32_MAX)) {
          status = bc250_submit_split(ws, queue, submit, ibs, n, copy_all, progress_value, observed, total,
@@ -2393,7 +2393,7 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       status = radv_wddm2_bc250_submit(ctx, queue, submit, gpu_progress ? next_value : 0, observed, &slots_used);
       if (!NT_SUCCESS(status)) {
          amdgpu_wddm_log("bc250: native submit failed NTSTATUS=0x%X cs_count=%u\n", status, submit->cs_count);
-         /* BD-207: the parts of a split that the kernel accepted before the refusal hold their slots until
+         /* BD-564: the parts of a split that the kernel accepted before the refusal hold their slots until
           * next_value retires, which the repair signal below gives, after them on the context. */
          radv_wddm2_gather_retire(ws, queue, slots_used, next_value);
          /* R6, the rejected submit: the IB1 that carries the write or signal of next_value was never
