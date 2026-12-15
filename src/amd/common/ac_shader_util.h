@@ -207,6 +207,17 @@ struct ac_spi_color_formats {
    unsigned blend_alpha : 8;
 };
 
+/* The rounding of an FP16_ABGR colour export to the grid of a UNORM target before the round-toward-zero
+ * pack (ac_nir_lower_ps_late_options::color_round_unorm_bits, aco_ps_epilog_info::color_round_unorm_bits):
+ * per MRT, the widths in bits of R, G and B, 4 bits each, R in the low bits. A width of 0: the channel is
+ * not rounded.
+ */
+static inline unsigned
+ac_unorm_round_width(unsigned round_bits, unsigned chan)
+{
+   return (round_bits >> (4 * chan)) & 0xf;
+}
+
 /* For ac_build_fetch_format.
  *
  * Note: FLOAT must be 0 (used for convenience of encoding in radeonsi).

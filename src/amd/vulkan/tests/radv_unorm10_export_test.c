@@ -213,29 +213,29 @@ expected_widths(enum pipe_format format)
 static struct widths
 key_widths(const struct radv_ps_epilog_key *key, unsigned mrt)
 {
-   struct widths w = {{0}};
-   if ((key->color_round_unorm10 >> mrt) & 1)
-      w.n[0] = w.n[1] = w.n[2] = 10;
+   struct widths w;
+   for (unsigned i = 0; i < 3; i++)
+      w.n[i] = ac_unorm_round_width(key->color_round_unorm_bits[mrt], i);
    return w;
 }
 
 static void
 key_clear_rounding(struct radv_ps_epilog_key *key)
 {
-   key->color_round_unorm10 = 0;
+   memset(key->color_round_unorm_bits, 0, sizeof(key->color_round_unorm_bits));
 }
 
 /* As radv_postprocess_nir (radv_shader.c) fills the late options of a monolithic fragment shader. */
 static void
 late_options_set_rounding(ac_nir_lower_ps_late_options *options, const struct radv_ps_epilog_key *key)
 {
-   options->color_round_unorm10 = key->color_round_unorm10;
+   memcpy(options->color_round_unorm_bits, key->color_round_unorm_bits, sizeof(options->color_round_unorm_bits));
 }
 
 static bool
 aco_info_has_rounding(const struct aco_ps_epilog_info *info, const struct radv_ps_epilog_key *key)
 {
-   return info->color_round_unorm10 == key->color_round_unorm10;
+   return !memcmp(info->color_round_unorm_bits, key->color_round_unorm_bits, sizeof(key->color_round_unorm_bits));
 }
 
 /* ---- formats and key ---- */

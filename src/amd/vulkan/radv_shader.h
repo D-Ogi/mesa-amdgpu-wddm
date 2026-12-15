@@ -120,13 +120,15 @@ struct radv_ps_epilog_key {
    uint8_t color_is_int10;
    uint8_t enable_mrt_output_nan_fixup;
    uint8_t no_signed_zero;
-   /* Unblended 10-bit UNORM targets with FP16_ABGR exports (radv_generate_ps_epilog_key). */
-   uint8_t color_round_unorm10;
 
    uint32_t colors_needed;
 
    uint32_t colors_written;
    uint8_t color_map[MAX_RTS];
+   /* Per MRT, the widths of R, G and B (ac_unorm_round_width) that the FP16_ABGR export to an unblended
+    * UNORM target rounds to before the pack (radv_generate_ps_epilog_key). 0: not rounded.
+    */
+   uint16_t color_round_unorm_bits[MAX_RTS];
    uint8_t spi_shader_z_format : 4;
    bool wave32 : 1;
    bool mrt0_is_dual_src : 1;
@@ -672,8 +674,9 @@ struct radv_ps_epilog_format_info {
    bool ignores_signed_zero;
    bool is_int8;
    bool is_int10;
-   bool is_unorm10;
    bool is_float32;
+   /* The widths of R, G and B (ac_unorm_round_width) that an FP16_ABGR export rounds to, or 0. */
+   uint16_t unorm_round_bits;
 };
 
 struct radv_compiler_info {

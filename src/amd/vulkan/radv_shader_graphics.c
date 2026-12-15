@@ -1166,13 +1166,33 @@ format_is_int10(const struct util_format_description *desc)
    return false;
 }
 
-static bool
-format_is_unorm10(const struct util_format_description *desc)
+/* The widths of R, G and B (ac_unorm_round_width) that an FP16_ABGR export to this format rounds to
+ * before the pack (radv_generate_ps_epilog_key), or 0: a UNORM format in the RGB colour space whose R, G
+ * and B are each at most 10 bits and not 8. The widths come through the swizzle, so they follow the
+ * colour channel, not the storage position; a colour channel that the format does not store is not
+ * rounded. Above 10 bits the pack can lose nearly a whole step, more than the quarter-step offset of the
+ * rounding absorbs. 8-bit targets keep the plain pack: they are the most common targets, every c / 255
+ * value is stored exactly there, and the cost of the five ALU operations per channel is not measured.
+ */
+static uint16_t
+format_unorm_round_bits(const struct util_format_description *desc)
 {
-   int channel = util_format_get_first_non_void_channel(desc->format);
+   if (desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+      return 0;
 
-   return channel >= 0 && desc->channel[channel].type == UTIL_FORMAT_TYPE_UNSIGNED &&
-          desc->channel[channel].normalized && desc->channel[channel].size == 10;
+   uint16_t bits = 0;
+   for (unsigned i = 0; i < 3; i++) {
+      const unsigned swizzle = desc->swizzle[i];
+      if (swizzle > PIPE_SWIZZLE_W)
+         continue;
+
+      const struct util_format_channel_description *chan = &desc->channel[swizzle];
+      if (chan->type != UTIL_FORMAT_TYPE_UNSIGNED || !chan->normalized || chan->pure_integer || chan->size > 10 ||
+          chan->size == 8)
+         return 0;
+      bits |= chan->size << (4 * i);
+   }
+   return bits;
 }
 
 static bool
@@ -1587,8 +1607,8 @@ radv_init_ps_epilog_format_infos(struct radv_compiler_info *compiler_info)
       info->ignores_signed_zero = format_ignores_signed_zero(desc);
       info->is_int8 = format_is_int8(desc);
       info->is_int10 = format_is_int10(desc);
-      info->is_unorm10 = format_is_unorm10(desc);
       info->is_float32 = format_is_float32(desc);
+      info->unorm_round_bits = format_unorm_round_bits(desc);
    }
 }
 
@@ -1596,7 +1616,6 @@ struct radv_ps_epilog_key
 radv_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info, const struct radv_ps_epilog_state *state)
 {
    unsigned col_format = 0, is_int8 = 0, is_int10 = 0, is_float32 = 0, z_format = 0, no_signed_zero = 0;
-   unsigned round_unorm10 = 0;
    struct radv_ps_epilog_key key;
 
    memset(&key, 0, sizeof(key));
@@ -1640,14 +1659,16 @@ radv_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info, cons
             is_int10 |= 1 << i;
          if (fmt_info->is_float32)
             is_float32 |= 1 << i;
-         /* The FP16 export's round-toward-zero pack can store a 10-bit UNORM value one step low
-          * (0.6 -> 613, not 614); the export rounds it to the grid first. Not with blending, which
-          * needs the unrounded source, and not with RB+, where the SX converts the export and this
-          * has not been measured.
+         /* The FP16 export's round-toward-zero pack can store a UNORM value one step low where one
+          * fp16 ulp is a large part of a step (0.6 -> 613 of 1023, 218/255 -> 26 of 31); the export
+          * rounds R, G and B to the target's grid first (ac_nir_lower_ps_late). Not with blending,
+          * which needs the unrounded source, and not with RB+, where the SX converts the export and
+          * this has not been measured. Alpha keeps the plain pack: MRT0's alpha can also drive alpha
+          * to coverage.
           */
-         if (fmt_info->is_unorm10 && !blend_enable && cf == V_028714_SPI_SHADER_FP16_ABGR &&
+         if (fmt_info->unorm_round_bits && !blend_enable && cf == V_028714_SPI_SHADER_FP16_ABGR &&
              !compiler_info->hw.rbplus_allowed)
-            round_unorm10 |= 1 << i;
+            key.color_round_unorm_bits[i] = fmt_info->unorm_round_bits;
       }
 
       col_format |= cf << (4 * i);
@@ -1681,7 +1702,6 @@ radv_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info, cons
    key.spi_shader_col_format = col_format;
    key.color_is_int8 = compiler_info->ac->has_cb_lt16bit_int_clamp_bug ? is_int8 : 0;
    key.color_is_int10 = compiler_info->ac->has_cb_lt16bit_int_clamp_bug ? is_int10 : 0;
-   key.color_round_unorm10 = round_unorm10;
    key.enable_mrt_output_nan_fixup = compiler_info->key.enable_mrt_output_nan_fixup ? is_float32 : 0;
    key.no_signed_zero = no_signed_zero;
    key.colors_written = state->colors_written;

@@ -588,10 +588,11 @@ typedef struct {
 
    /* Vulkan only */
    unsigned enable_mrt_output_nan_fixup;
-   /* MRTs whose FP16_ABGR export feeds an unblended 10-bit UNORM target: RGB are rounded to the
-    * UNORM10 grid before the round-toward-zero pack, which alone can lose half a step.
+   /* Per MRT, the widths of R, G and B (ac_unorm_round_width) of an unblended UNORM target whose
+    * FP16_ABGR export the round-toward-zero pack alone can store one step low: each channel with a
+    * width is rounded to its grid before the pack. 0: not rounded.
     */
-   unsigned color_round_unorm10;
+   uint16_t color_round_unorm_bits[8];
    bool no_color_export;
    bool no_depth_export;
 } ac_nir_lower_ps_late_options;

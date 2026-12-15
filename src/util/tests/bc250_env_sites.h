@@ -15,7 +15,7 @@ BC250_SITE(BC250_ENV_BOOL, BC250_TRACE_COMPILE, false, "src/amd/vulkan/radv_bc25
 BC250_SITE(BC250_ENV_BOOL, BC250_TRACE_SPLIT_NIR, false, "src/amd/vulkan/radv_bc250.c:4102", 1)
 BC250_SITE(BC250_ENV_BOOL, RADV_BC250_ASYNC_COMPILE, false, "src/amd/vulkan/radv_device.c:2394", 1)
 BC250_SITE(BC250_ENV_BOOL, RADV_BC250_ASYNC_NEVER_SWAP, false, "src/amd/vulkan/radv_pipeline_graphics.c:1694", 1)
-BC250_SITE(BC250_ENV_BOOL, RADV_BC250_BARY_CORNER_ID_FORCE, false, "src/amd/vulkan/radv_shader_graphics.c:2269", 1)
+BC250_SITE(BC250_ENV_BOOL, RADV_BC250_BARY_CORNER_ID_FORCE, false, "src/amd/vulkan/radv_shader_graphics.c:2289", 1)
 BC250_SITE(BC250_ENV_BOOL, RADV_BC250_BARY_PRIVATE_ROT0, false, "src/amd/vulkan/radv_bc250.c:3043", 2)
 BC250_SITE(BC250_ENV_BOOL, RADV_BC250_DIAG_BARY_NO_REF, false, "src/amd/vulkan/radv_device.c:1456", 1)
 BC250_SITE(BC250_ENV_BOOL, RADV_BC250_GPL_BINARY_LINK, false, "src/amd/vulkan/radv_bc250.c:123", 1)

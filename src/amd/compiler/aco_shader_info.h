@@ -58,8 +58,10 @@ struct aco_ps_epilog_info {
    /* Bitmasks, each bit represents one of the 8 MRTs. */
    uint8_t color_is_int8;
    uint8_t color_is_int10;
-   /* FP16_ABGR exports to unblended 10-bit UNORM targets, rounded as ac_nir_lower_ps_late does. */
-   uint8_t color_round_unorm10;
+   /* Per MRT, the widths of R, G and B (ac_unorm_round_width) that an FP16_ABGR export to an unblended
+    * UNORM target rounds to before the pack, as ac_nir_lower_ps_late does. 0: not rounded.
+    */
+   uint16_t color_round_unorm_bits[MAX_DRAW_BUFFERS];
 
    bool mrt0_is_dual_src;
 
