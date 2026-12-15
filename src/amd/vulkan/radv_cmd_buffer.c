@@ -1755,7 +1755,8 @@ radv_cmd_buffer_linear_suballoc(struct radv_cmd_buffer *cmd_buffer, enum radv_li
    if (offset + size > suballoc->size) {
       /* A DGC capture writes into its fixed preprocess range, which cannot grow. */
       if (cmd_buffer->bc250_dgc_upload_va) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+         radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                               "a DGC capture upload over its fixed preprocess range");
          return false;
       }
       if (!radv_cmd_buffer_resize_linear_suballoc_buf(cmd_buffer, suballocator, size, must_use_vram))
@@ -1806,14 +1807,17 @@ radv_bc250_cmd_set_pgp_view(VkCommandBuffer command_buffer, const struct bc250_p
    uint64_t va = 0;
    cmd_buffer->state.bc250_pgp_view_va = 0;
    if (!data || data->view_id >= 4 || data->viewport_count > 16 || pdev->info.gfx_level != GFX10) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT,
+                            pdev->info.gfx_level != GFX10 ? "PGP view data on a GPU that is not GFX10"
+                                                          : "PGP view data missing, view over 3 or over 16 viewports");
       return;
    }
    /* CPU_UPLOAD uses RADEON_FLAG_32BIT and command-buffer-owned storage. DGC
     * capture can redirect the allocator: verify rather than truncate its VA. */
    if (!radv_cmd_buffer_upload_data(cmd_buffer, sizeof(*data), 16, data, &va)) return;
    if ((va >> 32) != pdev->info.address32_hi || (va & 15)) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT,
+                            "PGP view data uploaded outside the 32-bit window or not 16-byte aligned");
       return;
    }
    cmd_buffer->state.bc250_pgp_view_va = va;
@@ -1826,7 +1830,9 @@ radv_emit_pgp_view_data(struct radv_cmd_buffer *cmd_buffer, struct radv_cmd_stre
    if (!shader || !shader->info.bc250_pgp_view_data) return;
    const uint32_t reg = radv_get_user_sgpr_loc(shader, AC_UD_VIEW_INDEX);
    if (!reg || !cmd_buffer->state.bc250_pgp_view_va) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT,
+                            !reg ? "a shader that reads PGP view data has no view index user SGPR"
+                                 : "a shader reads PGP view data and none is set");
       return;
    }
    radeon_begin(cs);
@@ -11094,7 +11100,8 @@ radv_bind_pre_rast_shader(struct radv_cmd_buffer *cmd_buffer, const struct radv_
     */
    if (pdev->bc250_native_mesh && shader->info.stage == MESA_SHADER_MESH &&
        shader->info.outinfo.prim_param_exports)
-      vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                            "a native mesh shader with per-primitive parameter exports");
 
    assert(shader->info.stage == MESA_SHADER_VERTEX || shader->info.stage == MESA_SHADER_TESS_CTRL ||
           shader->info.stage == MESA_SHADER_TESS_EVAL || shader->info.stage == MESA_SHADER_GEOMETRY ||
@@ -17268,7 +17275,7 @@ radv_no16_update_draw_slow(struct radv_cmd_buffer *cmd_buffer, bool dgc)
          fprintf(stderr, "RADV_NO16_AUTO draw-refused mode=%s reason=%s samples=%u marker=%s\n",
                  radv_no16_auto_mode_name(mode), reason, in.state_samples, radv_no16_draw_name(in.marker));
 #endif
-      vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED, reason);
       return false;
    }
    if (cmd_buffer->state.no16_draw != decision) {
@@ -17459,7 +17466,8 @@ radv_bc250_object_draw_valid(struct radv_cmd_buffer *cmd_buffer)
           dynamic->vk.fsr.fragment_size.width != 1 || dynamic->vk.fsr.fragment_size.height != 1 ||
           dynamic->vk.fsr.combiner_ops[0] != VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR ||
           dynamic->vk.fsr.combiner_ops[1] != VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+         radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                               "shader objects or draw state outside their mesh plan");
          return false;
       }
    }
@@ -17921,7 +17929,8 @@ radv_bc250_mesh_draw_direct(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint
        radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK)) {
       /* Native execution remains an explicit development opt-in. */
       if (!device->bc250_env.native_task_direct) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+         radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                               "native task direct draw without BC250_NATIVE_TASK_DIRECT");
          return;
       }
    }
@@ -17965,7 +17974,8 @@ radv_bc250_mesh_draw_direct(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint
    if (radv_device_physical(device)->bc250_native_mesh &&
        !radv_device_physical(device)->bc250_native_task &&
        radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK)) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                            "task stage on the native mesh route without native task");
       return;
    }
 
@@ -18047,7 +18057,8 @@ radv_bc250_mesh_draw_indirect(struct radv_cmd_buffer *cmd_buffer, const VkDrawIn
    if (radv_device_physical(device)->bc250_native_task &&
        radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK)) {
       if (!device->bc250_env.native_task_indirect) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+         radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                               "native task indirect draw without BC250_NATIVE_TASK_INDIRECT");
          return;
       }
    }
@@ -18165,7 +18176,8 @@ radv_bc250_mesh_draw_indirect_count(struct radv_cmd_buffer *cmd_buffer, const Vk
    if (radv_device_physical(device)->bc250_native_task &&
        radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK)) {
       if (!device->bc250_env.native_task_indirect) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+         radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                               "native task indirect draw without BC250_NATIVE_TASK_INDIRECT");
          return;
       }
    }

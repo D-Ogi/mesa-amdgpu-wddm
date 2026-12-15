@@ -297,38 +297,69 @@ radv_bc250_dgc_report(const struct radv_device *device)
            verdict);
 }
 
+/* False when the route cannot record the execute in this state; *why then names the check, for the refusal line
+ * (radv_bc250.h, radv_bc250_cmd_refuse). The checks are pure reads, so their grouping does not change the answer. */
 static bool
-bc250_dgc_state_valid(const struct radv_cmd_buffer *state, const VkGeneratedCommandsInfoEXT *info)
+bc250_dgc_state_valid(const struct radv_cmd_buffer *state, const VkGeneratedCommandsInfoEXT *info, const char **why)
 {
    const struct radv_device *device = radv_cmd_buffer_device(state);
-   if (!radv_device_physical(device)->bc250_expose_dgc)
+   if (!radv_device_physical(device)->bc250_expose_dgc) {
+      *why = "the mesh DGC route is off";
       return false;
+   }
    const VkGeneratedCommandsPipelineInfoEXT *pi = vk_find_struct_const(info->pNext, GENERATED_COMMANDS_PIPELINE_INFO_EXT);
    VK_FROM_HANDLE(radv_pipeline, p, pi ? pi->pipeline : VK_NULL_HANDLE);
    const struct radv_cmd_state *s = &state->state;
    VK_FROM_HANDLE(radv_indirect_command_layout, layout, info->indirectCommandsLayout);
    /* Push constants are the first dwords of the push space. */
-   if (state->bc250_dgc_nonuniform_pc & ~radv_dgc_push_map_inline(layout->push_constant_mask))
+   if (state->bc250_dgc_nonuniform_pc & ~radv_dgc_push_map_inline(layout->push_constant_mask)) {
+      *why = "push constants that change between sequences outside the inline push map";
       return false;
-   if (!p || state->qf != RADV_QUEUE_GENERAL || state->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+   }
+   if (!p || s->graphics_pipeline != radv_pipeline_to_graphics(p)) {
+      *why = "the generated commands pipeline is not the bound graphics pipeline";
+      return false;
+   }
+   if (state->qf != RADV_QUEUE_GENERAL || state->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        (state->vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) ||
-       (state->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
-       s->graphics_pipeline != radv_pipeline_to_graphics(p) || s->render.view_mask || state->gang.cs ||
-       s->render.vrs_att.iview || s->uses_vrs_attachment || s->force_vrs_per_vertex ||
+       (state->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
+      *why = "not a primary, unprotected, single-use-at-a-time command buffer of the general queue";
+      return false;
+   }
+   if (s->render.view_mask) {
+      *why = "multiview";
+      return false;
+   }
+   if (state->gang.cs) {
+      *why = "the command buffer has a gang command stream";
+      return false;
+   }
+   if (s->render.vrs_att.iview || s->uses_vrs_attachment || s->force_vrs_per_vertex ||
        device->force_vrs_enabled || s->dynamic.vk.fsr.fragment_size.width != 1 ||
        s->dynamic.vk.fsr.fragment_size.height != 1 ||
        s->dynamic.vk.fsr.combiner_ops[0] != VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR ||
-       s->dynamic.vk.fsr.combiner_ops[1] != VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR ||
-       s->active_pipeline_ace_queries || s->active_prims_xfb_queries || s->active_emulated_prims_xfb_queries ||
-       s->streamout.enabled_mask || device->sqtt.bo || device->utrace.context || device->bc250_timer.enabled ||
-       radv_bc250_chain_enabled(device) || device->bc250_split_batch_prep)
+       s->dynamic.vk.fsr.combiner_ops[1] != VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR) {
+      *why = "variable rate shading";
       return false;
+   }
+   if (s->active_pipeline_ace_queries || s->active_prims_xfb_queries || s->active_emulated_prims_xfb_queries ||
+       s->streamout.enabled_mask) {
+      *why = "an active ACE pipeline query, primitives query or transform feedback";
+      return false;
+   }
+   if (device->sqtt.bo || device->utrace.context || device->bc250_timer.enabled ||
+       radv_bc250_chain_enabled(device) || device->bc250_split_batch_prep) {
+      *why = "a trace, the mesh timer, the chain diagnostic or the split batch prepare is on";
+      return false;
+   }
    /* BD-288: a bound descriptor heap is accepted. Its address is application-owned, like a descriptor
     * buffer's, and bc250_dgc_capture() emits it into each captured draw (dirty_heaps below), as the
     * direct mesh route does for its compute producer (radv_bc250.c). */
    for (unsigned i = 0; i < MAX_BIND_POINTS; i++) {
-      if (state->descriptors[i].dynamic_offset_count)
+      if (state->descriptors[i].dynamic_offset_count) {
+         *why = "dynamic descriptor offsets";
          return false;
+      }
    }
    return true;
 }
@@ -712,17 +743,37 @@ bc250_dgc_capture(struct radv_cmd_buffer *owner, const struct radv_cmd_buffer *s
    return ok;
 }
 
+/* False when the route cannot record the execute; *why then names the check (bc250_dgc_state_valid). */
 static bool
 bc250_dgc_info_valid(const struct radv_cmd_buffer *cmd, const VkGeneratedCommandsInfoEXT *info,
-                     struct bc250_dgc_shape *shape)
+                     struct bc250_dgc_shape *shape, const char **why)
 {
    VK_FROM_HANDLE(radv_indirect_command_layout, layout, info->indirectCommandsLayout);
-   return !info->indirectExecutionSet && bc250_dgc_state_valid(cmd, info) &&
-      bc250_dgc_shape(layout, info->pNext, info->maxSequenceCount, info->maxDrawCount, shape) &&
-      info->preprocessSize >= shape->size && !(info->preprocessAddress & 255) &&
-      (info->preprocessAddress >> 32) == radv_device_physical(radv_cmd_buffer_device(cmd))->info.address32_hi &&
-      (uint64_t)(uint32_t)info->preprocessAddress + shape->size <= (1ull << 32) &&
-      info->indirectAddressSize >= (uint64_t)layout->vk.stride * info->maxSequenceCount;
+   if (info->indirectExecutionSet) {
+      *why = "indirect execution set";
+      return false;
+   }
+   if (!bc250_dgc_state_valid(cmd, info, why))
+      return false;
+   if (!bc250_dgc_shape(layout, info->pNext, info->maxSequenceCount, info->maxDrawCount, shape)) {
+      *why = "indirect commands layout or sequence count outside the DGC route";
+      return false;
+   }
+   if (info->preprocessSize < shape->size) {
+      *why = "preprocess buffer smaller than the sequences";
+      return false;
+   }
+   if ((info->preprocessAddress & 255) ||
+       (info->preprocessAddress >> 32) != radv_device_physical(radv_cmd_buffer_device(cmd))->info.address32_hi ||
+       (uint64_t)(uint32_t)info->preprocessAddress + shape->size > (1ull << 32)) {
+      *why = "preprocess address not 256-byte aligned or not in the 32-bit window";
+      return false;
+   }
+   if (info->indirectAddressSize < (uint64_t)layout->vk.stride * info->maxSequenceCount) {
+      *why = "indirect buffer smaller than the sequences";
+      return false;
+   }
+   return true;
 }
 
 static void
@@ -730,16 +781,18 @@ bc250_dgc_prepare(struct radv_cmd_buffer *cmd, const VkGeneratedCommandsInfoEXT 
                   struct radv_cmd_buffer *state, struct bc250_dgc_program **program_out)
 {
    struct bc250_dgc_shape shape;
-   if (!bc250_dgc_info_valid(state, info, &shape) || cmd->qf != RADV_QUEUE_GENERAL ||
+   const char *why = NULL;
+   if (!bc250_dgc_info_valid(state, info, &shape, &why) || cmd->qf != RADV_QUEUE_GENERAL ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
-      vk_command_buffer_set_error(&cmd->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd, RADV_BC250_CMD_REFUSED,
+                            why ? why : "preprocess command buffer not a primary of the general queue");
       return;
    }
    if (!info->maxSequenceCount)
       return;
    uint8_t *snapshot = calloc(1, shape.size);
    if (!snapshot) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      radv_bc250_cmd_refuse(cmd, VK_ERROR_OUT_OF_HOST_MEMORY, "host allocation of the sequence snapshot");
       return;
    }
    bool ok = true;
@@ -747,7 +800,7 @@ bc250_dgc_prepare(struct radv_cmd_buffer *cmd, const VkGeneratedCommandsInfoEXT 
       ok = bc250_dgc_capture(cmd, state, info, &shape, seq, snapshot + (uint64_t)seq * shape.stride);
    if (!ok) {
       free(snapshot);
-      vk_command_buffer_set_error(&cmd->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd, RADV_BC250_CMD_REFUSED, "a sequence capture failed");
       return;
    }
    /* The sites come from the captured EVENT_WRITE headers, so the program is built before they
@@ -755,7 +808,7 @@ bc250_dgc_prepare(struct radv_cmd_buffer *cmd, const VkGeneratedCommandsInfoEXT 
    struct bc250_dgc_program *program = bc250_dgc_build_program(info, &shape, snapshot);
    if (!program) {
       free(snapshot);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      radv_bc250_cmd_refuse(cmd, VK_ERROR_OUT_OF_HOST_MEMORY, "host allocation of the query site program");
       return;
    }
    /* BD-288: upload a query-neutral program (see bc250_dgc_write_query_sites()). */
@@ -765,7 +818,7 @@ bc250_dgc_prepare(struct radv_cmd_buffer *cmd, const VkGeneratedCommandsInfoEXT 
    if (!radv_cmd_buffer_upload_data(cmd, shape.size, 4, snapshot, &source)) {
       free(snapshot);
       free(program);
-      vk_command_buffer_set_error(&cmd->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd, RADV_BC250_CMD_REFUSED, "upload of the sequence snapshot");
       return;
    }
    VK_FROM_HANDLE(radv_indirect_command_layout, layout, info->indirectCommandsLayout);
@@ -827,8 +880,9 @@ void
 radv_bc250_dgc_execute(struct radv_cmd_buffer *cmd, VkBool32 preprocessed, const VkGeneratedCommandsInfoEXT *info)
 {
    struct bc250_dgc_shape shape;
-   if (!bc250_dgc_info_valid(cmd, info, &shape)) {
-      vk_command_buffer_set_error(&cmd->vk, RADV_BC250_CMD_REFUSED);
+   const char *why = NULL;
+   if (!bc250_dgc_info_valid(cmd, info, &shape, &why)) {
+      radv_bc250_cmd_refuse(cmd, RADV_BC250_CMD_REFUSED, why);
       return;
    }
    if (!info->maxSequenceCount)
@@ -837,7 +891,8 @@ radv_bc250_dgc_execute(struct radv_cmd_buffer *cmd, VkBool32 preprocessed, const
    if (!preprocessed)
       bc250_dgc_prepare(cmd, info, cmd, &program);
    else if (!(program = bc250_dgc_program_from_state(cmd, info, &shape)))
-      vk_command_buffer_set_error(&cmd->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd, RADV_BC250_CMD_REFUSED,
+                            "the query site program of the preprocessed sequences could not be built");
    if (vk_command_buffer_has_error(&cmd->vk)) {
       free(program);
       return;
@@ -882,7 +937,7 @@ radv_bc250_dgc_execute(struct radv_cmd_buffer *cmd, VkBool32 preprocessed, const
    radv_emit_cache_flush(cmd, false);
    if (!bc250_dgc_program_matches(info, &shape, program)) {
       free(program);
-      vk_command_buffer_set_error(&cmd->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd, RADV_BC250_CMD_REFUSED, "the query site program does not match the sequences");
       return;
    }
    /* Query sites change only inside a native pipeline-statistics scope; elsewhere the neutral
@@ -892,7 +947,7 @@ radv_bc250_dgc_execute(struct radv_cmd_buffer *cmd, VkBool32 preprocessed, const
    if (native_stats && !bc250_dgc_write_query_sites(cmd, info, program, true, packets)) {
       if (packets) fclose(packets);
       free(program);
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      radv_bc250_cmd_refuse(cmd, VK_ERROR_OUT_OF_DEVICE_MEMORY, "the query sites could not be written");
       return;
    }
    cmd->state.flush_bits |= AC_BARRIER_WB_L2 | AC_BARRIER_INV_L2;
@@ -914,7 +969,7 @@ radv_bc250_dgc_execute(struct radv_cmd_buffer *cmd, VkBool32 preprocessed, const
    if (packets) fclose(packets);
    free(program);
    if (!restored) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      radv_bc250_cmd_refuse(cmd, VK_ERROR_OUT_OF_DEVICE_MEMORY, "the query sites could not be restored");
       return;
    }
    /* Captured helper dispatches and indirect draws change tracked registers.

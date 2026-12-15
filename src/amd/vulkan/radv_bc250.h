@@ -205,6 +205,31 @@ radv_bc250_release_store(int *flag, int value)
  * as fatal. Capability-level refusals (pipeline creation, layout creation) keep their own codes. */
 #define RADV_BC250_CMD_REFUSED VK_ERROR_OUT_OF_DEVICE_MEMORY
 
+/* A command buffer that a BC-250 route fails makes vkEndCommandBuffer return the error and nothing else: no check is
+ * named, and vkd3d-proton writes no line of it in the release flavour. So a site that fails a command buffer does it
+ * through radv_bc250_cmd_refuse, and the first failure of a recording writes one amdgpu-wddm line
+ * (radv_bc250_refusal.c):
+ *    radv/bc250: command buffer <pointer> refused: site=<function> reason=<check> result=<VkResult>
+ * A later failure of the same recording writes nothing, because the first one decides the result. One site writes at
+ * most RADV_BC250_REFUSAL_LINES lines in a process, then one line that says so; each site has its own count, so a
+ * site that refuses often does not hide another one.
+ * Cost: nothing on a path that does not fail. A failure costs one predictable branch on
+ * radv_bc250_device_env::refusal_lines when the process has no amdgpu-wddm log stream, and then
+ * vk_command_buffer_set_error with the file and line of the site, as before. */
+#define RADV_BC250_REFUSAL_LINES 16
+struct vk_command_buffer;
+void radv_bc250_refusal_note(const struct vk_command_buffer *cmd, uint32_t *site_lines, VkResult result,
+                             const char *site, const char *reason);
+#define radv_bc250_cmd_refuse(cmd_buffer, result, reason)                                                            \
+   do {                                                                                                               \
+      static uint32_t radv_bc250_refusal_site_lines;                                                                  \
+      const VkResult radv_bc250_refusal_result = (result);                                                            \
+      if (unlikely(radv_cmd_buffer_device(cmd_buffer)->bc250_env.refusal_lines))                                      \
+         radv_bc250_refusal_note(&(cmd_buffer)->vk, &radv_bc250_refusal_site_lines, radv_bc250_refusal_result,        \
+                                 __func__, (reason));                                                                 \
+      vk_command_buffer_set_error(&(cmd_buffer)->vk, radv_bc250_refusal_result);                                      \
+   } while (0)
+
 /* Thread-local storage. MSVC has no __thread; our ICD is built with cl.exe. */
 #if defined(_MSC_VER)
 #define RADV_BC250_THREAD __declspec(thread)

@@ -7,6 +7,8 @@
  * 2. A second refusal of the same recording writes nothing: the first one decides the result.
  * 3. A site writes at most 16 lines in a process, then one line that says so, then nothing.
  * 4. Another site has its own budget.
+ * 5. With no amdgpu-wddm log stream (radv_bc250_device_env::refusal_lines false) a refusal writes nothing and the
+ *    command buffer still fails.
  * A test executable keeps its stderr, and stderr is the stream of the amdgpu-wddm lines in such a process
  * (u_amdgpu_wddm_stdio.c), so the test points file descriptor 2 at a file and reads the file back.
  */
@@ -185,6 +187,20 @@ test_other_site(void)
    free(cmd);
 }
 
+static void
+test_no_stream(void)
+{
+   device->bc250_env.refusal_lines = false;
+   struct radv_cmd_buffer *cmd = fake_cmd_buffer();
+   capture_begin();
+   refuse_split(cmd);
+   const char *text = capture_end();
+   CHECK(cmd->vk.record_result == RADV_BC250_CMD_REFUSED);
+   CHECK(count_text(text, "radv/bc250: ") == 0);
+   device->bc250_env.refusal_lines = true;
+   free(cmd);
+}
+
 int
 main(void)
 {
@@ -192,10 +208,13 @@ main(void)
    device = calloc(1, sizeof(*device));
    device->vk.physical = &pdev->vk;
    radv_bc250_device_env_init(device, pdev);
+   /* A test executable keeps its stderr as the stream of the amdgpu-wddm lines. */
+   CHECK(device->bc250_env.refusal_lines);
 
    test_first_refusal_line();
    test_site_budget();
    test_other_site();
+   test_no_stream();
 
    if (failures) {
       fprintf(stderr, "radv_bc250_refusal_test: %u/%u checks failed\n", failures, checks);

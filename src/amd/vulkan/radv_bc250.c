@@ -26,6 +26,7 @@
 #include "vk_render_pass.h"
 #include "vk_shader_module.h"
 
+#include "util/amdgpu_wddm_stdio.h"
 #include "util/detect_os.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
@@ -166,6 +167,7 @@ radv_bc250_device_env_init(struct radv_device *device, const struct radv_physica
 #else
    env->no_producer_pfp_sync = false;
 #endif
+   env->refusal_lines = amdgpu_wddm_log_stream() != NULL;
    simple_mtx_init(&device->bc250_task_witness_mtx, mtx_plain);
    device->bc250_task_witness_armed = env->task_witness ? env->task_witness_draws : 0;
 #ifdef AMDGPU_WDDM_LAB_FLAVOUR
@@ -6972,7 +6974,8 @@ bc250_emit_indirect_chunk(struct radv_cmd_buffer *cmd_buffer, struct radv_graphi
       /* Never allow a conditional region to span IB chains. On unexpected
        * growth, reject recording rather than submitting an invalid region. */
       if (conditional_buf != cs->buf || cs->cdw - conditional_start - 5 >= 16384) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_UNKNOWN);
+         radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_UNKNOWN,
+                               "a conditional region of an indirect chunk crosses an IB chain or is over 16383 dwords");
          return;
       }
       conditional_buf[conditional_start + 4] = cs->cdw - conditional_start - 5;
@@ -7017,7 +7020,7 @@ bc250_alloc_scratch(struct radv_cmd_buffer *cmd_buffer, unsigned bytes,
    const unsigned allocation_size = arena ? 65536 : bytes;
    struct radv_linear_suballoc_buffer *up = calloc(1, sizeof(*up));
    if (!up) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY, "host allocation of a scratch record");
       return false;
    }
    VkResult result = radv_bo_create(device, &cmd_buffer->vk.base, allocation_size, 4096,
@@ -7027,14 +7030,14 @@ bc250_alloc_scratch(struct radv_cmd_buffer *cmd_buffer, unsigned bytes,
       RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &up->bo);
    if (result != VK_SUCCESS) {
       free(up);
-      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+      radv_bc250_cmd_refuse(cmd_buffer, result, "creation of a scratch buffer");
       return false;
    }
    up->cpu_map = radv_buffer_map(device->ws, up->bo);
    if (!up->cpu_map) {
       radv_bo_destroy(device, &cmd_buffer->vk.base, up->bo);
       free(up);
-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY, "CPU map of a scratch buffer");
       return false;
    }
    up->size = allocation_size;
@@ -7390,7 +7393,8 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
     * access, was never part of the defect, and keeps working, so a latch does not take mesh shaders
     * away as well. The test is the one bc250_prepare_task refused creation on. */
    if (pipeline->bc250_task_app && radv_bc250_task_latched_off()) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                            "application task stage after the hybrid-task latch (BD-119)");
       return;
    }
    /* Armed on the direct route only, the one the D3D12 DispatchMesh witness takes. The chunked and
@@ -7426,7 +7430,8 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
       /* Direct draws may exceed one chunk; the dispatch is split into
        * sequential producer/mesh sequences that share bounded scratch. */
       if (total > BC250_MAX_TASK_TOTAL) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+         radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                               "direct task draw over BC250_MAX_TASK_TOTAL workgroups");
          return;
       }
       if (total > BC250_TASK_CHUNK)
@@ -7570,7 +7575,8 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
          device->ws->cs_execute_secondary(cs, (*task_tail)->b, true);
          if (conditional_buf != cs->buf || cs->cdw - conditional_start - 5 > 1000 ||
              cs->cdw == conditional_start + 5) {
-            vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_UNKNOWN);
+            radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_UNKNOWN,
+                                  "a conditional task chunk crosses an IB chain, is over 1000 dwords or is empty");
             return;
          }
          conditional_buf[conditional_start + 4] = cs->cdw - conditional_start - 5;
@@ -7677,7 +7683,8 @@ radv_bc250_draw_task_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_t addre
    /* Mesh indirect records are bounded by maxDrawIndirectCount, independently of the EXT_multi_draw
     * maxMultiDrawCount property; a count variant's maxDrawCount is clamped (radv_bc250_indirect.h). */
    if (!radv_bc250_indirect_records(draw_count, count_address != 0, &draw_count)) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                            "draw count over maxDrawIndirectCount with no count buffer");
       return;
    }
    uint64_t scratch_address = 0;
@@ -7870,7 +7877,7 @@ bc250_split_batch_append(struct radv_cmd_buffer *cmd_buffer, const struct bc250_
       VkPipelineLayout layout;
       VkResult result = bc250_split_batch_pipeline(device, &pipeline, &layout);
       if (result != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, result);
+         radv_bc250_cmd_refuse(cmd_buffer, result, "creation of the split batch pipeline");
          return false;
       }
       uint64_t va;
@@ -8051,7 +8058,8 @@ radv_bc250_draw_split_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_t inpu
       return;
    /* A count variant's maxDrawCount above maxDrawIndirectCount is clamped (radv_bc250_indirect.h). */
    if (!radv_bc250_indirect_records(records, count != 0, &records)) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, RADV_BC250_CMD_REFUSED);
+      radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
+                            "draw count over maxDrawIndirectCount with no count buffer");
       return;
    }
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
@@ -8253,7 +8261,7 @@ radv_bc250_draw_merge_indirect(struct radv_cmd_buffer *cmd_buffer, unsigned merg
       VkPipelineLayout layout;
       VkResult result = bc250_merge_prep_pipeline(device, &pipeline, &layout);
       if (result != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, result);
+         radv_bc250_cmd_refuse(cmd_buffer, result, "creation of the merge prepare pipeline");
          return;
       }
       void *mapped;
@@ -9008,7 +9016,8 @@ bc250_idx_batch_open(struct radv_cmd_buffer *cmd_buffer)
    const unsigned call_dw = cmd_buffer->cs->b->cdw;
    device->ws->cs_execute_ib(cmd_buffer->cs->b, NULL, va, BC250_IDX_BATCH_DW, false);
    if (cmd_buffer->cs->b->cdw != call_dw + 4) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                            "the index batch call is not one 4-dword packet");
       return false;
    }
    cmd_buffer->bc250_idx_batch_size = cmd_buffer->cs->b->buf + call_dw + 3;
@@ -9079,7 +9088,8 @@ radv_bc250_idx_batch_close(struct radv_cmd_buffer *cmd_buffer, bool discard)
          }
       } else {
          bc250_idx_nop_fill(body, cap);
-         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                               "the index batch chained or is over its capacity at close");
       }
       if (BC250_GETENV(BC250_IDX_TRACE))
          fprintf(stderr, "BC250 IDX BATCH: close dw=%u of %u unchained=%u exec_dw=%u flags=0x%x trim=%u "
@@ -9169,7 +9179,8 @@ bc250_idx_setup_promote(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics
    const uint32_t end = cmd_buffer->bc250_idx_setup_end_dw;
    if (side != cmd_buffer->bc250_idx_batch || side->b->buf != cmd_buffer->bc250_idx_batch_buf ||
        begin >= end || end > side->b->cdw) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                            "the index setup to promote is not in the open index batch");
       return false;
    }
    const uint32_t tail_dw = side->b->cdw - end;
@@ -9189,7 +9200,8 @@ bc250_idx_setup_promote(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics
    const uint32_t replacement_end = side->b->cdw;
    if (side->b->buf != cmd_buffer->bc250_idx_batch_buf ||
        replacement_end + tail_dw + BC250_IDX_PASS_DW > cmd_buffer->bc250_idx_batch_capacity) {
-      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                            "the promoted index setup chained or is over the index batch capacity");
       return false;
    }
    memcpy(side->b->buf + replacement_end, cmd_buffer->bc250_idx_batch_body, tail_dw * 4);
