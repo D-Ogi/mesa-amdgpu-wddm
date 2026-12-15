@@ -130,6 +130,10 @@ struct radv_wddm2_winsys {
       uint64_t gather_busy;       /* gather slots whose job had not retired at their reuse (BD-254) */
       uint64_t gather_spares;     /* of them, the BO kept as a spare until its job retires */
       uint64_t gather_dropped;    /* of them, the BO released at once because the spares were full */
+      /* BD-207: submissions above the IB_SIZE field sent as several IB1s, the IB1s they took, and those
+       * refused before the kernel saw a part: no split at command buffer boundaries fits, or the gather
+       * BO of a part could not be made. */
+      uint64_t splits, split_parts, split_refused;
    } submit_stats;
 
    uint32_t adapter_h;
@@ -259,7 +263,7 @@ struct radv_wddm2_winsys {
       uint32_t lines;      /* summaries written */
       /* The counters of the last lines written, in the order radv_wddm2_bo.c collects them. */
       uint64_t deferred_snapshot[64];
-      uint64_t submit_snapshot[16];
+      uint64_t submit_snapshot[24];
    } summary;
 
    /* BC250_DRAW_STATS=1: the RADV_DRAW_STATS counters of every command buffer ended since the winsys was

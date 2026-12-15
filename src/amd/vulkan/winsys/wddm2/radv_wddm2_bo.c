@@ -2561,6 +2561,7 @@ struct radv_wddm2_summary_submit {
    uint64_t submits, progress_separate, progress_merged, signal_calls, signal_objects;
    uint64_t wait_objects, wait_dropped, wait_calls, wait_skipped, gather_busy, gather_spares, gather_dropped;
    uint64_t progress_gpu, kernel_queues, progress_repairs, progress_repairs_failed;
+   uint64_t splits, split_parts, split_refused;
 };
 
 _Static_assert(sizeof(struct radv_wddm2_summary_deferred) <= sizeof(((struct radv_wddm2_winsys *)0)->summary.deferred_snapshot),
@@ -2659,6 +2660,9 @@ radv_wddm2_summary_write(struct radv_wddm2_winsys *ws, uint64_t now, uint64_t du
       .kernel_queues = p_atomic_read(&ws->submit_stats.kernel_queues),
       .progress_repairs = p_atomic_read(&ws->submit_stats.progress_repairs),
       .progress_repairs_failed = p_atomic_read(&ws->submit_stats.progress_repairs_failed),
+      .splits = p_atomic_read(&ws->submit_stats.splits),
+      .split_parts = p_atomic_read(&ws->submit_stats.split_parts),
+      .split_refused = p_atomic_read(&ws->submit_stats.split_refused),
    };
 
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
@@ -2720,13 +2724,15 @@ radv_wddm2_summary_write(struct radv_wddm2_winsys *ws, uint64_t now, uint64_t du
                                   " wait_skipped=%" PRIu64 " gather_slots=%u gather_busy=%" PRIu64
                                   " gather_spares=%" PRIu64 " gather_dropped=%" PRIu64 " coalesce=%s"
                                   " progress_fence=%s progress_gpu=%" PRIu64 " kernel_queues=%" PRIu64
-                                  " progress_repairs=%" PRIu64 " progress_repairs_failed=%" PRIu64,
+                                  " progress_repairs=%" PRIu64 " progress_repairs_failed=%" PRIu64
+                                  " splits=%" PRIu64 " split_parts=%" PRIu64 " split_refused=%" PRIu64,
                                   tag, t, s.submits, s.progress_separate, s.progress_merged, s.signal_calls,
                                   s.signal_objects, s.wait_objects, s.wait_dropped, s.wait_calls, s.wait_skipped,
                                   ws->bc250_gather_slots, s.gather_busy, s.gather_spares, s.gather_dropped,
                                   radv_wddm2_coalesce_name(ws),
                                   ws->bc250_progress_gpu ? "gpu" : "kernel", s.progress_gpu, s.kernel_queues,
-                                  s.progress_repairs, s.progress_repairs_failed);
+                                  s.progress_repairs, s.progress_repairs_failed, s.splits, s.split_parts,
+                                  s.split_refused);
          memcpy(ws->summary.submit_snapshot, &s, sizeof(s));
       }
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)

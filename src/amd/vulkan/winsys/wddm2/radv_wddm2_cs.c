@@ -1388,13 +1388,20 @@ radv_wddm2_submit_add_queue(struct radv_wddm2_ctx *ctx, struct submit_pdd_writer
    radv_wddm2_cs_submit_add_ibs(ctx, pdd, submit, queue->hw_ip, first_ib);
 }
 
-/* A chained CS is one IB: the CP follows the rest. An unchained CS is every piece, in order.
- * A NULL output counts the complete submission before allocating its collection.
+/* A chained CS is one IB: the CP follows the rest. An unchained CS is every piece, in order. */
+static unsigned
+bc250_cs_ibs(const struct radv_winsys_cs *cs)
+{
+   return cs->chain_ib ? 1 : cs->num_ib_buffers;
+}
+
+/* The IBs of a CS, in order (bc250_cs_ibs). A NULL output counts the complete submission before allocating its
+ * collection.
  */
 static bool
 bc250_collect_cs(struct radv_winsys_cs *cs, struct bc250_submit_ib *out, unsigned *n, unsigned cap)
 {
-   unsigned count = cs->chain_ib ? 1 : cs->num_ib_buffers;
+   unsigned count = bc250_cs_ibs(cs);
    unsigned i;
    if (*n > cap || count > cap - *n) {
       amdgpu_wddm_log("bc250: gather IB limit used=%u add=%u cap=%u\n", *n, count, cap);
@@ -1438,6 +1445,19 @@ bc250_collect_submit(const struct radv_winsys_submit_info *submit,
    if (!bc250_collect_array(submit->postamble_cs, submit->postamble_count, ibs, n, cap))
       return false;
    return true;
+}
+
+/* BD-207: the IBs that bc250_collect_submit puts in for CS i of the submission, its preambles first: the unit
+ * that a split never cuts. */
+static unsigned
+bc250_unit_ibs(const struct radv_winsys_submit_info *submit, unsigned i)
+{
+   struct ac_cmdbuf **preambles = i ? submit->continue_preamble_cs : submit->initial_preamble_cs;
+   const unsigned preamble_count = i ? submit->continue_preamble_count : submit->initial_preamble_count;
+   unsigned count = bc250_cs_ibs(radv_winsys_cs(submit->cs_array[i]));
+   for (unsigned p = 0; p < preamble_count; p++)
+      count += bc250_cs_ibs(radv_winsys_cs(preambles[p]));
+   return count;
 }
 
 /* Whether the CP may run this IB as an IB2 called from the gather slot: it calls no IB2
@@ -1523,6 +1543,11 @@ bc250_emit_progress_write(uint8_t *dst, uint64_t va, uint64_t value)
  * gather slot, a single IB and an empty submission too: the stream is called as an IB2 (or copied
  * when it calls one itself), then the padding, then the write as the IB1's last packet. 0 keeps the
  * IB1 as before.
+ *
+ * The IB1 of a submission holds at most the IB_SIZE field of INDIRECT_BUFFER, 0xFFFFF dwords. Above it the
+ * submission goes to the kernel as several IB1s, one SubmitCommand each, split where a CS starts, as the
+ * amdgpu winsys splits a submission into several kernel submissions (BD-207, bc250_submit_split). At or
+ * below it nothing changes: one IB1, one slot, one SubmitCommand.
  */
 static void
 bc250_collect_written_primaries(const struct radv_winsys_submit_info *submit, D3DKMT_SUBMITCOMMAND *cmd)
@@ -1552,21 +1577,423 @@ bc250_collect_written_primaries(const struct radv_winsys_submit_info *submit, D3
    }
 }
 
+/* Whether IB s goes into the IB1 as its copy, not as an IB2 call. */
+static bool
+bc250_ib_copied(const struct bc250_submit_ib *s, bool copy_all)
+{
+   return copy_all || !bc250_ib2_callable(s);
+}
+
+/* What a run of IBs adds to an IB1: dwords, IB2 calls, copies, and the copies that call an IB2 themselves. */
+struct bc250_share {
+   uint64_t dw;
+   unsigned calls, copies, nested;
+};
+
+/* Adds IB s to share: its copy, a four-dword IB2 call, or nothing (an empty IB that is not copied), counted
+ * as the IB1 loop of radv_wddm2_bc250_submit counts it. The caller checked that the IB lies inside its BO. */
+static void
+bc250_share_add(struct bc250_share *share, const struct bc250_submit_ib *s, bool copy_all)
+{
+   if (!copy_all && !s->ib.cdw)
+      return;
+   if (bc250_ib_copied(s, copy_all)) {
+      share->dw += s->ib.cdw;
+      share->copies++;
+      share->nested += s->calls_ib2;
+   } else {
+      share->dw += 4;
+      share->calls++;
+   }
+}
+
+/* An IB1 of body dwords with its padding. The IB1 ends on the IB padding of the GFX queue, as every RADV IB
+ * does, when it calls IB2s or ends with the progress write (padded): copied IBs are already padded, four-dword
+ * calls may leave half a unit (the progress write is 8 dwords). */
+static uint64_t
+bc250_ib1_padded(uint64_t body, bool padded, uint32_t pad_mask, unsigned *pad)
+{
+   const unsigned p = padded ? (unsigned)((pad_mask + 1u - (body & pad_mask)) & pad_mask) : 0;
+   if (pad)
+      *pad = p;
+   return body + p;
+}
+
+/* Writes the IBs [first, end) of the collection at dst, each as its copy or as an IB2 call (bc250_ib_share),
+ * and returns the end of what it wrote. */
+static uint8_t *
+bc250_emit_ibs(struct radv_wddm2_winsys *ws, const struct bc250_submit_ib *ibs, unsigned first, unsigned end,
+               bool copy_all, uint8_t *dst)
+{
+   for (unsigned i = first; i < end; i++) {
+      const struct radv_winsys_ib *ib = &ibs[i].ib;
+      if (!copy_all && !ib->cdw)
+         continue;
+      if (bc250_ib_copied(&ibs[i], copy_all)) {
+         /* Checked by the caller; the mapping is the BO's persistent one. */
+         memcpy(dst, bc250_ib_bytes(ws, ib), ib->cdw * 4);
+         dst += ib->cdw * 4;
+      } else {
+         /* IB2: header, IB_BASE_LO, IB_BASE_HI, IB_SIZE. No CHAIN and no VMID, as RADV's
+          * IB2 for secondaries (radv_winsys_cs_emit_secondary_ib2); the CP runs it at the
+          * IB1's VMID, which the KMD put on the ring. */
+         const uint32_t packet[4] = {
+            PKT3(PKT3_INDIRECT_BUFFER, 2, 0),
+            (uint32_t)ib->va,
+            (uint32_t)(ib->va >> 32),
+            S_3F3_IB_SIZE(ib->cdw),
+         };
+         memcpy(dst, packet, sizeof(packet));
+         dst += sizeof(packet);
+      }
+   }
+   return dst;
+}
+
+/* Ends the IB1 at dst: pad dwords of padding, then the write of progress_value when it is nonzero. */
+static void
+bc250_emit_tail(const struct radv_wddm2_queue *queue, uint8_t *dst, unsigned pad, uint64_t progress_value)
+{
+   if (pad == 1) {
+      const uint32_t nop = PKT3_NOP_PAD;
+      memcpy(dst, &nop, 4);
+   } else if (pad > 1) {
+      const uint32_t nop = PKT3(PKT3_NOP, pad - 2, 0);
+      memcpy(dst, &nop, 4);
+      memset(dst + 4, 0, (pad - 1) * 4);
+   }
+   dst += pad * 4u;
+   /* The last packet of the IB1, after every call, copy and the padding: the work of the whole
+    * submission precedes the write, and once the CP has parsed it there is nothing left to fetch from
+    * this slot or from the streams it called. A progress value seen on the CPU therefore also means
+    * the CP is done with the slot's bytes, which the slot's reuse relies on, as it did on the kernel
+    * signal queued after the IB1. */
+   if (progress_value)
+      bc250_emit_progress_write(dst, queue->bc250_progress_va, progress_value);
+}
+
+/* The gather BO of slot holds at least bytes: the BO it has, or a new one in its place. */
+static NTSTATUS
+bc250_gather_reserve(struct radv_wddm2_winsys *ws, struct bc250_gather_slot *slot, uint32_t bytes, unsigned n,
+                     unsigned calls, unsigned copies)
+{
+   if (slot->bo && slot->bo->size >= bytes)
+      return STATUS_SUCCESS;
+   struct radeon_winsys_bo *replacement = NULL;
+   uint64_t capacity = align64(bytes, 4096);
+   VkResult result = ws->base.buffer_create(&ws->base, capacity, 4096, RADEON_DOMAIN_GTT,
+                                            RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
+                                               RADEON_FLAG_INTERNAL,
+                                            0, 0, NULL, &replacement);
+   if (result != VK_SUCCESS)
+      return STATUS_NO_MEMORY;
+   uint8_t *mapping = ws->base.buffer_map(&ws->base, replacement, false, NULL);
+   if (!mapping) {
+      ws->base.buffer_destroy(&ws->base, replacement);
+      return STATUS_NO_MEMORY;
+   }
+   if (slot->bo)
+      ws->base.buffer_destroy(&ws->base, slot->bo);
+   slot->bo = replacement;
+   slot->map = mapping;
+   amdgpu_wddm_log("bc250: gather capacity=%" PRIu64 " bytes required=%u ibs=%u calls=%u copies=%u\n",
+                   capacity, bytes, n, calls, copies);
+   return STATUS_SUCCESS;
+}
+
+/* BD-288: the measured size of the largest IB1 against the field. One line per new maximum. */
+static void
+bc250_gather_max(struct radv_wddm2_queue *queue, uint64_t dw, unsigned n, unsigned calls, unsigned copies,
+                 unsigned nested)
+{
+   if (dw <= queue->bc250_gather_max_dw)
+      return;
+   queue->bc250_gather_max_dw = dw;
+   amdgpu_wddm_log("bc250: gather max=%" PRIu64 " dwords of %u ibs=%u calls=%u copies=%u nested=%u\n", dw,
+                   G_3F3_IB_SIZE(UINT32_MAX), n, calls, copies, nested);
+}
+
+/* One SubmitCommand: the IB1 of bytes at va, with its BC2S blob, on the queue's context. primaries is the
+ * submission whose written primaries the call names (the last IB1 of a split names them, the others NULL). */
+static NTSTATUS
+bc250_submit_ib1(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue, uint64_t va, uint32_t bytes,
+                 unsigned n, const struct radv_winsys_submit_info *primaries)
+{
+   struct bc250_submit_blob blob;
+   D3DKMT_SUBMITCOMMAND cmd;
+   memset(&blob, 0, sizeof(blob));
+   _Static_assert(offsetof(struct bc250_submit_blob, ib) == 40, "BC2S prefix is 40 bytes");
+   _Static_assert(sizeof(struct bc250_ib_blob) == 32, "BC2S ib is 32 bytes");
+   blob.magic = BC250_SUBMIT_MAGIC;
+   blob.version = 1;
+   blob.num_ibs = 1;
+   /* bc250kmd runs a BC2S blob only on the node of its IP: GFX on node 0, COMPUTE on node 2. */
+   blob.ip_type = queue->hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
+   blob.size = 40 + sizeof(struct bc250_ib_blob);
+   blob.ib[0].va_start = va;
+   blob.ib[0].ib_bytes = bytes;
+   blob.ib[0].ip_type = blob.ip_type;
+
+   memset(&cmd, 0, sizeof(cmd));
+   cmd.Commands = va;
+   cmd.CommandLength = bytes;
+   cmd.pPrivateDriverData = &blob;
+   cmd.PrivateDriverDataSize = blob.size;
+   cmd.BroadcastContextCount = 1;
+   cmd.BroadcastContext[0] = queue->context_h;
+   if (primaries && p_atomic_read(&ws->host_primary_count) > 0)
+      bc250_collect_written_primaries(primaries, &cmd);
+   /* Write-combined stores sit in the WC buffers until a fence. The syscall drains them
+    * too; this one makes the order obvious.
+    */
+   _mm_sfence();
+   const NTSTATUS status = BC250_WDDM_CALL(&ws->host, SubmitCommand, &cmd);
+   if (!NT_SUCCESS(status))
+      amdgpu_wddm_log("bc250: SubmitCommand 0x%X (%u ibs packed, %u bytes)\n", status, n, bytes);
+   return status;
+}
+
+/* BC250_TRACE_SUBMITS: the IB1 that SubmitCommand took and its first dwords (dw, NULL if not mapped); for a
+ * gather IB1, what it holds, and the slices of the preamble and the main CS when it is their copy. */
+static void
+bc250_trace_ib1(uint64_t va, uint32_t bytes, unsigned n, const uint32_t *dw, bool direct, unsigned calls,
+                unsigned copies, bool with_write)
+{
+   amdgpu_wddm_log("bc250: SubmitCommand ib 0x%" PRIx64 " %u bytes (from %u) %08x %08x %08x %08x\n",
+           va, bytes, n,
+           dw ? dw[0] : 0, dw && bytes >= 8 ? dw[1] : 0,
+           dw && bytes >= 12 ? dw[2] : 0, dw && bytes >= 16 ? dw[3] : 0);
+   if (!direct)
+      amdgpu_wddm_log("bc250: IB1 holds %u IB2 calls and %u copied IBs%s\n", calls, copies,
+              with_write ? " and the progress write" : "");
+   /* Slices of the unclamped preamble and the main CS, when the IB1 is their copy. 163 is
+    * the first ACQUIRE_MEM, 176 the main IB, 216 the dispatch. */
+   if (calls)
+      dw = NULL;
+   if (dw && bytes >= 176u * 4u) {
+      amdgpu_wddm_log("bc250: IB +158 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+              dw[158], dw[159], dw[160], dw[161], dw[162], dw[163], dw[164], dw[165]);
+      amdgpu_wddm_log("bc250: IB +166 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+              dw[166], dw[167], dw[168], dw[169], dw[170], dw[171], dw[172], dw[173]);
+      amdgpu_wddm_log("bc250: IB +174 %08x %08x\n", dw[174], dw[175]);
+   }
+   if (dw && bytes >= 216u * 4u) {
+      amdgpu_wddm_log("bc250: IB +176 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+              dw[176], dw[177], dw[178], dw[179], dw[180], dw[181], dw[182], dw[183]);
+      amdgpu_wddm_log("bc250: IB +184 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+              dw[184], dw[185], dw[186], dw[187], dw[188], dw[189], dw[190], dw[191]);
+      amdgpu_wddm_log("bc250: IB +192 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+              dw[192], dw[193], dw[194], dw[195], dw[196], dw[197], dw[198], dw[199]);
+      amdgpu_wddm_log("bc250: IB +200 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+              dw[200], dw[201], dw[202], dw[203], dw[204], dw[205], dw[206], dw[207]);
+      amdgpu_wddm_log("bc250: IB +208 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+              dw[208], dw[209], dw[210], dw[211], dw[212], dw[213], dw[214], dw[215]);
+   }
+   if (dw && bytes >= 240u * 4u) {
+      amdgpu_wddm_log("bc250: IB +216 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+              dw[216], dw[217], dw[218], dw[219], dw[220], dw[221], dw[222], dw[223]);
+      amdgpu_wddm_log("bc250: IB +224 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+              dw[224], dw[225], dw[226], dw[227], dw[228], dw[229], dw[230], dw[231]);
+      amdgpu_wddm_log("bc250: IB +232 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+              dw[232], dw[233], dw[234], dw[235], dw[236], dw[237], dw[238], dw[239]);
+   }
+}
+
+/* BD-207: the lines of a split and of a refused split, 16 per process. The 17th says that only the counters
+ * (submit_stats splits, split_parts, split_refused) go on. */
+#define BC250_SPLIT_LINES 16u
+static uint32_t bc250_split_lines;
+
+static bool
+bc250_split_line(void)
+{
+   const uint32_t line = p_atomic_inc_return(&bc250_split_lines);
+   if (line == BC250_SPLIT_LINES + 1)
+      amdgpu_wddm_log("bc250: %u split lines written: from now on only the counters splits, split_parts and "
+                      "split_refused count them\n",
+                      BC250_SPLIT_LINES);
+   return line <= BC250_SPLIT_LINES;
+}
+
+/* BD-207: one IB1 of a split submission. It holds the IBs [first, end) of the collection, then the postamble
+ * IBs, its padding (pad dwords) and, in the last part only, the progress write: share.dw dwords in all, with
+ * the calls and copies of its IBs. */
+struct bc250_part {
+   unsigned first, end, pad;
+   struct bc250_share share;
+};
+
+/* BD-207: the parts of a submission whose one IB1 (total dwords) would be above the IB_SIZE field. A part
+ * starts only where a CS starts, with the preamble that bc250_collect_submit put before that CS: inside one CS
+ * the state of an IB carries over to the next, and another context can run on the node between two kernel
+ * submissions. Greedy, in order: a part takes whole CS units while its IB1, with the postamble (which every
+ * part runs, as every kernel submission of the amdgpu winsys does), the padding and the room of the progress
+ * write, stays within the field. Every part keeps that room, so whichever part is last can take the write: at
+ * most 15 dwords per part, and the plan is one pass. Returns the number of parts and the first postamble IB, or
+ * 0 when no split at CS boundaries fits: one CS unit above the field, or more parts than the gather ring has
+ * slots. Each refusal writes its line. */
+static unsigned
+bc250_plan_parts(struct radv_wddm2_winsys *ws, const struct radv_wddm2_queue *queue,
+                 const struct radv_winsys_submit_info *submit, const struct bc250_submit_ib *ibs, unsigned n,
+                 bool copy_all, bool gpu_progress, uint64_t total, struct bc250_part *parts, unsigned *post_first)
+{
+   const uint64_t limit = G_3F3_IB_SIZE(UINT32_MAX);
+   const bool padded = !copy_all || gpu_progress;
+   const uint32_t pad_mask = ws->gpu_info.ip[queue->hw_ip].ib_pad_dw_mask;
+   const uint64_t write_dw = gpu_progress ? BC250_PROGRESS_WRITE_DW : 0;
+   unsigned post = 0;
+   for (unsigned c = 0; c < submit->cs_count; c++)
+      post += bc250_unit_ibs(submit, c);
+   struct bc250_share tail = {0};
+   for (unsigned i = post; i < n; i++)
+      bc250_share_add(&tail, &ibs[i], copy_all);
+   unsigned k = 0, at = 0;
+   struct bc250_part part = {0};
+   for (unsigned c = 0; c < submit->cs_count; c++) {
+      const unsigned end = at + bc250_unit_ibs(submit, c);
+      struct bc250_share unit = {0};
+      for (unsigned i = at; i < end; i++)
+         bc250_share_add(&unit, &ibs[i], copy_all);
+      const uint64_t alone = bc250_ib1_padded(unit.dw + tail.dw + write_dw, padded, pad_mask, NULL);
+      if (alone > limit) {
+         if (bc250_split_line())
+            amdgpu_wddm_log("bc250: CS %u of %u needs an IB1 of %" PRIu64 " dwords, above the IB_SIZE field (%" PRIu64
+                            "): a split at CS boundaries cannot help\n",
+                            c + 1, submit->cs_count, alone, limit);
+         return 0;
+      }
+      if (at > part.first &&
+          bc250_ib1_padded(part.share.dw + unit.dw + tail.dw + write_dw, padded, pad_mask, NULL) > limit) {
+         part.end = at;
+         if (k < BC250_GATHER_SLOTS_MAX)
+            parts[k] = part;
+         k++;
+         part = (struct bc250_part){.first = at};
+      }
+      part.share.dw += unit.dw;
+      part.share.calls += unit.calls;
+      part.share.copies += unit.copies;
+      part.share.nested += unit.nested;
+      at = end;
+   }
+   part.end = at;
+   if (k < BC250_GATHER_SLOTS_MAX)
+      parts[k] = part;
+   k++;
+   if (k > ws->bc250_gather_slots) {
+      if (bc250_split_line())
+         amdgpu_wddm_log("bc250: a split of %" PRIu64 " dwords needs %u gather slots, the ring has %u\n", total, k,
+                         ws->bc250_gather_slots);
+      return 0;
+   }
+   for (unsigned j = 0; j < k; j++) {
+      struct bc250_share *share = &parts[j].share;
+      share->dw = bc250_ib1_padded(share->dw + tail.dw + (j == k - 1 ? write_dw : 0), padded, pad_mask,
+                                   &parts[j].pad);
+      share->calls += tail.calls;
+      share->copies += tail.copies;
+      share->nested += tail.nested;
+   }
+   *post_first = post;
+   return k;
+}
+
+static void radv_wddm2_gather_replace_busy(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
+                                           struct bc250_gather_slot *slot, uint64_t observed);
+
+/* BD-207: a submission whose one IB1 (total dwords) would be above the IB_SIZE field goes to the kernel as
+ * several IB1s, one SubmitCommand each, in order, on the queue's context: the parts of bc250_plan_parts. Each
+ * part takes a gather slot: part 0 the slot the caller retired, part j the j-th after it. Everything the host
+ * can refuse before the kernel is done for every part first: the plan, each slot retired (or replaced, as the
+ * caller does for part 0), each gather BO big enough and written. A refusal there submits nothing. The
+ * progress write is the last packet of the last part only, and only the last part names the written
+ * primaries: in-order execution on the context makes the end of the last part the end of all. The caller's
+ * waits come before part 0 and its signals after the last part, as for one IB1. *slots_used is the number of
+ * parts the kernel accepted: all of them on success, those before the refusal on a failure of SubmitCommand. */
+static NTSTATUS
+bc250_submit_split(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
+                   const struct radv_winsys_submit_info *submit, const struct bc250_submit_ib *ibs, unsigned n,
+                   bool copy_all, uint64_t progress_value, uint64_t observed, uint64_t total,
+                   unsigned *slots_used)
+{
+   struct bc250_part parts[BC250_GATHER_SLOTS_MAX];
+   unsigned post = n;
+   const unsigned k = bc250_plan_parts(ws, queue, submit, ibs, n, copy_all, progress_value != 0, total, parts, &post);
+   if (!k) {
+      p_atomic_inc(&ws->submit_stats.split_refused);
+      return STATUS_INVALID_PARAMETER;
+   }
+   struct bc250_gather_slot *slots[BC250_GATHER_SLOTS_MAX];
+   for (unsigned j = 0; j < k; j++) {
+      const struct bc250_share *share = &parts[j].share;
+      slots[j] = &queue->bc250_gather[(queue->bc250_gather_index + j) % ws->bc250_gather_slots];
+      /* The CPU overwrites this slot's IB next: its job must have retired, or the slot takes another BO. */
+      if (j && slots[j]->retire_value && observed < slots[j]->retire_value)
+         radv_wddm2_gather_replace_busy(ws, queue, slots[j], observed);
+      const NTSTATUS status = bc250_gather_reserve(ws, slots[j], (uint32_t)(share->dw * 4),
+                                                   parts[j].end - parts[j].first + (n - post), share->calls,
+                                                   share->copies);
+      if (!NT_SUCCESS(status)) {
+         p_atomic_inc(&ws->submit_stats.split_refused);
+         return status;
+      }
+   }
+   char sizes[16 * BC250_GATHER_SLOTS_MAX] = "";
+   int used = 0;
+   for (unsigned j = 0; j < k; j++) {
+      const struct bc250_share *share = &parts[j].share;
+      uint8_t *dst = bc250_emit_ibs(ws, ibs, parts[j].first, parts[j].end, copy_all, slots[j]->map);
+      dst = bc250_emit_ibs(ws, ibs, post, n, copy_all, dst);
+      bc250_emit_tail(queue, dst, parts[j].pad, j == k - 1 ? progress_value : 0);
+      bc250_gather_max(queue, share->dw, parts[j].end - parts[j].first + (n - post), share->calls, share->copies,
+                       share->nested);
+      if (used >= 0 && (size_t)used < sizeof(sizes))
+         used += snprintf(sizes + used, sizeof(sizes) - used, "%s%" PRIu64, j ? "/" : "", share->dw);
+   }
+   p_atomic_inc(&ws->submit_stats.splits);
+   p_atomic_add(&ws->submit_stats.split_parts, (uint64_t)k);
+   if (bc250_split_line())
+      amdgpu_wddm_log("bc250: submission of %" PRIu64 " dwords split into %u parts (%s) on ip %u%s\n", total, k,
+                      sizes, (unsigned)queue->hw_ip,
+                      ws->bc250_ib_dwords_cap ? ", BC250_IB_DWORDS not applied" : "");
+   for (unsigned j = 0; j < k; j++) {
+      const uint32_t bytes = (uint32_t)(parts[j].share.dw * 4);
+      const unsigned part_ibs = parts[j].end - parts[j].first + (n - post);
+      const NTSTATUS status =
+         bc250_submit_ib1(ws, queue, slots[j]->bo->va, bytes, part_ibs, j == k - 1 ? submit : NULL);
+      if (!NT_SUCCESS(status)) {
+         amdgpu_wddm_log("bc250: part %u of %u refused 0x%X after %u accepted\n", j + 1, k, (unsigned)status, j);
+         *slots_used = j;
+         return status;
+      }
+      if (ws->bc250_trace_submits)
+         bc250_trace_ib1(slots[j]->bo->va, bytes, part_ibs, (const uint32_t *)slots[j]->map, false,
+                         parts[j].share.calls, parts[j].share.copies, j == k - 1 && progress_value);
+   }
+   *slots_used = k;
+   return STATUS_SUCCESS;
+}
+
+/* The IB1 of one submission (see the comment before bc250_collect_written_primaries). The caller retired the
+ * gather slot at the queue's index. *slots_used is the number of gather slots the submission takes from that
+ * index on: 1, or the parts of a split (bc250_submit_split); 0 when the kernel accepted nothing. */
 static NTSTATUS
 radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
-                        const struct radv_winsys_submit_info *submit, uint64_t progress_value)
+                        const struct radv_winsys_submit_info *submit, uint64_t progress_value, uint64_t observed,
+                        unsigned *slots_used)
 {
    struct radv_wddm2_winsys *ws = ctx->ws;
    struct bc250_submit_ib local_ibs[16];
    struct bc250_submit_ib *ibs = local_ibs;
-   struct bc250_submit_blob blob;
    unsigned n = 0, i;
    unsigned calls = 0, copies = 0, nested = 0;
    uint64_t total = 0;
    uint64_t va;
    uint32_t bytes;
    NTSTATUS status;
-   D3DKMT_SUBMITCOMMAND cmd;
+   const uint32_t *trace_dw = NULL;
+
+   *slots_used = 0;
 
    unsigned required = 0;
    if (!bc250_collect_submit(submit, NULL, &required, UINT_MAX))
@@ -1589,8 +2016,10 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
    if (!bc250_collect_submit(submit, ibs, &n, required))
       return STATUS_INVALID_PARAMETER;
    const bool gpu_progress = progress_value != 0;
-   if (n == 0 && !gpu_progress)
+   if (n == 0 && !gpu_progress) {
+      *slots_used = 1;
       return STATUS_SUCCESS;
+   }
 
    const bool direct = n == 1 && !gpu_progress;
    if (direct) {
@@ -1603,14 +2032,13 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
       const bool copy_all = ws->bc250_gather_copy || queue->hw_ip == AMD_IP_COMPUTE;
       uint64_t copied_dw = 0;
       unsigned pad = 0;
-      uint8_t *dst;
       for (i = 0; i < n; i++) {
          const struct radv_winsys_ib *ib = &ibs[i].ib;
          if (!bc250_ib_bytes(ws, ib))
             return STATUS_INVALID_PARAMETER;
          if (!copy_all && !ib->cdw)
             continue; /* nothing to call */
-         if (copy_all || !bc250_ib2_callable(&ibs[i])) {
+         if (bc250_ib_copied(&ibs[i], copy_all)) {
             copied_dw += ib->cdw;
             copies++;
             nested += ibs[i].calls_ib2;
@@ -1618,88 +2046,27 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
             calls++;
          }
       }
-      total = copied_dw + 4ull * calls + (gpu_progress ? BC250_PROGRESS_WRITE_DW : 0);
-      /* The IB1 ends on the IB padding of the GFX queue, as every RADV IB does. Copied IBs are
-       * already padded; four-dword calls may leave half a unit (the progress write is 8 dwords). */
-      if (!copy_all || gpu_progress) {
-         const uint32_t pad_mask = ws->gpu_info.ip[queue->hw_ip].ib_pad_dw_mask;
-         pad = (unsigned)((pad_mask + 1u - (total & pad_mask)) & pad_mask);
-         total += pad;
-      }
-      /* Match the GFX INDIRECT_BUFFER IB_SIZE field, not an arbitrary 1 MiB
-       * staging limit. The caller retired the selected gather slot before any write or resize. */
-      if (total == 0 || total > G_3F3_IB_SIZE(UINT32_MAX)) {
+      total = bc250_ib1_padded(copied_dw + 4ull * calls + (gpu_progress ? BC250_PROGRESS_WRITE_DW : 0),
+                               !copy_all || gpu_progress, ws->gpu_info.ip[queue->hw_ip].ib_pad_dw_mask, &pad);
+      /* Match the GFX INDIRECT_BUFFER IB_SIZE field, not an arbitrary 1 MiB staging limit. Above it the
+       * submission goes as several IB1s, split where a CS starts (BD-207). The caller retired the selected
+       * gather slot before any write or resize. */
+      if (total > G_3F3_IB_SIZE(UINT32_MAX))
+         return bc250_submit_split(ws, queue, submit, ibs, n, copy_all, progress_value, observed, total,
+                                   slots_used);
+      if (total == 0) {
          amdgpu_wddm_log("bc250: gather exceeds IB_SIZE field: %" PRIu64 " dwords\n", total);
          return STATUS_INVALID_PARAMETER;
       }
-      /* BD-288: the measured size of the largest IB1 against the field. One line per new maximum. */
-      if (total > queue->bc250_gather_max_dw) {
-         queue->bc250_gather_max_dw = total;
-         amdgpu_wddm_log("bc250: gather max=%" PRIu64 " dwords of %u ibs=%u calls=%u copies=%u nested=%u\n",
-                         total, G_3F3_IB_SIZE(UINT32_MAX), n, calls, copies, nested);
-      }
+      bc250_gather_max(queue, total, n, calls, copies, nested);
       bytes = (uint32_t)(total * 4);
-      if (!queue->bc250_gather[queue->bc250_gather_index].bo || queue->bc250_gather[queue->bc250_gather_index].bo->size < bytes) {
-         struct radeon_winsys_bo *replacement = NULL;
-         uint64_t capacity = align64(bytes, 4096);
-         VkResult result = ws->base.buffer_create(&ws->base, capacity, 4096, RADEON_DOMAIN_GTT,
-                                                  RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
-                                                     RADEON_FLAG_INTERNAL,
-                                                  0, 0, NULL, &replacement);
-         if (result != VK_SUCCESS)
-            return STATUS_NO_MEMORY;
-         uint8_t *mapping = ws->base.buffer_map(&ws->base, replacement, false, NULL);
-         if (!mapping) {
-            ws->base.buffer_destroy(&ws->base, replacement);
-            return STATUS_NO_MEMORY;
-         }
-         if (queue->bc250_gather[queue->bc250_gather_index].bo)
-            ws->base.buffer_destroy(&ws->base, queue->bc250_gather[queue->bc250_gather_index].bo);
-         queue->bc250_gather[queue->bc250_gather_index].bo = replacement;
-         queue->bc250_gather[queue->bc250_gather_index].map = mapping;
-         amdgpu_wddm_log("bc250: gather capacity=%" PRIu64 " bytes required=%u ibs=%u calls=%u copies=%u\n",
-                 capacity, bytes, n, calls, copies);
-      }
-      dst = queue->bc250_gather[queue->bc250_gather_index].map;
-      for (i = 0; i < n; i++) {
-         const struct radv_winsys_ib *ib = &ibs[i].ib;
-         if (!copy_all && !ib->cdw)
-            continue;
-         if (copy_all || !bc250_ib2_callable(&ibs[i])) {
-            /* Checked above; the mapping is the BO's persistent one. */
-            memcpy(dst, bc250_ib_bytes(ws, ib), ib->cdw * 4);
-            dst += ib->cdw * 4;
-         } else {
-            /* IB2: header, IB_BASE_LO, IB_BASE_HI, IB_SIZE. No CHAIN and no VMID, as RADV's
-             * IB2 for secondaries (radv_winsys_cs_emit_secondary_ib2); the CP runs it at the
-             * IB1's VMID, which the KMD put on the ring. */
-            const uint32_t packet[4] = {
-               PKT3(PKT3_INDIRECT_BUFFER, 2, 0),
-               (uint32_t)ib->va,
-               (uint32_t)(ib->va >> 32),
-               S_3F3_IB_SIZE(ib->cdw),
-            };
-            memcpy(dst, packet, sizeof(packet));
-            dst += sizeof(packet);
-         }
-      }
-      if (pad == 1) {
-         const uint32_t nop = PKT3_NOP_PAD;
-         memcpy(dst, &nop, 4);
-      } else if (pad > 1) {
-         const uint32_t nop = PKT3(PKT3_NOP, pad - 2, 0);
-         memcpy(dst, &nop, 4);
-         memset(dst + 4, 0, (pad - 1) * 4);
-      }
-      dst += pad * 4u;
-      /* The last packet of the IB1, after every call, copy and the padding: the work of the whole
-       * submission precedes the write, and once the CP has parsed it there is nothing left to fetch from
-       * this slot or from the streams it called. A progress value seen on the CPU therefore also means
-       * the CP is done with the slot's bytes, which the slot's reuse relies on, as it did on the kernel
-       * signal queued after the IB1. */
-      if (gpu_progress)
-         bc250_emit_progress_write(dst, queue->bc250_progress_va, progress_value);
-      va = queue->bc250_gather[queue->bc250_gather_index].bo->va;
+      struct bc250_gather_slot *slot = &queue->bc250_gather[queue->bc250_gather_index];
+      status = bc250_gather_reserve(ws, slot, bytes, n, calls, copies);
+      if (!NT_SUCCESS(status))
+         return status;
+      bc250_emit_tail(queue, bc250_emit_ibs(ws, ibs, 0, n, copy_all, slot->map), pad, progress_value);
+      va = slot->bo->va;
+      trace_dw = (const uint32_t *)slot->map;
 
       if (!copy_all && copies) {
          const uint64_t count = p_atomic_inc_return(&ws->bc250_inline_submits);
@@ -1722,80 +2089,17 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
       }
    }
 
-   memset(&blob, 0, sizeof(blob));
-   _Static_assert(offsetof(struct bc250_submit_blob, ib) == 40, "BC2S prefix is 40 bytes");
-   _Static_assert(sizeof(struct bc250_ib_blob) == 32, "BC2S ib is 32 bytes");
-   blob.magic = BC250_SUBMIT_MAGIC;
-   blob.version = 1;
-   blob.num_ibs = 1;
-   /* bc250kmd runs a BC2S blob only on the node of its IP: GFX on node 0, COMPUTE on node 2. */
-   blob.ip_type = queue->hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
-   blob.size = 40 + sizeof(struct bc250_ib_blob);
-   blob.ib[0].va_start = va;
-   blob.ib[0].ib_bytes = bytes;
-   blob.ib[0].ip_type = blob.ip_type;
-
-   memset(&cmd, 0, sizeof(cmd));
-   cmd.Commands = va;
-   cmd.CommandLength = bytes;
-   cmd.pPrivateDriverData = &blob;
-   cmd.PrivateDriverDataSize = blob.size;
-   cmd.BroadcastContextCount = 1;
-   cmd.BroadcastContext[0] = queue->context_h;
-   if (p_atomic_read(&ws->host_primary_count) > 0)
-      bc250_collect_written_primaries(submit, &cmd);
-   /* Write-combined stores sit in the WC buffers until a fence. The syscall drains them
-    * too; this one makes the order obvious.
-    */
-   _mm_sfence();
-   status = BC250_WDDM_CALL(&ws->host, SubmitCommand, &cmd);
+   status = bc250_submit_ib1(ws, queue, va, bytes, n, submit);
    if (!NT_SUCCESS(status))
-      amdgpu_wddm_log("bc250: SubmitCommand 0x%X (%u ibs packed, %u bytes)\n", status, n, bytes);
-   else if (ws->bc250_trace_submits) {
-      const uint32_t *dw = NULL;
+      return status;
+   *slots_used = 1;
+   if (ws->bc250_trace_submits) {
       if (direct && ibs[0].ib.bo)
-         dw = (const uint32_t *)((uint8_t *)ws->base.buffer_map(&ws->base, ibs[0].ib.bo, false, NULL) +
-                                 (ibs[0].ib.va - ibs[0].ib.bo->va));
-      else
-         dw = (const uint32_t *)queue->bc250_gather[queue->bc250_gather_index].map;
-      amdgpu_wddm_log("bc250: SubmitCommand ib 0x%" PRIx64 " %u bytes (from %u) %08x %08x %08x %08x\n",
-              va, bytes, n,
-              dw ? dw[0] : 0, dw && bytes >= 8 ? dw[1] : 0,
-              dw && bytes >= 12 ? dw[2] : 0, dw && bytes >= 16 ? dw[3] : 0);
-      if (!direct)
-         amdgpu_wddm_log("bc250: IB1 holds %u IB2 calls and %u copied IBs%s\n", calls, copies,
-                 gpu_progress ? " and the progress write" : "");
-      /* Slices of the unclamped preamble and the main CS, when the IB1 is their copy. 163 is
-       * the first ACQUIRE_MEM, 176 the main IB, 216 the dispatch. */
-      if (calls)
-         dw = NULL;
-      if (dw && bytes >= 176u * 4u) {
-         amdgpu_wddm_log("bc250: IB +158 %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                 dw[158], dw[159], dw[160], dw[161], dw[162], dw[163], dw[164], dw[165]);
-         amdgpu_wddm_log("bc250: IB +166 %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                 dw[166], dw[167], dw[168], dw[169], dw[170], dw[171], dw[172], dw[173]);
-         amdgpu_wddm_log("bc250: IB +174 %08x %08x\n", dw[174], dw[175]);
-      }
-      if (dw && bytes >= 216u * 4u) {
-         amdgpu_wddm_log("bc250: IB +176 %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                 dw[176], dw[177], dw[178], dw[179], dw[180], dw[181], dw[182], dw[183]);
-         amdgpu_wddm_log("bc250: IB +184 %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                 dw[184], dw[185], dw[186], dw[187], dw[188], dw[189], dw[190], dw[191]);
-         amdgpu_wddm_log("bc250: IB +192 %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                 dw[192], dw[193], dw[194], dw[195], dw[196], dw[197], dw[198], dw[199]);
-         amdgpu_wddm_log("bc250: IB +200 %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                 dw[200], dw[201], dw[202], dw[203], dw[204], dw[205], dw[206], dw[207]);
-         amdgpu_wddm_log("bc250: IB +208 %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                 dw[208], dw[209], dw[210], dw[211], dw[212], dw[213], dw[214], dw[215]);
-      }
-      if (dw && bytes >= 240u * 4u) {
-         amdgpu_wddm_log("bc250: IB +216 %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                 dw[216], dw[217], dw[218], dw[219], dw[220], dw[221], dw[222], dw[223]);
-         amdgpu_wddm_log("bc250: IB +224 %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                 dw[224], dw[225], dw[226], dw[227], dw[228], dw[229], dw[230], dw[231]);
-         amdgpu_wddm_log("bc250: IB +232 %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                 dw[232], dw[233], dw[234], dw[235], dw[236], dw[237], dw[238], dw[239]);
-      }
+         trace_dw = (const uint32_t *)((uint8_t *)ws->base.buffer_map(&ws->base, ibs[0].ib.bo, false, NULL) +
+                                       (ibs[0].ib.va - ibs[0].ib.bo->va));
+      else if (direct)
+         trace_dw = (const uint32_t *)queue->bc250_gather[queue->bc250_gather_index].map;
+      bc250_trace_ib1(va, bytes, n, trace_dw, direct, calls, copies, gpu_progress);
    }
    return status;
 }
@@ -1804,15 +2108,26 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
 #define D3DDDI_MAX_OBJECT_SIGNALED 32
 #endif
 
-/* The progress value next_value was signalled after the IB that used slot, in a call of its own or with
- * the application's signals, or that IB1 ends with its GPU write: the slot retires with it, it is the
- * queue's last signal, the embedder learns it, and the next submission takes the next slot. A failed
- * publication leaves the queue unable to track its work: it never reuses a slot again. */
-static VkResult
-radv_wddm2_progress_signalled(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
-                              struct bc250_gather_slot *slot, uint64_t next_value)
+/* The slots count slots of the gather ring from the queue's index on hold IB1s that the kernel accepted: none
+ * of them is written again before the progress value value has retired. */
+static void
+radv_wddm2_gather_retire(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue, unsigned slots,
+                         uint64_t value)
 {
-   slot->retire_value = next_value;
+   for (unsigned j = 0; j < slots; j++)
+      queue->bc250_gather[(queue->bc250_gather_index + j) % ws->bc250_gather_slots].retire_value = value;
+}
+
+/* The progress value next_value was signalled after the IB1s that used the slots slots from the queue's index
+ * on (one, or the parts of a split), in a call of its own or with the application's signals, or the last of
+ * them ends with its GPU write: the slots retire with it, it is the queue's last signal, the embedder learns
+ * it, and the next submission takes the slot after them. A failed publication leaves the queue unable to track
+ * its work: it never reuses a slot again. */
+static VkResult
+radv_wddm2_progress_signalled(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue, unsigned slots,
+                              uint64_t next_value)
+{
+   radv_wddm2_gather_retire(ws, queue, slots, next_value);
    queue->bc250_progress.wait_value = next_value;
    if (ws->host.dispatch) {
       struct bc250_host_progress progress = {queue->context_h, queue->bc250_progress.handle, next_value,
@@ -1822,7 +2137,7 @@ radv_wddm2_progress_signalled(struct radv_wddm2_winsys *ws, struct radv_wddm2_qu
          return VK_ERROR_DEVICE_LOST;
       }
    }
-   queue->bc250_gather_index = (queue->bc250_gather_index + 1u) % ws->bc250_gather_slots;
+   queue->bc250_gather_index = (queue->bc250_gather_index + slots) % ws->bc250_gather_slots;
    return VK_SUCCESS;
 }
 
@@ -2023,7 +2338,7 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
 
    bool merge_progress = false;
    uint64_t next_value = 0;
-   struct bc250_gather_slot *slot = NULL;
+   unsigned slots_used = 0;
    if (submit->cs_count > 0 && ctx->ws->bc250) {
       /* Independent of application signals: the slot being reused must have retired, not the immediately
        * preceding job; CP consumption alone never permits CPU reuse. The CPU mapping of the progress fence
@@ -2031,7 +2346,7 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
        * (radv_wddm2_gather_replace_busy, BD-254), so the ring does not bound how far this thread runs ahead
        * of the GPU. The KMD bounds its own ring apart from it (seven completion records, a polling wait in
        * its SubmitCommand DDI, which dxgkrnl calls). */
-      slot = &queue->bc250_gather[queue->bc250_gather_index];
+      struct bc250_gather_slot *slot = &queue->bc250_gather[queue->bc250_gather_index];
       uint64_t pending_value = queue->bc250_progress.wait_value;
       uint64_t observed = p_atomic_read(queue->bc250_progress.value_map);
       if (!bc250_host_fence_valid(&ws->host,observed,"progress fence before submit",queue->bc250_progress.handle))
@@ -2062,11 +2377,15 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       /* BC250_PROGRESS_FENCE=gpu: the IB1 ends with the GPU's write of next_value (radv_wddm2_bc250_submit);
        * the fence takes no kernel signal on this queue, ever (bc250_progress_va is fixed per binding). */
       const bool gpu_progress = queue->bc250_progress_va != 0;
-      status = radv_wddm2_bc250_submit(ctx, queue, submit, gpu_progress ? next_value : 0);
+      status = radv_wddm2_bc250_submit(ctx, queue, submit, gpu_progress ? next_value : 0, observed, &slots_used);
       if (!NT_SUCCESS(status)) {
          amdgpu_wddm_log("bc250: native submit failed NTSTATUS=0x%X cs_count=%u\n", status, submit->cs_count);
-         /* R6, the rejected submit: this IB was never accepted, so nothing will write next_value, which
-          * is already published. The repair signal gives that value a writer. */
+         /* BD-207: the parts of a split that the kernel accepted before the refusal hold their slots until
+          * next_value retires, which the repair signal below gives, after them on the context. */
+         radv_wddm2_gather_retire(ws, queue, slots_used, next_value);
+         /* R6, the rejected submit: the IB1 that carries the write or signal of next_value was never
+          * accepted, so nothing will write next_value, which is already published. The repair signal gives
+          * that value a writer. */
          radv_wddm2_progress_repair(ws, queue, next_value);
          return VK_ERROR_DEVICE_LOST;
       }
@@ -2089,7 +2408,7 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
           * already in place when this runs: the IB1's own RELEASE_MEM packet with gpu_progress, and the
           * accepted signal call in the other two. What radv_wddm2_progress_signalled can fail at is the
           * host's record of the value (BC250_HOST_PUBLISH_PROGRESS), which no release decision reads. */
-         const VkResult result = radv_wddm2_progress_signalled(ws, queue, slot, next_value);
+         const VkResult result = radv_wddm2_progress_signalled(ws, queue, slots_used, next_value);
          if (result != VK_SUCCESS)
             return result;
       }
@@ -2120,7 +2439,7 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
             return VK_ERROR_DEVICE_LOST;
          }
          p_atomic_inc(&ws->submit_stats.progress_separate);
-         const VkResult result = radv_wddm2_progress_signalled(ws, queue, slot, next_value);
+         const VkResult result = radv_wddm2_progress_signalled(ws, queue, slots_used, next_value);
          if (result != VK_SUCCESS)
             return result;
       }
@@ -2238,7 +2557,7 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       }
       if (merge_progress) {
          p_atomic_inc(&ws->submit_stats.progress_merged);
-         const VkResult result = radv_wddm2_progress_signalled(ws, queue, slot, next_value);
+         const VkResult result = radv_wddm2_progress_signalled(ws, queue, slots_used, next_value);
          if (result != VK_SUCCESS)
             return result;
       }
