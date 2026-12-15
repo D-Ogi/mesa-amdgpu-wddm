@@ -200,10 +200,11 @@ struct radv_bc250_device_env {
     * output leave out AC_BARRIER_PFP_SYNC_ME (bc250_cp_read_barrier). Always false in the release
     * flavour. */
    bool no_producer_pfp_sync;
-   /* The process has an amdgpu-wddm log stream (amdgpu_wddm_log_stream: the timed switch's file, or a file or stderr
-    * that AMDGPU_WDDM_LOG names in the lab flavour). The stream is resolved once for each process and never appears
-    * later, so the value read at device creation stays true. A refusal on a BC-250 route writes its line only then
-    * (radv_bc250.h, radv_bc250_cmd_refuse). */
+   /* The device is a BC-250 (GFX1013) and the process has an amdgpu-wddm log stream (amdgpu_wddm_log_stream: the
+    * timed switch's file, or a file or stderr that AMDGPU_WDDM_LOG names in the lab flavour). The stream is resolved
+    * once for each process and never appears later, so the value read at device creation stays true. A refusal on a
+    * BC-250 route, and the end of a recording that failed, write their lines only then (radv_bc250.h,
+    * radv_bc250_cmd_refuse and radv_bc250_end_note). */
    bool refusal_lines;
 };
 

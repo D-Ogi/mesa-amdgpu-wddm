@@ -167,7 +167,9 @@ radv_bc250_device_env_init(struct radv_device *device, const struct radv_physica
 #else
    env->no_producer_pfp_sync = false;
 #endif
-   env->refusal_lines = amdgpu_wddm_log_stream() != NULL;
+   /* The family first: radv_EndCommandBuffer reads the flag on every device, and a device of another family must keep
+    * the upstream behaviour (no line, and no resolution of the log stream). */
+   env->refusal_lines = radv_bc250_family(pdev->info.family) && amdgpu_wddm_log_stream() != NULL;
    simple_mtx_init(&device->bc250_task_witness_mtx, mtx_plain);
    device->bc250_task_witness_armed = env->task_witness ? env->task_witness_draws : 0;
 #ifdef AMDGPU_WDDM_LAB_FLAVOUR

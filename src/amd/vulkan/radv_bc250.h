@@ -227,18 +227,30 @@ radv_bc250_release_store(int *flag, int value)
  * site that refuses often does not hide another one.
  * Cost: nothing on a path that does not fail. A failure costs one predictable branch on
  * radv_bc250_device_env::refusal_lines when the process has no amdgpu-wddm log stream, and then
- * vk_command_buffer_set_error with the file and line of the site, as before. */
+ * vk_command_buffer_set_error with the file and line of the site, as before.
+ *
+ * A failure at a site outside these sites (upstream RADV, the Vulkan runtime, the winsys) writes no site line. So
+ * radv_EndCommandBuffer of a recording that failed writes one line (radv_bc250_end_note):
+ *    radv/bc250: command buffer <pointer> end: result=<VkResult> site_line=written site=<function>
+ *    radv/bc250: command buffer <pointer> end: result=<VkResult> site_line=budget_used site=<function>
+ *    radv/bc250: command buffer <pointer> end: result=<VkResult> site_line=none
+ * written: the site line of the refusal that decided the result is in the log. budget_used: that site had used its
+ * line budget, so its line is not in the log. none: no BC-250 refusal site failed the recording, so an upstream site
+ * decided the result. The end lines with site_line=none and the end lines after a site refusal each have a process
+ * budget of RADV_BC250_REFUSAL_LINES lines, then one line that says so. Cost: one predictable branch on the result of
+ * radv_EndCommandBuffer. refusal_lines is true only when radv_bc250_family() is true, so no other device writes a
+ * line. */
 #define RADV_BC250_REFUSAL_LINES 16
-struct vk_command_buffer;
-void radv_bc250_refusal_note(const struct vk_command_buffer *cmd, uint32_t *site_lines, VkResult result,
+void radv_bc250_refusal_note(struct radv_cmd_buffer *cmd_buffer, uint32_t *site_lines, VkResult result,
                              const char *site, const char *reason);
+void radv_bc250_end_note(const struct radv_cmd_buffer *cmd_buffer, VkResult result);
 #define radv_bc250_cmd_refuse(cmd_buffer, result, reason)                                                            \
    do {                                                                                                               \
       static uint32_t radv_bc250_refusal_site_lines;                                                                  \
       const VkResult radv_bc250_refusal_result = (result);                                                            \
       if (unlikely(radv_cmd_buffer_device(cmd_buffer)->bc250_env.refusal_lines))                                      \
-         radv_bc250_refusal_note(&(cmd_buffer)->vk, &radv_bc250_refusal_site_lines, radv_bc250_refusal_result,        \
-                                 __func__, (reason));                                                                 \
+         radv_bc250_refusal_note((cmd_buffer), &radv_bc250_refusal_site_lines, radv_bc250_refusal_result, __func__,   \
+                                 (reason));                                                                           \
       vk_command_buffer_set_error(&(cmd_buffer)->vk, radv_bc250_refusal_result);                                      \
    } while (0)
 

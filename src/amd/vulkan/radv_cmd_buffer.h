@@ -605,6 +605,11 @@ struct radv_cmd_buffer {
    uint32_t bc250_merge_dims_va;
    bool bc250_mesh_amd_reuse_off; /* VGT_REUSE_OFF = 1 was written for a RADV_BC250_MESH_AMD Mesh. */
    bool bc250_mesh_dealloc_dist_set; /* RADV_BC250_MESH_DEALLOC_DIST was written, 32 not restored yet. */
+   /* The radv_bc250_cmd_refuse site that decided the result of this recording, or NULL, and if its line was written
+    * (false: the site had used its line budget). Set only when refusal lines are on; the end line names them
+    * (radv_bc250.h, radv_bc250_end_note). */
+   const char *bc250_refusal_site;
+   bool bc250_refusal_line_written;
 
    struct {
       struct u_trace *trace;

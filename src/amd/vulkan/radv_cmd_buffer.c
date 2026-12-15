@@ -1542,6 +1542,8 @@ radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, UNUSED VkCommandB
    cmd_buffer->bc250_mesh_amd_reuse_off = false;
    cmd_buffer->bc250_mesh_dealloc_dist_set = false;
    cmd_buffer->bc250_task_witness = false; /* BD-119: the arm belongs to the recording, not the object */
+   cmd_buffer->bc250_refusal_site = NULL;   /* the refusal mark belongs to the recording too */
+   cmd_buffer->bc250_refusal_line_written = false;
 
    if (cmd_buffer->utrace.trace) {
       u_trace_fini(cmd_buffer->utrace.trace);
@@ -10752,10 +10754,9 @@ bc250_capture_upload(const struct radv_linear_suballoc_buffer *upload)
    fprintf(stderr, "\n");
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+static VkResult
+radv_end_command_buffer(struct radv_cmd_buffer *cmd_buffer)
 {
-   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    radv_bc250_idx_batch_close(cmd_buffer, false);
    radv_bc250_idx_restore(cmd_buffer);
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
@@ -10899,6 +10900,17 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
    }
 
    return vk_command_buffer_end(&cmd_buffer->vk);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+   const VkResult result = radv_end_command_buffer(cmd_buffer);
+   /* bc250: the end line of a recording that failed (radv_bc250.h), after every return of the end. */
+   if (unlikely(result != VK_SUCCESS) && radv_cmd_buffer_device(cmd_buffer)->bc250_env.refusal_lines)
+      radv_bc250_end_note(cmd_buffer, result);
+   return result;
 }
 
 static void
