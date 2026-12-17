@@ -437,6 +437,8 @@ unsigned radv_plane_from_aspect(VkImageAspectFlags mask);
 
 VkFormat radv_get_aspect_format(struct radv_image *image, VkImageAspectFlags mask);
 
+bool radv_use_tc_compat_htile_for_image(struct radv_device *device, const struct radv_image *image, VkFormat format);
+
 /* Whether the image has a htile  that is known consistent with the contents of
  * the image and is allowed to be in compressed form.
  *

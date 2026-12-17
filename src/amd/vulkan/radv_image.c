@@ -67,7 +67,7 @@ radv_choose_tiling(struct radv_device *device, const struct radv_image *image, V
    return RADEON_SURF_MODE_2D;
 }
 
-static bool
+bool
 radv_use_tc_compat_htile_for_image(struct radv_device *device, const struct radv_image *image, VkFormat format)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
@@ -109,6 +109,16 @@ radv_use_tc_compat_htile_for_image(struct radv_device *device, const struct radv
 
    /* GFX9 has issues when the sample count is 4 and the format is D16 */
    if (pdev->info.gfx_level == GFX9 && image->vk.samples == 4 && format == VK_FORMAT_D16_UNORM)
+      return false;
+
+   /* On GFX1013, TILE_STENCIL_DISABLE = 0 is needed to work around the hardware bug that may
+    * cause the Z clear value used by TC to be inverted, but stencil texturing with HTILE doesn't
+    * work with mipmapping on GFX10, so do not enable TC-compatible HTILE when both bugs apply
+    * and the image has mipmaps.
+    */
+   if (pdev->info.has_htile_stencil_mipmap_bug &&
+       pdev->info.has_htile_tc_z_clear_bug_without_stencil &&
+       image->vk.mip_levels > 1)
       return false;
 
    return true;
