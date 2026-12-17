@@ -300,6 +300,100 @@ test_dynamic_dref_preserves_nan(void)
    }
 }
 
+static bool
+block_contains_op(nir_block *block, nir_op op)
+{
+   nir_foreach_instr (instr, block) {
+      if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == op)
+         return true;
+   }
+   return false;
+}
+
+static bool
+is_fallback_alu_op(nir_op op)
+{
+   return op == nir_op_ubfe || op == nir_op_flt || op == nir_op_feq || op == nir_op_b2f32;
+}
+
+static void
+test_fallback_guarded_by_if(nir_texop op, bool is_sparse, unsigned num_taps)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "null_shadow_if_guard");
+   const unsigned data_comps = (op == nir_texop_tg4) ? 4 : 1;
+   const unsigned total_comps = data_comps + (is_sparse ? 1 : 0);
+
+   nir_def *dref = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0, .range = 4);
+   nir_def *accum = NULL;
+
+   for (unsigned t = 0; t < num_taps; t++) {
+      nir_def *img = nir_load_ubo(&b, 8, 32, nir_imm_int(&b, 0), nir_imm_int(&b, t * 48),
+                                  .align_mul = 32, .range_base = t * 48, .range = 32);
+      nir_def *samp = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, t * 48 + 32),
+                                   .align_mul = 16, .range_base = t * 48 + 32, .range = 16);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = op;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->is_shadow = true;
+      tex->is_sparse = is_sparse;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.5f, 0.5f));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator, dref);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, img);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+      nir_def_init(&tex->instr, &tex->def, total_comps, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      accum = accum ? nir_fadd(&b, accum, &tex->def) : &tex->def;
+   }
+
+   nir_store_ssbo(&b, accum, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 4,
+                  .write_mask = (1u << total_comps) - 1u);
+
+   CHECK(radv_nir_lower_null_shadow_tex(b.shader));
+   nir_validate_shader(b.shader, "after guarded radv_nir_lower_null_shadow_tex");
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   unsigned if_count = 0;
+   unsigned tex_count = 0;
+   unsigned outside_fallback_alu = 0;
+
+   foreach_list_typed (nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr (instr, blk) {
+            if (instr->type == nir_instr_type_tex)
+               tex_count++;
+            if (instr->type == nir_instr_type_alu && is_fallback_alu_op(nir_instr_as_alu(instr)->op))
+               outside_fallback_alu++;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if_count++;
+         nir_block *then_blk = nir_if_first_then_block(nif);
+         nir_block *else_blk = nir_if_first_else_block(nif);
+         /* Empty else block (tex stays before the if; never duplicated). */
+         CHECK(exec_list_is_empty(&else_blk->instr_list));
+         /* All fallback compare ops live strictly inside the then block. */
+         CHECK(block_contains_op(then_blk, nir_op_ubfe));
+         CHECK(block_contains_op(then_blk, nir_op_flt));
+         CHECK(block_contains_op(then_blk, nir_op_feq));
+         CHECK(block_contains_op(then_blk, nir_op_b2f32));
+         /* Merge block begins with a phi selecting fallback vs tex. */
+         nir_block *after_blk = nir_cf_node_as_block(nir_cf_node_next(node));
+         nir_instr *first_after = nir_block_first_instr(after_blk);
+         CHECK(first_after && first_after->type == nir_instr_type_phi);
+      }
+   }
+
+   CHECK(if_count == num_taps);
+   CHECK(tex_count == num_taps);
+   CHECK(outside_fallback_alu == 0);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -311,6 +405,10 @@ main(void)
    test_dynamic_dref_preserves_nan();
    test_non_null_passthrough();
    test_non_shadow_untouched();
+   test_fallback_guarded_by_if(nir_texop_tex, false, 1);
+   test_fallback_guarded_by_if(nir_texop_tg4, false, 1);
+   test_fallback_guarded_by_if(nir_texop_tex, true, 1);
+   test_fallback_guarded_by_if(nir_texop_tex, false, 2);
 
    printf("radv_nir_null_shadow_tex_test: PASS (%u checks)\n", checks);
    return 0;

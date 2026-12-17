@@ -12,6 +12,7 @@
 #include "amdgfxregs.h"
 #include "nir_builder.h"
 #include "radv_nir.h"
+#include "util/u_dynarray.h"
 
 static bool
 is_shadow_sampling_op(nir_texop op)
@@ -29,12 +30,8 @@ is_shadow_sampling_op(nir_texop op)
 }
 
 static bool
-lower_null_shadow_tex_instr(nir_builder *b, nir_instr *instr, void *unused)
+is_eligible_shadow_tex(nir_tex_instr *tex)
 {
-   if (instr->type != nir_instr_type_tex)
-      return false;
-
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
    if (!tex->is_shadow || !is_shadow_sampling_op(tex->op))
       return false;
 
@@ -48,11 +45,21 @@ lower_null_shadow_tex_instr(nir_builder *b, nir_instr *instr, void *unused)
    if (img_desc->bit_size != 32 || img_desc->num_components < 4 || samp_desc->bit_size != 32)
       return false;
 
-   b->cursor = nir_after_instr(instr);
+   return true;
+}
+
+static void
+lower_null_shadow_tex_instr(nir_builder *b, nir_tex_instr *tex)
+{
+   nir_def *img_desc = nir_get_tex_src(tex, nir_tex_src_texture_handle);
+   nir_def *samp_desc = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
+   nir_def *dref = nir_get_tex_src(tex, nir_tex_src_comparator);
 
    /* Every valid SQ_IMG_RSRC descriptor has non-zero format in word 1 and non-zero base
-    * address in word 0; NULL descriptors are zero-filled.
+    * address in word 0; NULL descriptors are zero-filled. Compute the 1-bit predicate before
+    * the texture fetch so img_desc does not need to stay live across the VMEM instruction.
     */
+   b->cursor = nir_before_instr(&tex->instr);
    nir_def *is_null = nir_ieq_imm(b, nir_ior(b, nir_channel(b, img_desc, 0), nir_channel(b, img_desc, 1)), 0);
 
    /* SQ_IMG_SAMP_WORD0.DEPTH_COMPARE_FUNC is bits [14:12] across GFX6-GFX12:
@@ -73,6 +80,15 @@ lower_null_shadow_tex_instr(nir_builder *b, nir_instr *instr, void *unused)
                  V_008F30_SQ_TEX_DEPTH_COMPARE_GREATEREQUAL == 6 &&
                  V_008F30_SQ_TEX_DEPTH_COMPARE_ALWAYS == 7,
                  "SQ_IMG_SAMP_WORD0.DEPTH_COMPARE_FUNC encoding mismatch");
+
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *sparse_residency = NULL;
+
+   /* Guard all NULL-descriptor compare ALU inside if (is_null). For uniform descriptors ACO
+    * emits a single scalar branch skipping the entire block on every non-NULL shadow tap; for
+    * divergent descriptors only lanes with a NULL image descriptor execute the fallback.
+    */
+   nir_push_if(b, is_null);
 
    nir_def *func = nir_ubfe_imm(b, nir_channel(b, samp_desc, 0), 12, 3);
 
@@ -112,19 +128,58 @@ lower_null_shadow_tex_instr(nir_builder *b, nir_instr *instr, void *unused)
       nir_def *comps[NIR_MAX_VEC_COMPONENTS];
       for (unsigned i = 0; i < data_comps; i++)
          comps[i] = fallback_scalar;
-      if (tex->is_sparse)
-         comps[data_comps] = nir_channel(b, &tex->def, data_comps);
+      if (tex->is_sparse) {
+         sparse_residency = nir_channel(b, &tex->def, data_comps);
+         comps[data_comps] = sparse_residency;
+      }
       fallback = nir_vec(b, comps, total_comps);
    }
 
-   nir_def *res = nir_bcsel(b, is_null, fallback, &tex->def);
-   nir_def_rewrite_uses_after(&tex->def, res);
-   return true;
+   nir_pop_if(b, NULL);
+
+   nir_def *res = nir_if_phi(b, fallback, &tex->def);
+   nir_instr *res_instr = nir_def_instr(res);
+   nir_instr *sparse_instr = sparse_residency ? nir_def_instr(sparse_residency) : NULL;
+
+   nir_foreach_use_including_if_safe (use_src, &tex->def) {
+      if (!nir_src_is_if(use_src)) {
+         nir_instr *use_instr = nir_src_use_instr(use_src);
+         if (use_instr == res_instr || use_instr == sparse_instr)
+            continue;
+      }
+      nir_src_rewrite(use_src, res);
+   }
 }
 
 bool
 radv_nir_lower_null_shadow_tex(nir_shader *shader)
 {
-   return nir_shader_instructions_pass(shader, lower_null_shadow_tex_instr,
-                                       nir_metadata_control_flow, NULL);
+   bool progress = false;
+
+   nir_foreach_function_impl (impl, shader) {
+      struct util_dynarray texs = UTIL_DYNARRAY_INIT;
+
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (is_eligible_shadow_tex(tex))
+                  util_dynarray_append(&texs, tex);
+            }
+         }
+      }
+
+      const bool impl_progress = util_dynarray_num_elements(&texs, nir_tex_instr *) > 0;
+      if (impl_progress) {
+         nir_builder b = nir_builder_create(impl);
+         util_dynarray_foreach (&texs, nir_tex_instr *, tex_ptr)
+            lower_null_shadow_tex_instr(&b, *tex_ptr);
+      }
+
+      util_dynarray_fini(&texs);
+      nir_progress(impl_progress, impl, nir_metadata_none);
+      progress |= impl_progress;
+   }
+
+   return progress;
 }
