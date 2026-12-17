@@ -203,6 +203,13 @@ const char *radv_get_debug_option_name(int id);
 
 const char *radv_get_perftest_option_name(int id);
 
+struct bc250_history_buffer_support;
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_query_history_buffer_support(VkDevice _device, struct bc250_history_buffer_support *out);
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_query_physical_device_history_buffer_support(VkPhysicalDevice _physical_device,
+                                                        struct bc250_history_buffer_support *out);
+
 static const char *
 radv_bvh_stats_file()
 {

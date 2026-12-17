@@ -278,6 +278,45 @@ static inline int bc250_host_fence_valid(const struct bc250_host *host, uint64_t
 #define BC250_HOST_SubmitCommandToHwQueue 42u
 #define BC250_HOST_SubmitWaitForSyncObjectsToHwQueue 43u
 #define BC250_HOST_SubmitSignalSyncObjectsToHwQueue 44u
+#define BC250_HOST_SubmitCommandEx 45u
+#define BC250_HOST_SUBMIT_EX_VERSION 1u
+struct bc250_host_submit_batched_marker {
+   void *rt_command_list;
+   const uint32_t *completed_seq_low;
+   uint32_t first_api_seq_high;
+   uint32_t completed_seq_low_size;
+};
+struct bc250_host_submit_ex {
+   uint32_t version;
+   uint32_t size;
+   void *submit; /* D3DKMT_SUBMITCOMMAND * */
+   const struct bc250_host_submit_batched_marker *batched_markers;
+   const uint32_t *history_buffers; /* D3DKMT_HANDLE array */
+   uint32_t *history_header_seq;    /* CPU ptr to RenderCbSequence field in DXGK_HISTORY_BUFFER_HEADER */
+   uint32_t marker_log_type;        /* D3DDDI_MARKERLOGTYPE: 0=NONE, 3=BATCHED */
+   uint32_t batched_marker_count;
+   uint32_t history_buffer_count;   /* 0 or 1 */
+   uint32_t reserved;               /* 0 */
+};
+#if defined(_M_X64) || defined(__x86_64__)
+#define BC250_HOST_SUBMIT_BATCHED_MARKER_LAYOUT_BYTES 24
+#define BC250_HOST_SUBMIT_EX_LAYOUT_BYTES 56
+#elif defined(_M_IX86)
+#define BC250_HOST_SUBMIT_BATCHED_MARKER_LAYOUT_BYTES 16
+#define BC250_HOST_SUBMIT_EX_LAYOUT_BYTES 40
+#else
+#error "bc250_host_submit_ex is defined for x64 and MSVC x86 only"
+#endif
+#ifdef __cplusplus
+static_assert(sizeof(bc250_host_submit_batched_marker) == BC250_HOST_SUBMIT_BATCHED_MARKER_LAYOUT_BYTES,
+              "bc250_host_submit_batched_marker layout");
+static_assert(sizeof(bc250_host_submit_ex) == BC250_HOST_SUBMIT_EX_LAYOUT_BYTES, "bc250_host_submit_ex layout");
+#else
+_Static_assert(sizeof(struct bc250_host_submit_batched_marker) == BC250_HOST_SUBMIT_BATCHED_MARKER_LAYOUT_BYTES,
+               "bc250_host_submit_batched_marker layout");
+_Static_assert(sizeof(struct bc250_host_submit_ex) == BC250_HOST_SUBMIT_EX_LAYOUT_BYTES,
+               "bc250_host_submit_ex layout");
+#endif
 #define BC250_HOST_CONTRACT_QUERY_NAME "bc250GetHostContract"
 #define BC250_HOST_CONTRACT_REVISION 1u
 struct bc250_host_contract {

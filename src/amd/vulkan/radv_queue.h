@@ -129,6 +129,10 @@ void radv_queue_finish(struct radv_queue *queue);
 
 int32_t radv_bc250_bind_queue(void *vk_queue, void *cookie);
 
+const struct radv_winsys_submit_markers *
+radv_queue_prepare_submit_markers(const struct radv_device *device, const void *submit_markers_pnext,
+                                  bool will_split, struct radv_winsys_submit_markers *storage);
+
 int32_t radv_bc250_unbind_queue(void *vk_queue);
 
 enum radeon_ctx_priority radv_get_queue_global_priority(const VkDeviceQueueGlobalPriorityCreateInfo *pObj);

@@ -62,6 +62,9 @@ enum radeon_bo_flag { /* bitfield */
                        * radv_bo_create sets it from its is_internal argument. The WDDM2 winsys keeps
                        * such an allocation resident with MustSucceed (radv_wddm2_mem_overflow.h). */
                       RADEON_FLAG_INTERNAL = (1 << 17),
+                      /* WDDM2 HistoryBuffer allocation (BD-506): cache-coherent GTT backing tagged with
+                       * BC250_UMD_A_HISTORY_BUFFER (BC2A v4) for SubmitCommand.HistoryBufferArray. */
+                      RADEON_FLAG_WDDM2_HISTORY_BUFFER = (1 << 18),
 };
 
 enum radeon_ctx_priority {
@@ -221,6 +224,16 @@ struct radeon_winsys_bo {
    uint64_t obj_id;
 };
 
+struct bc250_host_submit_batched_marker;
+
+struct radv_winsys_submit_markers {
+   uint32_t marker_log_type;
+   uint32_t batched_marker_count;
+   const struct bc250_host_submit_batched_marker *batched_markers;
+   struct radeon_winsys_bo *history_bo;
+   uint32_t *history_header_seq;
+};
+
 struct radv_winsys_submit_info {
    enum amd_ip_type ip_type;
    int queue_index;
@@ -235,6 +248,7 @@ struct radv_winsys_submit_info {
    struct ac_cmdbuf **postamble_cs;
    bool uses_shadow_regs;
    bool secure;
+   const struct radv_winsys_submit_markers *bc250_markers;
 };
 
 /* Kernel effectively allows 0-31. This sets some priorities for fixed
@@ -614,6 +628,10 @@ struct radeon_winsys {
     * work waits on the GPU for a signal that only a later submission of the application gives. When it is
     * clear, the caller waits for the queue first. */
    bool destroy_defers_to_queued_work;
+
+   /* True when this winsys is a hosted WDDM2 winsys speaking the BC250 KMD contract and able to
+    * allocate WDDM2 HistoryBuffer memory and submit via BC250_HOST_SubmitCommandEx (BD-506). */
+   bool supports_wddm2_history_buffer;
 };
 
 static inline uint64_t

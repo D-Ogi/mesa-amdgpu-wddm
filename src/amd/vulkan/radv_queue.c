@@ -10,6 +10,7 @@
 
 #include "radv_queue.h"
 #include "radv_bc250.h"
+#include "radv_bc250_history.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "tools/radv_debug_hang.h"
@@ -271,11 +272,22 @@ finish:
    return result;
 }
 
+static void
+radv_queue_note_markers_refused(const char *reason)
+{
+   static uint64_t count;
+   const uint64_t n = p_atomic_inc_return(&count);
+   if (n <= 16 || util_is_power_of_two_or_zero64(n))
+      amdgpu_wddm_log("radv/bc250: submit markers refused (R2): reason=%s count=%" PRIu64 "\n", reason, n);
+}
+
 static VkResult
 radv_queue_submit_empty(struct radv_queue *queue, struct vk_queue_submit *submission)
 {
    struct radv_device *device = radv_queue_device(queue);
    struct radeon_winsys_ctx *ctx = queue->hw_ctx;
+   if (submission->bc250_submit_markers)
+      radv_queue_note_markers_refused("empty-submit");
    struct radv_winsys_submit_info submit = {
       .ip_type = radv_queue_ring(queue),
       .queue_index = queue->vk.index_in_family,
@@ -1984,6 +1996,11 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
       postambles[num_postambles++] = queue->state.gang_wait_postamble_cs->b;
    }
 
+   struct radv_winsys_submit_markers submit_markers;
+   const bool will_split = max_cs_submission < cmd_buffer_count;
+   const struct radv_winsys_submit_markers *bc250_markers =
+      radv_queue_prepare_submit_markers(device, submission->bc250_submit_markers, will_split, &submit_markers);
+
    struct radv_winsys_submit_info submit = {
       .ip_type = radv_queue_ring(queue),
       .queue_index = queue->vk.index_in_family,
@@ -1997,6 +2014,7 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
       .postamble_cs = postambles,
       .uses_shadow_regs = queue->state.uses_shadow_regs,
       .secure = submission->is_protected,
+      .bc250_markers = bc250_markers,
    };
 
    for (uint32_t j = 0, advance; j < cmd_buffer_count; j += advance) {
@@ -2526,6 +2544,62 @@ radv_queue_finish(struct radv_queue *queue)
  * synchronizes them with every other use of the VkQueue, as it does for
  * vkQueueSubmit; they also take the queue lock that submission takes.
  */
+const struct radv_winsys_submit_markers *
+radv_queue_prepare_submit_markers(const struct radv_device *device, const void *submit_markers_pnext,
+                                  bool will_split, struct radv_winsys_submit_markers *storage)
+{
+   if (!submit_markers_pnext)
+      return NULL;
+
+   const struct bc250_submit_markers_info *m = (const struct bc250_submit_markers_info *)submit_markers_pnext;
+   if (m->sType != BC250_SUBMIT_MARKERS_STYPE || m->version != BC250_SUBMIT_MARKERS_VERSION ||
+       m->size != sizeof(*m)) {
+      radv_queue_note_markers_refused("invalid-struct");
+      return NULL;
+   }
+   const struct radv_physical_device *pdev =
+      (device && device->vk.physical) ? radv_device_physical(device) : NULL;
+   if (!device || !device->ws || !device->ws->supports_wddm2_history_buffer || !pdev ||
+       pdev->info.gfx_level < GFX10) {
+      radv_queue_note_markers_refused("unsupported-winsys");
+      return NULL;
+   }
+   /* Refusal Rule R2: never split marker data across multiple kernel submissions. */
+   if (will_split) {
+      radv_queue_note_markers_refused("split-submit");
+      return NULL;
+   }
+   if (m->marker_log_type != 0u && m->marker_log_type != 3u) {
+      radv_queue_note_markers_refused("unsupported-log-type");
+      return NULL;
+   }
+   if (m->marker_log_type == 3u && (m->batched_marker_count == 0u || !m->batched_markers)) {
+      radv_queue_note_markers_refused("empty-batched-markers");
+      return NULL;
+   }
+
+   struct radeon_winsys_bo *history_bo = NULL;
+   if (m->history_memory != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(radv_device_memory, hist_mem, m->history_memory);
+      history_bo = hist_mem ? hist_mem->bo : NULL;
+      if (!history_bo) {
+         radv_queue_note_markers_refused("missing-history-bo");
+         return NULL;
+      }
+   } else if (m->marker_log_type == 3u) {
+      radv_queue_note_markers_refused("missing-history-memory");
+      return NULL;
+   }
+
+   memset(storage, 0, sizeof(*storage));
+   storage->marker_log_type = m->marker_log_type;
+   storage->batched_marker_count = m->batched_marker_count;
+   storage->batched_markers = m->batched_markers;
+   storage->history_bo = history_bo;
+   storage->history_header_seq = m->history_header_seq;
+   return storage;
+}
+
 int32_t
 radv_bc250_bind_queue(void *vk_queue, void *cookie)
 {

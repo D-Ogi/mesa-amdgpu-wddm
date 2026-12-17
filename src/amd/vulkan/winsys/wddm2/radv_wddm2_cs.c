@@ -1205,6 +1205,8 @@ radv_wddm2_witness_submit(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue 
    radv_wddm2_witness_array(submit->continue_preamble_cs, submit->continue_preamble_count, serial, value, &stale,
                             &first);
    radv_wddm2_witness_array(submit->postamble_cs, submit->postamble_count, serial, value, &stale, &first);
+   if (submit->bc250_markers && submit->bc250_markers->history_bo)
+      radv_wddm2_witness_stamp(radv_wddm2_bo(submit->bc250_markers->history_bo), serial, value, &stale, &first);
    if (unlikely(stale))
       radv_wddm2_witness_stale(ws, first, stale, queue->context_h);
 }
@@ -1552,6 +1554,14 @@ bc250_collect_written_primaries(const struct radv_winsys_submit_info *submit, D3
    }
 }
 
+static void
+radv_wddm2_note_markers_refused(struct radv_wddm2_winsys *ws, const char *reason)
+{
+   const uint64_t n = p_atomic_inc_return(&ws->submit_stats.markers_refused);
+   if (n <= 16 || util_is_power_of_two_or_zero64(n))
+      amdgpu_wddm_log("bc250: submit markers refused (R3): reason=%s count=%" PRIu64 "\n", reason, n);
+}
+
 static NTSTATUS
 radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
                         const struct radv_winsys_submit_info *submit, uint64_t progress_value)
@@ -1589,11 +1599,44 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
    if (!bc250_collect_submit(submit, ibs, &n, required))
       return STATUS_INVALID_PARAMETER;
    const bool gpu_progress = progress_value != 0;
-   if (n == 0 && !gpu_progress)
+   if (n == 0 && !gpu_progress) {
+      if (submit->bc250_markers)
+         radv_wddm2_note_markers_refused(ws, "empty-ib");
       return STATUS_SUCCESS;
+   }
+
+   /* Validate optional BD-506 marker annotation (Refusal Rule R3). */
+   const struct radv_winsys_submit_markers *markers = submit->bc250_markers;
+   bool use_markers = false;
+   uint32_t history_handle = 0;
+   if (markers) {
+      if (!ws->host.dispatch) {
+         radv_wddm2_note_markers_refused(ws, "no-host-dispatch");
+      } else if (markers->history_bo) {
+         struct radv_wddm2_bo *hbo = radv_wddm2_bo(markers->history_bo);
+         if (!hbo->is_history_buffer || !hbo->base.handle) {
+            radv_wddm2_note_markers_refused(ws, "invalid-history-bo");
+         } else {
+            history_handle = hbo->base.handle;
+            use_markers = true;
+         }
+      } else if (markers->marker_log_type == 0u) {
+         use_markers = true;
+      } else {
+         radv_wddm2_note_markers_refused(ws, "missing-history-bo");
+      }
+   }
 
    const bool direct = n == 1 && !gpu_progress;
    if (direct) {
+      if (ibs[0].ib.cdw == 0 || ibs[0].ib.cdw > G_3F3_IB_SIZE(UINT32_MAX)) {
+         if (use_markers) {
+            radv_wddm2_note_markers_refused(ws, "ib1-oversize");
+            use_markers = false;
+         }
+         amdgpu_wddm_log("bc250: direct IB exceeds IB_SIZE field: %u dwords\n", ibs[0].ib.cdw);
+         return STATUS_INVALID_PARAMETER;
+      }
       va = ibs[0].ib.va;
       bytes = ibs[0].ib.cdw * 4;
    } else {
@@ -1629,6 +1672,10 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
       /* Match the GFX INDIRECT_BUFFER IB_SIZE field, not an arbitrary 1 MiB
        * staging limit. The caller retired the selected gather slot before any write or resize. */
       if (total == 0 || total > G_3F3_IB_SIZE(UINT32_MAX)) {
+         if (use_markers) {
+            radv_wddm2_note_markers_refused(ws, "ib1-oversize");
+            use_markers = false;
+         }
          amdgpu_wddm_log("bc250: gather exceeds IB_SIZE field: %" PRIu64 " dwords\n", total);
          return STATUS_INVALID_PARAMETER;
       }
@@ -1748,10 +1795,30 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
     * too; this one makes the order obvious.
     */
    _mm_sfence();
-   status = BC250_WDDM_CALL(&ws->host, SubmitCommand, &cmd);
-   if (!NT_SUCCESS(status))
-      amdgpu_wddm_log("bc250: SubmitCommand 0x%X (%u ibs packed, %u bytes)\n", status, n, bytes);
-   else if (ws->bc250_trace_submits) {
+   if (use_markers) {
+      struct bc250_host_submit_ex ex;
+      memset(&ex, 0, sizeof(ex));
+      ex.version = BC250_HOST_SUBMIT_EX_VERSION;
+      ex.size = sizeof(ex);
+      ex.submit = &cmd;
+      ex.batched_markers = markers->batched_markers;
+      ex.history_buffers = history_handle ? &history_handle : NULL;
+      ex.history_header_seq = markers->history_header_seq;
+      ex.marker_log_type = markers->marker_log_type;
+      ex.batched_marker_count = markers->batched_marker_count;
+      ex.history_buffer_count = history_handle ? 1u : 0u;
+      ex.reserved = 0u;
+      status = ws->host.dispatch(ws->host.userdata, BC250_HOST_SubmitCommandEx, &ex);
+      if (NT_SUCCESS(status))
+         p_atomic_inc(&ws->submit_stats.markers_submitted);
+      else
+         amdgpu_wddm_log("bc250: SubmitCommandEx 0x%X (%u ibs packed, %u bytes)\n", status, n, bytes);
+   } else {
+      status = BC250_WDDM_CALL(&ws->host, SubmitCommand, &cmd);
+      if (!NT_SUCCESS(status))
+         amdgpu_wddm_log("bc250: SubmitCommand 0x%X (%u ibs packed, %u bytes)\n", status, n, bytes);
+   }
+   if (NT_SUCCESS(status) && ws->bc250_trace_submits) {
       const uint32_t *dw = NULL;
       if (direct && ibs[0].ib.bo)
          dw = (const uint32_t *)((uint8_t *)ws->base.buffer_map(&ws->base, ibs[0].ib.bo, false, NULL) +
@@ -2024,6 +2091,8 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
    bool merge_progress = false;
    uint64_t next_value = 0;
    struct bc250_gather_slot *slot = NULL;
+   if (submit->cs_count == 0 && ctx->ws->bc250 && submit->bc250_markers)
+      radv_wddm2_note_markers_refused(ws, "empty-submit");
    if (submit->cs_count > 0 && ctx->ws->bc250) {
       /* Independent of application signals: the slot being reused must have retired, not the immediately
        * preceding job; CP consumption alone never permits CPU reuse. The CPU mapping of the progress fence

@@ -610,6 +610,8 @@ radv_wddm2_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
 
    /* Courtesy for users using NULL to check if they need to destroy the BO. */
    *out_bo = NULL;
+   if (flags & RADEON_FLAG_WDDM2_HISTORY_BUFFER)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
 
    bo = radv_wddm2_bo_struct_alloc(ws);
    if (!bo)
@@ -706,6 +708,13 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
       return VK_ERROR_UNKNOWN;
    if (ws->bc250 && cpu_ptr)
       return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (flags & RADEON_FLAG_WDDM2_HISTORY_BUFFER) {
+      if (!ws->bc250 || cpu_ptr || !(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) ||
+          !(flags & RADEON_FLAG_CPU_ACCESS) || (flags & (RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_VIRTUAL)))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      initial_domain = RADEON_DOMAIN_GTT;
+      flags &= ~RADEON_FLAG_GTT_WC;
+   }
    if (address && (address >= RADV_WDDM2_PRT_CONTROL_MASK ||
                    size > RADV_WDDM2_PRT_CONTROL_MASK - address))
       return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
@@ -718,6 +727,7 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
    bo->ws = ws;
    bo->flags = flags;
    bo->priority = MIN2(priority, UINT8_MAX);
+   bo->is_history_buffer = !!(flags & RADEON_FLAG_WDDM2_HISTORY_BUFFER);
 
    uint32_t phys_alignment = MAX2(alignment, 0x1000);
    if (initial_domain & RADEON_DOMAIN_VRAM) {
@@ -756,6 +766,17 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
       blob.va_size = phys_size;
       if (address)
          blob.flags = BC250_A_EXACT_VA;
+      if (flags & RADEON_FLAG_WDDM2_HISTORY_BUFFER) {
+         if (blob.flags & (BC250_A_SHARED | BC250_A_SCANOUT)) {
+            result = VK_ERROR_FEATURE_NOT_PRESENT;
+            goto error_ptr_alloc;
+         }
+         blob.version = BC250_ALLOC_VERSION_HISTORY_BUFFER;
+         blob.flags |= BC250_A_HISTORY_BUFFER;
+         blob.preferred_heap = BC250_HEAP_GTT;
+         /* Cached CPU-visible GTT: set CPU_ACCESS_REQUIRED (bit 0), clear NO_CPU_ACCESS (bit 1) and USWC (bit 2). */
+         blob.gem_flags = (blob.gem_flags & ~((1ull << 1) | (1ull << 2))) | (1ull << 0);
+      }
       _Static_assert(sizeof(blob) == 192, "BC2A is 192 bytes");
       _Static_assert(sizeof(blob) <= sizeof(alloc_pdata), "BC2A fits the allocation private buffer");
       memcpy(alloc_pdata, &blob, sizeof(blob));

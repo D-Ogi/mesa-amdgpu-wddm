@@ -12,6 +12,7 @@
 #include "tools/radv_debug.h"
 #include "tools/radv_rmv.h"
 #include "radv_android.h"
+#include "radv_bc250_history.h"
 #include "radv_buffer.h"
 #include "radv_entrypoints.h"
 #include "radv_host_import.h"
@@ -68,6 +69,24 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
 
    const struct wsi_memory_allocate_info *wsi_info =
       vk_find_struct_const(pAllocateInfo->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA);
+
+   const struct bc250_history_buffer_memory_info *history_info = NULL;
+   unsigned history_info_count = 0;
+   for (const VkBaseInStructure *ext = (const VkBaseInStructure *)pAllocateInfo->pNext; ext; ext = ext->pNext) {
+      if ((uint32_t)ext->sType == BC250_HISTORY_BUFFER_MEMORY_STYPE) {
+         history_info = (const struct bc250_history_buffer_memory_info *)ext;
+         history_info_count++;
+      }
+   }
+   if (history_info_count > 1 ||
+       (history_info &&
+        (history_info->version != BC250_HISTORY_BUFFER_MEMORY_VERSION ||
+         history_info->size != sizeof(*history_info)))) {
+      return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+   }
+   if (history_info &&
+       (!device->ws->supports_wddm2_history_buffer || radv_device_physical(device)->info.gfx_level < GFX10))
+      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
 
    if (pAllocateInfo->allocationSize == 0 && !ahb_import_info &&
        !(export_info &&
@@ -126,6 +145,12 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
    result=radv_host_import_parse(pAllocateInfo,device->vk.bc250_host.dispatch!=NULL,&host);
    if (result!=VK_SUCCESS) { result=vk_errorf(device,result,"%s",host.refused); goto fail; }
    const struct bc250_host_import *host_import=host.import;
+   if (history_info &&
+       (host_import || mem->vk.ahardware_buffer || fd_import_info || win32_import_info || mem->vk.host_ptr ||
+        mem->vk.export_handle_types || wsi_info)) {
+      result = vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+      goto fail;
+   }
    if (host_import) {
       if (!device->ws->buffer_from_hosted) { result=VK_ERROR_INVALID_EXTERNAL_HANDLE; goto fail; }
       result=device->ws->buffer_from_hosted(device->ws,host_import->identity,host_import->allocation,
@@ -166,6 +191,18 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
       heap_index = pdev->memory_properties.memoryTypes[pAllocateInfo->memoryTypeIndex].heapIndex;
       domain = pdev->memory_domains[pAllocateInfo->memoryTypeIndex];
       flags |= pdev->memory_flags[pAllocateInfo->memoryTypeIndex];
+
+      if (history_info) {
+         const VkMemoryPropertyFlags mem_props =
+            pdev->memory_properties.memoryTypes[pAllocateInfo->memoryTypeIndex].propertyFlags;
+         if (!(mem_props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || (flags & RADEON_FLAG_NO_CPU_ACCESS)) {
+            result = vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+            goto fail;
+         }
+         domain = RADEON_DOMAIN_GTT;
+         flags = (flags & ~(RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_GTT_WC)) | RADEON_FLAG_CPU_ACCESS |
+                 RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_WDDM2_HISTORY_BUFFER;
+      }
 
       if (mem->vk.export_handle_types) {
          /* Setting RADEON_FLAG_GTT_WC in case the bo is spilled to GTT.  This is important when the

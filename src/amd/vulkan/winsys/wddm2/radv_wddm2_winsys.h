@@ -130,6 +130,8 @@ struct radv_wddm2_winsys {
       uint64_t gather_busy;       /* gather slots whose job had not retired at their reuse (BD-254) */
       uint64_t gather_spares;     /* of them, the BO kept as a spare until its job retires */
       uint64_t gather_dropped;    /* of them, the BO released at once because the spares were full */
+      uint64_t markers_submitted; /* annotated submissions dispatched via BC250_HOST_SubmitCommandEx (BD-506) */
+      uint64_t markers_refused;   /* annotated submissions whose marker annotation was refused by R3 (BD-506) */
    } submit_stats;
 
    uint32_t adapter_h;

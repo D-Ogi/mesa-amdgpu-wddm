@@ -1033,6 +1033,8 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
     * addresses in regs.generated.h and writes neither; driver/contract/bc250_umd_submit.h:109 names
     * GDS and OA as a WDDM gap). A shader's GDS access would therefore never retire. */
    ws->base.supports_gds = false;
+   ws->base.supports_wddm2_history_buffer =
+      ws->bc250 && (ws->host.dispatch != NULL || ws->adapter_query) && ws->gpu_info.gfx_level >= GFX10;
    radv_wddm2_bo_init_functions(ws);
    radv_wddm2_cs_init_functions(ws);
 

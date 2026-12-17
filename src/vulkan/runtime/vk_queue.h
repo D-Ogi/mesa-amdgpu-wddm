@@ -291,6 +291,9 @@ struct vk_queue_submit {
 
    uint32_t perf_pass_index;
 
+   /* Optional private BC250 submit-markers pNext node (BD-506), preserved only in immediate mode. */
+   const void *bc250_submit_markers;
+
    /* Used internally; should be ignored by drivers */
    uint32_t _bind_entry_count;
    uint32_t _image_bind_entry_count;

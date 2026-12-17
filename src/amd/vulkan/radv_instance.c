@@ -28,6 +28,7 @@
 #include "radv_predicated_transfers.h"
 #include "radv_pgp_view.h"
 #include "radv_pgp_so.h"
+#include "radv_bc250_history.h"
 #include "radv_bc250_memory.h"
 #include "radv_bc250_surface.h"
 #include "radv_rtas_tools_vis.h"
@@ -733,9 +734,45 @@ radv_bc250_query_vrs_provenance(VkPhysicalDevice physical_device)
    return BC250_VRS_MODE_NONE;
 }
 
+static VkResult
+radv_bc250_fill_history_buffer_support(const struct radv_physical_device *pdev,
+                                       struct bc250_history_buffer_support *out)
+{
+   if (!pdev || !out || out->revision != BC250_HISTORY_BUFFER_SUPPORT_REVISION || out->size != sizeof(*out))
+      return VK_ERROR_INITIALIZATION_FAILED;
+   /* Per-IP capability gate (BD-506): requires hosted WDDM2 winsys and GFX10+ where golden TSC
+    * matches the CP timestamp clock domain (excludes GFX9 Raven/Raven2). */
+   out->supported = (pdev->ws && pdev->ws->supports_wddm2_history_buffer && pdev->info.gfx_level >= GFX10) ? 1u : 0u;
+   out->reserved = 0u;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_query_history_buffer_support(VkDevice _device, struct bc250_history_buffer_support *out)
+{
+   if (!_device)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   VK_FROM_HANDLE(radv_device, device, _device);
+   return radv_bc250_fill_history_buffer_support(radv_device_physical(device), out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_query_physical_device_history_buffer_support(VkPhysicalDevice _physical_device,
+                                                        struct bc250_history_buffer_support *out)
+{
+   if (!_physical_device)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   VK_FROM_HANDLE(radv_physical_device, pdev, _physical_device);
+   return radv_bc250_fill_history_buffer_support(pdev, out);
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
 {
+   if (pName && !strcmp(pName, BC250_HISTORY_BUFFER_SUPPORT_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_query_history_buffer_support;
+   if (pName && !strcmp(pName, BC250_PHYSICAL_DEVICE_HISTORY_BUFFER_SUPPORT_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_query_physical_device_history_buffer_support;
    if (!_instance && pName && !strcmp(pName, BC250_MEMORY_ALLOCATION_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_memory_allocation;
    if (!_instance && pName && !strcmp(pName, BC250_PGP_SO_QUERY_NAME))

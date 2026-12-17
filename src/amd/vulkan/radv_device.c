@@ -31,6 +31,7 @@
 #include "util/u_debug.h"
 #include "radv_bc250.h"
 #include "radv_bc250_dgc.h"
+#include "radv_bc250_history.h"
 #include "radv_bc250_pipeline_plan.h"
 #include "radv_cs.h"
 #include "radv_device.h"
@@ -908,6 +909,14 @@ init_dispatch_tables(struct radv_device *device, struct radv_physical_device *pd
    add_entrypoints(&b, &radv_device_entrypoints, RADV_DISPATCH_TABLE_COUNT);
    add_entrypoints(&b, &wsi_device_entrypoints, RADV_DISPATCH_TABLE_COUNT);
    add_entrypoints(&b, &vk_common_device_entrypoints, RADV_DISPATCH_TABLE_COUNT);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+radv_GetDeviceProcAddr(VkDevice _device, const char *pName)
+{
+   if (_device && pName && !strcmp(pName, BC250_HISTORY_BUFFER_SUPPORT_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_query_history_buffer_support;
+   return vk_common_GetDeviceProcAddr(_device, pName);
 }
 
 static VkResult

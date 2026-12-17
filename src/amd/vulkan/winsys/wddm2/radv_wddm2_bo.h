@@ -57,6 +57,8 @@ struct radv_wddm2_bo {
    bool host_mappable;
    /* A borrowed scan-out/primary allocation to report in D3DKMT_SUBMITCOMMAND.WrittenPrimaries. */
    bool host_primary;
+   /* A WDDM2 HistoryBuffer allocation created with BC250_A_HISTORY_BUFFER (BD-506). */
+   bool is_history_buffer;
 
    void *map;
    uint32_t handle;

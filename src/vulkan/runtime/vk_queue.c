@@ -470,6 +470,9 @@ vk_queue_submits_merge(struct vk_queue *queue,
    if (first->perf_pass_index != second->perf_pass_index)
       return NULL;
 
+   if (first->bc250_submit_markers != NULL || second->bc250_submit_markers != NULL)
+      return NULL;
+
    /* noop submits can always do a no-op merge */
    if (!second->command_buffer_count &&
        !second->buffer_bind_count &&
@@ -579,6 +582,8 @@ static void
 vk_queue_push_submit(struct vk_queue *queue,
                      struct vk_queue_submit *submit)
 {
+   /* Defensively clear any caller-stack submit-markers pointer before queuing asynchronously. */
+   submit->bc250_submit_markers = NULL;
    mtx_lock(&queue->submit.mutex);
    list_addtail(&submit->link, &queue->submit.submits);
    cnd_signal(&queue->submit.push);
@@ -951,6 +956,20 @@ vk_queue_submit_create(struct vk_queue *queue,
       vk_find_struct_const(info->pNext, PERFORMANCE_QUERY_SUBMIT_INFO_KHR);
    submit->perf_pass_index = perf_info ? perf_info->counterPassIndex : 0;
 
+   /* Preserve private BC250 submit-markers pNext node (BC250_SUBMIT_MARKERS_STYPE, BD-506)
+    * in immediate mode only so caller-stack pointers never outlive vkQueueSubmit2. */
+   submit->bc250_submit_markers = NULL;
+   if (info->pNext != NULL &&
+       queue->base.device->submit_mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
+       queue->submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE) {
+      for (const VkBaseInStructure *ext = (const VkBaseInStructure *)info->pNext; ext; ext = ext->pNext) {
+         if ((uint32_t)ext->sType == 0x42434839u) {
+            submit->bc250_submit_markers = ext;
+            break;
+         }
+      }
+   }
+
    for (uint32_t i = 0; i < info->wait_count; i++)
       vk_queue_submit_add_semaphore_wait(queue, submit, &info->waits[i]);
 
@@ -1173,6 +1192,7 @@ vk_queue_submit(struct vk_queue *queue,
       return result;
 
    case VK_QUEUE_SUBMIT_MODE_DEFERRED:
+      submit->bc250_submit_markers = NULL;
       vk_queue_push_submit(queue, submit);
       return vk_device_flush(queue->base.device);
 
@@ -1181,6 +1201,7 @@ vk_queue_submit(struct vk_queue *queue,
       if (unlikely(result != VK_SUCCESS))
          goto fail;
 
+      submit->bc250_submit_markers = NULL;
       vk_queue_push_submit(queue, submit);
 
       return VK_SUCCESS;

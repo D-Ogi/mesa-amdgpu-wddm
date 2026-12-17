@@ -21,7 +21,11 @@
  * of BC250_IP_COMPUTE only, and node 0 takes BC250_IP_GFX only. */
 #define BC250_COMPUTE_NODE 2u
 
-#define BC250_A_EXACT_VA 0x1u
+#define BC250_A_EXACT_VA                   0x01u
+#define BC250_A_SHARED                     0x08u
+#define BC250_A_SCANOUT                    0x10u
+#define BC250_A_HISTORY_BUFFER             0x20u
+#define BC250_ALLOC_VERSION_HISTORY_BUFFER 4u
 
 struct bc250_alloc_blob {
    uint32_t magic, version, size, flags;
