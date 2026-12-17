@@ -40,6 +40,8 @@ struct radv_sqtt_shaders_reloc {
    uint64_t va[MESA_VULKAN_SHADER_STAGES];
 };
 
+struct radv_bc250_sw_vrs_lazy;
+
 struct radv_graphics_pipeline {
    struct radv_pipeline base;
 
@@ -58,6 +60,8 @@ struct radv_graphics_pipeline {
    struct radv_bc250_async_job *bc250_async;
    struct radv_shader *bc250_opt_shaders[MESA_VULKAN_SHADER_STAGES];
    int bc250_opt_ready;
+   /* BC-250 SW-VRS Tier 1 lazy PS specialization (ref-counted across GPL fast-links). */
+   struct radv_bc250_sw_vrs_lazy *bc250_sw_vrs_lazy;
    VkPipeline bc250_task_pipeline;
    VkPipeline bc250_setup_pipeline;
    bool bc250_shared_setup; /* Setup pipeline and layout owned by the device meta cache. */
@@ -163,6 +167,9 @@ radv_pipeline_has_stage(const struct radv_graphics_pipeline *pipeline, mesa_shad
 }
 
 void radv_destroy_graphics_pipeline(struct radv_device *device, struct radv_graphics_pipeline *pipeline);
+
+struct radv_shader *radv_graphics_pipeline_get_sw_vrs_fs(struct radv_device *device,
+                                                         struct radv_graphics_pipeline *pipeline);
 
 void radv_destroy_graphics_lib_pipeline(struct radv_device *device, struct radv_graphics_lib_pipeline *pipeline);
 

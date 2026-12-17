@@ -221,6 +221,9 @@ void
 radv_pipeline_stage_finish(struct radv_shader_stage *stage)
 {
    ralloc_free(stage->nir);
+   free(stage->bc250_sw_vrs_nir);
+   stage->bc250_sw_vrs_nir = NULL;
+   stage->bc250_sw_vrs_nir_size = 0;
 }
 
 void

@@ -35,7 +35,9 @@
 #include "radv_query.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
+#include "radv_shader_graphics.h"
 #include "radv_shader_info.h"
+#include "ac_gpu_info.h"
 
 extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 
@@ -891,6 +893,218 @@ test_quad_math_invariants(void)
    }
 }
 
+static nir_shader *
+build_sample_and_fragcoord_fs(const nir_shader_compiler_options *opts, bool writes_z, const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts, "%s", name);
+   b.shader->info.internal = false;
+
+   nir_def *fc = nir_load_frag_coord_xy(&b);
+   nir_def *uv = nir_fmul_imm(&b, fc, 1.0f / 256.0f);
+
+   nir_def *img_words[8];
+   for (unsigned i = 0; i < 8; i++)
+      img_words[i] = nir_imm_int(&b, i == 1 ? 0x100u : 0u);
+   nir_def *img = nir_vec(&b, img_words, 8);
+   nir_def *samp = nir_imm_ivec4(&b, 0, 0, 0, 0);
+
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, img);
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "out_color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, &tex->def, 0xf);
+
+   if (writes_z) {
+      nir_variable *z_out = nir_variable_create(b.shader, nir_var_shader_out, glsl_float_type(), "out_depth");
+      z_out->data.location = FRAG_RESULT_DEPTH;
+      nir_store_var(&b, z_out, nir_channel(&b, &tex->def, 0), 0x1);
+   }
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static void
+test_lazy_sw_vrs_specialization(void)
+{
+   struct radeon_info gpu;
+   memset(&gpu, 0, sizeof(gpu));
+   gpu.gfx_level = GFX10;
+   gpu.family = CHIP_GFX1013;
+   ac_fill_compiler_info(&gpu, NULL, false);
+
+   struct radv_compiler_info ci;
+   memset(&ci, 0, sizeof(ci));
+   ci.ac = &gpu.compiler_info;
+   ci.hw.bc250_sw_vrs = 1;
+   ci.hw.address32_hi = 0x1000u;
+   ci.key.use_shader_query_buf = 1;
+   ci.key.ps_wave_size = 64;
+   ci.debug.family = CHIP_GFX1013;
+   radv_init_ps_epilog_format_infos(&ci);
+   radv_get_nir_options(&ci);
+
+   /* 1. Mode selection across BC-250 dynamic, static, disabled, noop, and native HW VRS. */
+   struct radv_graphics_state_key key;
+   radv_graphics_state_key_init(&ci, &key);
+   radv_bc250_sw_vrs_configure_key(&ci, true, false, true, &key);
+   CHECK(!key.vrs_may_be_enabled);
+   CHECK(key.bc250_sw_vrs_lazy);
+
+   radv_graphics_state_key_init(&ci, &key);
+   radv_bc250_sw_vrs_configure_key(&ci, true, true, false, &key);
+   CHECK(key.vrs_may_be_enabled);
+   CHECK(!key.bc250_sw_vrs_lazy);
+
+   radv_graphics_state_key_init(&ci, &key);
+   radv_bc250_sw_vrs_configure_key(&ci, false, false, true, &key);
+   CHECK(!key.vrs_may_be_enabled);
+   CHECK(!key.bc250_sw_vrs_lazy);
+
+   ci.hw.bc250_vrs_noop = 1;
+   radv_graphics_state_key_init(&ci, &key);
+   radv_bc250_sw_vrs_configure_key(&ci, true, false, true, &key);
+   CHECK(!key.vrs_may_be_enabled);
+   CHECK(!key.bc250_sw_vrs_lazy);
+   ci.hw.bc250_vrs_noop = 0;
+
+   /* Native HW VRS (GFX10.3, bc250_sw_vrs=0) never uses bc250_sw_vrs_lazy. */
+   struct radeon_info gpu103;
+   memset(&gpu103, 0, sizeof(gpu103));
+   gpu103.gfx_level = GFX10_3;
+   gpu103.family = CHIP_NAVI21;
+   ac_fill_compiler_info(&gpu103, NULL, false);
+   struct radv_compiler_info ci103 = ci;
+   ci103.ac = &gpu103.compiler_info;
+   ci103.hw.bc250_sw_vrs = 0;
+   radv_graphics_state_key_init(&ci103, &key);
+   radv_bc250_sw_vrs_configure_key(&ci103, true, false, true, &key);
+   CHECK(key.vrs_may_be_enabled);
+   CHECK(!key.bc250_sw_vrs_lazy);
+
+   /* 2. Dynamic FSR on BC-250 compiles a clean fast 1x1 FS and retains post-link NIR for lazy SW-VRS. */
+   struct radv_ps_epilog_state epilog_state = {0};
+   epilog_state.color_attachment_count = 1;
+   epilog_state.color_attachment_formats[0] = VK_FORMAT_R8G8B8A8_UNORM;
+   epilog_state.color_write_mask = 0xf;
+   epilog_state.colors_written = 0xf;
+   for (unsigned i = 0; i < MAX_RTS; i++)
+      epilog_state.color_attachment_mappings[i] = i;
+
+   struct radv_graphics_state_key dyn_gfx_state;
+   radv_graphics_state_key_init(&ci, &dyn_gfx_state);
+   dyn_gfx_state.ps.color_outputs_need_epilog = false;
+   dyn_gfx_state.ps.depth_output_needs_epilog = false;
+   dyn_gfx_state.ps.stencil_output_needs_epilog = false;
+   dyn_gfx_state.ps.sample_mask_output_needs_epilog = false;
+   dyn_gfx_state.ps.epilog = radv_generate_ps_epilog_key(&ci, &epilog_state);
+   dyn_gfx_state.dynamic_rasterization_samples = false;
+   radv_bc250_sw_vrs_configure_key(&ci, true, false, true, &dyn_gfx_state);
+
+   struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+   memset(stages, 0, sizeof(stages));
+   for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+      stages[i].stage = MESA_SHADER_NONE;
+      stages[i].next_stage = MESA_SHADER_NONE;
+   }
+   stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+   stages[MESA_SHADER_FRAGMENT].nir =
+      build_sample_and_fragcoord_fs(&ci.nir_options[MESA_SHADER_FRAGMENT], false, "lazy_sw_vrs_dyn_fs");
+
+   struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+   struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+   struct radv_shader_binary *gs_copy_binary = NULL;
+   struct radv_shader_debug_info gs_copy_debug = {0};
+
+   VkResult res = radv_graphics_shaders_compile(&ci, stages, &dyn_gfx_state, false, false, debug, binaries,
+                                                &gs_copy_debug, &gs_copy_binary);
+   CHECK(res == VK_SUCCESS);
+   CHECK(binaries[MESA_SHADER_FRAGMENT] != NULL);
+   CHECK(!binaries[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs);
+   CHECK(count_tex_op(stages[MESA_SHADER_FRAGMENT].nir, nir_texop_txd) == 0);
+   CHECK(count_tex_op(stages[MESA_SHADER_FRAGMENT].nir, nir_texop_tex) == 1);
+   CHECK(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir != NULL);
+   CHECK(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size > 0);
+
+   /* 3. Lazy SW-VRS compilation from the retained NIR produces a valid SW-VRS FS binary. */
+   struct radv_bc250_sw_vrs_compile_input lazy_in;
+   memset(&lazy_in, 0, sizeof(lazy_in));
+   lazy_in.serialized_nir = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir;
+   lazy_in.serialized_nir_size = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size;
+   lazy_in.stage_key = stages[MESA_SHADER_FRAGMENT].key;
+   lazy_in.layout = stages[MESA_SHADER_FRAGMENT].layout;
+   lazy_in.gfx_state = dyn_gfx_state;
+   lazy_in.gfx_state.vrs_may_be_enabled = true;
+   lazy_in.gfx_state.bc250_sw_vrs_lazy = false;
+
+   struct radv_shader_debug_info lazy_debug = {0};
+   struct radv_shader_binary *sw_vrs_bin = radv_compile_bc250_sw_vrs_fs_binary(&ci, &lazy_in, &lazy_debug);
+   CHECK(sw_vrs_bin != NULL);
+   if (sw_vrs_bin) {
+      CHECK(sw_vrs_bin->info.ps.uses_bc250_sw_vrs);
+      CHECK(sw_vrs_bin->info.user_sgprs_locs.shader_data[AC_UD_PS_STATE].sgpr_idx >= 0);
+      CHECK(sw_vrs_bin->info.user_sgprs_locs.shader_data[AC_UD_PS_QUERY_BUF_VA].sgpr_idx >= 0);
+      free(sw_vrs_bin);
+   }
+
+   free(binaries[MESA_SHADER_FRAGMENT]);
+   free(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir);
+   ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+
+   /* 4. Depth-writing FS under dynamic FSR is ineligible -> no retained SW-VRS NIR. */
+   memset(stages, 0, sizeof(stages));
+   for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+      stages[i].stage = MESA_SHADER_NONE;
+      stages[i].next_stage = MESA_SHADER_NONE;
+   }
+   stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+   stages[MESA_SHADER_FRAGMENT].nir =
+      build_sample_and_fragcoord_fs(&ci.nir_options[MESA_SHADER_FRAGMENT], true, "lazy_sw_vrs_depth_fs");
+   memset(binaries, 0, sizeof(binaries));
+   memset(debug, 0, sizeof(debug));
+
+   res = radv_graphics_shaders_compile(&ci, stages, &dyn_gfx_state, false, false, debug, binaries, &gs_copy_debug,
+                                       &gs_copy_binary);
+   CHECK(res == VK_SUCCESS);
+   CHECK(binaries[MESA_SHADER_FRAGMENT] != NULL);
+   CHECK(!binaries[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs);
+   CHECK(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir == NULL);
+   free(binaries[MESA_SHADER_FRAGMENT]);
+   ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+
+   /* 5. Static non-1x1 VRS compiles SW-VRS immediately without retaining lazy NIR. */
+   struct radv_graphics_state_key static_gfx_state = dyn_gfx_state;
+   radv_bc250_sw_vrs_configure_key(&ci, true, true, false, &static_gfx_state);
+   memset(stages, 0, sizeof(stages));
+   for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+      stages[i].stage = MESA_SHADER_NONE;
+      stages[i].next_stage = MESA_SHADER_NONE;
+   }
+   stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+   stages[MESA_SHADER_FRAGMENT].nir =
+      build_sample_and_fragcoord_fs(&ci.nir_options[MESA_SHADER_FRAGMENT], false, "lazy_sw_vrs_static_fs");
+   memset(binaries, 0, sizeof(binaries));
+   memset(debug, 0, sizeof(debug));
+
+   res = radv_graphics_shaders_compile(&ci, stages, &static_gfx_state, false, false, debug, binaries, &gs_copy_debug,
+                                       &gs_copy_binary);
+   CHECK(res == VK_SUCCESS);
+   CHECK(binaries[MESA_SHADER_FRAGMENT] != NULL);
+   CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs);
+   CHECK(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir == NULL);
+   free(binaries[MESA_SHADER_FRAGMENT]);
+   ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+}
+
 int
 main(void)
 {
@@ -906,6 +1120,7 @@ main(void)
    test_nir_fallback_with_discard_and_global_load();
    test_query_pool_composition();
    test_quad_math_invariants();
+   test_lazy_sw_vrs_specialization();
 
    glsl_type_singleton_decref();
 

@@ -165,7 +165,10 @@ struct radv_graphics_state_key {
    /* radv_no16.h: an admitted 16-sample request without attachments. */
    uint32_t no16_logical16 : 1;
    uint32_t has_vrs_ds_export_bug : 1;
-   uint32_t reserved : 10;
+   /* BC250 SW-VRS Tier 1: dynamic FSR compiles a fast 1x1 PS first and retains
+    * post-link FS NIR to compile the SW-VRS PS variant lazily on first non-1x1 draw. */
+   uint32_t bc250_sw_vrs_lazy : 1;
+   uint32_t reserved : 9;
 
    /* Private D3D TIR state participates in shader and pipeline cache keys. */
    uint8_t tir_forced_samples;
@@ -396,6 +399,10 @@ struct radv_shader_stage {
    int8_t bc250_bary_flat_slot;
    nir_shader *gs_copy_shader;
    nir_shader *internal_nir; /* meta shaders */
+
+   /* Post-link pre-SW-VRS FS NIR captured for lazy SW-VRS specialization (malloc-owned). */
+   void *bc250_sw_vrs_nir;
+   size_t bc250_sw_vrs_nir_size;
 
    struct radv_shader_info info;
    struct radv_shader_args args;

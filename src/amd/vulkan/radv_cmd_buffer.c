@@ -5036,6 +5036,8 @@ radv_emit_fsr_state(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
+   if (pdev->info.gfx_level < GFX10_3)
+      return;
    const struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
    const struct radv_rendering_state *render = &cmd_buffer->state.render;
    const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
@@ -14675,7 +14677,7 @@ radv_get_needed_dynamic_states(struct radv_cmd_buffer *cmd_buffer)
          if (cmd_buffer->state.shaders[MESA_SHADER_MESH])
             dynamic_states &= ~(RADV_DYNAMIC(VERTEX_INPUT) | RADV_DYNAMIC(VERTEX_INPUT_BINDING_STRIDE) |
                                 RADV_DYNAMIC(PRIMITIVE_TOPOLOGY));
-      } else {
+      } else if (!pdev->bc250_sw_vrs) {
          dynamic_states &= ~RADV_DYNAMIC(FRAGMENT_SHADING_RATE);
       }
    }
@@ -15033,6 +15035,28 @@ radv_emit_msrtss_input_attachments(struct radv_cmd_buffer *cmd_buffer)
    radv_emit_userdata_address(device, cmd_buffer->cs, ps, AC_UD_PS_MSRTSS_INPUTS, va);
 }
 
+static uint32_t
+radv_bc250_compute_sw_vrs_rate(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *ps)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
+   if (!pdev->bc250_sw_vrs || !ps || ps->info.ps.force_disable_vrs || radv_hw_rast_samples(cmd_buffer) > 4 ||
+       cmd_buffer->state.no16_draw != RADV_NO16_DRAW_DEFAULT || radv_is_sample_shading_enabled(cmd_buffer, NULL))
+      return 0;
+
+   const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
+   const bool forced_1x1_by_combiner =
+      fsr->combiner_ops[0] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR ||
+      fsr->combiner_ops[0] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR ||
+      fsr->combiner_ops[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR ||
+      fsr->combiner_ops[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR;
+   if (forced_1x1_by_combiner)
+      return 0;
+
+   const uint32_t rate_x = fsr->fragment_size.width >= 2 ? 1u : 0u;
+   const uint32_t rate_y = fsr->fragment_size.height >= 2 ? 1u : 0u;
+   return rate_x | (rate_y << 1);
+}
+
 static void
 radv_emit_ps_state(struct radv_cmd_buffer *cmd_buffer)
 {
@@ -15163,22 +15187,8 @@ radv_emit_ps_state(struct radv_cmd_buffer *cmd_buffer)
       const bool provoking_last =
          pdev->bc250_barycentrics &&
          cmd_buffer->state.dynamic.vk.rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
-      uint32_t sw_vrs_rate = 0;
-      if (pdev->bc250_sw_vrs && ps->info.ps.uses_bc250_sw_vrs && !ps->info.ps.force_disable_vrs &&
-          radv_hw_rast_samples(cmd_buffer) <= 4 && cmd_buffer->state.no16_draw == RADV_NO16_DRAW_DEFAULT &&
-          !radv_is_sample_shading_enabled(cmd_buffer, NULL)) {
-         const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
-         const bool forced_1x1_by_combiner =
-            fsr->combiner_ops[0] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR ||
-            fsr->combiner_ops[0] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR ||
-            fsr->combiner_ops[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR ||
-            fsr->combiner_ops[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR;
-         if (!forced_1x1_by_combiner) {
-            const uint32_t rate_x = fsr->fragment_size.width >= 2 ? 1u : 0u;
-            const uint32_t rate_y = fsr->fragment_size.height >= 2 ? 1u : 0u;
-            sw_vrs_rate = rate_x | (rate_y << 1);
-         }
-      }
+      const uint32_t sw_vrs_rate =
+         ps->info.ps.uses_bc250_sw_vrs ? radv_bc250_compute_sw_vrs_rate(cmd_buffer, ps) : 0;
       const unsigned ps_state = SET_SGPR_FIELD(PS_STATE_NUM_SAMPLES, rasterization_samples) |
                                 SET_SGPR_FIELD(PS_STATE_PS_ITER_MASK, ps_iter_mask) |
                                 SET_SGPR_FIELD(PS_STATE_SMOOTH_LINES, smooth_lines) |
@@ -16536,11 +16546,10 @@ radv_validate_dynamic_states(struct radv_cmd_buffer *cmd_buffer, uint64_t dynami
                          RADV_DYNAMIC(ALPHA_TO_ONE_ENABLE)))
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY(DB_SHADER_CONTROL);
 
-   if (dynamic_states & RADV_DYNAMIC(FRAGMENT_SHADING_RATE))
-      cmd_buffer->state.dirty |= RADV_CMD_DIRTY(FSR_STATE) | RADV_CMD_DIRTY(PS_STATE);
-
    if (dynamic_states & RADV_DYNAMIC(FRAGMENT_SHADING_RATE)) {
-      cmd_buffer->state.dirty |= RADV_CMD_DIRTY(FSR_STATE) | RADV_CMD_DIRTY(PS_STATE);
+      if (pdev->info.gfx_level >= GFX10_3)
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY(FSR_STATE);
+      cmd_buffer->state.dirty |= RADV_CMD_DIRTY(PS_STATE);
 
       const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
       if (!pdev->info.compiler_info.has_vrs_ds_export_bug && ps && ps->info.ps.has_epilog && ps->info.ps.writes_sample_mask)
@@ -16837,11 +16846,58 @@ radv_emit_all_graphics_states(struct radv_cmd_buffer *cmd_buffer, bool indexed_d
    }
 }
 
+static void
+radv_bc250_update_sw_vrs_fs(struct radv_cmd_buffer *cmd_buffer)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   struct radv_graphics_pipeline *graphics_pipeline = cmd_buffer->state.graphics_pipeline;
+   struct radv_shader *current_ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
+
+   if (!graphics_pipeline || !graphics_pipeline->bc250_sw_vrs_lazy || !current_ps)
+      return;
+
+   struct radv_shader *const *pipeline_shaders =
+      radv_bc250_acquire_load(&graphics_pipeline->bc250_opt_ready) ? graphics_pipeline->bc250_opt_shaders
+                                                                   : graphics_pipeline->base.shaders;
+   struct radv_shader *fast_fs = pipeline_shaders[MESA_SHADER_FRAGMENT];
+   if (!fast_fs)
+      return;
+
+   const uint32_t rate = radv_bc250_compute_sw_vrs_rate(cmd_buffer, fast_fs);
+   struct radv_shader *target_fs = fast_fs;
+   if (rate != 0) {
+      struct radv_shader *sw_vrs_fs = radv_graphics_pipeline_get_sw_vrs_fs(device, graphics_pipeline);
+      if (sw_vrs_fs)
+         target_fs = sw_vrs_fs;
+   }
+
+   if (target_fs == current_ps)
+      return;
+
+   radv_bind_shader(cmd_buffer, target_fs, MESA_SHADER_FRAGMENT);
+   radv_update_graphics_push_constants_descriptors_state(cmd_buffer);
+   radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   radv_bind_fragment_output_state(cmd_buffer, target_fs, NULL, graphics_pipeline->custom_blend_mode);
+   cmd_buffer->state.dirty |= RADV_CMD_DIRTY(GRAPHICS_PIPELINE);
+   if (pdev->info.gfx_level >= GFX7)
+      cmd_buffer->state.prefetch_L2_mask |= RADV_PREFETCH_GFX_SHADERS;
+}
+
 ALWAYS_INLINE static void
 radv_emit_graphics_states(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info)
 {
    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   if (unlikely(pdev->bc250_sw_vrs && !cmd_buffer->bc250_dgc_inherit_graphics_state &&
+                cmd_buffer->state.graphics_pipeline && cmd_buffer->state.graphics_pipeline->bc250_sw_vrs_lazy)) {
+      const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
+      const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
+      if (unlikely(fsr->fragment_size.width > 1 || fsr->fragment_size.height > 1 ||
+                   (ps && ps->info.ps.uses_bc250_sw_vrs)))
+         radv_bc250_update_sw_vrs_fs(cmd_buffer);
+   }
    const uint64_t dynamic_states = cmd_buffer->state.dirty_dynamic & radv_get_needed_dynamic_states(cmd_buffer);
    uint64_t dirty_mask = RADV_CMD_DIRTY_ALL & ~(RADV_CMD_DIRTY(COMPUTE_PIPELINE) |
                                                 RADV_CMD_DIRTY(RAY_TRACING_PIPELINE) | RADV_CMD_DIRTY(INDEX_BUFFER) |

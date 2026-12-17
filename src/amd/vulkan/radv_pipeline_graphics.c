@@ -32,9 +32,74 @@
 #include "radv_shader.h"
 #include "shader_enums.h"
 #include "vk_pipeline.h"
+#include "vk_pipeline_cache.h"
 #include "vk_util.h"
 
 #include "ac_shader_util.h"
+
+struct radv_bc250_sw_vrs_lazy {
+   uint32_t ref_cnt;
+   simple_mtx_t mtx;
+   int ready;
+   struct radv_shader *fs;
+
+   void *serialized_nir;
+   size_t serialized_nir_size;
+   struct vk_pipeline_cache_object *nir_cache_obj;
+
+   blake3_hash sw_vrs_nir_blake3;
+   blake3_hash sw_vrs_fs_blake3;
+
+   struct radv_shader_stage_key stage_key;
+   struct radv_shader_layout layout;
+   struct radv_graphics_state_key gfx_state;
+   blake3_hash shader_blake3;
+};
+
+static struct radv_bc250_sw_vrs_lazy *
+radv_bc250_sw_vrs_lazy_ref(struct radv_bc250_sw_vrs_lazy *lazy)
+{
+   if (lazy)
+      p_atomic_inc(&lazy->ref_cnt);
+   return lazy;
+}
+
+static void
+radv_bc250_sw_vrs_lazy_unref(struct radv_device *device, struct radv_bc250_sw_vrs_lazy *lazy)
+{
+   if (!lazy || !p_atomic_dec_zero(&lazy->ref_cnt))
+      return;
+
+   if (lazy->fs)
+      radv_shader_unref(device, lazy->fs);
+   free(lazy->serialized_nir);
+   if (lazy->nir_cache_obj)
+      vk_pipeline_cache_object_unref(&device->vk, lazy->nir_cache_obj);
+   for (uint32_t i = 0; i < lazy->layout.num_sets; i++) {
+      if (lazy->layout.set[i].layout)
+         vk_descriptor_set_layout_unref(&device->vk, &lazy->layout.set[i].layout->vk);
+   }
+   simple_mtx_destroy(&lazy->mtx);
+   free(lazy);
+}
+
+static void
+radv_bc250_sw_vrs_compute_keys(const blake3_hash pipeline_blake3, blake3_hash nir_key_out, blake3_hash fs_key_out)
+{
+   static const char nir_tag[] = "bc250-sw-vrs-nir-v1";
+   static const char fs_tag[] = "bc250-sw-vrs-fs-v1";
+   struct mesa_blake3 ctx;
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, nir_tag, sizeof(nir_tag));
+   _mesa_blake3_update(&ctx, pipeline_blake3, sizeof(blake3_hash));
+   _mesa_blake3_final(&ctx, nir_key_out);
+
+   _mesa_blake3_init(&ctx);
+   _mesa_blake3_update(&ctx, fs_tag, sizeof(fs_tag));
+   _mesa_blake3_update(&ctx, pipeline_blake3, sizeof(blake3_hash));
+   _mesa_blake3_final(&ctx, fs_key_out);
+}
 
 static bool
 radv_is_static_vrs_enabled(const struct vk_graphics_pipeline_state *state)
@@ -252,7 +317,7 @@ radv_pipeline_needed_dynamic_state(const struct radv_device *device, const struc
       !state->rs->rasterizer_discard_enable || (pipeline->dynamic_states & RADV_DYNAMIC(RASTERIZER_DISCARD_ENABLE));
    uint64_t states = RADV_DYNAMIC_ALL;
 
-   if (pdev->info.gfx_level < GFX10_3)
+   if (pdev->info.gfx_level < GFX10_3 && !pdev->bc250_sw_vrs)
       states &= ~RADV_DYNAMIC(FRAGMENT_SHADING_RATE);
 
    /* Disable dynamic states that are useless to mesh shading. */
@@ -390,6 +455,9 @@ radv_graphics_pipeline_import_lib(struct radv_graphics_pipeline *pipeline, struc
          assert(!pipeline->base.gs_copy_shader);
          pipeline->base.gs_copy_shader = radv_shader_ref(lib->base.base.gs_copy_shader);
       }
+
+      if (lib->base.bc250_sw_vrs_lazy && !pipeline->bc250_sw_vrs_lazy)
+         pipeline->bc250_sw_vrs_lazy = radv_bc250_sw_vrs_lazy_ref(lib->base.bc250_sw_vrs_lazy);
    }
 }
 
@@ -624,7 +692,7 @@ radv_pipeline_init_dynamic_state(const struct radv_device *device, struct radv_g
    }
 
    /* Fragment shading rate. */
-   if (states & RADV_DYNAMIC(FRAGMENT_SHADING_RATE)) {
+   if ((states & RADV_DYNAMIC(FRAGMENT_SHADING_RATE)) && state->fsr) {
       dynamic->vk.fsr = *state->fsr;
    }
 
@@ -1049,14 +1117,11 @@ radv_generate_graphics_state_key(const struct radv_compiler_info *compiler_info,
 
    key.has_vrs_ds_export_bug = compiler_info->ac->has_vrs_ds_export_bug;
 
-   key.ps.force_vrs_enabled = vrs_is_possible && compiler_info->force_vrs_enabled && !radv_is_static_vrs_enabled(state);
-   /* RADV_BC250_VRS_NOOP: the rate is always 1x1, whatever the pipeline or dynamic state says. */
-   if (compiler_info->hw.bc250_vrs_noop || !vrs_is_possible ||
-       (!radv_is_static_vrs_enabled(state) && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_FSR) &&
-        !key.ps.force_vrs_enabled)) {
-      key.vrs_may_be_enabled = false;
-      key.adjust_frag_coord_z = false;
-   }
+   const bool dynamic_fsr = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_FSR);
+   const bool static_vrs = !dynamic_fsr && radv_is_static_vrs_enabled(state);
+
+   key.ps.force_vrs_enabled = vrs_is_possible && compiler_info->force_vrs_enabled && !static_vrs;
+   radv_bc250_sw_vrs_configure_key(compiler_info, vrs_is_possible, static_vrs, dynamic_fsr, &key);
 
    if (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE) && state->ms &&
        !state->ms->sample_locations_enable)
@@ -1558,6 +1623,8 @@ radv_generate_graphics_pipeline_state(struct radv_device *device, const VkGraphi
        * the immutable runtime raster map, just like the source library. */
       /* In the pipeline hash: an admitted 16-sample request never shares cache entries with another pipeline. */
       gfx_state->key.gfx_state.no16_logical16 = gfx_state->no16_logical16;
+      if (gfx_state->no16_logical16)
+         gfx_state->key.gfx_state.bc250_sw_vrs_lazy = false;
       if (tir) {
          struct radv_graphics_state_key *key = &gfx_state->key.gfx_state;
          key->tir_forced_samples = tir->forced_samples;
@@ -1567,6 +1634,7 @@ radv_generate_graphics_pipeline_state(struct radv_device *device, const VkGraphi
          (tir->forced_samples == 1 ? 0xffff : 1) : tir->output_mask & ((1u << tir->output_samples) - 1);
          key->ms.rasterization_samples = tir->forced_samples == 1 ? 0 : tir->forced_samples;
          key->vrs_may_be_enabled = false;
+         key->bc250_sw_vrs_lazy = false;
          key->rs.skip_all_ngg_culling = true;
       }
 
@@ -1621,6 +1689,7 @@ radv_bc250_graphics_state_hash(const struct radv_device *device,
          (tir->forced_samples == 1 ? 0xffff : 1) : tir->output_mask & ((1u << tir->output_samples) - 1);
       key.gfx_state.ms.rasterization_samples = tir->forced_samples == 1 ? 0 : tir->forced_samples;
       key.gfx_state.vrs_may_be_enabled = false;
+      key.gfx_state.bc250_sw_vrs_lazy = false;
       key.gfx_state.rs.skip_all_ngg_culling = true;
    }
    struct mesa_blake3 ctx;
@@ -1761,6 +1830,161 @@ radv_bc250_async_allowed(const struct radv_device *device, const struct radv_gra
           !stages[MESA_SHADER_FRAGMENT].key.keep_executable_info;
 }
 
+static void
+radv_graphics_pipeline_attach_sw_vrs_lazy(struct radv_device *device, struct vk_pipeline_cache *cache,
+                                          struct radv_graphics_pipeline *pipeline,
+                                          const struct radv_graphics_pipeline_state *gfx_state,
+                                          struct radv_shader_stage *stages, bool from_cache_hit,
+                                          bool skip_shaders_cache)
+{
+   const struct radv_compiler_info *compiler_info = &device->compiler_info;
+   const struct radv_shader *fs = pipeline->base.shaders[MESA_SHADER_FRAGMENT];
+
+   if (!compiler_info->hw.bc250_sw_vrs || !gfx_state->key.gfx_state.bc250_sw_vrs_lazy || pipeline->base.is_internal ||
+       !fs || fs->info.ps.uses_bc250_sw_vrs || fs->info.ps.force_disable_vrs || !stages ||
+       stages[MESA_SHADER_FRAGMENT].stage == MESA_SHADER_NONE)
+      return;
+
+   if (!from_cache_hit && (!stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir ||
+                           !stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size))
+      return;
+
+   struct radv_bc250_sw_vrs_lazy *lazy = calloc(1, sizeof(*lazy));
+   if (!lazy)
+      return;
+
+   lazy->ref_cnt = 1;
+   simple_mtx_init(&lazy->mtx, mtx_plain);
+   radv_bc250_sw_vrs_compute_keys(pipeline->base.blake3, lazy->sw_vrs_nir_blake3, lazy->sw_vrs_fs_blake3);
+
+   lazy->stage_key = stages[MESA_SHADER_FRAGMENT].key;
+   lazy->layout = stages[MESA_SHADER_FRAGMENT].layout;
+   lazy->layout.mapping = NULL;
+   for (uint32_t i = 0; i < lazy->layout.num_sets; i++) {
+      if (lazy->layout.set[i].layout)
+         vk_descriptor_set_layout_ref(&lazy->layout.set[i].layout->vk);
+   }
+   lazy->gfx_state = gfx_state->key.gfx_state;
+   lazy->gfx_state.vrs_may_be_enabled = true;
+   lazy->gfx_state.bc250_sw_vrs_lazy = false;
+   memcpy(lazy->shader_blake3, stages[MESA_SHADER_FRAGMENT].shader_blake3, sizeof(lazy->shader_blake3));
+
+   if (!from_cache_hit) {
+      lazy->serialized_nir = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir;
+      lazy->serialized_nir_size = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size;
+      stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir = NULL;
+      stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size = 0;
+
+      struct vk_pipeline_cache *dst_cache = cache ? cache : device->mem_cache;
+      if (!skip_shaders_cache && !compiler_info->cache_disabled && dst_cache) {
+         struct vk_pipeline_cache_object *obj = vk_pipeline_cache_create_and_insert_object(
+            dst_cache, lazy->sw_vrs_nir_blake3, sizeof(lazy->sw_vrs_nir_blake3), lazy->serialized_nir,
+            lazy->serialized_nir_size, &vk_raw_data_cache_object_ops);
+         if (obj)
+            vk_pipeline_cache_object_unref(&device->vk, obj);
+      }
+   } else if (cache && cache != device->mem_cache && !compiler_info->cache_disabled) {
+      lazy->nir_cache_obj = vk_pipeline_cache_lookup_object(
+         cache, lazy->sw_vrs_nir_blake3, sizeof(lazy->sw_vrs_nir_blake3), &vk_raw_data_cache_object_ops, NULL);
+   }
+
+   radv_bc250_sw_vrs_lazy_unref(device, pipeline->bc250_sw_vrs_lazy);
+   pipeline->bc250_sw_vrs_lazy = lazy;
+}
+
+struct radv_shader *
+radv_graphics_pipeline_get_sw_vrs_fs(struct radv_device *device, struct radv_graphics_pipeline *pipeline)
+{
+   struct radv_bc250_sw_vrs_lazy *lazy = pipeline->bc250_sw_vrs_lazy;
+   if (!lazy)
+      return NULL;
+
+   if (likely(radv_bc250_acquire_load(&lazy->ready)))
+      return lazy->fs;
+
+   simple_mtx_lock(&lazy->mtx);
+   if (radv_bc250_acquire_load(&lazy->ready)) {
+      simple_mtx_unlock(&lazy->mtx);
+      return lazy->fs;
+   }
+
+   struct radv_shader *fs = NULL;
+   struct vk_pipeline_cache *mem_cache = device->mem_cache;
+
+   /* Fast lookup of a previously compiled SW-VRS FS binary in the device cache. */
+   if (!device->compiler_info.cache_disabled && mem_cache) {
+      struct vk_pipeline_cache_object *hash_obj = vk_pipeline_cache_lookup_object(
+         mem_cache, lazy->sw_vrs_fs_blake3, sizeof(lazy->sw_vrs_fs_blake3), &vk_raw_data_cache_object_ops, NULL);
+      if (hash_obj) {
+         struct vk_raw_data_cache_object *raw = container_of(hash_obj, struct vk_raw_data_cache_object, base);
+         if (raw->data_size == sizeof(blake3_hash)) {
+            struct vk_pipeline_cache_object *shader_obj =
+               vk_pipeline_cache_lookup_object(mem_cache, raw->data, sizeof(blake3_hash), &radv_shader_ops, NULL);
+            if (shader_obj)
+               fs = container_of(shader_obj, struct radv_shader, base);
+         }
+         vk_pipeline_cache_object_unref(&device->vk, hash_obj);
+      }
+   }
+
+   if (!fs) {
+      const void *nir_data = lazy->serialized_nir;
+      size_t nir_size = lazy->serialized_nir_size;
+      struct vk_pipeline_cache_object *looked_up_nir = NULL;
+
+      if (!nir_data && lazy->nir_cache_obj) {
+         struct vk_raw_data_cache_object *raw = container_of(lazy->nir_cache_obj, struct vk_raw_data_cache_object, base);
+         nir_data = raw->data;
+         nir_size = raw->data_size;
+      } else if (!nir_data && !device->compiler_info.cache_disabled && mem_cache) {
+         looked_up_nir = vk_pipeline_cache_lookup_object(
+            mem_cache, lazy->sw_vrs_nir_blake3, sizeof(lazy->sw_vrs_nir_blake3), &vk_raw_data_cache_object_ops, NULL);
+         if (looked_up_nir) {
+            struct vk_raw_data_cache_object *raw = container_of(looked_up_nir, struct vk_raw_data_cache_object, base);
+            nir_data = raw->data;
+            nir_size = raw->data_size;
+         }
+      }
+
+      if (nir_data && nir_size) {
+         struct radv_bc250_sw_vrs_compile_input input = {
+            .serialized_nir = nir_data,
+            .serialized_nir_size = nir_size,
+            .stage_key = lazy->stage_key,
+            .layout = lazy->layout,
+            .gfx_state = lazy->gfx_state,
+         };
+         memcpy(input.shader_blake3, lazy->shader_blake3, sizeof(input.shader_blake3));
+         fs = radv_create_bc250_sw_vrs_fs(device, &input);
+      }
+
+      if (looked_up_nir)
+         vk_pipeline_cache_object_unref(&device->vk, looked_up_nir);
+
+      if (fs && !device->compiler_info.cache_disabled && mem_cache) {
+         struct vk_pipeline_cache_object *hash_obj = vk_pipeline_cache_create_and_insert_object(
+            mem_cache, lazy->sw_vrs_fs_blake3, sizeof(lazy->sw_vrs_fs_blake3), fs->hash, sizeof(fs->hash),
+            &vk_raw_data_cache_object_ops);
+         if (hash_obj)
+            vk_pipeline_cache_object_unref(&device->vk, hash_obj);
+      }
+   }
+
+   /* Release retained NIR once the SW-VRS variant has been built. */
+   free(lazy->serialized_nir);
+   lazy->serialized_nir = NULL;
+   lazy->serialized_nir_size = 0;
+   if (lazy->nir_cache_obj) {
+      vk_pipeline_cache_object_unref(&device->vk, lazy->nir_cache_obj);
+      lazy->nir_cache_obj = NULL;
+   }
+
+   lazy->fs = fs;
+   radv_bc250_release_store(&lazy->ready, 1);
+   simple_mtx_unlock(&lazy->mtx);
+   return fs;
+}
+
 static VkResult
 radv_graphics_pipeline_compile(struct radv_device *device, struct vk_pipeline_cache *cache,
                                const VkGraphicsPipelineCreateInfo *pCreateInfo,
@@ -1859,6 +2083,8 @@ radv_graphics_pipeline_compile(struct radv_device *device, struct vk_pipeline_ca
          }
       }
 
+      radv_graphics_pipeline_attach_sw_vrs_lazy(device, cache, pipeline, gfx_state, stages, true, skip_shaders_cache);
+
       result = VK_SUCCESS;
       goto done;
    }
@@ -1907,6 +2133,9 @@ radv_graphics_pipeline_compile(struct radv_device *device, struct vk_pipeline_ca
       free(async_job);
       async_job = NULL;
    }
+
+   if (result == VK_SUCCESS)
+      radv_graphics_pipeline_attach_sw_vrs_lazy(device, cache, pipeline, gfx_state, stages, false, skip_shaders_cache);
 
    if (result == VK_SUCCESS && device->bc250_env.pipeline_plan && pipeline->base.shaders[MESA_SHADER_MESH]) {
       radv_bc250_capture_pipeline_plan(device, pipeline, &stages[MESA_SHADER_MESH]);
@@ -2133,6 +2362,9 @@ radv_bc250_fit_reset(struct radv_device *device, struct radv_graphics_pipeline *
          pipeline->base.shaders[i] = NULL;
       }
    }
+   radv_bc250_sw_vrs_lazy_unref(device, pipeline->bc250_sw_vrs_lazy);
+   pipeline->bc250_sw_vrs_lazy = NULL;
+
    if (pipeline->base.gs_copy_shader) {
       radv_shader_unref(device, pipeline->base.gs_copy_shader);
       pipeline->base.gs_copy_shader = NULL;
@@ -2533,6 +2765,9 @@ radv_destroy_graphics_pipeline(struct radv_device *device, struct radv_graphics_
       radv_DestroyPipeline(radv_device_to_handle(device), pipeline->bc250_setup_pipeline, NULL);
    if (pipeline->bc250_task_layout && !pipeline->bc250_shared_setup)
       radv_DestroyPipelineLayout(radv_device_to_handle(device), pipeline->bc250_task_layout, NULL);
+   radv_bc250_sw_vrs_lazy_unref(device, pipeline->bc250_sw_vrs_lazy);
+   pipeline->bc250_sw_vrs_lazy = NULL;
+
    for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; ++i) {
       if (pipeline->base.shaders[i])
          radv_shader_unref(device, pipeline->base.shaders[i]);

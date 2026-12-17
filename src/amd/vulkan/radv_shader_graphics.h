@@ -157,6 +157,25 @@ struct radv_ps_epilog_key radv_generate_ps_epilog_key(const struct radv_compiler
 
 void radv_graphics_state_key_init(const struct radv_compiler_info *compiler_info, struct radv_graphics_state_key *key);
 
+void radv_bc250_sw_vrs_configure_key(const struct radv_compiler_info *compiler_info, bool vrs_is_possible,
+                                     bool static_vrs, bool dynamic_fsr, struct radv_graphics_state_key *key);
+
+struct radv_bc250_sw_vrs_compile_input {
+   const void *serialized_nir;
+   size_t serialized_nir_size;
+   struct radv_shader_stage_key stage_key;
+   struct radv_shader_layout layout;
+   struct radv_graphics_state_key gfx_state;
+   blake3_hash shader_blake3;
+};
+
+struct radv_shader_binary *radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_info,
+                                                               const struct radv_bc250_sw_vrs_compile_input *input,
+                                                               struct radv_shader_debug_info *debug);
+
+struct radv_shader *radv_create_bc250_sw_vrs_fs(struct radv_device *device,
+                                                const struct radv_bc250_sw_vrs_compile_input *input);
+
 /* RADV_BC250_ASYNC_COMPILE: the Mesh and fragment stages are compiled by ACO without optimizations first;
  * the job keeps a clone of their final NIR (ACO modifies its input) and the stage state, and compiles the
  * optimized binaries in the background. The NIR, route, plan, LDS layout and shader info are identical; only
@@ -179,6 +198,13 @@ extern RADV_BC250_THREAD bool radv_bc250_multiview_fast_retry;
 VkResult radv_graphics_shaders_spirv_to_nir(const struct radv_compiler_info *compiler_info,
                                             struct radv_shader_stage *stages,
                                             bool is_internal);
+
+VkResult radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stages,
+                                       const struct radv_graphics_state_key *gfx_state, bool noop_fs,
+                                       bool retain_shaders, struct radv_shader_debug_info *debug,
+                                       struct radv_shader_binary **binaries,
+                                       struct radv_shader_debug_info *gs_copy_debug,
+                                       struct radv_shader_binary **gs_copy_binary);
 
 VkResult radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cache *cache,
                                       struct radv_shader_stage *stages, const struct radv_graphics_state_key *gfx_state,

@@ -12,7 +12,9 @@
 #include "radv_shader_graphics.h"
 #include "nir/nir.h"
 #include "nir/nir_builder.h"
+#include "nir/nir_serialize.h"
 #include "nir/nir_xfb_info.h"
+#include "util/blob.h"
 #include "nir/radv_nir.h"
 #include "nir/radv_nir_no16.h"
 #include "radv_bc250.h"
@@ -2212,6 +2214,33 @@ radv_graphics_state_key_init(const struct radv_compiler_info *compiler_info, str
    key->ms.alpha_to_coverage_unknown = true;
 }
 
+void
+radv_bc250_sw_vrs_configure_key(const struct radv_compiler_info *compiler_info, bool vrs_is_possible,
+                                bool static_vrs, bool dynamic_fsr, struct radv_graphics_state_key *key)
+{
+   key->bc250_sw_vrs_lazy = false;
+
+   /* RADV_BC250_VRS_NOOP: the rate is always 1x1, whatever the pipeline or dynamic state says. */
+   if (compiler_info->hw.bc250_vrs_noop || !vrs_is_possible ||
+       (!static_vrs && !dynamic_fsr && !key->ps.force_vrs_enabled)) {
+      key->vrs_may_be_enabled = false;
+      key->adjust_frag_coord_z = false;
+      return;
+   }
+
+   /* BC-250 SW-VRS Tier 1: only lower immediately when a static non-1x1 rate (or force_vrs) is
+    * configured. For dynamic FSR, compile a clean 1x1 PS with zero SW-VRS overhead and retain the
+    * post-link FS NIR to lazily compile the SW-VRS variant on the first non-1x1 draw. */
+   if (compiler_info->hw.bc250_sw_vrs && !static_vrs && !key->ps.force_vrs_enabled && dynamic_fsr) {
+      key->vrs_may_be_enabled = false;
+      key->adjust_frag_coord_z = false;
+      key->bc250_sw_vrs_lazy = true;
+      return;
+   }
+
+   key->vrs_may_be_enabled = compiler_info->ac->gfx_level >= GFX10_3 || compiler_info->hw.bc250_sw_vrs;
+}
+
 VkResult
 radv_graphics_shaders_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stages,
                                    bool is_internal)
@@ -2529,7 +2558,7 @@ radv_no16_lower_fs(struct radv_shader_stage *stages, const struct radv_graphics_
    return decision;
 }
 
-static VkResult
+VkResult
 radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stages,
                               const struct radv_graphics_state_key *gfx_state, bool noop_fs, bool retain_shaders,
                               struct radv_shader_debug_info *debug, struct radv_shader_binary **binaries,
@@ -3214,10 +3243,12 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_cse);
 
       /* nir_opt_dce must be run before this pass.
-       * On BC-250 software VRS Tier 1, skip frag_pos lowering when VRS is active so
-       * radv_nir_lower_sw_vrs lowers both load_frag_coord_xy and load_pixel_coord directly
-       * from POS_FIXED_PT without emitting float POS_X/Y_FLOAT or the quad_pos bit-0 shortcut. */
-      if (!(compiler_info->hw.bc250_sw_vrs && vrs_may_be_enabled && !stages[MESA_SHADER_FRAGMENT].nir->info.internal)) {
+       * On BC-250 software VRS Tier 1, skip frag_pos lowering here when SW-VRS is active (or will
+       * be captured lazily after varying linking) so radv_nir_lower_sw_vrs sees untouched
+       * load_frag_coord_xy and load_pixel_coord. For the lazy fast 1x1 FS, frag_pos lowering runs
+       * right after the pre-SW-VRS NIR snapshot is captured. */
+      if (!(compiler_info->hw.bc250_sw_vrs && (vrs_may_be_enabled || gfx_state->bc250_sw_vrs_lazy) &&
+            !stages[MESA_SHADER_FRAGMENT].nir->info.internal)) {
          NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_opt_fs_frag_pos, vrs_may_be_enabled,
                   gfx_state->ms.sample_shading_enable || stages[MESA_SHADER_FRAGMENT].nir->info.fs.uses_sample_shading);
       }
@@ -3337,15 +3368,38 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
    }
 
    if (compiler_info->hw.bc250_sw_vrs && stages[MESA_SHADER_FRAGMENT].nir &&
-       !stages[MESA_SHADER_FRAGMENT].nir->info.internal && gfx_state->vrs_may_be_enabled &&
-       !radv_force_disable_vrs(compiler_info, stages[MESA_SHADER_FRAGMENT].nir, gfx_state)) {
-      bool sw_vrs_progress = false;
-      NIR_PASS(sw_vrs_progress, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_sw_vrs);
-      if (sw_vrs_progress) {
-         NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_lower_vars_to_ssa);
-         NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_dce);
-         nir_shader_gather_info(stages[MESA_SHADER_FRAGMENT].nir,
-                                nir_shader_get_entrypoint(stages[MESA_SHADER_FRAGMENT].nir));
+       !stages[MESA_SHADER_FRAGMENT].nir->info.internal) {
+      const bool sw_vrs_eligible =
+         !radv_force_disable_vrs(compiler_info, stages[MESA_SHADER_FRAGMENT].nir, gfx_state);
+
+      if (gfx_state->vrs_may_be_enabled && sw_vrs_eligible) {
+         bool sw_vrs_progress = false;
+         NIR_PASS(sw_vrs_progress, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_sw_vrs);
+         if (sw_vrs_progress) {
+            NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_lower_vars_to_ssa);
+            NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_dce);
+            nir_shader_gather_info(stages[MESA_SHADER_FRAGMENT].nir,
+                                   nir_shader_get_entrypoint(stages[MESA_SHADER_FRAGMENT].nir));
+         }
+      } else if (gfx_state->bc250_sw_vrs_lazy) {
+         if (sw_vrs_eligible) {
+            struct blob blob;
+            blob_init(&blob);
+            nir_serialize(&blob, stages[MESA_SHADER_FRAGMENT].nir, true);
+            blob_finish_get_buffer(&blob, &stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir,
+                                   &stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size);
+         }
+
+         bool frag_pos_progress = false;
+         NIR_PASS(frag_pos_progress, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_opt_fs_frag_pos, false,
+                  gfx_state->ms.sample_shading_enable || stages[MESA_SHADER_FRAGMENT].nir->info.fs.uses_sample_shading);
+         if (frag_pos_progress) {
+            NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_copy_prop);
+            NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_dce);
+            NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_cse);
+            nir_shader_gather_info(stages[MESA_SHADER_FRAGMENT].nir,
+                                   nir_shader_get_entrypoint(stages[MESA_SHADER_FRAGMENT].nir));
+         }
       }
    }
 
@@ -3505,6 +3559,104 @@ radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cach
    }
 
    return result;
+}
+
+struct radv_shader_binary *
+radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_info,
+                                    const struct radv_bc250_sw_vrs_compile_input *input,
+                                    struct radv_shader_debug_info *debug)
+{
+   if (!compiler_info->hw.bc250_sw_vrs || !input || !input->serialized_nir || !input->serialized_nir_size)
+      return NULL;
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, input->serialized_nir, input->serialized_nir_size);
+   nir_shader *nir = nir_deserialize(NULL, &compiler_info->nir_options[MESA_SHADER_FRAGMENT], &reader);
+   if (!nir || reader.overrun) {
+      ralloc_free(nir);
+      return NULL;
+   }
+
+   struct radv_graphics_state_key gfx_state = input->gfx_state;
+   gfx_state.vrs_may_be_enabled = true;
+   gfx_state.bc250_sw_vrs_lazy = false;
+
+   if (radv_force_disable_vrs(compiler_info, nir, &gfx_state)) {
+      ralloc_free(nir);
+      return NULL;
+   }
+
+   bool sw_vrs_progress = false;
+   NIR_PASS(sw_vrs_progress, nir, radv_nir_lower_sw_vrs);
+   if (!sw_vrs_progress) {
+      ralloc_free(nir);
+      return NULL;
+   }
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_dce);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   struct radv_shader_stage stage;
+   memset(&stage, 0, sizeof(stage));
+   stage.stage = MESA_SHADER_FRAGMENT;
+   stage.next_stage = MESA_SHADER_NONE;
+   stage.nir = nir;
+   stage.key = input->stage_key;
+   stage.layout = input->layout;
+   stage.layout.mapping = NULL;
+   memcpy(stage.shader_blake3, input->shader_blake3, sizeof(stage.shader_blake3));
+
+   radv_nir_shader_info_init(MESA_SHADER_FRAGMENT, MESA_SHADER_NONE, &stage.info);
+   NIR_PASS(_, stage.nir, ac_nir_assign_fs_input_locations);
+   radv_nir_shader_info_pass(compiler_info, stage.nir, &stage.layout, &stage.key, &gfx_state, false, &stage.info);
+   radv_declare_shader_args(compiler_info, &gfx_state, &stage, MESA_SHADER_NONE, debug);
+   stage.info.user_sgprs_locs = stage.args.user_sgprs_locs;
+   stage.info.inline_push_constant_mask = stage.args.ac.inline_push_const_mask;
+
+   radv_postprocess_nir(compiler_info, &gfx_state, &stage);
+
+   struct radv_shader_binary *binary = radv_shader_nir_to_asm(compiler_info, &stage, &stage.nir, 1, &gfx_state);
+   ralloc_free(stage.nir);
+   return binary;
+}
+
+struct radv_create_bc250_sw_vrs_fs_stack_args {
+   struct radv_device *device;
+   const struct radv_bc250_sw_vrs_compile_input *input;
+   struct radv_shader *result;
+};
+
+static ATTRIBUTE_NOINLINE struct radv_shader *
+radv_create_bc250_sw_vrs_fs_on_stack(struct radv_device *device,
+                                     const struct radv_bc250_sw_vrs_compile_input *input)
+{
+   struct radv_shader_debug_info debug = {0};
+   struct radv_shader_binary *binary = radv_compile_bc250_sw_vrs_fs_binary(&device->compiler_info, input, &debug);
+   if (!binary)
+      return NULL;
+
+   struct radv_shader *shader = radv_shader_create(device, NULL, binary, false, &debug);
+   free(binary);
+   return shader;
+}
+
+static void
+radv_create_bc250_sw_vrs_fs_stack_call(void *data)
+{
+   struct radv_create_bc250_sw_vrs_fs_stack_args *args = data;
+   args->result = radv_create_bc250_sw_vrs_fs_on_stack(args->device, args->input);
+}
+
+struct radv_shader *
+radv_create_bc250_sw_vrs_fs(struct radv_device *device, const struct radv_bc250_sw_vrs_compile_input *input)
+{
+   struct radv_create_bc250_sw_vrs_fs_stack_args args = {
+      .device = device,
+      .input = input,
+   };
+   if (!util_call_on_compile_stack("radv_create_bc250_sw_vrs_fs", radv_create_bc250_sw_vrs_fs_stack_call, &args))
+      return NULL;
+   return args.result;
 }
 
 struct radv_vgt_shader_key
