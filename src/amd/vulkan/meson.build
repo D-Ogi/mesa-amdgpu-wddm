@@ -433,18 +433,6 @@ if with_radv_tests
     suite : ['compiler', 'nir'],
   )
   test(
-    'radv_point_rounding_test',
-    executable(
-      'radv_point_rounding_test',
-      files('nir/radv_nir_lower_point_rounding.c', 'tests/radv_nir_point_rounding_test.c'),
-      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common,
-                             inc_compiler, include_directories('nir')],
-      link_with : [libamd_common],
-      dependencies : [dep_thread, idep_nir, idep_mesautil],
-    ),
-    suite : ['compiler', 'nir'],
-  )
-  test(
     'radv_tests',
     executable(
       'radv_tests',
@@ -705,6 +693,21 @@ if with_tests
                       idep_amd_generated_headers, idep_vulkan_util_headers, idep_vulkan_wsi_headers, radv_deps],
     ),
     suite : ['amd'],
+    timeout : 5,
+  )
+  test(
+    'radv_point_rounding_test',
+    executable(
+      'radv_point_rounding_test',
+      files('nir/radv_nir_lower_point_rounding.c', 'tests/radv_nir_point_rounding_test.c'),
+      c_args : [radv_flags, c_msvc_compat_args],
+      include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,
+                             inc_compiler, inc_util, include_directories('.', 'nir', '../compiler')],
+      link_with : [libamd_common],
+      dependencies : [dep_thread, idep_nir, idep_mesautil, idep_vulkan_runtime_headers,
+                      idep_amd_generated_headers, idep_vulkan_util_headers, idep_vulkan_wsi_headers, radv_deps],
+    ),
+    suite : ['compiler', 'nir', 'amd'],
     timeout : 5,
   )
   test(
