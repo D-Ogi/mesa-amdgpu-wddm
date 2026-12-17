@@ -1222,5 +1222,12 @@ radv_nir_lower_sw_vrs(nir_shader *nir)
    util_dynarray_fini(&s.implicit_tex_instrs);
    util_dynarray_fini(&s.output_slots);
 
+   /* Lowered SW-VRS shaders replace implicit-LOD tex/txb and ddx/ddy with txd and
+    * quad_swap/quad_broadcast ops (for coarse derivatives, coarse averages, and leader
+    * discard broadcast). Those ops do not enable WQM helper lanes in ACO on their own,
+    * so require full quads explicitly.
+    */
+   nir->info.fs.require_full_quads = true;
+
    return nir_progress(true, impl, nir_metadata_none);
 }

@@ -255,11 +255,13 @@ test_nir_basic_pos_bary_and_abi(void)
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
    CHECK(radv_nir_lower_sw_vrs(b.shader));
+   CHECK(b.shader->info.fs.require_full_quads);
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs basic");
    nir_lower_vars_to_ssa(b.shader);
    nir_opt_dce(b.shader);
    nir_validate_shader(b.shader, "after vars_to_ssa basic");
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   CHECK(b.shader->info.fs.require_full_quads);
 
    CHECK(count_intrinsic(b.shader, nir_intrinsic_load_bc250_sw_vrs_rate_amd) == 1);
    CHECK(count_intrinsic(b.shader, nir_intrinsic_load_bc250_ps_query_buf_va_amd) == 1);
@@ -427,6 +429,7 @@ test_nir_derivs_and_implicit_tex(void)
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
    CHECK(radv_nir_lower_sw_vrs(b.shader));
+   CHECK(b.shader->info.fs.require_full_quads);
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs tex_deriv");
    nir_lower_vars_to_ssa(b.shader);
    nir_opt_dce(b.shader);
@@ -469,6 +472,7 @@ test_nir_discard_propagation(void)
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
    CHECK(radv_nir_lower_sw_vrs(b.shader));
+   CHECK(b.shader->info.fs.require_full_quads);
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs discard");
 
    /* Verify 32-bit sw_vrs_discarded local var was created before lowering to SSA. */
@@ -933,6 +937,28 @@ build_sample_and_fragcoord_fs(const nir_shader_compiler_options *opts, bool writ
    return b.shader;
 }
 
+static bool
+binary_has_gfx10_exec_wqm(const struct radv_shader_binary *bin)
+{
+   if (!bin || bin->type != RADV_BINARY_TYPE_LEGACY)
+      return false;
+
+   const struct radv_shader_binary_legacy *legacy = (const struct radv_shader_binary_legacy *)bin;
+   const uint32_t *code = (const uint32_t *)(legacy->data + legacy->stats_size);
+   const uint32_t count = legacy->exec_size / sizeof(uint32_t);
+
+   for (uint32_t i = 0; i < count; i++) {
+      /* GFX10 SOP1 writing EXEC (sdst = 0x7e): bits [31:23] = 0b101111101,
+       * sdst [22:16] = 0x7e -> 0xBEFE0000; opcode [15:8]: s_wqm_b32 = 0x09, s_wqm_b64 = 0x0a.
+       * Checking sdst == exec distinguishes real WQM entry from SALU 1-bit quad_broadcast.
+       */
+      const uint32_t masked = code[i] & 0xFFFFFF00u;
+      if (masked == 0xBEFE0900u || masked == 0xBEFE0A00u)
+         return true;
+   }
+   return false;
+}
+
 static void
 test_lazy_sw_vrs_specialization(void)
 {
@@ -1053,6 +1079,7 @@ test_lazy_sw_vrs_specialization(void)
       CHECK(sw_vrs_bin->info.ps.uses_bc250_sw_vrs);
       CHECK(sw_vrs_bin->info.user_sgprs_locs.shader_data[AC_UD_PS_STATE].sgpr_idx >= 0);
       CHECK(sw_vrs_bin->info.user_sgprs_locs.shader_data[AC_UD_PS_QUERY_BUF_VA].sgpr_idx >= 0);
+      CHECK(binary_has_gfx10_exec_wqm(sw_vrs_bin));
       free(sw_vrs_bin);
    }
 
@@ -1100,6 +1127,7 @@ test_lazy_sw_vrs_specialization(void)
    CHECK(res == VK_SUCCESS);
    CHECK(binaries[MESA_SHADER_FRAGMENT] != NULL);
    CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs);
+   CHECK(binary_has_gfx10_exec_wqm(binaries[MESA_SHADER_FRAGMENT]));
    CHECK(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir == NULL);
    free(binaries[MESA_SHADER_FRAGMENT]);
    ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
