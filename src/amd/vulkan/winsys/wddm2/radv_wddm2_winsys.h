@@ -132,6 +132,11 @@ struct radv_wddm2_winsys {
       uint64_t gather_dropped;    /* of them, the BO released at once because the spares were full */
       uint64_t markers_submitted; /* annotated submissions dispatched via BC250_HOST_SubmitCommandEx (BD-506) */
       uint64_t markers_refused;   /* annotated submissions whose marker annotation was refused by R3 (BD-506) */
+      /* BD-564: submissions above the IB_SIZE field sent as several IB1s, the parts of their plans (also the
+       * parts after a part that the kernel refused), and those refused before the kernel saw a part: no
+       * split at command buffer boundaries fits, the parts are more than the gather slots, or the gather BO
+       * of a part could not be made. */
+      uint64_t splits, split_parts, split_refused;
    } submit_stats;
 
    uint32_t adapter_h;
@@ -261,7 +266,7 @@ struct radv_wddm2_winsys {
       uint32_t lines;      /* summaries written */
       /* The counters of the last lines written, in the order radv_wddm2_bo.c collects them. */
       uint64_t deferred_snapshot[64];
-      uint64_t submit_snapshot[16];
+      uint64_t submit_snapshot[24];
    } summary;
 
    /* BC250_DRAW_STATS=1: the RADV_DRAW_STATS counters of every command buffer ended since the winsys was
