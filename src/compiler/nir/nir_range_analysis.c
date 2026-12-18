@@ -2951,6 +2951,9 @@ typedef struct nir_signed_range_state {
    nir_function_impl *impl;
    struct hash_table *uub_ht;
    struct hash_table signed_ht;
+   bool shared_i32_computed;
+   bool shared_i32_computing;
+   nir_signed_range shared_i32_range;
 } nir_signed_range_state;
 
 static bool
@@ -3041,7 +3044,8 @@ get_alu_signed_range(struct analysis_state *state, struct scalar_query q,
 
    switch (alu->op) {
    case nir_op_ibfe: {
-      unsigned bits = src[2].lower_bound >= 0 ? MIN2(src[2].upper_bound, 31) : 31;
+      const unsigned bit_size = q.scalar.def->bit_size;
+      unsigned bits = src[2].lower_bound >= 0 ? MIN2(src[2].upper_bound, (int32_t)bit_size) : bit_size;
       result->upper_bound = bits ? u_intN_max(bits) : 0;
       result->lower_bound = bits ? u_intN_min(bits) : 0;
       break;
@@ -3176,6 +3180,128 @@ get_alu_signed_range(struct analysis_state *state, struct scalar_query q,
    }
 }
 
+static nir_signed_range
+analyze_shared_i32_signed_range(nir_signed_range_state *range_state)
+{
+   const nir_signed_range full_range = {
+      .lower_bound = INT32_MIN,
+      .upper_bound = INT32_MAX,
+   };
+
+   if (range_state->shared_i32_computed)
+      return range_state->shared_i32_range;
+
+   if (range_state->shared_i32_computing)
+      return full_range;
+
+   nir_function_impl *impl = range_state->impl;
+   nir_shader *shader = impl->function->shader;
+
+   range_state->shared_i32_computing = true;
+
+   /* Only compute-stage shared memory is strictly workgroup-private and never
+    * pre-populated by hardware or another stage.
+    */
+   if (shader->info.stage != MESA_SHADER_COMPUTE || exec_list_length(&shader->functions) != 1) {
+      range_state->shared_i32_range = full_range;
+      range_state->shared_i32_computing = false;
+      range_state->shared_i32_computed = true;
+      return full_range;
+   }
+
+   /* Include 0 for zero_initialize_shared_memory or uninitialized reads. */
+   nir_signed_range acc = {
+      .lower_bound = 0,
+      .upper_bound = 0,
+   };
+   bool saw_store = false;
+   bool safe = true;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_call) {
+            safe = false;
+            break;
+         }
+
+         if (instr->type == nir_instr_type_deref) {
+            nir_deref_instr *deref = nir_instr_as_deref(instr);
+            if (nir_deref_mode_may_be(deref, nir_var_mem_shared)) {
+               safe = false;
+               break;
+            }
+            continue;
+         }
+
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+         switch (intrin->intrinsic) {
+         case nir_intrinsic_store_shared: {
+            if (intrin->src[0].ssa->bit_size != 32 || nir_intrinsic_align_mul(intrin) < 4 ||
+                nir_intrinsic_align(intrin) < 4 || (nir_intrinsic_base(intrin) & 3) != 0) {
+               safe = false;
+               break;
+            }
+            unsigned wrmask = nir_intrinsic_write_mask(intrin);
+            if (!wrmask)
+               break;
+            u_foreach_bit (c, wrmask) {
+               nir_signed_range r =
+                  nir_analyze_signed_range(range_state, nir_scalar_resolved(intrin->src[0].ssa, c));
+               acc.lower_bound = MIN2(acc.lower_bound, r.lower_bound);
+               acc.upper_bound = MAX2(acc.upper_bound, r.upper_bound);
+            }
+            saw_store = true;
+            break;
+         }
+         case nir_intrinsic_store_shared2_amd: {
+            if (intrin->src[0].ssa->bit_size != 32) {
+               safe = false;
+               break;
+            }
+            for (unsigned c = 0; c < 2; c++) {
+               nir_signed_range r =
+                  nir_analyze_signed_range(range_state, nir_scalar_resolved(intrin->src[0].ssa, c));
+               acc.lower_bound = MIN2(acc.lower_bound, r.lower_bound);
+               acc.upper_bound = MAX2(acc.upper_bound, r.upper_bound);
+            }
+            saw_store = true;
+            break;
+         }
+         case nir_intrinsic_load_shared_base_ptr:
+         case nir_intrinsic_shared_atomic:
+         case nir_intrinsic_shared_atomic_swap:
+         case nir_intrinsic_shared_atomic_nv:
+         case nir_intrinsic_shared_atomic_swap_nv:
+         case nir_intrinsic_shared_append_amd:
+         case nir_intrinsic_shared_consume_amd:
+         case nir_intrinsic_store_shared_ir3:
+         case nir_intrinsic_store_shared_nv:
+         case nir_intrinsic_store_shared_block_intel:
+         case nir_intrinsic_store_local_shared_r600:
+         case nir_intrinsic_store_shared_unlock_nv:
+         case nir_intrinsic_cmat_load_shared_nv:
+            safe = false;
+            break;
+         default:
+            break;
+         }
+
+         if (!safe || (acc.lower_bound == INT32_MIN && acc.upper_bound == INT32_MAX))
+            break;
+      }
+      if (!safe || (acc.lower_bound == INT32_MIN && acc.upper_bound == INT32_MAX))
+         break;
+   }
+
+   range_state->shared_i32_range = (safe && saw_store) ? acc : full_range;
+   range_state->shared_i32_computing = false;
+   range_state->shared_i32_computed = true;
+   return range_state->shared_i32_range;
+}
+
 static void
 get_intrinsic_signed_range(struct analysis_state *state, struct scalar_query q,
                            nir_signed_range *result, const nir_signed_range *src)
@@ -3183,6 +3309,55 @@ get_intrinsic_signed_range(struct analysis_state *state, struct scalar_query q,
    nir_intrinsic_instr *intrin = nir_scalar_as_intrinsic(q.scalar);
 
    switch (intrin->intrinsic) {
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_shuffle:
+   case nir_intrinsic_shuffle_xor:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_rotate:
+   case nir_intrinsic_quad_broadcast:
+   case nir_intrinsic_quad_swap_horizontal:
+   case nir_intrinsic_quad_swap_vertical:
+   case nir_intrinsic_quad_swap_diagonal:
+      if (!q.head.pushed_queries) {
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[0].ssa, q.scalar.comp));
+         return;
+      }
+      *result = src[0];
+      break;
+   case nir_intrinsic_quad_swizzle_amd:
+   case nir_intrinsic_masked_swizzle_amd:
+      if (!q.head.pushed_queries) {
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[0].ssa, q.scalar.comp));
+         return;
+      }
+      /* Out-of-bounds or inactive lanes may read 0 when bound_ctrl is active. */
+      result->lower_bound = MIN2(src[0].lower_bound, 0);
+      result->upper_bound = MAX2(src[0].upper_bound, 0);
+      break;
+   case nir_intrinsic_shuffle_up_intel:
+   case nir_intrinsic_shuffle_down_intel:
+   case nir_intrinsic_write_invocation_amd:
+      if (!q.head.pushed_queries) {
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[0].ssa, q.scalar.comp));
+         push_scalar_query(state, nir_scalar_resolved(intrin->src[1].ssa, q.scalar.comp));
+         return;
+      }
+      result->lower_bound = MIN2(src[0].lower_bound, src[1].lower_bound);
+      result->upper_bound = MAX2(src[0].upper_bound, src[1].upper_bound);
+      break;
+   case nir_intrinsic_load_shared:
+      if (q.scalar.def->bit_size == 32 && nir_intrinsic_align_mul(intrin) >= 4 &&
+          nir_intrinsic_align(intrin) >= 4 && (nir_intrinsic_base(intrin) & 3) == 0) {
+         *result = analyze_shared_i32_signed_range(state->range_ht);
+      }
+      break;
+   case nir_intrinsic_load_shared2_amd:
+      if (q.scalar.def->bit_size == 32) {
+         *result = analyze_shared_i32_signed_range(state->range_ht);
+      }
+      break;
    case nir_intrinsic_load_typed_buffer_amd: {
       const enum pipe_format format = nir_intrinsic_format(intrin);
       if (format == PIPE_FORMAT_NONE)
@@ -3274,7 +3449,7 @@ process_signed_range_query(struct analysis_state *state, struct analysis_query *
 nir_signed_range_state *
 nir_create_signed_analysis_state(nir_function_impl *impl, struct hash_table *uub_ht, void *mem_ctx)
 {
-   nir_signed_range_state *state = ralloc(mem_ctx, nir_signed_range_state);
+   nir_signed_range_state *state = rzalloc(mem_ctx, nir_signed_range_state);
    state->impl = impl;
    state->uub_ht = uub_ht;
    _mesa_pointer_hash_table_init(&state->signed_ht, state);

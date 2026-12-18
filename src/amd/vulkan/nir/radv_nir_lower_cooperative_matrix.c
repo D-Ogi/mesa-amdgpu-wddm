@@ -249,6 +249,17 @@ convert_ssbo_to_global(nir_builder *b, nir_deref_instr *deref, int elem_bits)
    return nir_build_deref_cast(b, addr, nir_var_mem_global, deref->type, elem_bits / 8);
 }
 
+/* A mask of lanes for inverse_ballot. nir_lower_subgroups() expects a ballot of the API subgroup size, which is never
+ * smaller than the wave size. A wave32 shader can have a 64-invocation API subgroup
+ * (radv_shader_choose_subgroup_size). The masks give the bits of 64 lanes and wave32 uses the low 32 bits.
+ */
+static nir_def *
+lane_mask(nir_builder *b, uint64_t mask)
+{
+   assert(b->shader->info.api_subgroup_size >= b->shader->info.max_subgroup_size);
+   return nir_inverse_ballot_imm(b, mask, b->shader->info.api_subgroup_size);
+}
+
 static void
 get_load_tr_row_col(nir_builder *b, unsigned bit_size, nir_def **row, nir_def **col)
 {
@@ -264,7 +275,7 @@ get_load_tr_row_col(nir_builder *b, unsigned bit_size, nir_def **row, nir_def **
       *row = nir_imul_imm(b, nir_udiv_imm(b, lane_id, 16), 8);
       *row = nir_iadd(b, *row, nir_iand_imm(b, lane_id, 7));
 
-      nir_def *odd8 = nir_inverse_ballot_imm(b, UINT64_C(0xff00ff00ff00ff00), b->shader->info.api_subgroup_size);
+      nir_def *odd8 = lane_mask(b, UINT64_C(0xff00ff00ff00ff00));
       *col = nir_bcsel(b, odd8, nir_imm_int(b, 8), nir_imm_int(b, 0));
    } else {
       /*
@@ -277,7 +288,7 @@ get_load_tr_row_col(nir_builder *b, unsigned bit_size, nir_def **row, nir_def **
       *row = nir_imul_imm(b, nir_udiv_imm(b, lane_id, 8), 4);
       *row = nir_iadd(b, *row, nir_iand_imm(b, lane_id, 3));
 
-      nir_def *odd4 = nir_inverse_ballot_imm(b, UINT64_C(0xf0f0f0f0f0f0f0f0), b->shader->info.api_subgroup_size);
+      nir_def *odd4 = lane_mask(b, UINT64_C(0xf0f0f0f0f0f0f0f0));
       *col = nir_bcsel(b, odd4, nir_imm_int(b, 8), nir_imm_int(b, 0));
    }
 }
@@ -686,7 +697,7 @@ convert_use(nir_builder *b, nir_def *src, enum glsl_cmat_use src_use, enum glsl_
       if (src->bit_size == 32) {
          for (int cross32 = params->wave_size == 64; cross32 >= 0; cross32--) {
             uint64_t low_mask = cross32 ? UINT32_MAX : 0xffff0000ffffull;
-            nir_def *low_lanes = nir_inverse_ballot_imm(b, low_mask, params->wave_size);
+            nir_def *low_lanes = lane_mask(b, low_mask);
             for (int i = 0; i < num_comps; i++) {
                nir_def *comp = components[i];
                nir_def *half_swap = shuffle_xor_imm(b, comp, cross32 ? 32 : 16);
@@ -710,7 +721,7 @@ convert_use(nir_builder *b, nir_def *src, enum glsl_cmat_use src_use, enum glsl_
 
          for (int cross32 = params->wave_size == 64; cross32 >= 0; cross32--) {
             uint64_t low_mask = cross32 ? UINT32_MAX : 0xffff0000ffffull;
-            nir_def *low_lanes = nir_inverse_ballot_imm(b, low_mask, params->wave_size);
+            nir_def *low_lanes = lane_mask(b, low_mask);
 
             nir_def *first_perm = nir_bcsel(b, low_lanes, low_sel, high_sel);
             nir_def *second_perm = nir_ior_imm(b, first_perm, 0x02020202);
@@ -738,7 +749,7 @@ convert_use(nir_builder *b, nir_def *src, enum glsl_cmat_use src_use, enum glsl_
       assert(num_comps == 16);
       if (src->bit_size == 32) {
          for (unsigned keep32 = 0; keep32 < ((params->wave_size == 64) ? 2 : 1); keep32++) {
-            nir_def *keep = nir_inverse_ballot_imm(b, keep32 ? UINT32_MAX : 0xffff0000ffffull, params->wave_size);
+            nir_def *keep = lane_mask(b, keep32 ? UINT32_MAX : 0xffff0000ffffull);
             num_comps /= 2;
             for (unsigned i = 0; i < num_comps; i++) {
                components[i] = nir_bcsel(b, keep, components[i * 2], components[i * 2 + 1]);
@@ -756,7 +767,7 @@ convert_use(nir_builder *b, nir_def *src, enum glsl_cmat_use src_use, enum glsl_
          nir_def *high_sel = nir_imm_int(b, src->bit_size == 8 ? 0x07050301 : 0x07060302);
 
          for (unsigned keep32 = 0; keep32 < ((params->wave_size == 64) ? 2 : 1); keep32++) {
-            nir_def *keep = nir_inverse_ballot_imm(b, keep32 ? UINT32_MAX : 0xffff0000ffffull, params->wave_size);
+            nir_def *keep = lane_mask(b, keep32 ? UINT32_MAX : 0xffff0000ffffull);
             nir_def *perm = nir_bcsel(b, keep, low_sel, high_sel);
             num_comps /= 2;
             for (unsigned i = 0; i < num_comps; i++) {
@@ -780,8 +791,8 @@ convert_use(nir_builder *b, nir_def *src, enum glsl_cmat_use src_use, enum glsl_
             mask |= BITFIELD64_MASK(x_mask) << i;
          }
 
-         nir_def *even = nir_inverse_ballot_imm(b, mask, params->wave_size);
-         nir_def *odd = nir_inverse_ballot_imm(b, mask << x_mask, params->wave_size);
+         nir_def *even = lane_mask(b, mask);
+         nir_def *odd = lane_mask(b, mask << x_mask);
 
          for (unsigned i = 0; i < num_comps; i += 2 * x_mask) {
             for (unsigned j = 0; j < x_mask; j++) {
@@ -804,7 +815,7 @@ convert_use(nir_builder *b, nir_def *src, enum glsl_cmat_use src_use, enum glsl_
          /* One component contains 2/4 rows in wave32/64, so we must transpose inside it. */
          for (int cross32 = params->wave_size == 64; cross32 >= 0; cross32--) {
             uint64_t even = cross32 ? 0xf0f0f0f00f0f0f0f : 0xff0000ffff0000ff;
-            nir_def *cond = nir_inverse_ballot_imm(b, even, params->wave_size);
+            nir_def *cond = lane_mask(b, even);
             unsigned x_mask = cross32 ? 0x24 : 0x18;
             for (unsigned i = 0; i < num_comps; i++) {
                nir_def *comp = components[i];
@@ -1111,7 +1122,7 @@ lower_cmat_reduce_2x2_call(nir_builder *b, nir_cmat_call_instr *call, const lowe
    nir_variable *qd_tmp = nir_local_variable_create(b->impl, glsl_get_bare_type(fnptr->params[0].type), "qd_tmp");
    nir_deref_instr *qd_tmp_deref = nir_build_deref_var(b, qd_tmp);
 
-   nir_def *low16 = nir_inverse_ballot_imm(b, 0xffff0000ffff, params->wave_size);
+   nir_def *low16 = lane_mask(b, 0xffff0000ffff);
    for (unsigned m = 0; m < 4; m++) {
       for (unsigned i = 0; i < length / mul / 2; i++) {
          if (params->gfx_level >= GFX11_7) {
@@ -1140,7 +1151,7 @@ lower_cmat_reduce_2x2_call(nir_builder *b, nir_cmat_call_instr *call, const lowe
    nir_def *vars[NIR_MAX_VEC_COMPONENTS];
 
    /* Combine the matrices into one matrix. */
-   nir_def *even = nir_inverse_ballot_imm(b, 0x5555555555555555, params->wave_size);
+   nir_def *even = lane_mask(b, 0x5555555555555555);
    for (unsigned m = 0; m < 2; m++) {
       for (unsigned i = 0; i < length / mul / 2; i++) {
          nir_def *m0_comp = src_components[m * 2][i];
@@ -1163,7 +1174,7 @@ lower_cmat_reduce_2x2_call(nir_builder *b, nir_cmat_call_instr *call, const lowe
       /* For GFX12, we still have to swap the row(s) in upper half coming from the bottom two
        * matrices with low row(s) in the from other two matrices.
        */
-      nir_def *low = nir_inverse_ballot_imm(b, BITFIELD64_MASK(params->wave_size / 2), params->wave_size);
+      nir_def *low = lane_mask(b, BITFIELD64_MASK(params->wave_size / 2));
       for (unsigned i = 0; i < length / mul / 2; i++) {
          nir_def **comp0 = &vars[i];
          nir_def **comp1 = &vars[length / mul / 2 + i];
@@ -1176,7 +1187,7 @@ lower_cmat_reduce_2x2_call(nir_builder *b, nir_cmat_call_instr *call, const lowe
 
    if (params->wave_size == 64) {
       /* For wave64, we also need to swap the inner two rows. */
-      nir_def *keep = nir_inverse_ballot_imm(b, 0xffff00000000ffff, params->wave_size);
+      nir_def *keep = lane_mask(b, 0xffff00000000ffff);
       for (unsigned i = 0; i < length / mul; i++)
          vars[i] = nir_bcsel(b, keep, vars[i], shuffle_xor_imm(b, vars[i], 0x30));
    }

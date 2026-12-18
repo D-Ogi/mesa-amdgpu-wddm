@@ -353,6 +353,13 @@ VkResult create_dx_physical_device(struct vk_instance *vk_instance,
 
 void radv_physical_device_destroy(struct vk_physical_device *vk_pdev);
 
+void radv_physical_device_get_supported_extensions(const struct radv_physical_device *pdev,
+                                                   struct vk_device_extension_table *out_ext);
+
+void radv_physical_device_get_features(const struct radv_physical_device *pdev, struct vk_features *features);
+
+void radv_physical_device_get_properties(struct radv_physical_device *pdev);
+
 bool radv_graphics_queue_enabled(const struct radv_physical_device *pdev);
 
 bool radv_transfer_queue_enabled(const struct radv_physical_device *pdev);

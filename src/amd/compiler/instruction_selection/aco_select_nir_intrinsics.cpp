@@ -3764,7 +3764,9 @@ visit_cmat_muladd(isel_context* ctx, nir_intrinsic_instr* instr)
    Operand C(as_vgpr(ctx, get_ssa_temp(ctx, instr->src[2].ssa)));
 
    uint32_t constant;
-   uint32_t acc_stride = ctx->program->gfx_level < GFX12 && instr->def.bit_size == 16 ? 2 : 1;
+   /* Below GFX11.7, the cooperative matrix lowering keeps each 16-bit accumulator element in its
+    * own VGPR. */
+   uint32_t acc_stride = ctx->program->gfx_level < GFX11_7 && instr->def.bit_size == 16 ? 2 : 1;
    if (get_replicated_constant(instr->src[2].ssa, acc_stride, &constant)) {
       unsigned constant_size = instr->def.bit_size;
       if (opcode == aco_opcode::v_wmma_bf16_16x16x16_bf16) {
