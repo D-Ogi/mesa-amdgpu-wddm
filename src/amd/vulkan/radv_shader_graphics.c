@@ -3095,6 +3095,8 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
    unsigned num_raster_vertices_per_prim =
       radv_get_num_raster_vertices_per_prim(compiler_info->ac->gfx_level, stages, gfx_state);
 
+   bool bc250_sw_vrs_frag_pos_preserved = false;
+
    if (stages[MESA_SHADER_FRAGMENT].nir) {
       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_fs_barycentric, gfx_state,
                num_raster_vertices_per_prim, compiler_info->ac->gfx_level >= GFX10_3);
@@ -3245,10 +3247,14 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       /* nir_opt_dce must be run before this pass.
        * On BC-250 software VRS Tier 1, skip frag_pos lowering here when SW-VRS is active (or will
        * be captured lazily after varying linking) so radv_nir_lower_sw_vrs sees untouched
-       * load_frag_coord_xy and load_pixel_coord. For the lazy fast 1x1 FS, frag_pos lowering runs
-       * right after the pre-SW-VRS NIR snapshot is captured. */
-      if (!(compiler_info->hw.bc250_sw_vrs && (vrs_may_be_enabled || gfx_state->bc250_sw_vrs_lazy) &&
-            !stages[MESA_SHADER_FRAGMENT].nir->info.internal)) {
+       * load_frag_coord_xy and load_pixel_coord. Track bc250_sw_vrs_frag_pos_preserved so later
+       * SW-VRS lowering never runs on a shader whose frag_pos was already lowered here (BD-578).
+       * For the lazy fast 1x1 FS, frag_pos lowering runs right after the pre-SW-VRS NIR snapshot
+       * is captured. */
+      if (compiler_info->hw.bc250_sw_vrs && (vrs_may_be_enabled || gfx_state->bc250_sw_vrs_lazy) &&
+          !stages[MESA_SHADER_FRAGMENT].nir->info.internal) {
+         bc250_sw_vrs_frag_pos_preserved = true;
+      } else {
          NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_opt_fs_frag_pos, vrs_may_be_enabled,
                   gfx_state->ms.sample_shading_enable || stages[MESA_SHADER_FRAGMENT].nir->info.fs.uses_sample_shading);
       }
@@ -3368,7 +3374,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
    }
 
    if (compiler_info->hw.bc250_sw_vrs && stages[MESA_SHADER_FRAGMENT].nir &&
-       !stages[MESA_SHADER_FRAGMENT].nir->info.internal) {
+       !stages[MESA_SHADER_FRAGMENT].nir->info.internal && bc250_sw_vrs_frag_pos_preserved) {
       const bool sw_vrs_eligible =
          !radv_force_disable_vrs(compiler_info, stages[MESA_SHADER_FRAGMENT].nir, gfx_state);
 

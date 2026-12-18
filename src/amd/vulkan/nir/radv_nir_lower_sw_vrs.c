@@ -71,6 +71,7 @@ struct sw_vrs_state {
    bool uses_point_coord;
    bool has_discard;
    bool has_non_hoistable_deriv;
+   bool has_wave_subgroup_op;
 
    /* Fine and coarse precomputed sysvals / barycentrics (Full Mode). */
    nir_def *fine_px_u16;
@@ -468,9 +469,13 @@ is_def_slice_hoistable(nir_def *def, bool allow_mem_loads)
 static void
 scan_original_shader(struct sw_vrs_state *s)
 {
+   bool seen_return = false;
+
    nir_foreach_block (block, s->impl) {
       nir_foreach_instr (instr, block) {
-         if (instr->type == nir_instr_type_intrinsic) {
+         if (instr->type == nir_instr_type_jump && nir_instr_as_jump(instr)->type == nir_jump_return) {
+            seen_return = true;
+         } else if (instr->type == nir_instr_type_intrinsic) {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             switch (intr->intrinsic) {
             case nir_intrinsic_load_pixel_coord:
@@ -509,10 +514,29 @@ scan_original_shader(struct sw_vrs_state *s)
             case nir_intrinsic_terminate_if:
                s->has_discard = true;
                break;
+            case nir_intrinsic_elect:
+            case nir_intrinsic_ballot:
+            case nir_intrinsic_reduce:
+            case nir_intrinsic_inclusive_scan:
+            case nir_intrinsic_exclusive_scan:
+            case nir_intrinsic_vote_all:
+            case nir_intrinsic_vote_any:
+            case nir_intrinsic_vote_feq:
+            case nir_intrinsic_vote_ieq:
+            case nir_intrinsic_read_first_invocation:
+            case nir_intrinsic_mbcnt_amd:
+            case nir_intrinsic_load_subgroup_invocation:
+            case nir_intrinsic_load_subgroup_eq_mask:
+            case nir_intrinsic_load_subgroup_ge_mask:
+            case nir_intrinsic_load_subgroup_gt_mask:
+            case nir_intrinsic_load_subgroup_le_mask:
+            case nir_intrinsic_load_subgroup_lt_mask:
+               s->has_wave_subgroup_op = true;
+               break;
             default:
                if (is_deriv_intrinsic(intr->intrinsic)) {
                   util_dynarray_append(&s->deriv_instrs, intr);
-                  bool top_level = instr_in_top_level_cf(instr);
+                  bool top_level = !seen_return && instr_in_top_level_cf(instr);
                   if (!is_def_slice_hoistable(intr->src[0].ssa, top_level))
                      s->has_non_hoistable_deriv = true;
                }
@@ -524,7 +548,7 @@ scan_original_shader(struct sw_vrs_state *s)
                util_dynarray_append(&s->implicit_tex_instrs, tex);
                int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
                int proj_idx = nir_tex_instr_src_index(tex, nir_tex_src_projector);
-               bool top_level = instr_in_top_level_cf(instr);
+               bool top_level = !seen_return && instr_in_top_level_cf(instr);
 
                if (coord_idx < 0 || proj_idx >= 0) {
                   s->has_non_hoistable_deriv = true;
@@ -810,7 +834,13 @@ emit_common_prologue(nir_builder *b, struct sw_vrs_state *s)
    s->leader = nir_bcsel(b, s->rate_x, nir_bcsel(b, s->rate_y, l_2x2, l_2x1),
                          nir_bcsel(b, s->rate_y, l_1x2, s->q));
 
-   s->is_leader = nir_iand(b, s->active, nir_ieq(b, s->q, s->leader));
+   /* At 1x1 (rate == 0), keep all lanes including initial helper lanes in EXEC inside
+    * if (s.is_leader) so helper-dependent quad/wave operations are never masked when a
+    * lowered shader executes at 1x1 (BD-578).
+    */
+   s->is_leader = nir_bcsel(b, s->is_coarse,
+                            nir_iand(b, s->active, nir_ieq(b, s->q, s->leader)),
+                            nir_imm_true(b));
 
    nir_def *diff = nir_ixor(b, s->leader, s->q);
    s->need_h = nir_ine_imm(b, nir_iand_imm(b, diff, 1), 0);
@@ -1152,9 +1182,6 @@ radv_nir_lower_sw_vrs(nir_shader *nir)
 {
    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
 
-   /* Ensure no early returns exist before wrapping the body in if (is_leader). */
-   nir_lower_returns(nir);
-
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    struct sw_vrs_state s = {
       .nir = nir,
@@ -1165,6 +1192,37 @@ radv_nir_lower_sw_vrs(nir_shader *nir)
    };
 
    scan_original_shader(&s);
+
+   /* Fallback mode executes the body on all fine lanes and gates only writes/atomics
+    * with if (is_leader). Wave-wide subgroup ops (elect, ballot, reduce, scan, votes)
+    * would then observe fine-lane counts or elect non-leader lanes. Refuse SW-VRS
+    * before mutating NIR so the shader stays clean 1x1 (BD-578).
+    */
+   if (s.has_non_hoistable_deriv && s.has_wave_subgroup_op) {
+      util_dynarray_fini(&s.deriv_instrs);
+      util_dynarray_fini(&s.implicit_tex_instrs);
+      util_dynarray_fini(&s.output_slots);
+      return nir_no_progress(impl);
+   }
+
+   /* Ensure no early returns exist before wrapping the body in if (is_leader). */
+   if (nir_lower_returns(nir)) {
+      util_dynarray_clear(&s.deriv_instrs);
+      util_dynarray_clear(&s.implicit_tex_instrs);
+      s.uses_pixel_coord = false;
+      s.uses_frag_coord_xy = false;
+      s.uses_frag_coord = false;
+      s.uses_frag_coord_z = false;
+      s.uses_frag_coord_w_rcp = false;
+      s.uses_persp_pixel = false;
+      s.uses_linear_pixel = false;
+      s.uses_point_coord = false;
+      s.has_discard = false;
+      s.has_non_hoistable_deriv = false;
+      s.has_wave_subgroup_op = false;
+      scan_original_shader(&s);
+      assert(!(s.has_non_hoistable_deriv && s.has_wave_subgroup_op));
+   }
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
    emit_common_prologue(&b, &s);

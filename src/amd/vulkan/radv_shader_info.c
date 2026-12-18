@@ -1012,6 +1012,66 @@ calc_mesh_workgroup_size(const struct radv_compiler_info *compiler_info, const n
    }
 }
 
+/* BC-250 GFX10.1 SW-VRS wraps the fragment body in intra-quad leader masking
+ * (if (s.is_leader)), which alters per-pixel quad, helper-lane, and lane-indexed
+ * subgroup topology at coarse rates. Force clean 1x1 execution when a pre-lowering
+ * fragment shader uses explicit helper-lane queries, quad-scope ops, lane-indexed
+ * subgroup shuffles/rotates/swizzles, sub-quad clustered reductions, or full-quad /
+ * maximally-reconvergent wave semantics (BD-578). Once radv_nir_lower_sw_vrs has
+ * already run (any SW-VRS marker intrinsic present), skip this check because the
+ * pass itself inserts helper/quad ops and sets require_full_quads.
+ */
+static bool
+bc250_sw_vrs_nir_requires_fine_lanes(const struct nir_shader *nir)
+{
+   bool requires_fine = false;
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_bc250_sw_vrs_rate_amd:
+            case nir_intrinsic_load_bc250_ps_query_buf_va_amd:
+            case nir_intrinsic_atomic_add_bc250_ps_vrs_skipped_amd:
+               return false;
+            case nir_intrinsic_is_helper_invocation:
+            case nir_intrinsic_load_helper_invocation:
+            case nir_intrinsic_quad_broadcast:
+            case nir_intrinsic_quad_swap_horizontal:
+            case nir_intrinsic_quad_swap_vertical:
+            case nir_intrinsic_quad_swap_diagonal:
+            case nir_intrinsic_quad_swizzle_amd:
+            case nir_intrinsic_quad_vote_all:
+            case nir_intrinsic_quad_vote_any:
+            case nir_intrinsic_masked_swizzle_amd:
+            case nir_intrinsic_shuffle:
+            case nir_intrinsic_shuffle_xor:
+            case nir_intrinsic_shuffle_up:
+            case nir_intrinsic_shuffle_down:
+            case nir_intrinsic_rotate:
+            case nir_intrinsic_read_invocation:
+            case nir_intrinsic_write_invocation_amd:
+               requires_fine = true;
+               break;
+            case nir_intrinsic_reduce:
+               if (nir_intrinsic_cluster_size(intr) == 2 || nir_intrinsic_cluster_size(intr) == 4)
+                  requires_fine = true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return requires_fine || nir->info.fs.require_full_quads || nir->info.fs.quad_derivatives ||
+          nir->info.maximally_reconverges ||
+          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_HELPER_INVOCATION);
+}
+
 bool
 radv_force_disable_vrs(const struct radv_compiler_info *compiler_info, const struct nir_shader *nir,
                        const struct radv_graphics_state_key *gfx_state)
@@ -1039,6 +1099,7 @@ radv_force_disable_vrs(const struct radv_compiler_info *compiler_info, const str
              writes_z || writes_stencil || writes_sample_mask || reads_sample_mask_in ||
              nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared ||
              has_interlock || nir->info.fs.uses_fbfetch_output ||
+             bc250_sw_vrs_nir_requires_fine_lanes(nir) ||
              gfx_state->no16_logical16 || gfx_state->tir_forced_samples != 0;
    }
 
