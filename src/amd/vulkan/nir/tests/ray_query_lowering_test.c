@@ -2,6 +2,7 @@
 #include "nir/nir.h"
 #include "nir/nir_builder.h"
 #include "nir/radv_nir.h"
+#include "nir/radv_nir_rt_common.h"
 #include "radv_shader.h"
 #include "tools/radv_rra.h"
 #include <stdio.h>
