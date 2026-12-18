@@ -408,6 +408,7 @@ test_submit_command_ex_and_r3_refusals(void)
    struct ac_cmdbuf *cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
    CHECK(cs != NULL);
    /* Emit 8 NOP dwords so the CS is non-empty and IB-padded. */
+   cs->reserved_dw = 8u;
    for (unsigned i = 0; i < 8; i++)
       cs->buf[cs->cdw++] = 0xffff1000u;
    res = ws->base.cs_finalize(cs);
@@ -495,9 +496,12 @@ test_submit_command_ex_and_r3_refusals(void)
    CHECK(big_cs != NULL);
    if (big_cs) {
       struct radv_winsys_cs *bwcs = radv_winsys_cs(big_cs);
+      big_cs->reserved_dw = big_cs->max_dw;
       for (unsigned i = 0; i < 16384; i++) {
-         if (big_cs->cdw >= big_cs->max_dw)
+         if (big_cs->cdw >= big_cs->max_dw) {
             ws->base.cs_grow(big_cs, 16384 - i);
+            big_cs->reserved_dw = big_cs->max_dw;
+         }
          big_cs->buf[big_cs->cdw++] = 0xffff1000u;
       }
       CHECK(ws->base.cs_finalize(big_cs) == VK_SUCCESS);

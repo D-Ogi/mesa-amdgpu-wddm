@@ -397,6 +397,12 @@ radv_winsys_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
    const uint32_t ib_alignment = info->ip[cs->hw_ip].ib_alignment;
 
    cs->ws->cs_finalize(_cs);
+   if (cs->status != VK_SUCCESS) {
+      cs->base.cdw = 0;
+      cs->base.reserved_dw = 0;
+      cs->last_cp_dma_header = NULL;
+      return;
+   }
 
    uint64_t ib_size = MAX2(min_size * 4 + 16, cs->base.max_dw * 4 * 2);
 
@@ -405,24 +411,34 @@ radv_winsys_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
    VkResult result = radv_winsys_cs_bo_create(cs, ib_size);
    if (result != VK_SUCCESS) {
       cs->base.cdw = 0;
+      cs->base.reserved_dw = 0;
+      cs->last_cp_dma_header = NULL;
       cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      radv_winsys_restore_last_ib(cs);
+      if (cs->num_ib_buffers > 0)
+         radv_winsys_restore_last_ib(cs);
+      return;
    }
 
-   cs->ib_mapped = radv_buffer_map(cs->ws, cs->ib_buffer);
-   if (!cs->ib_mapped) {
+   uint8_t *mapped = radv_buffer_map(cs->ws, cs->ib_buffer);
+   if (!mapped) {
       cs->ws->buffer_destroy(cs->ws, cs->ib_buffer);
+      cs->ib_buffer = NULL;
       cs->base.cdw = 0;
+      cs->base.reserved_dw = 0;
+      cs->last_cp_dma_header = NULL;
 
       fprintf(stderr, "Failed to map new IB buffer for IP %u\n", cs->hw_ip);
       /* VK_ERROR_MEMORY_MAP_FAILED is not valid for vkEndCommandBuffer. */
       cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      radv_winsys_restore_last_ib(cs);
+      if (cs->num_ib_buffers > 0)
+         radv_winsys_restore_last_ib(cs);
+      return;
    }
+   cs->ib_mapped = mapped;
 
    cs->ws->cs_add_buffer(&cs->base, cs->ib_buffer);
 
-   if (cs->chain_ib && cs->status == VK_SUCCESS) {
+   if (cs->chain_ib) {
       cs->base.buf[cs->base.cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
       cs->base.buf[cs->base.cdw - 3] = cs->ib_buffer->va;
       cs->base.buf[cs->base.cdw - 2] = cs->ib_buffer->va >> 32;
@@ -461,6 +477,10 @@ static VkResult
 radv_winsys_cs_finalize_ib(struct ac_cmdbuf *_cs, bool force_chain_space)
 {
    struct radv_winsys_cs *cs = radv_winsys_cs(_cs);
+
+   if (cs->status != VK_SUCCESS || !cs->ib_buffer)
+      return cs->status != VK_SUCCESS ? cs->status : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
    const bool reserve_chain_space = cs->chain_ib || force_chain_space;
 
    assert(cs->base.cdw <= cs->base.reserved_dw);
@@ -483,13 +503,15 @@ radv_winsys_cs_finalize_ib(struct ac_cmdbuf *_cs, bool force_chain_space)
       cs->ib_size_ptr = NULL;
    }
 
-   /* Append the current (last) IB to the array of IB buffers. */
+   /* Append the current (last) IB to the array of IB buffers. Only clear cs->ib_buffer
+    * once ownership transfers to cs->ib_buffers[]; on realloc OOM keep cs->ib_buffer so
+    * cs_destroy / cs_reset can still release it. */
    radv_winsys_cs_add_ib_buffer(cs, cs->ib_buffer, cs->ib_buffer->va, cs->base.cdw,
                                 false, cs->next_ib_chained);
    cs->next_ib_chained = false;
 
-   /* Prevent freeing this BO twice. */
-   cs->ib_buffer = NULL;
+   if (cs->status == VK_SUCCESS)
+      cs->ib_buffer = NULL;
 
    cs->chained_to = NULL;
 
@@ -535,8 +557,8 @@ radv_winsys_cs_chain(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_e
    struct radv_winsys_cs *acs = radv_winsys_cs(cs);
    struct radv_winsys_cs *next_acs = radv_winsys_cs(next_cs);
 
-   /* Only some HW IP types have packets that we can use for chaining. */
-   if (!acs->chain_ib || !next_acs->chain_ib)
+   /* Only some HW IP types have packets that we can use for chaining; reject self-chaining. */
+   if (!acs->chain_ib || !next_acs->chain_ib || acs == next_acs)
       return false;
 
    assert(cs->cdw <= cs->max_dw + 4);
@@ -714,18 +736,27 @@ radv_winsys_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
       VkResult result = radv_winsys_cs_bo_create(cs, ib_size);
       if (result != VK_SUCCESS) {
          cs->base.cdw = 0;
+         cs->base.reserved_dw = 0;
+         cs->last_cp_dma_header = NULL;
          cs->status = result;
+         if (cs->num_ib_buffers > 0)
+            radv_winsys_restore_last_ib(cs);
          return;
       }
 
-      cs->ib_mapped = radv_buffer_map(cs->ws, cs->ib_buffer);
-      if (!cs->ib_mapped) {
+      uint8_t *mapped = radv_buffer_map(cs->ws, cs->ib_buffer);
+      if (!mapped) {
          cs->ws->buffer_destroy(cs->ws, cs->ib_buffer);
          cs->ib_buffer = NULL;
          cs->base.cdw = 0;
+         cs->base.reserved_dw = 0;
+         cs->last_cp_dma_header = NULL;
          cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         if (cs->num_ib_buffers > 0)
+            radv_winsys_restore_last_ib(cs);
          return;
       }
+      cs->ib_mapped = mapped;
 
       cs->ws->cs_add_buffer(&cs->base, cs->ib_buffer);
 
