@@ -11,6 +11,8 @@ struct radv_winsys_ib {
    struct radeon_winsys_bo *bo; /* NULL when not owned by the current CS object */
    uint64_t va;
    unsigned cdw;
+   bool chains_out;        /* ends with a CHAIN=1 INDIRECT_BUFFER tail-jump */
+   bool chained_from_prev; /* entered via CHAIN=1 from a preceding IB in this CS */
 };
 
 struct radv_winsys_cs {
@@ -27,6 +29,7 @@ struct radv_winsys_cs {
    VkResult status;
    struct radv_winsys_cs *chained_to;
    bool chain_ib;
+   bool next_ib_chained;
    unsigned chain_ib_size;
    uint64_t chain_ib_va;
    bool is_secondary;
@@ -57,6 +60,21 @@ static inline struct radv_winsys_cs *
 radv_winsys_cs(struct ac_cmdbuf *base)
 {
    return (struct radv_winsys_cs *)base;
+}
+
+/* Top-level IB entry points of a finalized CS: skips chunks reached via CHAIN=1
+ * from an earlier chunk (e.g. cs_grow or compute-queue DGC continuation chunks). */
+static inline unsigned
+radv_winsys_cs_num_entry_ibs(const struct radv_winsys_cs *cs)
+{
+   const unsigned limit = cs->chain_ib ? MIN2(cs->num_ib_buffers, 1u) : cs->num_ib_buffers;
+   unsigned count = 0;
+
+   for (unsigned i = 0; i < limit; i++) {
+      if (!cs->ib_buffers[i].chained_from_prev)
+         count++;
+   }
+   return count;
 }
 
 static void
@@ -158,9 +176,8 @@ radv_winsys_cs_get_new_ib(struct radv_winsys_cs *cs, uint32_t ib_size)
    cs->last_cp_dma_header = NULL;
    cs->chain_ib_va = cs->ib_buffer->va;
    cs->chain_ib_size = 0;
-
-   if (cs->chain_ib)
-      cs->ib_size_ptr = &cs->chain_ib_size;
+   cs->ib_size_ptr = cs->chain_ib ? &cs->chain_ib_size : NULL;
+   cs->next_ib_chained = false;
 
    cs->ws->cs_add_buffer(&cs->base, cs->ib_buffer);
 
@@ -303,7 +320,8 @@ radv_winsys_cs_pad(struct ac_cmdbuf *_cs, unsigned leave_dw_space)
 }
 
 static void
-radv_winsys_cs_add_ib_buffer(struct radv_winsys_cs *cs, struct radeon_winsys_bo *bo, uint64_t va, uint32_t cdw)
+radv_winsys_cs_add_ib_buffer(struct radv_winsys_cs *cs, struct radeon_winsys_bo *bo, uint64_t va, uint32_t cdw,
+                             bool chains_out, bool chained_from_prev)
 {
    if (cs->num_ib_buffers == cs->max_num_ib_buffers) {
       unsigned max_num_ib_buffers = MAX2(1, cs->max_num_ib_buffers * 2);
@@ -318,7 +336,10 @@ radv_winsys_cs_add_ib_buffer(struct radv_winsys_cs *cs, struct radeon_winsys_bo 
 
    cs->ib_buffers[cs->num_ib_buffers].bo = bo;
    cs->ib_buffers[cs->num_ib_buffers].va = va;
-   cs->ib_buffers[cs->num_ib_buffers++].cdw = cdw;
+   cs->ib_buffers[cs->num_ib_buffers].cdw = cdw;
+   cs->ib_buffers[cs->num_ib_buffers].chains_out = chains_out;
+   cs->ib_buffers[cs->num_ib_buffers].chained_from_prev = chained_from_prev;
+   cs->num_ib_buffers++;
 }
 
 static void
@@ -337,6 +358,8 @@ radv_winsys_cs_reset(struct radv_winsys_cs *cs)
    cs->status = VK_SUCCESS;
    cs->calls_ib2 = false;
    cs->last_cp_dma_header = NULL;
+   cs->chained_to = NULL;
+   cs->next_ib_chained = false;
 
    /* When the CS is finalized and IBs are not allowed, use last IB. */
    assert(cs->ib_buffer || cs->num_ib_buffers);
@@ -352,13 +375,13 @@ radv_winsys_cs_reset(struct radv_winsys_cs *cs)
    cs->chain_ib_va = cs->ib_buffer->va;
 
    cs->chain_ib_size = 0;
-
-   if (cs->chain_ib)
-      cs->ib_size_ptr = &cs->chain_ib_size;
+   cs->ib_size_ptr = cs->chain_ib ? &cs->chain_ib_size : NULL;
 
    _mesa_hash_table_destroy(cs->annotations, radv_winsys_cs_free_annotation);
    cs->annotations = NULL;
 }
+
+static VkResult radv_winsys_cs_finalize_ib(struct ac_cmdbuf *_cs, bool force_chain_space);
 
 static void
 radv_winsys_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
@@ -399,13 +422,16 @@ radv_winsys_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
 
    cs->ws->cs_add_buffer(&cs->base, cs->ib_buffer);
 
-   if (cs->chain_ib) {
+   if (cs->chain_ib && cs->status == VK_SUCCESS) {
       cs->base.buf[cs->base.cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
       cs->base.buf[cs->base.cdw - 3] = cs->ib_buffer->va;
       cs->base.buf[cs->base.cdw - 2] = cs->ib_buffer->va >> 32;
       cs->base.buf[cs->base.cdw - 1] = S_3F3_CHAIN(1) | S_3F3_VALID(1);
 
       cs->ib_size_ptr = cs->base.buf + cs->base.cdw - 1;
+      if (cs->num_ib_buffers)
+         cs->ib_buffers[cs->num_ib_buffers - 1].chains_out = true;
+      cs->next_ib_chained = true;
    }
 
    cs->base.buf = (uint32_t *)cs->ib_mapped;
@@ -432,28 +458,35 @@ radv_winsys_cs_get_last_cp_dma_header(struct ac_cmdbuf *_cs)
 }
 
 static VkResult
-radv_winsys_cs_finalize(struct ac_cmdbuf *_cs)
+radv_winsys_cs_finalize_ib(struct ac_cmdbuf *_cs, bool force_chain_space)
 {
    struct radv_winsys_cs *cs = radv_winsys_cs(_cs);
+   const bool reserve_chain_space = cs->chain_ib || force_chain_space;
 
    assert(cs->base.cdw <= cs->base.reserved_dw);
 
-   if (cs->chain_ib) {
+   if (reserve_chain_space) {
       /* Pad with NOPs but leave 4 dwords for INDIRECT_BUFFER. */
       radv_winsys_cs_pad(_cs, 4);
 
       /* Emit 4 dwords of NOP, these will be replaced by the chaining INDIRECT_BUFFER. */
       radv_winsys_cs_emit_nops(cs, 4);
-
-      assert(cs->base.cdw <= ~C_3F3_IB_SIZE);
-      *cs->ib_size_ptr |= cs->base.cdw;
    } else {
       radv_winsys_cs_pad(_cs, 0);
    }
 
+   /* Always patch any pending chain IB_SIZE (from cs_grow or cs_chain_dgc_ib),
+    * even when cs->chain_ib is false (e.g. RADV_DEBUG=noibchaining). */
+   if (cs->ib_size_ptr) {
+      assert(cs->base.cdw > 0 && cs->base.cdw <= ~C_3F3_IB_SIZE);
+      *cs->ib_size_ptr |= cs->base.cdw;
+      cs->ib_size_ptr = NULL;
+   }
+
    /* Append the current (last) IB to the array of IB buffers. */
-   radv_winsys_cs_add_ib_buffer(cs, cs->ib_buffer, cs->ib_buffer->va,
-                                cs->chain_ib ? G_3F3_IB_SIZE(*cs->ib_size_ptr) : cs->base.cdw);
+   radv_winsys_cs_add_ib_buffer(cs, cs->ib_buffer, cs->ib_buffer->va, cs->base.cdw,
+                                false, cs->next_ib_chained);
+   cs->next_ib_chained = false;
 
    /* Prevent freeing this BO twice. */
    cs->ib_buffer = NULL;
@@ -463,6 +496,12 @@ radv_winsys_cs_finalize(struct ac_cmdbuf *_cs)
    assert(cs->base.cdw <= cs->base.max_dw + 4);
 
    return cs->status;
+}
+
+static VkResult
+radv_winsys_cs_finalize(struct ac_cmdbuf *_cs)
+{
+   return radv_winsys_cs_finalize_ib(_cs, false);
 }
 
 static void
@@ -477,6 +516,8 @@ radv_winsys_cs_unchain(struct ac_cmdbuf *cs)
 
    acs->chained_to = NULL;
    cs->buf[cs->cdw - 4] = PKT3(PKT3_NOP, 2, 0);
+   if (acs->num_ib_buffers)
+      acs->ib_buffers[acs->num_ib_buffers - 1].chains_out = false;
 }
 
 static bool
@@ -495,7 +536,7 @@ radv_winsys_cs_chain(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_e
    struct radv_winsys_cs *next_acs = radv_winsys_cs(next_cs);
 
    /* Only some HW IP types have packets that we can use for chaining. */
-   if (!acs->chain_ib)
+   if (!acs->chain_ib || !next_acs->chain_ib)
       return false;
 
    assert(cs->cdw <= cs->max_dw + 4);
@@ -506,6 +547,8 @@ radv_winsys_cs_chain(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_e
    cs->buf[cs->cdw - 3] = next_acs->chain_ib_va;
    cs->buf[cs->cdw - 2] = next_acs->chain_ib_va >> 32;
    cs->buf[cs->cdw - 1] = S_3F3_CHAIN(1) | S_3F3_VALID(1) | S_3F3_PRE_ENA(pre_ena) | next_acs->chain_ib_size;
+   if (acs->num_ib_buffers)
+      acs->ib_buffers[acs->num_ib_buffers - 1].chains_out = true;
 
    return true;
 }
@@ -528,11 +571,13 @@ radv_winsys_cs_emit_secondary_ib2(struct radv_winsys_cs *parent, struct radv_win
 
    /* When IB2 chaining isn't allowed, the secondary CS shouldn't use IB chaining. */
    // FIXME assert(info->can_chain_ib2 || !child->chain_ib);
-   const uint32_t num_ib2 = child->chain_ib ? 1 : child->num_ib_buffers;
+   const uint32_t num_ib2 = child->chain_ib ? MIN2(child->num_ib_buffers, 1u) : child->num_ib_buffers;
 
    parent->calls_ib2 = true;
 
    for (uint32_t i = 0; i < num_ib2; ++i) {
+      if (child->ib_buffers[i].chained_from_prev)
+         continue;
       if (parent->base.cdw + 4 > parent->base.max_dw)
          radv_winsys_cs_grow(&parent->base, 4);
 
@@ -641,7 +686,7 @@ radv_winsys_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
                             false);
 
       /* Keep pointers for patching later. */
-      uint64_t *ib_va_ptr = (uint64_t *)(cs->base.buf + cs->base.cdw - 3);
+      uint32_t *ib_va_ptr = cs->base.buf + cs->base.cdw - 3;
       uint32_t *ib_size_ptr = cs->base.buf + cs->base.cdw - 1;
 
       /* Writeback L2 because CP isn't coherent with L2 on GFX6-8. */
@@ -650,14 +695,18 @@ radv_winsys_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
                                 S_0301F0_TC_WB_ACTION_ENA(1) | S_0301F0_TC_NC_ACTION_ENA(1), NULL, NULL);
       }
 
-      /* Finalize the current CS. */
-      cs->ws->cs_finalize(_cs);
+      /* Finalize the current CS, reserving 4 trailing dwords for the DGC chain jump. */
+      radv_winsys_cs_finalize_ib(_cs, true);
+      if (cs->status != VK_SUCCESS)
+         return;
 
       /* Chain the current CS to the DGC CS. */
       _cs->buf[_cs->cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
       _cs->buf[_cs->cdw - 3] = va;
       _cs->buf[_cs->cdw - 2] = va >> 32;
       _cs->buf[_cs->cdw - 1] = S_3F3_CHAIN(1) | S_3F3_VALID(1) | cdw;
+      if (cs->num_ib_buffers)
+         cs->ib_buffers[cs->num_ib_buffers - 1].chains_out = true;
 
       /* Allocate a new CS BO with initial size. */
       const uint64_t ib_size = radv_winsys_cs_get_initial_size(cs->ws, cs->hw_ip);
@@ -671,6 +720,8 @@ radv_winsys_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
 
       cs->ib_mapped = radv_buffer_map(cs->ws, cs->ib_buffer);
       if (!cs->ib_mapped) {
+         cs->ws->buffer_destroy(cs->ws, cs->ib_buffer);
+         cs->ib_buffer = NULL;
          cs->base.cdw = 0;
          cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          return;
@@ -679,8 +730,10 @@ radv_winsys_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
       cs->ws->cs_add_buffer(&cs->base, cs->ib_buffer);
 
       /* Chain back the trailer (DGC CS) to the newly created one. */
-      *ib_va_ptr = cs->ib_buffer->va;
+      ib_va_ptr[0] = (uint32_t)cs->ib_buffer->va;
+      ib_va_ptr[1] = (uint32_t)(cs->ib_buffer->va >> 32);
       cs->ib_size_ptr = ib_size_ptr;
+      cs->next_ib_chained = true;
 
       cs->base.buf = (uint32_t *)cs->ib_mapped;
       cs->base.cdw = 0;
@@ -766,11 +819,15 @@ radv_winsys_cs_dump(struct ac_cmdbuf *_cs, FILE *file, const int *trace_ids, int
    } else {
       uint32_t **ibs = dump_ctx_rolls ? malloc(cs->num_ib_buffers * sizeof(uint32_t *)) : NULL;
       uint32_t *ib_dw_sizes = dump_ctx_rolls ? malloc(cs->num_ib_buffers * sizeof(uint32_t)) : NULL;
+      unsigned num_ctx_ibs = 0;
 
       for (unsigned i = 0; i < cs->num_ib_buffers; i++) {
          struct radv_winsys_ib *ib = &cs->ib_buffers[i];
          char name[64];
          void *mapped;
+
+         if (ib->chained_from_prev)
+            continue;
 
          mapped = radv_buffer_map(ws, ib->bo);
          if (!mapped)
@@ -800,13 +857,14 @@ radv_winsys_cs_dump(struct ac_cmdbuf *_cs, FILE *file, const int *trace_ids, int
 
             ac_parse_ib(&ib_parser, name);
          } else {
-            ibs[i] = mapped;
-            ib_dw_sizes[i] = ib->cdw;
+            ibs[num_ctx_ibs] = mapped;
+            ib_dw_sizes[num_ctx_ibs] = ib->cdw;
+            num_ctx_ibs++;
          }
       }
 
       if (dump_ctx_rolls) {
-         ac_gather_context_rolls(file, ibs, ib_dw_sizes, cs->num_ib_buffers, cs->annotations, info);
+         ac_gather_context_rolls(file, ibs, ib_dw_sizes, num_ctx_ibs, cs->annotations, info);
 
          free(ibs);
          free(ib_dw_sizes);

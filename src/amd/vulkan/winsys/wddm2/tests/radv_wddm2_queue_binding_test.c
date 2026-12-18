@@ -7520,6 +7520,546 @@ test_preamble_destroy_defers(void)
    }
 }
 
+/* BD-577: strict PM4 packet walker for compute-queue DGC verification. Walks every Type-2 and Type-3 packet
+ * in dw[0..cdw-1], verifying exact packet boundaries (no packet spans past cdw). Extracts any PKT3_WRITE_DATA
+ * targeting trailer_va (4-dw payload) and checks whether the final packet is PKT3_INDIRECT_BUFFER with CHAIN|VALID. */
+struct dgc_ib_check {
+   bool well_formed;
+   bool found_write_data;
+   uint32_t trailer_pkt[4];
+   bool ends_with_chain;
+   uint64_t chain_va;
+   uint32_t chain_cdw;
+   bool has_release_mem;
+};
+
+static struct dgc_ib_check
+inspect_pm4_ib(const uint32_t *dw, unsigned cdw, uint64_t trailer_va)
+{
+   struct dgc_ib_check out;
+   memset(&out, 0, sizeof(out));
+   if (!dw || !cdw)
+      return out;
+   unsigned i = 0;
+   while (i < cdw) {
+      const uint32_t hdr = dw[i];
+      unsigned len;
+      if (hdr == PKT3_NOP_PAD || (hdr >> 30) == 2) {
+         len = 1;
+      } else if ((hdr >> 30) == 3) {
+         len = ((hdr >> 16) & 0x3FFFu) + 2u;
+      } else {
+         return out;
+      }
+      if (i + len > cdw)
+         return out;
+      if ((hdr >> 30) == 3 && hdr != PKT3_NOP_PAD) {
+         const uint32_t op = (hdr >> 8) & 0xFFu;
+         if (op == PKT3_WRITE_DATA && len == 8) {
+            const uint64_t dst_va = (uint64_t)dw[i + 2] | ((uint64_t)dw[i + 3] << 32);
+            if (dst_va == trailer_va) {
+               out.found_write_data = true;
+               memcpy(out.trailer_pkt, dw + i + 4, sizeof(out.trailer_pkt));
+            }
+         } else if (op == PKT3_INDIRECT_BUFFER && len == 4 && i + len == cdw) {
+            const uint32_t ctrl = dw[i + 3];
+            if ((ctrl & (S_3F3_CHAIN(1) | S_3F3_VALID(1))) == (S_3F3_CHAIN(1) | S_3F3_VALID(1))) {
+               out.ends_with_chain = true;
+               out.chain_va = (uint64_t)dw[i + 1] | ((uint64_t)dw[i + 2] << 32);
+               out.chain_cdw = G_3F3_IB_SIZE(ctrl);
+            }
+         } else if (op == PKT3_RELEASE_MEM) {
+            out.has_release_mem = true;
+         }
+      }
+      i += len;
+   }
+   out.well_formed = (i == cdw);
+   return out;
+}
+
+static struct radv_wddm2_winsys *
+make_compute_dgc_ws(bool chain_ib)
+{
+   struct radv_wddm2_winsys *ws = make_compute_ws();
+   ws->chain_ib = chain_ib;
+   ws->gpu_info.gfx_level = GFX10;
+   ws->gpu_info.family = CHIP_GFX1013;
+   ws->gpu_info.can_chain_ib2 = true;
+   return ws;
+}
+
+static void
+emit_nop_pads(struct ac_cmdbuf *cs, unsigned count)
+{
+   cs->reserved_dw = MAX2(cs->reserved_dw, cs->cdw + count + 64u);
+   for (unsigned i = 0; i < count; i++)
+      cs->buf[cs->cdw++] = PKT3_NOP_PAD;
+}
+
+/* BD-577: per-IP IB chaining policy (radv_wddm2_ip_chain_ib) across BC-250, non-BC-250 WDDM2,
+ * and RADV_DEBUG=noibchaining (ws->chain_ib == false). */
+static void
+test_ip_chain_ib_policy(void)
+{
+   struct radv_wddm2_winsys *ws = make_compute_dgc_ws(true);
+   check(!radv_wddm2_ip_chain_ib(ws, AMD_IP_GFX) && radv_wddm2_ip_chain_ib(ws, AMD_IP_COMPUTE) &&
+            !radv_wddm2_ip_chain_ib(ws, AMD_IP_SDMA),
+         "BC-250 with chain_ib=true: GFX false (IB2 gather), COMPUTE true (MEC IB1 chain), SDMA false");
+
+   struct ac_cmdbuf *gfx_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *comp_cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+   check(gfx_cs && comp_cs && !radv_winsys_cs(gfx_cs)->chain_ib && radv_winsys_cs(comp_cs)->chain_ib,
+         "cs_create applies per-IP chaining on BC-250 (GFX=%d COMPUTE=%d)",
+         gfx_cs ? (int)radv_winsys_cs(gfx_cs)->chain_ib : -1,
+         comp_cs ? (int)radv_winsys_cs(comp_cs)->chain_ib : -1);
+   if (gfx_cs)
+      ws->base.cs_destroy(gfx_cs);
+   if (comp_cs)
+      ws->base.cs_destroy(comp_cs);
+
+   ws->chain_ib = false;
+   check(!radv_wddm2_ip_chain_ib(ws, AMD_IP_GFX) && !radv_wddm2_ip_chain_ib(ws, AMD_IP_COMPUTE),
+         "BC-250 with RADV_DEBUG=noibchaining (chain_ib=false): both GFX and COMPUTE false");
+   comp_cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+   check(comp_cs && !radv_winsys_cs(comp_cs)->chain_ib, "cs_create respects chain_ib=false on COMPUTE");
+   if (comp_cs)
+      ws->base.cs_destroy(comp_cs);
+
+   ws->bc250 = false;
+   ws->chain_ib = true;
+   check(radv_wddm2_ip_chain_ib(ws, AMD_IP_GFX) && radv_wddm2_ip_chain_ib(ws, AMD_IP_COMPUTE) &&
+            !radv_wddm2_ip_chain_ib(ws, AMD_IP_SDMA),
+         "non-BC-250 WDDM2 with chain_ib=true: both GFX and COMPUTE true, SDMA false");
+   ws->chain_ib = false;
+   check(!radv_wddm2_ip_chain_ib(ws, AMD_IP_GFX) && !radv_wddm2_ip_chain_ib(ws, AMD_IP_COMPUTE),
+         "non-BC-250 WDDM2 with chain_ib=false: both false");
+
+   ws->bc250 = true;
+   check(!live(h.allocs, h.n_allocs, false), "no BO leaked (%u live)", live(h.allocs, h.n_allocs, false));
+   contract();
+}
+
+/* BD-577 Layer 1: cs_chain_dgc_ib on AMD_IP_COMPUTE across all 8 cdw % 8 alignments under both
+ * chain_ib=true and chain_ib=false, with both empty (cdw == 0) and non-empty post-DGC continuation
+ * chunks. Verifies well-formed PM4 packets, intact WRITE_DATA, non-zero trailer IB_SIZE, exact
+ * trailing CHAIN=1 packet, and chains_out / chained_from_prev metadata. */
+static void
+test_compute_dgc_chain_alignments(void)
+{
+   const uint64_t dgc_va = 0x500000000ull;
+   const uint32_t dgc_cdw = 64u;
+   const uint64_t trailer_va = 0x500001000ull;
+   const unsigned post_cases[2] = {0u, 3u};
+
+   for (unsigned mode = 0; mode < 2; mode++) {
+      const bool chain_ib = mode != 0;
+      struct radv_wddm2_winsys *ws = make_compute_dgc_ws(chain_ib);
+      bool all_ok = true;
+      for (unsigned align_dw = 0; align_dw < 8; align_dw++) {
+         for (unsigned pc = 0; pc < 2; pc++) {
+            const unsigned post_dw = post_cases[pc];
+            struct ac_cmdbuf *cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+            if (!cs) {
+               all_ok = false;
+               continue;
+            }
+            struct radv_winsys_cs *wcs = radv_winsys_cs(cs);
+            emit_nop_pads(cs, align_dw);
+            ws->base.cs_chain_dgc_ib(cs, dgc_va, dgc_cdw, trailer_va, false);
+            if (post_dw)
+               emit_nop_pads(cs, post_dw);
+            const VkResult fin = ws->base.cs_finalize(cs);
+
+            const bool meta_ok = fin == VK_SUCCESS && wcs->chain_ib == chain_ib && wcs->num_ib_buffers == 2 &&
+                                 wcs->ib_size_ptr == NULL && !wcs->next_ib_chained &&
+                                 radv_winsys_cs_num_entry_ibs(wcs) == 1 && !wcs->ib_buffers[0].chained_from_prev &&
+                                 wcs->ib_buffers[0].chains_out && wcs->ib_buffers[1].chained_from_prev &&
+                                 !wcs->ib_buffers[1].chains_out && wcs->ib_buffers[0].cdw > 0 &&
+                                 (wcs->ib_buffers[0].cdw % 8) == 0 && wcs->ib_buffers[1].cdw > 0 &&
+                                 (wcs->ib_buffers[1].cdw % 8) == 0;
+
+            const uint32_t *c0 =
+               (const uint32_t *)ws->base.buffer_map(&ws->base, wcs->ib_buffers[0].bo, false, NULL);
+            const uint32_t *c1 =
+               (const uint32_t *)ws->base.buffer_map(&ws->base, wcs->ib_buffers[1].bo, false, NULL);
+            const struct dgc_ib_check p0 = inspect_pm4_ib(c0, wcs->ib_buffers[0].cdw, trailer_va);
+            const struct dgc_ib_check p1 = inspect_pm4_ib(c1, wcs->ib_buffers[1].cdw, 0);
+            const uint64_t back_va =
+               (uint64_t)p0.trailer_pkt[1] | ((uint64_t)p0.trailer_pkt[2] << 32);
+            const uint32_t back_ctrl = p0.trailer_pkt[3];
+            const bool back_ok =
+               p0.well_formed && p0.found_write_data &&
+               p0.trailer_pkt[0] == PKT3(PKT3_INDIRECT_BUFFER, 2, 0) && back_va == wcs->ib_buffers[1].va &&
+               (back_ctrl & (S_3F3_CHAIN(1) | S_3F3_VALID(1))) == (S_3F3_CHAIN(1) | S_3F3_VALID(1)) &&
+               G_3F3_IB_SIZE(back_ctrl) == wcs->ib_buffers[1].cdw && G_3F3_IB_SIZE(back_ctrl) > 0 &&
+               p0.ends_with_chain && p0.chain_va == dgc_va && p0.chain_cdw == dgc_cdw && p1.well_formed &&
+               !p1.ends_with_chain;
+
+            if (!meta_ok || !back_ok) {
+               check(false,
+                     "chain_ib=%d align=%u post_dw=%u failed (fin=%d num=%u c0_cdw=%u c1_cdw=%u p0_ok=%d wd=%d "
+                     "chain=%d back_sz=%u p1_ok=%d)",
+                     (int)chain_ib, align_dw, post_dw, fin, wcs->num_ib_buffers, wcs->ib_buffers[0].cdw,
+                     wcs->ib_buffers[1].cdw, (int)p0.well_formed, (int)p0.found_write_data,
+                     (int)p0.ends_with_chain, G_3F3_IB_SIZE(back_ctrl), (int)p1.well_formed);
+               all_ok = false;
+            }
+            ws->base.cs_destroy(cs);
+         }
+      }
+      check(all_ok, "chain_ib=%d: all 8 cdw%%8 alignments x empty/non-empty post-DGC chunk pass PM4 and size checks",
+            (int)chain_ib);
+      check(!live(h.allocs, h.n_allocs, false), "chain_ib=%d: no BO leaked (%u live)", (int)chain_ib,
+            live(h.allocs, h.n_allocs, false));
+      contract();
+   }
+}
+
+/* BD-577 Layer 1: cs_reset after cs_chain_dgc_ib (both before and after cs_finalize) under both
+ * chain_ib=true and chain_ib=false clears ib_size_ptr and next_ib_chained without leaving a dangling
+ * pointer into the destroyed chunk 0 BO. */
+static void
+test_compute_dgc_reset(void)
+{
+   const uint64_t dgc_va = 0x510000000ull;
+   const uint64_t trailer_va = 0x510001000ull;
+
+   for (unsigned mode = 0; mode < 2; mode++) {
+      const bool chain_ib = mode != 0;
+      struct radv_wddm2_winsys *ws = make_compute_dgc_ws(chain_ib);
+      struct ac_cmdbuf *cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+      check(cs != NULL, "chain_ib=%d: compute CS created", (int)chain_ib);
+      if (!cs)
+         return;
+      struct radv_winsys_cs *wcs = radv_winsys_cs(cs);
+
+      /* Case 1: reset mid-recording (before cs_finalize) while ib_size_ptr points into chunk 0. */
+      emit_nop_pads(cs, 5);
+      ws->base.cs_chain_dgc_ib(cs, dgc_va, 32u, trailer_va, false);
+      check(wcs->ib_size_ptr != NULL && wcs->next_ib_chained && wcs->num_ib_buffers == 1,
+            "chain_ib=%d: mid-recording DGC sets ib_size_ptr and next_ib_chained", (int)chain_ib);
+      ws->base.cs_reset(cs);
+      check(wcs->ib_size_ptr == (chain_ib ? &wcs->chain_ib_size : NULL) && !wcs->next_ib_chained &&
+               wcs->num_ib_buffers == 0 && !wcs->calls_ib2 && wcs->chained_to == NULL,
+            "chain_ib=%d: cs_reset before finalize resets ib_size_ptr and clears chain state", (int)chain_ib);
+
+      emit_nop_pads(cs, 4);
+      check(ws->base.cs_finalize(cs) == VK_SUCCESS && wcs->num_ib_buffers == 1 && !wcs->ib_buffers[0].chains_out &&
+               !wcs->ib_buffers[0].chained_from_prev && wcs->ib_size_ptr == NULL,
+            "chain_ib=%d: re-recorded CS after mid-recording reset finalizes cleanly", (int)chain_ib);
+
+      /* Case 2: reset after a finalized DGC CS. */
+      ws->base.cs_reset(cs);
+      emit_nop_pads(cs, 2);
+      ws->base.cs_chain_dgc_ib(cs, dgc_va, 32u, trailer_va, false);
+      check(ws->base.cs_finalize(cs) == VK_SUCCESS && wcs->num_ib_buffers == 2,
+            "chain_ib=%d: DGC CS finalized with 2 chunks", (int)chain_ib);
+      ws->base.cs_reset(cs);
+      check(wcs->ib_size_ptr == (chain_ib ? &wcs->chain_ib_size : NULL) && !wcs->next_ib_chained &&
+               wcs->num_ib_buffers == 0 && !wcs->calls_ib2,
+            "chain_ib=%d: cs_reset after finalize clears DGC state cleanly", (int)chain_ib);
+      emit_nop_pads(cs, 6);
+      check(ws->base.cs_finalize(cs) == VK_SUCCESS && wcs->num_ib_buffers == 1 && !wcs->ib_buffers[0].chains_out &&
+               !wcs->ib_buffers[0].chained_from_prev,
+            "chain_ib=%d: re-recorded CS after post-finalize reset is a clean non-chaining IB", (int)chain_ib);
+
+      ws->base.cs_destroy(cs);
+      check(!live(h.allocs, h.n_allocs, false), "chain_ib=%d: no BO leaked (%u live)", (int)chain_ib,
+            live(h.allocs, h.n_allocs, false));
+      contract();
+   }
+}
+
+/* BD-577 Layer 2: compute-queue DGC submissions on BC-250 with BC250_PROGRESS_FENCE=gpu under both
+ * chain_ib=true (default) and chain_ib=false (RADV_DEBUG=noibchaining). Covers single DGC, multiple
+ * DGC calls in one CB, multi-CB submit with preambles and postamble, SIMULTANEOUS_USE_BIT immutability,
+ * and inter-CS chaining (cs_chain / cs_unchain). */
+static void
+test_compute_dgc_submit_gpu_progress(void)
+{
+   const uint64_t dgc1_va = 0x520000000ull, dgc1_trailer = 0x520001000ull;
+   const uint64_t dgc2_va = 0x530000000ull, dgc2_trailer = 0x530001000ull;
+
+   for (unsigned mode = 0; mode < 2; mode++) {
+      const bool chain_ib = mode != 0;
+      struct radv_wddm2_winsys *ws = make_compute_dgc_ws(chain_ib);
+      h.gpu_va_mode = 1;
+      struct radeon_winsys_ctx *c = device_ctx(ws);
+      struct radv_wddm2_queue *q = compute(c);
+      watch(q);
+
+      /* 1. Single compute DGC CB (with empty post-DGC chunk) + BC250_PROGRESS_FENCE=gpu. */
+      struct ac_cmdbuf *cb_single = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+      check(cb_single != NULL, "chain_ib=%d: single DGC CB created", (int)chain_ib);
+      if (!cb_single)
+         return;
+      emit_nop_pads(cb_single, 3);
+      ws->base.cs_chain_dgc_ib(cb_single, dgc1_va, 48u, dgc1_trailer, false);
+      check(ws->base.cs_finalize(cb_single) == VK_SUCCESS, "chain_ib=%d: single DGC CB finalized", (int)chain_ib);
+
+      struct radv_winsys_cs *wcs1 = radv_winsys_cs(cb_single);
+      const uint32_t *c0_src =
+         (const uint32_t *)ws->base.buffer_map(&ws->base, wcs1->ib_buffers[0].bo, false, NULL);
+      const uint32_t *c1_src =
+         (const uint32_t *)ws->base.buffer_map(&ws->base, wcs1->ib_buffers[1].bo, false, NULL);
+      const unsigned c0_bytes = wcs1->ib_buffers[0].cdw * 4u;
+      const unsigned c1_bytes = wcs1->ib_buffers[1].cdw * 4u;
+      uint32_t *c0_snap = malloc(c0_bytes);
+      uint32_t *c1_snap = malloc(c1_bytes);
+      memcpy(c0_snap, c0_src, c0_bytes);
+      memcpy(c1_snap, c1_src, c1_bytes);
+
+      unsigned mark = h.n_ev;
+      const unsigned rm_not_last = h.rm_not_last, rm_bad = h.rm_bad;
+      VkResult res = submit_ip(ws, c, AMD_IP_COMPUTE, 1, &cb_single, 0, NULL, 0, NULL);
+      int first = -1, second = -1;
+      unsigned submits = two_submits(mark, &first, &second);
+      const uint64_t prog_va = q->bc250_progress_va;
+      const uint64_t val1 = q->bc250_progress.wait_value;
+      check(res == VK_SUCCESS && submits == 2 && second > first && prog_va != 0 && val1 == 1 &&
+               q->bc250_gather_index == 2 && q->bc250_gather[0].retire_value == val1 &&
+               q->bc250_gather[1].retire_value == val1,
+            "chain_ib=%d: single DGC + gpu_progress splits into 2 IB1s, advancing 2 slots (res=%d submits=%u)",
+            (int)chain_ib, res, submits);
+      const uint32_t *p0 = part_ib1(q, first), *p1 = part_ib1(q, second);
+      const struct dgc_ib_check p0_chk = inspect_pm4_ib(p0, h.ev[first].bytes / 4u, dgc1_trailer);
+      check(p0 && h.ev[first].bytes == c0_bytes && !memcmp(p0, c0_snap, c0_bytes) && !h.ev[first].progress_write &&
+               p0_chk.well_formed && p0_chk.found_write_data && p0_chk.ends_with_chain &&
+               p0_chk.chain_va == dgc1_va && p0_chk.chain_cdw == 48u && !p0_chk.has_release_mem &&
+               G_3F3_IB_SIZE(p0_chk.trailer_pkt[3]) == wcs1->ib_buffers[1].cdw &&
+               G_3F3_IB_SIZE(p0_chk.trailer_pkt[3]) > 0,
+            "chain_ib=%d: Part 0 holds chunk 0 ending with CHAIN->DGC and valid non-zero back-chain, no RELEASE_MEM",
+            (int)chain_ib);
+      check(p1 && h.ev[second].bytes == 8u * 4u && is_progress_write(p1, prog_va, val1) &&
+               h.ev[second].progress_write == val1 && h.rm_not_last == rm_not_last && h.rm_bad == rm_bad,
+            "chain_ib=%d: Part 1 is the 8-dw progress-write tail (value=%" PRIu64 ")", (int)chain_ib, val1);
+      check(gpu_run(8) && fence_value(q->bc250_progress.handle) == val1,
+            "chain_ib=%d: fake GPU writes progress %" PRIu64, (int)chain_ib, val1);
+
+      /* SIMULTANEOUS_USE_BIT / CB reuse: submit cb_single a second time and verify CS BOs are never mutated. */
+      mark = h.n_ev;
+      res = submit_ip(ws, c, AMD_IP_COMPUTE, 1, &cb_single, 0, NULL, 0, NULL);
+      submits = two_submits(mark, &first, &second);
+      check(res == VK_SUCCESS && submits == 2 && !memcmp(c0_src, c0_snap, c0_bytes) &&
+               !memcmp(c1_src, c1_snap, c1_bytes),
+            "chain_ib=%d: SIMULTANEOUS_USE_BIT reuse leaves chunk 0 and chunk 1 BO bytes unchanged", (int)chain_ib);
+      check(gpu_run(8) && fence_value(q->bc250_progress.handle) == q->bc250_progress.wait_value,
+            "chain_ib=%d: reused DGC submit advances progress fence", (int)chain_ib);
+      free(c0_snap);
+      free(c1_snap);
+
+      /* 2. Multiple DGC calls inside ONE compute CB (chunk 0 -> DGC1 -> chunk 1 -> DGC2 -> chunk 2). */
+      struct ac_cmdbuf *cb_multi_dgc = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+      emit_nop_pads(cb_multi_dgc, 1);
+      ws->base.cs_chain_dgc_ib(cb_multi_dgc, dgc1_va, 32u, dgc1_trailer, false);
+      emit_nop_pads(cb_multi_dgc, 5);
+      ws->base.cs_chain_dgc_ib(cb_multi_dgc, dgc2_va, 64u, dgc2_trailer, false);
+      emit_nop_pads(cb_multi_dgc, 2);
+      check(ws->base.cs_finalize(cb_multi_dgc) == VK_SUCCESS, "chain_ib=%d: multi-DGC CB finalized", (int)chain_ib);
+      struct radv_winsys_cs *wm = radv_winsys_cs(cb_multi_dgc);
+      check(wm->num_ib_buffers == 3 && radv_winsys_cs_num_entry_ibs(wm) == 1 && !wm->ib_buffers[0].chained_from_prev &&
+               wm->ib_buffers[0].chains_out && wm->ib_buffers[1].chained_from_prev && wm->ib_buffers[1].chains_out &&
+               wm->ib_buffers[2].chained_from_prev && !wm->ib_buffers[2].chains_out,
+            "chain_ib=%d: 2 DGC calls produce 3 chunks with 1 entry IB and exact chain metadata", (int)chain_ib);
+      const uint32_t *mc1 =
+         (const uint32_t *)ws->base.buffer_map(&ws->base, wm->ib_buffers[1].bo, false, NULL);
+      const struct dgc_ib_check m1_chk = inspect_pm4_ib(mc1, wm->ib_buffers[1].cdw, dgc2_trailer);
+      check(m1_chk.well_formed && m1_chk.found_write_data && m1_chk.ends_with_chain && m1_chk.chain_va == dgc2_va &&
+               m1_chk.chain_cdw == 64u &&
+               ((uint64_t)m1_chk.trailer_pkt[1] | ((uint64_t)m1_chk.trailer_pkt[2] << 32)) == wm->ib_buffers[2].va &&
+               G_3F3_IB_SIZE(m1_chk.trailer_pkt[3]) == wm->ib_buffers[2].cdw && wm->ib_buffers[2].cdw > 0,
+            "chain_ib=%d: chunk 1 chains to DGC2 and patches trailer2 back to chunk 2 (size=%u)", (int)chain_ib,
+            wm->ib_buffers[2].cdw);
+
+      mark = h.n_ev;
+      res = submit_ip(ws, c, AMD_IP_COMPUTE, 1, &cb_multi_dgc, 0, NULL, 0, NULL);
+      submits = two_submits(mark, &first, &second);
+      check(res == VK_SUCCESS && submits == 2 && h.ev[first].bytes == wm->ib_buffers[0].cdw * 4u &&
+               h.ev[second].bytes == 8u * 4u && h.ev[second].progress_write == q->bc250_progress.wait_value,
+            "chain_ib=%d: multi-DGC CB submits only chunk 0 in Part 0 and progress write in Part 1", (int)chain_ib);
+      check(gpu_run(8) && fence_value(q->bc250_progress.handle) == q->bc250_progress.wait_value,
+            "chain_ib=%d: multi-DGC progress write lands", (int)chain_ib);
+
+      /* 3. Multi-CB submit with initial preamble, continue preamble, and postamble:
+       *    [init_pre][cb_single (DGC)] + [cont_pre][cb_plain] + [postamble] + progress write. */
+      struct ac_cmdbuf *init_pre = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+      struct ac_cmdbuf *cont_pre = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+      struct ac_cmdbuf *post_cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+      struct ac_cmdbuf *cb_plain = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+      emit_nop_pads(init_pre, 8);
+      emit_nop_pads(cont_pre, 8);
+      emit_nop_pads(post_cs, 8);
+      emit_nop_pads(cb_plain, 8);
+      check(ws->base.cs_finalize(init_pre) == VK_SUCCESS && ws->base.cs_finalize(cont_pre) == VK_SUCCESS &&
+               ws->base.cs_finalize(post_cs) == VK_SUCCESS && ws->base.cs_finalize(cb_plain) == VK_SUCCESS,
+            "chain_ib=%d: preambles, postamble, and plain CB finalized", (int)chain_ib);
+
+      struct ac_cmdbuf *pair_a[2] = {cb_single, cb_plain};
+      const struct radv_winsys_submit_info multi_a = {
+         .ip_type = AMD_IP_COMPUTE,
+         .cs_count = 2,
+         .cs_array = pair_a,
+         .initial_preamble_count = 1,
+         .initial_preamble_cs = &init_pre,
+         .continue_preamble_count = 1,
+         .continue_preamble_cs = &cont_pre,
+         .postamble_count = 1,
+         .postamble_cs = &post_cs,
+      };
+      mark = h.n_ev;
+      res = ws->base.cs_submit(c, &multi_a, 0, NULL, 0, NULL);
+      submits = two_submits(mark, &first, &second);
+      const unsigned init_dw = radv_winsys_cs(init_pre)->ib_buffers[0].cdw;
+      const unsigned cont_dw = radv_winsys_cs(cont_pre)->ib_buffers[0].cdw;
+      const unsigned post_dw = radv_winsys_cs(post_cs)->ib_buffers[0].cdw;
+      const unsigned plain_dw = radv_winsys_cs(cb_plain)->ib_buffers[0].cdw;
+      p0 = part_ib1(q, first);
+      p1 = part_ib1(q, second);
+      check(res == VK_SUCCESS && submits == 2 && p0 && p1 &&
+               h.ev[first].bytes == (init_dw + wcs1->ib_buffers[0].cdw) * 4u && !h.ev[first].progress_write &&
+               h.ev[second].bytes == (cont_dw + plain_dw + post_dw + 8u) * 4u &&
+               h.ev[second].progress_write == q->bc250_progress.wait_value &&
+               is_progress_write(p1 + cont_dw + plain_dw + post_dw, prog_va, q->bc250_progress.wait_value),
+            "chain_ib=%d: [DGC, plain] + pre/post splits into Part 0=[init_pre, DGC.c0] and Part "
+            "1=[cont_pre, plain, post, progress]",
+            (int)chain_ib);
+      check(gpu_run(8) && fence_value(q->bc250_progress.handle) == q->bc250_progress.wait_value,
+            "chain_ib=%d: [DGC, plain] progress write lands", (int)chain_ib);
+
+      /* Reverse order: [plain, DGC] + preambles + postamble + gpu_progress ->
+       * Part 0 = [init_pre, plain, cont_pre, DGC.c0], Part 1 = [post, progress]. */
+      struct ac_cmdbuf *pair_b[2] = {cb_plain, cb_single};
+      const struct radv_winsys_submit_info multi_b = {
+         .ip_type = AMD_IP_COMPUTE,
+         .cs_count = 2,
+         .cs_array = pair_b,
+         .initial_preamble_count = 1,
+         .initial_preamble_cs = &init_pre,
+         .continue_preamble_count = 1,
+         .continue_preamble_cs = &cont_pre,
+         .postamble_count = 1,
+         .postamble_cs = &post_cs,
+      };
+      mark = h.n_ev;
+      res = ws->base.cs_submit(c, &multi_b, 0, NULL, 0, NULL);
+      submits = two_submits(mark, &first, &second);
+      p0 = part_ib1(q, first);
+      p1 = part_ib1(q, second);
+      check(res == VK_SUCCESS && submits == 2 && p0 && p1 &&
+               h.ev[first].bytes == (init_dw + plain_dw + cont_dw + wcs1->ib_buffers[0].cdw) * 4u &&
+               !h.ev[first].progress_write && h.ev[second].bytes == (post_dw + 8u) * 4u &&
+               h.ev[second].progress_write == q->bc250_progress.wait_value &&
+               is_progress_write(p1 + post_dw, prog_va, q->bc250_progress.wait_value),
+            "chain_ib=%d: [plain, DGC] + pre/post packs Part 0=[init_pre, plain, cont_pre, DGC.c0] and Part "
+            "1=[post, progress]",
+            (int)chain_ib);
+      check(gpu_run(8) && fence_value(q->bc250_progress.handle) == q->bc250_progress.wait_value,
+            "chain_ib=%d: [plain, DGC] progress write lands", (int)chain_ib);
+
+      /* 4. Inter-CS chaining (cs_chain / cs_unchain) when chain_ib=true: CB_a -> CB_b submitted with
+       *    postamble + gpu_progress must split after CB_a so postamble and progress write still run. */
+      if (chain_ib) {
+         struct ac_cmdbuf *cb_b = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+         emit_nop_pads(cb_b, 8);
+         check(ws->base.cs_finalize(cb_b) == VK_SUCCESS, "chain_ib=1: cb_b finalized");
+         check(ws->base.cs_chain(cb_plain, cb_b, false) && radv_winsys_cs(cb_plain)->ib_buffers[0].chains_out &&
+                  radv_winsys_cs(cb_plain)->chained_to == radv_winsys_cs(cb_b),
+               "chain_ib=1: cs_chain sets chains_out on the last IB buffer of cb_plain");
+         const struct radv_winsys_submit_info chained_info = {
+            .ip_type = AMD_IP_COMPUTE,
+            .cs_count = 1,
+            .cs_array = &cb_plain,
+            .postamble_count = 1,
+            .postamble_cs = &post_cs,
+         };
+         mark = h.n_ev;
+         res = ws->base.cs_submit(c, &chained_info, 0, NULL, 0, NULL);
+         submits = two_submits(mark, &first, &second);
+         p0 = part_ib1(q, first);
+         p1 = part_ib1(q, second);
+         const struct dgc_ib_check ch_chk = inspect_pm4_ib(p0, h.ev[first].bytes / 4u, 0);
+         check(res == VK_SUCCESS && submits == 2 && p0 && p1 && ch_chk.well_formed && ch_chk.ends_with_chain &&
+                  ch_chk.chain_va == radv_winsys_cs(cb_b)->ib_buffers[0].va &&
+                  ch_chk.chain_cdw == radv_winsys_cs(cb_b)->ib_buffers[0].cdw &&
+                  h.ev[second].bytes == (post_dw + 8u) * 4u &&
+                  h.ev[second].progress_write == q->bc250_progress.wait_value,
+               "chain_ib=1: chained [cb_plain -> cb_b] puts cb_plain in Part 0 and [post, progress] in Part 1");
+         check(gpu_run(8) && fence_value(q->bc250_progress.handle) == q->bc250_progress.wait_value,
+               "chain_ib=1: chained CS progress write lands");
+         ws->base.cs_unchain(cb_plain);
+         check(!radv_winsys_cs(cb_plain)->ib_buffers[0].chains_out && radv_winsys_cs(cb_plain)->chained_to == NULL,
+               "chain_ib=1: cs_unchain clears chains_out and chained_to");
+         ws->base.cs_destroy(cb_b);
+      }
+
+      ws->base.cs_destroy(cb_single);
+      ws->base.cs_destroy(cb_multi_dgc);
+      ws->base.cs_destroy(init_pre);
+      ws->base.cs_destroy(cont_pre);
+      ws->base.cs_destroy(post_cs);
+      ws->base.cs_destroy(cb_plain);
+      compute_end(ws, c, 0, NULL);
+      check(!live(h.allocs, h.n_allocs, false), "chain_ib=%d: no BO leaked (%u live)", (int)chain_ib,
+            live(h.allocs, h.n_allocs, false));
+   }
+}
+
+/* BD-577 edge case: under RADV_DEBUG=noibchaining (chain_ib=false), cs_grow after cs_chain_dgc_ib
+ * produces 3 chunks: chunk 0 (entry, chains_out -> DGC -> chunk 1), chunk 1 (chained_from_prev,
+ * !chains_out), and chunk 2 (new top-level entry, !chained_from_prev, !chains_out). The gather
+ * splitter must split after chunk 0 so chunk 2 and the GPU progress write execute in Part 1. */
+static void
+test_compute_dgc_noibchaining_grow(void)
+{
+   const uint64_t dgc_va = 0x540000000ull;
+   const uint64_t trailer_va = 0x540001000ull;
+
+   struct radv_wddm2_winsys *ws = make_compute_dgc_ws(false);
+   h.gpu_va_mode = 1;
+   struct radeon_winsys_ctx *c = device_ctx(ws);
+   struct radv_wddm2_queue *q = compute(c);
+   watch(q);
+
+   struct ac_cmdbuf *cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+   check(cs != NULL, "noibchaining compute CS created");
+   if (!cs)
+      return;
+   emit_nop_pads(cs, 4);
+   ws->base.cs_chain_dgc_ib(cs, dgc_va, 40u, trailer_va, false);
+   emit_nop_pads(cs, 6);
+   ws->base.cs_grow(cs, 16);
+   emit_nop_pads(cs, 8);
+   check(ws->base.cs_finalize(cs) == VK_SUCCESS, "CS with cs_grow after cs_chain_dgc_ib finalized");
+
+   struct radv_winsys_cs *wcs = radv_winsys_cs(cs);
+   check(wcs->num_ib_buffers == 3 && radv_winsys_cs_num_entry_ibs(wcs) == 2 &&
+            !wcs->ib_buffers[0].chained_from_prev && wcs->ib_buffers[0].chains_out &&
+            wcs->ib_buffers[1].chained_from_prev && !wcs->ib_buffers[1].chains_out &&
+            !wcs->ib_buffers[2].chained_from_prev && !wcs->ib_buffers[2].chains_out,
+         "3 chunks: chunk 0 (entry, chains_out), chunk 1 (chained_from_prev), chunk 2 (entry, !chains_out)");
+
+   const unsigned mark = h.n_ev;
+   const VkResult res = submit_ip(ws, c, AMD_IP_COMPUTE, 1, &cs, 0, NULL, 0, NULL);
+   int first = -1, second = -1;
+   const unsigned submits = two_submits(mark, &first, &second);
+   const uint32_t *p0 = part_ib1(q, first), *p1 = part_ib1(q, second);
+   const uint32_t *c2_src =
+      (const uint32_t *)ws->base.buffer_map(&ws->base, wcs->ib_buffers[2].bo, false, NULL);
+   check(res == VK_SUCCESS && submits == 2 && p0 && p1 &&
+            h.ev[first].bytes == wcs->ib_buffers[0].cdw * 4u && !h.ev[first].progress_write &&
+            h.ev[second].bytes == (wcs->ib_buffers[2].cdw + 8u) * 4u &&
+            !memcmp(p1, c2_src, wcs->ib_buffers[2].cdw * 4u) &&
+            is_progress_write(p1 + wcs->ib_buffers[2].cdw, q->bc250_progress_va, q->bc250_progress.wait_value),
+         "Part 0 executes chunk 0 (-> DGC -> chunk 1), Part 1 executes chunk 2 + progress write");
+   check(gpu_run(8) && fence_value(q->bc250_progress.handle) == q->bc250_progress.wait_value,
+         "fake GPU completes progress write");
+
+   ws->base.cs_destroy(cs);
+   compute_end(ws, c, 0, NULL);
+   check(!live(h.allocs, h.n_allocs, false), "no BO leaked (%u live)", live(h.allocs, h.n_allocs, false));
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -7598,6 +8138,11 @@ static const struct {
    {"split_slots_exceeded", test_split_slots_exceeded},
    {"split_slots_default", test_split_slots_default},
    {"split_cap_note", test_split_cap_note},
+   {"ip_chain_ib_policy", test_ip_chain_ib_policy},
+   {"compute_dgc_chain_alignments", test_compute_dgc_chain_alignments},
+   {"compute_dgc_reset", test_compute_dgc_reset},
+   {"compute_dgc_submit_gpu_progress", test_compute_dgc_submit_gpu_progress},
+   {"compute_dgc_noibchaining_grow", test_compute_dgc_noibchaining_grow},
 };
 
 int

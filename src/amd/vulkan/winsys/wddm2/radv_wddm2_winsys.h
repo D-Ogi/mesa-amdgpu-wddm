@@ -294,4 +294,19 @@ radv_wddm2_winsys(struct radeon_winsys *base)
    return (struct radv_wddm2_winsys *)base;
 }
 
+/* Per-IP IB chaining policy for WDDM2 command streams (BD-577).
+ * ws->chain_ib carries the global debug toggle (!RADV_DEBUG_NO_IB_CHAINING).
+ * On BC-250, GFX packs each CS chunk as an IB2 call (or copy) inside a gather
+ * IB1, while COMPUTE runs on MEC (no IB2 on any AMD GPU) and chains IB1s
+ * natively. Non-BC-250 WDDM2 adapters chain on both GFX and COMPUTE. */
+static inline bool
+radv_wddm2_ip_chain_ib(const struct radv_wddm2_winsys *ws, enum amd_ip_type ip_type)
+{
+   if (!ws->chain_ib)
+      return false;
+   if (ws->bc250 && ip_type == AMD_IP_GFX)
+      return false;
+   return ip_type == AMD_IP_GFX || ip_type == AMD_IP_COMPUTE;
+}
+
 #endif /* RADV_WDDM2_WINSYS_H */

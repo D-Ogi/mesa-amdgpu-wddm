@@ -945,14 +945,9 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
    ws->adapter_h = open_adapter.hAdapter;
 
    status = radv_wddm2_fill_gpu_info(ws, adapter_info, !BITSET_TEST(debug_flags, RADV_DEBUG_NO_CACHE_COMPAT));
-   if (ws->bc250)
-      /* One IB1 on the ring per submission, packed by radv_wddm2_bc250_submit: each CS
-       * piece gets its own IB2 call (or copy) there, so CS chunks are not chained. A chain
-       * from an IB2 would end the IB2 level, and IB1 chaining would leave the gather slot.
-       * An IB2 packet with VMID 0 runs under the IB1's VMID (E14); the M122 nested-IB hang
-       * was the address32_hi fault of M137/M138. Skipping the gfx-init IB itself is
-       * inline_gfx_preamble, below; this flag does not do that. */
-      ws->chain_ib = false;
+   /* Per-IP IB chaining is decided in radv_wddm2_ip_chain_ib(): on BC-250, GFX keeps chaining off
+    * for IB2 gather packing while COMPUTE keeps MEC IB1 chaining enabled unless RADV_DEBUG=noibchaining
+    * cleared ws->chain_ib above (BD-577). Skipping the gfx-init IB is inline_gfx_preamble, below. */
    if (!NT_SUCCESS(status)) {
       amdgpu_wddm_log("Can't fill info for luid %X%X\n", adapter_info->adapter_luid.LowPart, adapter_info->adapter_luid.HighPart);
       result = VK_ERROR_INITIALIZATION_FAILED;

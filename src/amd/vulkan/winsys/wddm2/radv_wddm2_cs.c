@@ -66,10 +66,13 @@
 #include <stdarg.h>
 
 /* One IB of a bc250 submission, in submission order. calls_ib2 is the flag of the
- * command stream it came from: such an IB runs at IB1 level, copied into the gather slot. */
+ * command stream it came from: such an IB runs at IB1 level, copied into the gather slot.
+ * chains_out mirrors ib.chains_out: such an IB ends with a CHAIN=1 tail-jump, so nothing
+ * in the same IB1 may follow it (BD-577). */
 struct bc250_submit_ib {
    struct radv_winsys_ib ib;
    bool calls_ib2;
+   bool chains_out;
 };
 
 /* amdgpu-wddm fence-lifetime checks. The CPU reuses a gather slot, and the embedder
@@ -1063,7 +1066,8 @@ radv_wddm2_cs_create(struct radeon_winsys *rws, enum amd_ip_type ip_type, bool i
 
    cs->buffers = _mesa_pointer_set_create(NULL);
 
-   VkResult result = radv_winsys_cs_init(&cs->base, rws, ip_type, is_secondary, ws->chain_ib);
+   VkResult result =
+      radv_winsys_cs_init(&cs->base, rws, ip_type, is_secondary, radv_wddm2_ip_chain_ib(ws, ip_type));
    if (result != VK_SUCCESS) {
       _mesa_set_destroy(cs->buffers, NULL);
       free(cs);
@@ -1171,17 +1175,19 @@ void
 radv_wddm2_witness_cs(struct ac_cmdbuf *base, uint32_t serial, uint64_t value, uint32_t *stale,
                       struct radv_wddm2_bo **first)
 {
-   struct radv_wddm2_cs *cs = radv_wddm2_cs(base);
-   if (cs->buffers) {
-      set_foreach (cs->buffers, entry)
-         radv_wddm2_witness_stamp((struct radv_wddm2_bo *)entry->key, serial, value, stale, first);
+   for (struct radv_winsys_cs *cur = radv_winsys_cs(base); cur; cur = cur->chained_to) {
+      struct radv_wddm2_cs *cs = radv_wddm2_cs(&cur->base);
+      if (cs->buffers) {
+         set_foreach (cs->buffers, entry)
+            radv_wddm2_witness_stamp((struct radv_wddm2_bo *)entry->key, serial, value, stale, first);
+      }
+      for (unsigned i = 0; i < cs->base.num_ib_buffers; i++) {
+         if (cs->base.ib_buffers[i].bo)
+            radv_wddm2_witness_stamp(radv_wddm2_bo(cs->base.ib_buffers[i].bo), serial, value, stale, first);
+      }
+      if (cs->base.ib_buffer)
+         radv_wddm2_witness_stamp(radv_wddm2_bo(cs->base.ib_buffer), serial, value, stale, first);
    }
-   for (unsigned i = 0; i < cs->base.num_ib_buffers; i++) {
-      if (cs->base.ib_buffers[i].bo)
-         radv_wddm2_witness_stamp(radv_wddm2_bo(cs->base.ib_buffers[i].bo), serial, value, stale, first);
-   }
-   if (cs->base.ib_buffer)
-      radv_wddm2_witness_stamp(radv_wddm2_bo(cs->base.ib_buffer), serial, value, stale, first);
 }
 
 static void
@@ -1274,7 +1280,7 @@ radv_wddm2_submit_add_cs(struct radv_wddm2_ctx *ctx, struct submit_pdd_writer *p
                          struct radv_winsys_cs *cs, enum radv_cs_dump_type type, bool is_gang,
                          struct radv_winsys_ib *first)
 {
-   const unsigned num_ib_buffers = cs->chain_ib ? 1 : cs->num_ib_buffers;
+   const unsigned num_ib_buffers = cs->chain_ib ? MIN2(cs->num_ib_buffers, 1u) : cs->num_ib_buffers;
    uint32_t flags = 0;
 
    if (type == RADV_CS_DUMP_TYPE_PREAMBLE_IBS)
@@ -1285,8 +1291,10 @@ radv_wddm2_submit_add_cs(struct radv_wddm2_ctx *ctx, struct submit_pdd_writer *p
    if (ctx->ws->dump_ibs)
       ctx->ws->base.cs_dump(&cs->base, stderr, NULL, 0, type);
 
-   for  (unsigned i = 0; i < num_ib_buffers; i++) {
+   for (unsigned i = 0; i < num_ib_buffers; i++) {
       struct radv_winsys_ib ib = cs->ib_buffers[i];
+      if (ib.chained_from_prev)
+         continue;
 
       if (first->va == 0)
          *first = ib;
@@ -1319,19 +1327,19 @@ radv_wddm2_count_submitted_ibs(const struct radv_winsys_submit_info *submit, uns
    for (unsigned i = 0; i < submit->initial_preamble_count; i++) {
       struct radv_winsys_cs *cs = radv_winsys_cs(submit->initial_preamble_cs[i]);
       if (cs->hw_ip == hw_ip)
-         num_ibs += cs->chain_ib ? 1 : cs->num_ib_buffers;
+         num_ibs += radv_winsys_cs_num_entry_ibs(cs);
    }
 
    for (unsigned i = 0; i < submit->cs_count; i++) {
       struct radv_winsys_cs *cs = radv_winsys_cs(submit->cs_array[i]);
       if (cs->hw_ip == hw_ip)
-         num_ibs += cs->chain_ib ? 1 : cs->num_ib_buffers;
+         num_ibs += radv_winsys_cs_num_entry_ibs(cs);
    }
 
    for (unsigned i = 0; i < submit->postamble_count; i++) {
       struct radv_winsys_cs *cs = radv_winsys_cs(submit->postamble_cs[i]);
       if (cs->hw_ip == hw_ip)
-         num_ibs += cs->chain_ib ? 1 : cs->num_ib_buffers;
+         num_ibs += radv_winsys_cs_num_entry_ibs(cs);
    }
 
    return num_ibs;
@@ -1390,30 +1398,36 @@ radv_wddm2_submit_add_queue(struct radv_wddm2_ctx *ctx, struct submit_pdd_writer
    radv_wddm2_cs_submit_add_ibs(ctx, pdd, submit, queue->hw_ip, first_ib);
 }
 
-/* A chained CS is one IB: the CP follows the rest. An unchained CS is every piece, in order. */
+/* Top-level entry IBs of a CS: skips chunks reached via CHAIN=1 from an earlier chunk. */
 static unsigned
 bc250_cs_ibs(const struct radv_winsys_cs *cs)
 {
-   return cs->chain_ib ? 1 : cs->num_ib_buffers;
+   return radv_winsys_cs_num_entry_ibs(cs);
 }
 
-/* The IBs of a CS, in order (bc250_cs_ibs). A NULL output counts the complete submission before allocating its
- * collection.
+/* The entry IBs of a CS, in order (bc250_cs_ibs). A NULL output counts the complete submission before
+ * allocating its collection.
  */
 static bool
 bc250_collect_cs(struct radv_winsys_cs *cs, struct bc250_submit_ib *out, unsigned *n, unsigned cap)
 {
-   unsigned count = bc250_cs_ibs(cs);
-   unsigned i;
+   const unsigned limit = cs->chain_ib ? MIN2(cs->num_ib_buffers, 1u) : cs->num_ib_buffers;
+   const unsigned count = bc250_cs_ibs(cs);
    if (*n > cap || count > cap - *n) {
       amdgpu_wddm_log("bc250: gather IB limit used=%u add=%u cap=%u\n", *n, count, cap);
       return false;
    }
    if (out) {
-      for (i = 0; i < count; i++) {
-         out[*n + i].ib = cs->ib_buffers[i];
-         out[*n + i].calls_ib2 = cs->calls_ib2;
+      unsigned k = 0;
+      for (unsigned i = 0; i < limit; i++) {
+         if (cs->ib_buffers[i].chained_from_prev)
+            continue;
+         out[*n + k].ib = cs->ib_buffers[i];
+         out[*n + k].calls_ib2 = cs->calls_ib2;
+         out[*n + k].chains_out = cs->ib_buffers[i].chains_out;
+         k++;
       }
+      assert(k == count);
    }
    *n += count;
    return true;
@@ -1469,7 +1483,7 @@ bc250_unit_ibs(const struct radv_winsys_submit_info *submit, unsigned i)
 static bool
 bc250_ib2_callable(const struct bc250_submit_ib *s)
 {
-   return !s->calls_ib2 && s->ib.va >= s->ib.bo->va && (s->ib.va & 3) == 0 &&
+   return !s->calls_ib2 && !s->chains_out && s->ib.va >= s->ib.bo->va && (s->ib.va & 3) == 0 &&
           s->ib.cdw <= G_3F3_IB_SIZE(UINT32_MAX);
 }
 
@@ -1556,24 +1570,27 @@ bc250_collect_written_primaries(const struct radv_winsys_submit_info *submit, D3
 {
    const unsigned max_primaries = (unsigned)ARRAY_SIZE(cmd->WrittenPrimaries);
    for (unsigned i = 0; i < submit->cs_count && cmd->NumPrimaries < max_primaries; i++) {
-      const struct radv_wddm2_cs *cs = radv_wddm2_cs(submit->cs_array[i]);
-      if (!cs || !cs->buffers)
-         continue;
-      set_foreach (cs->buffers, entry) {
-         const struct radv_wddm2_bo *bo = entry->key;
-         if (!bo->host_primary || !bo->base.handle)
+      for (const struct radv_winsys_cs *cur = radv_winsys_cs(submit->cs_array[i]);
+           cur && cmd->NumPrimaries < max_primaries; cur = cur->chained_to) {
+         const struct radv_wddm2_cs *cs = (const struct radv_wddm2_cs *)cur;
+         if (!cs->buffers)
             continue;
-         bool seen = false;
-         for (unsigned j = 0; j < cmd->NumPrimaries; j++) {
-            if (cmd->WrittenPrimaries[j] == bo->base.handle) {
-               seen = true;
-               break;
+         set_foreach (cs->buffers, entry) {
+            const struct radv_wddm2_bo *bo = entry->key;
+            if (!bo->host_primary || !bo->base.handle)
+               continue;
+            bool seen = false;
+            for (unsigned j = 0; j < cmd->NumPrimaries; j++) {
+               if (cmd->WrittenPrimaries[j] == bo->base.handle) {
+                  seen = true;
+                  break;
+               }
             }
-         }
-         if (!seen) {
-            cmd->WrittenPrimaries[cmd->NumPrimaries++] = bo->base.handle;
-            if (cmd->NumPrimaries >= max_primaries)
-               return;
+            if (!seen) {
+               cmd->WrittenPrimaries[cmd->NumPrimaries++] = bo->base.handle;
+               if (cmd->NumPrimaries >= max_primaries)
+                  return;
+            }
          }
       }
    }
@@ -1864,23 +1881,35 @@ bc250_split_cap_note(const struct radv_wddm2_winsys *ws)
 #endif
 }
 
-/* BD-564: one IB1 of a split submission. It holds the IBs [first, end) of the collection, then the postamble
- * IBs, its padding (pad dwords) and, in the last part only, the progress write: share.dw dwords in all, with
- * the calls and copies of its IBs. */
+/* BD-564 / BD-577: one IB1 of a split submission. It holds the IBs [first, end) of the collection,
+ * optionally the postamble IBs (when has_postamble is true), its padding (pad dwords) and, when
+ * has_progress is true, the progress write: share.dw dwords in all. When chains_out is true, the
+ * last IB in [first, end) ends with a CHAIN=1 tail-jump, so has_postamble and has_progress are
+ * always false. */
 struct bc250_part {
    unsigned first, end, pad;
+   bool chains_out;
+   bool has_postamble;
+   bool has_progress;
    struct bc250_share share;
 };
 
-/* BD-564: the parts of a submission whose one IB1 (total dwords) would be above the IB_SIZE field. A part
- * starts only where a CS starts, with the preamble that bc250_collect_submit put before that CS: inside one CS
- * the state of an IB carries over to the next, and another context can run on the node between two kernel
- * submissions. Greedy, in order: a part takes whole CS units while its IB1, with the postamble (which every
- * part runs, as every kernel submission of the amdgpu winsys does), the padding and the room of the progress
- * write, stays within the field. Every part keeps that room, so whichever part is last can take the write: at
- * most 15 dwords per part, and the plan is one pass. Returns the number of parts and the first postamble IB, or
- * 0 when no split at CS boundaries fits: one CS unit above the field, or more parts than the gather ring has
- * slots. Each refusal writes its line. */
+static void
+bc250_push_part(struct bc250_part *parts, unsigned *k, bool *last_chains_out, const struct bc250_part *p)
+{
+   if (*k < BC250_GATHER_SLOTS_MAX)
+      parts[*k] = *p;
+   (*k)++;
+   *last_chains_out = p->chains_out;
+}
+
+/* BD-564 / BD-577: plan the IB1 parts of a submission that either exceeds the IB_SIZE field or
+ * contains a chains_out IB (CHAIN=1 tail-jump) followed by further IBs, postamble, or a GPU
+ * progress write. Non-chaining CS units are kept atomic (BD-564: a part starts only where a CS
+ * starts, with its preamble). Whenever a unit contains a chains_out IB, a part closes immediately
+ * after that IB with no postamble and no progress write, because MEC/CP CHAIN=1 never returns to
+ * the originating IB1; if the last CS part chains out and a postamble or GPU progress write is
+ * needed, a final tail part carries them. Returns the part count and *post_first, or 0 on refusal. */
 static unsigned
 bc250_plan_parts(struct radv_wddm2_winsys *ws, const struct radv_wddm2_queue *queue,
                  const struct radv_winsys_submit_info *submit, const struct bc250_submit_ib *ibs, unsigned n,
@@ -1894,40 +1923,153 @@ bc250_plan_parts(struct radv_wddm2_winsys *ws, const struct radv_wddm2_queue *qu
    for (unsigned c = 0; c < submit->cs_count; c++)
       post += bc250_unit_ibs(submit, c);
    struct bc250_share tail = {0};
-   for (unsigned i = post; i < n; i++)
+   bool tail_chains_out = false;
+   for (unsigned i = post; i < n; i++) {
       bc250_share_add(&tail, &ibs[i], copy_all);
+      tail_chains_out |= ibs[i].chains_out;
+   }
+   const uint64_t tail_dw = tail_chains_out ? 0 : tail.dw;
    unsigned k = 0, at = 0;
+   bool last_chains_out = false;
    struct bc250_part part = {0};
    for (unsigned c = 0; c < submit->cs_count; c++) {
       const unsigned end = at + bc250_unit_ibs(submit, c);
-      struct bc250_share unit = {0};
-      for (unsigned i = at; i < end; i++)
-         bc250_share_add(&unit, &ibs[i], copy_all);
-      const uint64_t alone = bc250_ib1_padded(unit.dw + tail.dw + write_dw, padded, pad_mask, NULL);
-      if (alone > limit) {
-         amdgpu_wddm_log("bc250: CS %u of %u needs an IB1 of %" PRIu64 " dwords, above the IB_SIZE field (%" PRIu64
-                         "): a split at CS boundaries cannot help\n",
-                         c + 1, submit->cs_count, alone, limit);
-         return 0;
+      bool unit_has_chain = false;
+      for (unsigned i = at; i < end; i++) {
+         if (ibs[i].chains_out) {
+            unit_has_chain = true;
+            break;
+         }
       }
-      if (at > part.first &&
-          bc250_ib1_padded(part.share.dw + unit.dw + tail.dw + write_dw, padded, pad_mask, NULL) > limit) {
-         part.end = at;
-         if (k < BC250_GATHER_SLOTS_MAX)
-            parts[k] = part;
-         k++;
-         part = (struct bc250_part){.first = at};
+
+      if (!unit_has_chain) {
+         struct bc250_share unit = {0};
+         for (unsigned i = at; i < end; i++)
+            bc250_share_add(&unit, &ibs[i], copy_all);
+         const uint64_t alone = bc250_ib1_padded(unit.dw + tail_dw + write_dw, padded, pad_mask, NULL);
+         if (alone > limit) {
+            amdgpu_wddm_log("bc250: CS %u of %u needs an IB1 of %" PRIu64 " dwords, above the IB_SIZE field (%" PRIu64
+                            "): a split at CS boundaries cannot help\n",
+                            c + 1, submit->cs_count, alone, limit);
+            return 0;
+         }
+         if (at > part.first &&
+             bc250_ib1_padded(part.share.dw + unit.dw + tail_dw + write_dw, padded, pad_mask, NULL) > limit) {
+            part.end = at;
+            bc250_push_part(parts, &k, &last_chains_out, &part);
+            part = (struct bc250_part){.first = at};
+         }
+         part.share.dw += unit.dw;
+         part.share.calls += unit.calls;
+         part.share.copies += unit.copies;
+         part.share.nested += unit.nested;
+      } else {
+         unsigned seg_start = at;
+         while (seg_start < end) {
+            unsigned seg_end = seg_start;
+            bool seg_chains_out = false;
+            struct bc250_share seg = {0};
+            while (seg_end < end) {
+               bc250_share_add(&seg, &ibs[seg_end], copy_all);
+               const bool ch = ibs[seg_end].chains_out;
+               seg_end++;
+               if (ch) {
+                  seg_chains_out = true;
+                  break;
+               }
+            }
+            const uint64_t suffix_dw = seg_chains_out ? 0 : (tail_dw + write_dw);
+            const bool seg_padded = seg_chains_out ? !copy_all : padded;
+            const uint64_t alone = bc250_ib1_padded(seg.dw + suffix_dw, seg_padded, pad_mask, NULL);
+            if (alone > limit) {
+               amdgpu_wddm_log("bc250: CS %u of %u needs an IB1 of %" PRIu64 " dwords, above the IB_SIZE field (%" PRIu64
+                               "): a split at CS boundaries cannot help\n",
+                               c + 1, submit->cs_count, alone, limit);
+               return 0;
+            }
+            if (seg_start > part.first &&
+                bc250_ib1_padded(part.share.dw + seg.dw + suffix_dw, seg_padded, pad_mask, NULL) > limit) {
+               part.end = seg_start;
+               bc250_push_part(parts, &k, &last_chains_out, &part);
+               part = (struct bc250_part){.first = seg_start};
+            }
+            part.share.dw += seg.dw;
+            part.share.calls += seg.calls;
+            part.share.copies += seg.copies;
+            part.share.nested += seg.nested;
+            seg_start = seg_end;
+            if (seg_chains_out) {
+               part.end = seg_end;
+               part.chains_out = true;
+               bc250_push_part(parts, &k, &last_chains_out, &part);
+               part = (struct bc250_part){.first = seg_end};
+            }
+         }
       }
-      part.share.dw += unit.dw;
-      part.share.calls += unit.calls;
-      part.share.copies += unit.copies;
-      part.share.nested += unit.nested;
       at = end;
    }
-   part.end = at;
-   if (k < BC250_GATHER_SLOTS_MAX)
-      parts[k] = part;
-   k++;
+   if (at > part.first) {
+      part.end = at;
+      bc250_push_part(parts, &k, &last_chains_out, &part);
+   }
+   if (!tail_chains_out) {
+      if ((k == 0 || last_chains_out) && (tail.dw > 0 || gpu_progress)) {
+         const uint64_t tail_only = bc250_ib1_padded(tail.dw + write_dw, padded, pad_mask, NULL);
+         if (tail_only > limit) {
+            amdgpu_wddm_log("bc250: postamble needs an IB1 of %" PRIu64 " dwords, above the IB_SIZE field (%" PRIu64
+                            ")\n",
+                            tail_only, limit);
+            return 0;
+         }
+         const struct bc250_part tail_part = {
+            .first = post,
+            .end = post,
+         };
+         bc250_push_part(parts, &k, &last_chains_out, &tail_part);
+      }
+   } else {
+      unsigned seg_start = post;
+      while (seg_start < n) {
+         unsigned seg_end = seg_start;
+         bool seg_chains_out = false;
+         struct bc250_share seg = {0};
+         while (seg_end < n) {
+            bc250_share_add(&seg, &ibs[seg_end], copy_all);
+            const bool ch = ibs[seg_end].chains_out;
+            seg_end++;
+            if (ch) {
+               seg_chains_out = true;
+               break;
+            }
+         }
+         const uint64_t suffix_dw = (!seg_chains_out && seg_end == n) ? write_dw : 0;
+         const bool seg_padded = seg_chains_out ? !copy_all : padded;
+         const uint64_t alone = bc250_ib1_padded(seg.dw + suffix_dw, seg_padded, pad_mask, NULL);
+         if (alone > limit) {
+            amdgpu_wddm_log("bc250: postamble needs an IB1 of %" PRIu64 " dwords, above the IB_SIZE field (%" PRIu64
+                            ")\n",
+                            alone, limit);
+            return 0;
+         }
+         const struct bc250_part post_part = {
+            .first = seg_start,
+            .end = seg_end,
+            .chains_out = seg_chains_out,
+            .share = seg,
+         };
+         bc250_push_part(parts, &k, &last_chains_out, &post_part);
+         seg_start = seg_end;
+      }
+      if (last_chains_out && gpu_progress) {
+         const struct bc250_part prog_part = {
+            .first = n,
+            .end = n,
+         };
+         bc250_push_part(parts, &k, &last_chains_out, &prog_part);
+      }
+   }
+   if (!k)
+      return 0;
    if (k > ws->bc250_gather_slots) {
       amdgpu_wddm_log("bc250: a split of %" PRIu64 " dwords needs %u gather slots, the ring has %u\n", total, k,
                       ws->bc250_gather_slots);
@@ -1935,11 +2077,19 @@ bc250_plan_parts(struct radv_wddm2_winsys *ws, const struct radv_wddm2_queue *qu
    }
    for (unsigned j = 0; j < k; j++) {
       struct bc250_share *share = &parts[j].share;
-      share->dw = bc250_ib1_padded(share->dw + tail.dw + (j == k - 1 ? write_dw : 0), padded, pad_mask,
-                                   &parts[j].pad);
-      share->calls += tail.calls;
-      share->copies += tail.copies;
-      share->nested += tail.nested;
+      parts[j].has_postamble = !parts[j].chains_out && !tail_chains_out && post < n;
+      parts[j].has_progress = !parts[j].chains_out && j == k - 1 && gpu_progress;
+      const uint64_t body =
+         share->dw + (parts[j].has_postamble ? tail.dw : 0) + (parts[j].has_progress ? write_dw : 0);
+      const bool part_padded = parts[j].chains_out ? !copy_all : padded;
+      share->dw = bc250_ib1_padded(body, part_padded, pad_mask, &parts[j].pad);
+      if (parts[j].has_postamble) {
+         share->calls += tail.calls;
+         share->copies += tail.copies;
+         share->nested += tail.nested;
+      }
+      if (!share->dw || share->dw > limit)
+         return 0;
    }
    *post_first = post;
    return k;
@@ -1948,12 +2098,12 @@ bc250_plan_parts(struct radv_wddm2_winsys *ws, const struct radv_wddm2_queue *qu
 static void radv_wddm2_gather_replace_busy(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
                                            struct bc250_gather_slot *slot, uint64_t observed);
 
-/* BD-564: a submission whose one IB1 (total dwords) would be above the IB_SIZE field goes to the kernel as
- * several IB1s, one SubmitCommand each, in order, on the queue's context: the parts of bc250_plan_parts. Each
- * part takes a gather slot: part 0 the slot the caller retired, part j the j-th after it. Everything the host
- * can refuse before the kernel is done for every part first: the plan, each slot retired (or replaced, as the
- * caller does for part 0), each gather BO big enough and written. A refusal there submits nothing. The
- * progress write is the last packet of the last part only, and only the last part names the written
+/* BD-564 / BD-577: a submission whose one IB1 would exceed IB_SIZE or cross a CHAIN=1 tail-jump boundary goes
+ * to the kernel as several IB1s, one SubmitCommand each, in order, on the queue's context: the parts of
+ * bc250_plan_parts. Each part takes a gather slot: part 0 the slot the caller retired, part j the j-th after it.
+ * Everything the host can refuse before the kernel is done for every part first: the plan, each slot retired
+ * (or replaced, as the caller does for part 0), each gather BO big enough and written. A refusal there submits
+ * nothing. The progress write is the last packet of the last part only, and only the last part names the written
  * primaries: in-order execution on the context makes the end of the last part the end of all. The caller's
  * waits come before part 0 and its signals after the last part, as for one IB1. *slots_used is the number of
  * parts the kernel accepted: all of them on success, those before the refusal on a failure of SubmitCommand. */
@@ -1961,25 +2111,39 @@ static NTSTATUS
 bc250_submit_split(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
                    const struct radv_winsys_submit_info *submit, const struct bc250_submit_ib *ibs, unsigned n,
                    bool copy_all, uint64_t progress_value, uint64_t observed, uint64_t total,
+                   const struct radv_winsys_submit_markers *markers, uint32_t history_handle,
                    unsigned *slots_used)
 {
    struct bc250_part parts[BC250_GATHER_SLOTS_MAX];
    unsigned post = n;
    const unsigned k = bc250_plan_parts(ws, queue, submit, ibs, n, copy_all, progress_value != 0, total, parts, &post);
    if (!k) {
+      if (markers)
+         radv_wddm2_note_markers_refused(ws, "split-submit");
       p_atomic_inc(&ws->submit_stats.split_refused);
       return STATUS_INVALID_PARAMETER;
+   }
+   /* BD-506 Refusal Rule R3: attach markers to Part 0 only when Part 0 executes all user commands and
+    * Part 1 is purely an internal progress-write tail (single chains_out compute CB + GPU progress).
+    * Any split across multiple user/postamble parts refuses markers cleanly. */
+   const bool attach_markers_part0 = markers != NULL && k == 2 && parts[0].end > parts[0].first &&
+                                     parts[1].first == parts[1].end && !parts[1].has_postamble &&
+                                     parts[1].has_progress;
+   if (markers && !attach_markers_part0) {
+      radv_wddm2_note_markers_refused(ws, "split-submit");
+      markers = NULL;
+      history_handle = 0u;
    }
    struct bc250_gather_slot *slots[BC250_GATHER_SLOTS_MAX];
    for (unsigned j = 0; j < k; j++) {
       const struct bc250_share *share = &parts[j].share;
+      const unsigned part_ibs = (parts[j].end - parts[j].first) + (parts[j].has_postamble ? (n - post) : 0);
       slots[j] = &queue->bc250_gather[(queue->bc250_gather_index + j) % ws->bc250_gather_slots];
       /* The CPU overwrites this slot's IB next: its job must have retired, or the slot takes another BO. */
       if (j && slots[j]->retire_value && observed < slots[j]->retire_value)
          radv_wddm2_gather_replace_busy(ws, queue, slots[j], observed);
       const NTSTATUS status = bc250_gather_reserve(ws, slots[j], (uint32_t)(share->dw * 4),
-                                                   parts[j].end - parts[j].first + (n - post), share->calls,
-                                                   share->copies);
+                                                   part_ibs, share->calls, share->copies);
       if (!NT_SUCCESS(status)) {
          p_atomic_inc(&ws->submit_stats.split_refused);
          return status;
@@ -1989,11 +2153,12 @@ bc250_submit_split(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
    int used = 0;
    for (unsigned j = 0; j < k; j++) {
       const struct bc250_share *share = &parts[j].share;
+      const unsigned part_ibs = (parts[j].end - parts[j].first) + (parts[j].has_postamble ? (n - post) : 0);
       uint8_t *dst = bc250_emit_ibs(ws, ibs, parts[j].first, parts[j].end, copy_all, slots[j]->map);
-      dst = bc250_emit_ibs(ws, ibs, post, n, copy_all, dst);
-      bc250_emit_tail(queue, dst, parts[j].pad, j == k - 1 ? progress_value : 0);
-      bc250_gather_max(queue, share->dw, parts[j].end - parts[j].first + (n - post), share->calls, share->copies,
-                       share->nested);
+      if (parts[j].has_postamble)
+         dst = bc250_emit_ibs(ws, ibs, post, n, copy_all, dst);
+      bc250_emit_tail(queue, dst, parts[j].pad, parts[j].has_progress ? progress_value : 0);
+      bc250_gather_max(queue, share->dw, part_ibs, share->calls, share->copies, share->nested);
       if (used >= 0 && (size_t)used < sizeof(sizes))
          used += snprintf(sizes + used, sizeof(sizes) - used, "%s%" PRIu64, j ? "/" : "", share->dw);
    }
@@ -2004,9 +2169,11 @@ bc250_submit_split(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
                       sizes, (unsigned)queue->hw_ip, bc250_split_cap_note(ws));
    for (unsigned j = 0; j < k; j++) {
       const uint32_t bytes = (uint32_t)(parts[j].share.dw * 4);
-      const unsigned part_ibs = parts[j].end - parts[j].first + (n - post);
-      const NTSTATUS status =
-         bc250_submit_ib1(ws, queue, slots[j]->bo->va, bytes, part_ibs, j == k - 1 ? submit : NULL, NULL, 0u);
+      const unsigned part_ibs = (parts[j].end - parts[j].first) + (parts[j].has_postamble ? (n - post) : 0);
+      const struct radv_winsys_submit_markers *part_markers = (attach_markers_part0 && j == 0) ? markers : NULL;
+      const uint32_t part_history = part_markers ? history_handle : 0u;
+      const NTSTATUS status = bc250_submit_ib1(ws, queue, slots[j]->bo->va, bytes, part_ibs,
+                                               j == k - 1 ? submit : NULL, part_markers, part_history);
       if (!NT_SUCCESS(status)) {
          amdgpu_wddm_log("bc250: part %u of %u refused 0x%X after %u accepted\n", j + 1, k, (unsigned)status, j);
          *slots_used = j;
@@ -2014,7 +2181,7 @@ bc250_submit_split(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
       }
       if (ws->bc250_trace_submits)
          bc250_trace_ib1(slots[j]->bo->va, bytes, part_ibs, (const uint32_t *)slots[j]->map, false,
-                         parts[j].share.calls, parts[j].share.copies, j == k - 1 && progress_value);
+                         parts[j].share.calls, parts[j].share.copies, parts[j].has_progress && progress_value);
    }
    *slots_used = k;
    return STATUS_SUCCESS;
@@ -2127,10 +2294,13 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
       const bool copy_all = ws->bc250_gather_copy || queue->hw_ip == AMD_IP_COMPUTE;
       uint64_t copied_dw = 0;
       unsigned pad = 0;
+      bool need_chain_split = false;
       for (i = 0; i < n; i++) {
          const struct radv_winsys_ib *ib = &ibs[i].ib;
          if (!bc250_ib_bytes(ws, ib))
             return STATUS_INVALID_PARAMETER;
+         if (ibs[i].chains_out && (i + 1 < n || gpu_progress))
+            need_chain_split = true;
          if (!copy_all && !ib->cdw)
             continue; /* nothing to call */
          if (bc250_ib_copied(&ibs[i], copy_all)) {
@@ -2143,16 +2313,13 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
       }
       total = bc250_ib1_padded(copied_dw + 4ull * calls + (gpu_progress ? BC250_PROGRESS_WRITE_DW : 0),
                                !copy_all || gpu_progress, ws->gpu_info.ip[queue->hw_ip].ib_pad_dw_mask, &pad);
-      /* Match the GFX INDIRECT_BUFFER IB_SIZE field, not an arbitrary 1 MiB staging limit. Above it the
-       * submission goes as several IB1s, split where a CS starts (BD-564). The caller retired the selected
-       * gather slot before any write or resize. */
-      if (total > G_3F3_IB_SIZE(UINT32_MAX)) {
-         if (use_markers) {
-            radv_wddm2_note_markers_refused(ws, "split-submit");
-            use_markers = false;
-         }
+      /* Match the GFX INDIRECT_BUFFER IB_SIZE field, not an arbitrary 1 MiB staging limit. Above it, or
+       * whenever a chains_out IB would be followed by another IB, a postamble or a GPU progress write
+       * (BD-577), the submission goes as several IB1s (BD-564). The caller retired the selected gather
+       * slot before any write or resize. */
+      if (total > G_3F3_IB_SIZE(UINT32_MAX) || need_chain_split) {
          status = bc250_submit_split(ws, queue, submit, ibs, n, copy_all, progress_value, observed, total,
-                                     slots_used);
+                                     use_markers ? markers : NULL, history_handle, slots_used);
          if (NT_SUCCESS(status))
             bc250_note_fallback(ws, copy_all, copies, n, nested, copied_dw);
          return status;

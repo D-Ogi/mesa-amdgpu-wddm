@@ -103,7 +103,12 @@ mock_dispatch(void *userdata, uint32_t op, void *arg)
    switch (op) {
    case BC250_HOST_CHECK_STATUS:
       return STATUS_SUCCESS;
-   case BC250_HOST_PUBLISH_PROGRESS:
+   case BC250_HOST_PUBLISH_PROGRESS: {
+      const struct bc250_host_progress *p = (const struct bc250_host_progress *)arg;
+      if (p && p->cpu_address && p->value > *(volatile const uint64_t *)p->cpu_address)
+         *(volatile uint64_t *)(uintptr_t)p->cpu_address = p->value;
+      return STATUS_SUCCESS;
+   }
    case BC250_HOST_REPORT_LOST:
       return STATUS_SUCCESS;
 
@@ -206,8 +211,6 @@ mock_dispatch(void *userdata, uint32_t op, void *arg)
          m->last_cmd = *(const D3DKMT_SUBMITCOMMAND *)arg;
          m->last_had_cmd = true;
       }
-      for (unsigned i = 0; i < m->fence_count; i++)
-         m->fence_values[i]++;
       return STATUS_SUCCESS;
    }
 
@@ -223,8 +226,6 @@ mock_dispatch(void *userdata, uint32_t op, void *arg)
             m->last_had_cmd = true;
          }
       }
-      for (unsigned i = 0; i < m->fence_count; i++)
-         m->fence_values[i]++;
       return STATUS_SUCCESS;
    }
 
@@ -485,7 +486,8 @@ test_submit_command_ex_and_r3_refusals(void)
    CHECK(ws->submit_stats.markers_submitted == 1);
    CHECK(ws->submit_stats.markers_refused == 1);
 
-   /* 4. R3 refusal: oversize IB1 (> 0xFFFFF dwords) refuses annotation and never calls SubmitCommandEx.
+   /* 4. R3 refusal: multi-CS oversize IB1 (> 0xFFFFF dwords, split across multiple parts by BD-564)
+    * refuses annotation and never calls SubmitCommandEx, while completing via plain SubmitCommand parts.
     * Pack 65 copies of a valid 16384-dword (64 KiB) IB marked calls_ib2=true so every IB fits in
     * its BO (bc250_ib_bytes succeeds) while total packed IB1 dwords = 65 * 16384 + progress > 0xFFFFF. */
    markers.history_bo = hist_bo;
@@ -511,8 +513,10 @@ test_submit_command_ex_and_r3_refusals(void)
          .cs_array = big_arr,
          .bc250_markers = &markers,
       };
+      const unsigned prev_submit_calls = m.submit_calls;
       res = ws->base.cs_submit(ctx, &big_submit, 0, NULL, 0, NULL);
-      CHECK(res != VK_SUCCESS);
+      CHECK(res == VK_SUCCESS);
+      CHECK(m.submit_calls == prev_submit_calls + 2);
       CHECK(m.submit_ex_calls == 1);
       CHECK(ws->submit_stats.markers_refused == 2);
       ws->base.cs_destroy(big_cs);
@@ -552,6 +556,47 @@ test_submit_command_ex_and_r3_refusals(void)
       CHECK(m.submit_ex_calls == 1);
       CHECK(ws->submit_stats.markers_refused == 4);
       ws->base.cs_destroy(empty_cs);
+   }
+
+   /* 6. BD-577 compute-queue DGC + GPU progress tail with BD-506 markers:
+    *    - Single compute DGC CS + progress-only tail attaches markers cleanly to Part 0 (SubmitCommandEx),
+    *      while Part 1 (progress-only tail) dispatches via ordinary SubmitCommand.
+    *    - Multiple compute DGC CSes (2 CS parts + progress tail) refuse markers with split-submit. */
+   ws->chain_ib = true;
+   struct ac_cmdbuf *dgc_cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+   CHECK(dgc_cs != NULL);
+   if (dgc_cs) {
+      dgc_cs->reserved_dw = 64u;
+      ws->base.cs_chain_dgc_ib(dgc_cs, 0x500000000ull, 32u, 0x500001000ull, false);
+      CHECK(ws->base.cs_finalize(dgc_cs) == VK_SUCCESS);
+
+      struct ac_cmdbuf *dgc_one[1] = { dgc_cs };
+      struct radv_winsys_submit_info dgc_submit = {
+         .ip_type = AMD_IP_COMPUTE,
+         .queue_index = 0,
+         .cs_count = 1,
+         .cs_array = dgc_one,
+         .bc250_markers = &markers,
+      };
+      const unsigned sub_before = m.submit_calls;
+      res = ws->base.cs_submit(ctx, &dgc_submit, 0, NULL, 0, NULL);
+      CHECK(res == VK_SUCCESS);
+      CHECK(m.submit_ex_calls == 2);
+      CHECK(m.submit_calls == sub_before + 1);
+      CHECK(ws->submit_stats.markers_submitted == 2);
+      CHECK(ws->submit_stats.markers_refused == 4);
+
+      struct ac_cmdbuf *dgc_two[2] = { dgc_cs, dgc_cs };
+      dgc_submit.cs_count = 2;
+      dgc_submit.cs_array = dgc_two;
+      const unsigned sub_before2 = m.submit_calls;
+      res = ws->base.cs_submit(ctx, &dgc_submit, 0, NULL, 0, NULL);
+      CHECK(res == VK_SUCCESS);
+      CHECK(m.submit_ex_calls == 2);
+      CHECK(m.submit_calls == sub_before2 + 3);
+      CHECK(ws->submit_stats.markers_submitted == 2);
+      CHECK(ws->submit_stats.markers_refused == 5);
+      ws->base.cs_destroy(dgc_cs);
    }
 
    ws->base.cs_destroy(cs);
