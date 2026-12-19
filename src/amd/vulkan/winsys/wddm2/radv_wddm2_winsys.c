@@ -299,9 +299,9 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
                                    info->gfx_level >= GFX10 ? 3 : 0;
 
    ws->bc250 = true;
-   amdgpu_wddm_log("bc250: caps blob, device 0x%x family %u gfx %u, compute node %s, compute queues %u\n",
+   amdgpu_wddm_log("bc250: caps blob, device 0x%x family %u gfx %u, compute node %s, compute queues %u, multi-IB %s\n",
                    dev->device_id, info->family, info->gfx_level, info->has_bc250_compute_node ? "open" : "absent",
-                   info->ip[AMD_IP_COMPUTE].num_queues);
+                   info->ip[AMD_IP_COMPUTE].num_queues, ws->bc250_multi_ib_submit ? "on" : "off");
    return true;
 }
 

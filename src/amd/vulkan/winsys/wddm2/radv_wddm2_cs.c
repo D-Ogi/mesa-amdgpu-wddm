@@ -1060,7 +1060,8 @@ radv_wddm2_cs_needs_cpu_read(const struct radeon_winsys *_ws, enum amd_ip_type i
    const struct radv_wddm2_winsys *ws = radv_wddm2_winsys((struct radeon_winsys *)_ws);
    if (!ws->bc250)
       return false;
-   /* Single-IB BC2S gather-copies every AMD_IP_COMPUTE CS (and every CS when bc250_gather_copy is set).
+   /* Legacy single-IB BC2S gather-copies every AMD_IP_COMPUTE CS (and every CS when bc250_gather_copy is set),
+    * and multi-IB BC2S still falls back to gather copy when >16 IBs are submitted or on older KMDs.
     * Place those command buffers in cached WB GTT instead of USWC VRAM/GTT to eliminate uncached CPU readbacks. */
    return ws->bc250_gather_copy || ip_type == AMD_IP_COMPUTE;
 }
@@ -1798,7 +1799,7 @@ bc250_submit_ibs(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
    blob.num_ibs = num_ibs;
    /* bc250kmd runs a BC2S blob only on the node of its IP: GFX on node 0, COMPUTE on node 2. */
    blob.ip_type = queue->hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
-   blob.size = 40 + num_ibs * sizeof(struct bc250_ib_blob);
+   blob.size = (uint32_t)(40u + num_ibs * sizeof(struct bc250_ib_blob));
    for (unsigned i = 0; i < num_ibs; i++) {
       blob.ib[i].va_start = entries[i].va;
       blob.ib[i].ib_bytes = entries[i].bytes;
@@ -2419,33 +2420,40 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
     * CHAIN=1 compute/GFX IBs return cleanly to the ring before the next BC2S entry executes. */
    if (ws->bc250_multi_ib_submit && !ws->bc250_gather_copy && !ws->bc250_ib_dwords_cap) {
       struct bc250_ib_entry entries[BC250_SUBMIT_MAX_IBS];
+      const unsigned max_entries = BC250_SUBMIT_MAX_IBS - (gpu_progress ? 1u : 0u);
       unsigned entry_count = 0;
       bool fits_multi_ib = true;
       for (i = 0; i < n; i++) {
          const struct radv_winsys_ib *ib = &ibs[i].ib;
          if (!ib->cdw)
             continue;
-         if (ib->va == 0 || (ib->va & 3ull) != 0 || ib->cdw > G_3F3_IB_SIZE(UINT32_MAX)) {
-            if (use_markers && ib->cdw > G_3F3_IB_SIZE(UINT32_MAX))
+         if (ib->cdw > G_3F3_IB_SIZE(UINT32_MAX)) {
+            if (use_markers)
                radv_wddm2_note_markers_refused(ws, "ib1-oversize");
-            amdgpu_wddm_log("bc250: multi-IB entry %u invalid (va=0x%" PRIx64 " cdw=%u)\n", i, ib->va, ib->cdw);
+            amdgpu_wddm_log("bc250: multi-IB entry %u exceeds IB_SIZE field: %u dwords\n", i, ib->cdw);
             return STATUS_INVALID_PARAMETER;
          }
-         if (entry_count < BC250_SUBMIT_MAX_IBS) {
-            entries[entry_count].va = ib->va;
-            entries[entry_count].bytes = ib->cdw * 4u;
+         if (!ib->bo || ib->va == 0 || (ib->va & 3ull) != 0 || ib->va < ib->bo->va ||
+             (ib->va - ib->bo->va) > ib->bo->size || (uint64_t)ib->cdw * 4u > ib->bo->size - (ib->va - ib->bo->va)) {
+            amdgpu_wddm_log("bc250: multi-IB entry %u invalid (bo=%p va=0x%" PRIx64 " cdw=%u)\n", i,
+                            (const void *)ib->bo, ib->va, ib->cdw);
+            return STATUS_INVALID_PARAMETER;
          }
+         if (entry_count == max_entries) {
+            fits_multi_ib = false;
+            break;
+         }
+         entries[entry_count].va = ib->va;
+         entries[entry_count].bytes = ib->cdw * 4u;
          entry_count++;
       }
-      if (entry_count == 0 && !gpu_progress) {
-         if (use_markers)
-            radv_wddm2_note_markers_refused(ws, "empty-ib");
-         amdgpu_wddm_log("bc250: multi-IB submission has 0 non-empty IBs\n");
-         return STATUS_INVALID_PARAMETER;
-      }
-      if (entry_count + (gpu_progress ? 1u : 0u) > BC250_SUBMIT_MAX_IBS)
-         fits_multi_ib = false;
       if (fits_multi_ib) {
+         if (entry_count == 0 && !gpu_progress) {
+            if (use_markers)
+               radv_wddm2_note_markers_refused(ws, "empty-ib");
+            amdgpu_wddm_log("bc250: multi-IB submission has 0 non-empty IBs\n");
+            return STATUS_INVALID_PARAMETER;
+         }
          if (gpu_progress) {
             unsigned pad = 0;
             const uint64_t tail_dw =
@@ -2463,9 +2471,13 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
                                    history_handle);
          if (!NT_SUCCESS(status))
             return status;
-         *slots_used = 1;
-         if (ws->bc250_trace_submits)
+         *slots_used = gpu_progress ? 1u : 0u;
+         if (ws->bc250_trace_submits) {
             bc250_trace_ib1(entries[0].va, entries[0].bytes, entry_count, NULL, true, 0, 0, gpu_progress);
+            for (unsigned e = 0; e < entry_count; e++)
+               amdgpu_wddm_log("bc250: multi-IB[%u/%u] va=0x%" PRIx64 " %u bytes%s\n", e, entry_count, entries[e].va,
+                               entries[e].bytes, (gpu_progress && e + 1u == entry_count) ? " (progress)" : "");
+         }
          return status;
       }
    }
@@ -3091,7 +3103,10 @@ radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
       ws->bc250_gather_copy = (nocopy && !strcmp(nocopy, "0")) || ws->bc250_ib_dwords_cap;
       if (!ws->adapter_query) {
          if (!ws->bc250_gather_copy)
-            radv_wddm2_notice("IB submission: IB2 calls from the gather slot (BC250_IB_NOCOPY=0 copies every IB)");
+            radv_wddm2_notice(ws->bc250_multi_ib_submit
+                                 ? "IB submission: native multi-IB BC2S (<=16 IBs), IB2 gather fallback"
+                                   " (BC250_IB_NOCOPY=0 copies every IB)"
+                                 : "IB submission: IB2 calls from the gather slot (BC250_IB_NOCOPY=0 copies every IB)");
          else if (nocopy && !strcmp(nocopy, "0"))
             radv_wddm2_notice("IB submission fallback: every IB copied into the gather slot (BC250_IB_NOCOPY=0)");
          else
@@ -3103,7 +3118,9 @@ radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
       ws->bc250_ib_dwords_cap = 0;
       ws->bc250_gather_copy = false;
       if (!ws->adapter_query)
-         radv_wddm2_notice("IB submission: IB2 calls from the gather slot");
+         radv_wddm2_notice(ws->bc250_multi_ib_submit
+                              ? "IB submission: native multi-IB BC2S (<=16 IBs), IB2 gather fallback"
+                              : "IB submission: IB2 calls from the gather slot");
 #endif
    }
 
