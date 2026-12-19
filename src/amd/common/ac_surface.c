@@ -2911,7 +2911,7 @@ static int gfx9_compute_miptree(struct ac_addrlib *addrlib, const struct radeon_
    if (ret != ADDR_OK)
       return ret;
 
-   if (in->flags.prt) {
+   if ((surf->flags & RADEON_SURF_PRT) && !in->flags.stencil) {
       surf->prt_tile_width = out.blockWidth;
       surf->prt_tile_height = out.blockHeight;
       surf->prt_tile_depth = out.blockSlices;
@@ -3404,10 +3404,14 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
    AddrSurfInfoIn.flags.texture = (is_color_surface && !(surf->flags & RADEON_SURF_NO_TEXTURE)) ||
                                   (surf->flags & RADEON_SURF_TC_COMPATIBLE_HTILE);
    AddrSurfInfoIn.flags.opt4space = 1;
-   /* For GFX10+ MSAA PRT surface won't use the prt flag because it's not supported. */
+   /* For GFX10+ MSAA or depth/stencil PRT surfaces won't use the prt flag because
+    * ADDR_SW_64KB_*_T modes do not exist for those combinations; GFX9 uses 64KB_Z_T.
+    * On GFX10..GFX11.5, ADDR_SW_64KB_Z_X is the only 64 KiB depth swizzle mode
+    * (tile_swizzle == 0); it is self-consistent for 1:1 sparse residency and unmapped
+    * PRT tiles, matching the existing GFX10+ MSAA PRT fallback.
+    */
    AddrSurfInfoIn.flags.prt = (surf->flags & RADEON_SURF_PRT) != 0 &&
-                              (config->info.samples <= 1 || info->gfx_level < GFX10) &&
-                              is_color_surface;
+                              ((config->info.samples <= 1 && is_color_surface) || info->gfx_level < GFX10);
    /* Only compatible with non-sparse because 3D sparse requires 3D tiling. */
    AddrSurfInfoIn.flags.view3dAs2dArray = !AddrSurfInfoIn.flags.prt &&
                                           (surf->flags & RADEON_SURF_VIEW_3D_AS_2D_ARRAY) != 0;
@@ -3601,14 +3605,16 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
          return r;
    }
 
-   surf->is_linear = (only_stencil ? surf->u.gfx9.zs.stencil_swizzle_mode :
-                                     surf->u.gfx9.swizzle_mode) == ADDR_SW_LINEAR;
+   const AddrSwizzleMode swizzle_mode =
+      only_stencil ? surf->u.gfx9.zs.stencil_swizzle_mode : surf->u.gfx9.swizzle_mode;
+
+   surf->is_linear = swizzle_mode == ADDR_SW_LINEAR;
 
    /* Query whether the surface is displayable. */
    /* This is only useful for surfaces that are allocated without SCANOUT. */
    BOOL_32 displayable = false;
    if (!config->is_3d && !config->is_cube) {
-      r = Addr2IsValidDisplaySwizzleMode(addrlib->handle, surf->u.gfx9.swizzle_mode,
+      r = Addr2IsValidDisplaySwizzleMode(addrlib->handle, swizzle_mode,
                                          surf->bpe * 8, &displayable);
       if (r)
          return r;
@@ -3666,7 +3672,7 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
       assert((surf->num_meta_levels != 0) == ac_modifier_has_dcc(surf->modifier));
    }
 
-   switch (surf->u.gfx9.swizzle_mode) {
+   switch (swizzle_mode) {
    /* S = standard. */
    case ADDR_SW_256B_S:
    case ADDR_SW_4KB_S:
@@ -3730,7 +3736,7 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
    } else if (surf->is_linear) {
       surf->block256B_extent = (ac_block_extent){block_size_256B_LINEAR[log_bpe], 1, 1};
    } else if (uses_3d_tiling) {
-      if (info->gfx_level == GFX9 && (surf->u.gfx9.swizzle_mode & 0x3) == ADDR_SW_S)
+      if (info->gfx_level == GFX9 && (swizzle_mode & 0x3) == ADDR_SW_S)
          surf->block256B_extent = gfx9_block_size_256B_3D_S[log_bpe];
       else
          surf->block256B_extent = gfx9_gfx12_block_size_256B_3D[log_bpe];
@@ -3741,10 +3747,10 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
       } else {
          /* GFX9-GFX10.3 */
          const unsigned log_samples_adjusted =
-            (surf->u.gfx9.swizzle_mode & 0x3) == ADDR_SW_Z ? log_samples : 0;
+            (swizzle_mode & 0x3) == ADDR_SW_Z ? log_samples : 0;
 
          if (info->gfx_level == GFX10 && surf->bpe <= 2 &&
-             surf->u.gfx9.swizzle_mode == ADDR_SW_64KB_R_X) {
+             swizzle_mode == ADDR_SW_64KB_R_X) {
             if (surf->bpe == 1) {
                /* It's a 1K block. See the comment at gfx9_gfx12_block_size_256B_2D. */
                surf->block256B_extent = (ac_block_extent){32, 32, 1};
@@ -3752,9 +3758,9 @@ static int gfx9_compute_surface(struct ac_addrlib *addrlib, const struct radeon_
                surf->block256B_extent = (ac_block_extent){16, 16, 1}; /* bpe == 2 */
             }
          } else if (info->gfx_level == GFX10 && surf->bpe == 2 && log_samples == 0 &&
-                    surf->u.gfx9.swizzle_mode == ADDR_SW_64KB_Z_X) {
+                    swizzle_mode == ADDR_SW_64KB_Z_X) {
             surf->block256B_extent = (ac_block_extent){16, 16, 1};
-         } else if (info->gfx_level == GFX9 && (surf->u.gfx9.swizzle_mode & 0x3) == ADDR_SW_Z &&
+         } else if (info->gfx_level == GFX9 && (swizzle_mode & 0x3) == ADDR_SW_Z &&
                     log_samples == 1) {
             surf->block256B_extent = gfx9_block_size_256B_2D_Z_2aa[log_bpe];
          } else {

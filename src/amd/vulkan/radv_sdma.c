@@ -179,9 +179,9 @@ radv_sdma_get_surf(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *
       const bool dcc_compressed =
          radv_layout_dcc_compressed(device, image, subresource.mipLevel, image_layout, queue_mask);
 
-      /* 1D resources should be linear. */
+      /* 1D color resources should be linear; 1D depth/stencil uses tiled Z swizzle on GFX10+. */
       if (pdev->info.gfx_level >= GFX9)
-         assert(surf->u.gfx9.resource_type != RADEON_RESOURCE_1D);
+         assert(surf->u.gfx9.resource_type != RADEON_RESOURCE_1D || (surf->flags & RADEON_SURF_Z_OR_SBUFFER));
 
       info.va = va + surf_offset;
 

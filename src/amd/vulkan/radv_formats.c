@@ -973,7 +973,8 @@ radv_get_image_format_properties(struct radv_physical_device *pdev, const VkPhys
 
    if (info->type == VK_IMAGE_TYPE_1D && radv_is_format_emulated(pdev, format))
       goto unsupported;
-   if (info->type != VK_IMAGE_TYPE_2D && vk_format_is_depth_or_stencil(format))
+   if ((info->type == VK_IMAGE_TYPE_3D || (info->type == VK_IMAGE_TYPE_1D && pdev->info.gfx_level < GFX9)) &&
+       vk_format_is_depth_or_stencil(format))
       goto unsupported;
 
    switch (info->type) {
@@ -1129,9 +1130,22 @@ radv_get_image_format_properties(struct radv_physical_device *pdev, const VkPhys
       if (info->type == VK_IMAGE_TYPE_3D && !pdev->info.has_sparse_image_3d)
          goto unsupported;
 
+      /* Single-aspect 2D optimal depth sparse residency is supported on GFX9+ (1x MSAA only).
+       * GFX9 uses ADDR_SW_64KB_Z_T and GFX12 uses ADDR3_64KB_2D (both intra-tile alias-safe).
+       * GFX10..GFX11.5 silicon has no 64KB_Z_T mode and falls back to ADDR_SW_64KB_Z_X with
+       * tile_swizzle == 0 (matching upstream GFX10+ MSAA color PRT): 1:1 sparse residency and
+       * unmapped PRT tiles are self-consistent, while cross-slice (GFX10) / cross-tile
+       * (GFX10.3..11.5) physical page aliasing is a hardware swizzle constraint; SPARSE_ALIASED
+       * stays admitted because D3D11/DXVK sets it unconditionally on MISC_TILED textures.
+       */
+      const bool sparse_depth_only = pdev->info.gfx_level >= GFX9 && info->type == VK_IMAGE_TYPE_2D &&
+                                     vk_format_aspects(format) == VK_IMAGE_ASPECT_DEPTH_BIT;
       if (vk_format_get_plane_count(format) > 1 || info->type == VK_IMAGE_TYPE_1D ||
-          info->tiling != VK_IMAGE_TILING_OPTIMAL || vk_format_is_depth_or_stencil(format))
+          info->tiling != VK_IMAGE_TILING_OPTIMAL ||
+          (vk_format_is_depth_or_stencil(format) && !sparse_depth_only))
          goto unsupported;
+      if (sparse_depth_only)
+         sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    }
 
    if ((image_flags &
@@ -1355,12 +1369,15 @@ radv_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       }
    }
 
+   const bool hiz_possible = pdev->use_hiz && base_info->type != VK_IMAGE_TYPE_1D &&
+                             !(image_flags & VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR);
+
    if (image_compression_props) {
       image_compression_props->imageCompressionFixedRateFlags = VK_IMAGE_COMPRESSION_FIXED_RATE_NONE_EXT;
 
       if (vk_format_is_depth_or_stencil(format)) {
          image_compression_props->imageCompressionFlags =
-            pdev->use_hiz ? VK_IMAGE_COMPRESSION_DEFAULT_EXT : VK_IMAGE_COMPRESSION_DISABLED_EXT;
+            hiz_possible ? VK_IMAGE_COMPRESSION_DEFAULT_EXT : VK_IMAGE_COMPRESSION_DISABLED_EXT;
       } else {
          image_compression_props->imageCompressionFlags = (radv_is_dcc_disabled(pdev) || pdev->info.gfx_level < GFX8)
                                                              ? VK_IMAGE_COMPRESSION_DISABLED_EXT
@@ -1372,7 +1389,7 @@ radv_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       bool might_enable_compression = false;
 
       if (vk_format_is_depth_or_stencil(format)) {
-         might_enable_compression |= pdev->use_hiz && (image_usage & VK_IMAGE_USAGE_2_DEPTH_STENCIL_ATTACHMENT_BIT_KHR);
+         might_enable_compression |= hiz_possible && (image_usage & VK_IMAGE_USAGE_2_DEPTH_STENCIL_ATTACHMENT_BIT_KHR);
       } else {
          might_enable_compression |=
             !radv_is_dcc_disabled(pdev) && (image_usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR);
@@ -1411,7 +1428,7 @@ static void
 fill_sparse_image_format_properties(struct radv_physical_device *pdev, VkImageType type, VkFormat format,
                                     VkSparseImageFormatProperties *prop)
 {
-   prop->aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+   prop->aspectMask = vk_format_aspects(format);
    prop->flags = 0;
 
    /* On GFX8 we first subdivide by level and then layer, leading to a single

@@ -75,7 +75,8 @@ radv_use_tc_compat_htile_for_image(struct radv_device *device, const struct radv
    if (!pdev->info.has_tc_compatible_htile)
       return false;
 
-   if (image->vk.tiling == VK_IMAGE_TILING_LINEAR)
+   if (image->vk.tiling == VK_IMAGE_TILING_LINEAR || image->vk.image_type == VK_IMAGE_TYPE_1D ||
+       (image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR))
       return false;
 
    /* Do not enable TC-compatible HTILE if the image isn't readable by a
@@ -340,7 +341,8 @@ radv_use_htile_for_image(const struct radv_device *device, const struct radv_ima
    if (!pdev->use_hiz)
       return false;
 
-   if (image->vk.compr_flags == VK_IMAGE_COMPRESSION_DISABLED_EXT)
+   if (image->vk.compr_flags == VK_IMAGE_COMPRESSION_DISABLED_EXT || image->vk.image_type == VK_IMAGE_TYPE_1D ||
+       (image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR))
       return false;
 
    /* HTILE compression is only useful for depth/stencil attachments. */
@@ -706,6 +708,7 @@ radv_get_surface_flags(struct radv_device *device, struct radv_image *image, uns
       flags |= RADEON_SURF_NO_FMASK;
 
    if (image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR) {
+      flags &= ~RADEON_SURF_TC_COMPATIBLE_HTILE;
       flags |= RADEON_SURF_PRT | RADEON_SURF_NO_FMASK | RADEON_SURF_NO_HTILE |
                (pdev->info.gfx_level < GFX12 ? RADEON_SURF_DISABLE_DCC : 0);
    }
