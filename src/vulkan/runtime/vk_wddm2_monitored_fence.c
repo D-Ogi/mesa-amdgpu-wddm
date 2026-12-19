@@ -220,7 +220,7 @@ vk_wddm2_monitored_fence_get_value(struct vk_device *device,
 {
    struct vk_wddm2_monitored_fence *fence = to_wddm2_monitored_fence(sync);
    *value = p_atomic_read(fence->value_map);
-   if (!bc250_host_fence_valid(&device->bc250_host,*value,"sync value",fence->handle))
+   if (!bc250_host_fence_valid_fast(&device->bc250_host,*value,"sync value",fence->handle))
       return vk_device_set_lost(device,"Hosted fence value invalid");
    return VK_SUCCESS;
 }
@@ -246,7 +246,7 @@ vk_wddm2_monitored_fence_poll(struct vk_device *device,
          to_wddm2_monitored_fence(waits[i].sync);
 
       uint64_t value=p_atomic_read(fence->value_map);
-      if (!bc250_host_fence_valid(&device->bc250_host,value,site,fence->handle))
+      if (!bc250_host_fence_valid_fast(&device->bc250_host,value,site,fence->handle))
          return vk_device_set_lost(device,"Hosted fence lost while polling");
       if (value >= waits[i].wait_value) ready++;
    }
@@ -403,7 +403,7 @@ vk_wddm2_monitored_fence_wait_many(struct vk_device *device,
    if (result == VK_SUCCESS) {
       for (uint32_t i=0;i<wait_count;++i) {
          struct vk_wddm2_monitored_fence *fence=to_wddm2_monitored_fence(waits[i].sync);
-         if (!bc250_host_fence_valid(&device->bc250_host,p_atomic_read(fence->value_map),"sync CPU wait: wake",
+         if (!bc250_host_fence_valid_fast(&device->bc250_host,p_atomic_read(fence->value_map),"sync CPU wait: wake",
                                      fence->handle)) {
             result=vk_device_set_lost(device,"Hosted fence lost after wake");
             break;
@@ -605,6 +605,62 @@ vk_wddm2_check_device_status(struct vk_device *device)
 static once_flag vk_wddm2_pending_once = ONCE_FLAG_INIT;
 static mtx_t vk_wddm2_pending_mtx;
 static cnd_t vk_wddm2_pending_cnd;
+/* Active VK_SYNC_WAIT_PENDING waiters inside the wait loop; avoids taking the
+ * process-wide pending mutex and calling cnd_broadcast on every submit/signal
+ * when no thread is waiting for pending submissions. */
+static int32_t vk_wddm2_pending_waiters = 0;
+
+static inline int32_t
+vk_wddm2_load_seq_cst_i32(const int32_t *ptr)
+{
+#if defined(__clang__) || defined(__GNUC__)
+   return __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
+#else
+   return (int32_t)InterlockedCompareExchange((volatile LONG *)ptr, 0, 0);
+#endif
+}
+
+static inline int32_t
+vk_wddm2_inc_seq_cst_i32(int32_t *ptr)
+{
+#if defined(__clang__) || defined(__GNUC__)
+   return __atomic_add_fetch(ptr, 1, __ATOMIC_SEQ_CST);
+#else
+   return (int32_t)InterlockedIncrement((volatile LONG *)ptr);
+#endif
+}
+
+static inline int32_t
+vk_wddm2_dec_seq_cst_i32(int32_t *ptr)
+{
+#if defined(__clang__) || defined(__GNUC__)
+   return __atomic_sub_fetch(ptr, 1, __ATOMIC_SEQ_CST);
+#else
+   return (int32_t)InterlockedDecrement((volatile LONG *)ptr);
+#endif
+}
+
+static inline uint64_t
+vk_wddm2_load_seq_cst_u64(const uint64_t *ptr)
+{
+#if defined(__clang__) || defined(__GNUC__)
+   return __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
+#else
+   return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)ptr, 0, 0);
+#endif
+}
+
+static inline uint64_t
+vk_wddm2_cmpxchg_seq_cst_u64(uint64_t *ptr, uint64_t expected, uint64_t desired)
+{
+#if defined(__clang__) || defined(__GNUC__)
+   uint64_t cur = expected;
+   __atomic_compare_exchange_n(ptr, &cur, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+   return cur;
+#else
+   return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)ptr, (LONG64)desired, (LONG64)expected);
+#endif
+}
 
 /* In a shared library, atexit handlers run when the library is unloaded. The
  * pending lock is a CRITICAL_SECTION on Windows: if it is not deleted before
@@ -629,20 +685,32 @@ vk_wddm2_pending_init(void)
 void
 vk_wddm2_monitored_fence_note_submitted(struct vk_wddm2_monitored_fence *fence, uint64_t value)
 {
-   uint64_t old = p_atomic_read(&fence->pending_value);
+   bool raised = false;
+   uint64_t old = vk_wddm2_load_seq_cst_u64(&fence->pending_value);
    while (old < value) {
-      const uint64_t seen = p_atomic_cmpxchg(&fence->pending_value, old, value);
-      if (seen == old)
+      const uint64_t seen = vk_wddm2_cmpxchg_seq_cst_u64(&fence->pending_value, old, value);
+      if (seen == old) {
+         raised = true;
          break;
+      }
       old = seen;
    }
+   if (!raised)
+      return;
 
-   /* The raise is done before the lock, and a wait reads the value under the
-    * lock before it sleeps, so a wait either reads the new value or sleeps
-    * before this broadcast. */
+   /* Dekker pairing: vk_wddm2_cmpxchg_seq_cst_u64 above is a seq_cst RMW on
+    * pending_value, followed by a seq_cst load of vk_wddm2_pending_waiters. A
+    * waiter executes vk_wddm2_inc_seq_cst_i32 on vk_wddm2_pending_waiters under
+    * vk_wddm2_pending_mtx before polling pending_value with a seq_cst load, so
+    * a waiter either observes the new value or we observe waiters > 0 and
+    * broadcast under the lock. */
+   if (vk_wddm2_load_seq_cst_i32(&vk_wddm2_pending_waiters) == 0)
+      return;
+
    call_once(&vk_wddm2_pending_once, vk_wddm2_pending_init);
    mtx_lock(&vk_wddm2_pending_mtx);
-   cnd_broadcast(&vk_wddm2_pending_cnd);
+   if (vk_wddm2_load_seq_cst_i32(&vk_wddm2_pending_waiters) > 0)
+      cnd_broadcast(&vk_wddm2_pending_cnd);
    mtx_unlock(&vk_wddm2_pending_mtx);
 }
 
@@ -679,9 +747,9 @@ vk_wddm2_monitored_fence_poll_pending(struct vk_device *device,
          to_wddm2_monitored_fence(waits[i].sync);
 
       const uint64_t value = p_atomic_read(fence->value_map);
-      if (!bc250_host_fence_valid(&device->bc250_host, value, "sync CPU wait: pending", fence->handle))
+      if (!bc250_host_fence_valid_fast(&device->bc250_host, value, "sync CPU wait: pending", fence->handle))
          return VK_ERROR_DEVICE_LOST;
-      const uint64_t pending = p_atomic_read(&fence->pending_value);
+      const uint64_t pending = vk_wddm2_load_seq_cst_u64(&fence->pending_value);
       if (MAX2(value, pending) >= waits[i].wait_value)
          ready++;
    }
@@ -708,6 +776,7 @@ vk_wddm2_monitored_fence_wait_pending(struct vk_device *device,
 
    call_once(&vk_wddm2_pending_once, vk_wddm2_pending_init);
    mtx_lock(&vk_wddm2_pending_mtx);
+   vk_wddm2_inc_seq_cst_i32(&vk_wddm2_pending_waiters);
    bool lost = false;
    /* BD-179: once per slice ask whether the device is lost: on a stopped
     * adapter nothing submits. The check runs at the end of each slice also
@@ -744,6 +813,7 @@ vk_wddm2_monitored_fence_wait_pending(struct vk_device *device,
          break;
       }
    }
+   vk_wddm2_dec_seq_cst_i32(&vk_wddm2_pending_waiters);
    mtx_unlock(&vk_wddm2_pending_mtx);
 
    if (lost)
@@ -808,7 +878,7 @@ vk_wddm2_monitored_fence_gpu_signal_many(struct vk_queue *queue,
       struct vk_wddm2_monitored_fence *fence =
          to_wddm2_monitored_fence(signals[i].sync);
 
-      if (!bc250_host_fence_valid(&queue->base.device->bc250_host,p_atomic_read(fence->value_map),"sync GPU signal",
+      if (!bc250_host_fence_valid_fast(&queue->base.device->bc250_host,p_atomic_read(fence->value_map),"sync GPU signal",
                                   fence->handle)) {
          STACK_ARRAY_FINISH(handles);
          STACK_ARRAY_FINISH(signal_values);

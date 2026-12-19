@@ -92,10 +92,16 @@ struct radv_wddm2_bo {
     * DestroyAllocation2 sets AssumeNotInUse and does not wait for work queued later. */
    bool hold_queued;
    bool assume_not_in_use;
-   struct list_head pool_link; /* ws->deferred.pool, once the struct waits for reuse; ws->deferred.locked
-                                * while its CPU lock is kept; ws->deferred.va_refused while a refused
-                                * FreeGpuVirtualAddress waits for a retry; ws->deferred.refused while a
-                                * refused DestroyAllocation2 waits for a retry */
+   /* Userspace BO reuse cache metadata (populated only while cached == true). */
+   uint32_t phys_alignment;
+   uint32_t cache_flags;
+   uint64_t cache_entered_ns;
+   struct radv_wddm2_tracker *cache_wait_trackers[RADV_WDDM2_BO_CACHE_MAX_WAITS];
+   uint64_t cache_wait_values[RADV_WDDM2_BO_CACHE_MAX_WAITS];
+   uint8_t cache_wait_count;
+   bool cached;
+   struct list_head pool_link; /* ws->deferred.pool, ws->bo_cache.buckets[], ws->deferred.locked,
+                                * ws->deferred.va_refused, or ws->deferred.refused */
 };
 
 static inline struct radv_wddm2_bo *

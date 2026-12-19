@@ -121,6 +121,7 @@ static struct mock_fence mock_fences[MOCK_FENCES];
 static unsigned mock_fence_count;
 static volatile bool host_lost;
 static volatile LONG kernel_waits, cpu_signals, host_reported_lost, unexpected_calls;
+static volatile LONG host_status_fast_calls, host_status_full_calls;
 
 /* The kernel wait in flight, read by the async event mock. */
 static D3DKMT_HANDLE kwait_handles[8];
@@ -153,6 +154,7 @@ reset_mock(void)
    mock_fence_count = 0;
    host_lost = false;
    kernel_waits = cpu_signals = host_reported_lost = 0;
+   host_status_fast_calls = host_status_full_calls = 0;
    kwait_count = 0;
 }
 
@@ -204,8 +206,20 @@ mock_host_dispatch(void *userdata, uint32_t operation, void *argument)
 {
    (void)userdata;
    switch (operation) {
-   case BC250_HOST_CHECK_STATUS:
+   case BC250_HOST_CHECK_STATUS: {
+#ifdef BC250_HOST_STATUS_QUERY_STYPE
+      if (argument) {
+         const struct bc250_host_status_query *q = (const struct bc250_host_status_query *)argument;
+         if (q->sType == BC250_HOST_STATUS_QUERY_STYPE && q->size == sizeof(*q) &&
+             q->flags == BC250_HOST_STATUS_FAST && q->reserved == 0) {
+            InterlockedIncrement(&host_status_fast_calls);
+            return host_lost ? -1 : 0;
+         }
+      }
+#endif
+      InterlockedIncrement(&host_status_full_calls);
       return host_lost ? -1 : 0;
+   }
    case BC250_HOST_REPORT_LOST:
       InterlockedIncrement(&host_reported_lost);
       return 0;

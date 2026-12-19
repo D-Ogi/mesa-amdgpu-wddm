@@ -49,6 +49,16 @@ struct vk_sync_type;
 /* deferred.assume_used and deferred.assume_refused exist (BD-200): the host tests read them. */
 #define RADV_WDDM2_HAS_ASSUME_COUNTS 1
 
+/* Bounded userspace reuse cache for transient internal WDDM2 BOs (4 KiB .. 2 MiB). */
+#define RADV_WDDM2_BO_CACHE_MIN_SHIFT 12u
+#define RADV_WDDM2_BO_CACHE_MAX_SHIFT 21u
+#define RADV_WDDM2_BO_CACHE_BUCKETS   (RADV_WDDM2_BO_CACHE_MAX_SHIFT - RADV_WDDM2_BO_CACHE_MIN_SHIFT + 1u)
+#define RADV_WDDM2_BO_CACHE_MAX_WAITS 4u
+#define RADV_WDDM2_BO_CACHE_MAX_BYTES (32ull << 20)
+#define RADV_WDDM2_BO_CACHE_MAX_COUNT 64u
+#define RADV_WDDM2_BO_CACHE_MAX_AGE_NS 2000000000ull
+#define RADV_WDDM2_BO_CACHE_TRIM_INTERVAL_NS 1000000000ull
+
 struct radv_wddm2_winsys {
    struct radeon_winsys base;
 
@@ -257,6 +267,20 @@ struct radv_wddm2_winsys {
       uint64_t refused_retries;  /* DestroyAllocation2 calls a retry made */
       uint64_t refused_next_ns;  /* the next retry */
    } deferred;
+
+   /* Bounded userspace BO reuse cache for transient internal BOs (CS, upload, scratch, fence).
+    * Lock order: bo_cache.lock ALWAYS before deferred.lock; never call WDDM host ops under either lock. */
+   struct {
+      simple_mtx_t lock;
+      struct list_head buckets[RADV_WDDM2_BO_CACHE_BUCKETS];
+      uint32_t count;     /* atomic hint + authoritative under bo_cache.lock */
+      uint64_t bytes;     /* under bo_cache.lock */
+      int32_t disabled;   /* atomic: set if host does not support BC250_HOST_RETAG_ALLOCATION */
+      uint64_t max_age_ns;
+      uint64_t trim_interval_ns;
+      uint64_t trim_next_ns; /* atomic deadline for periodic age-trim in deferred_drain */
+      uint64_t hits, misses, inserts, evictions, purges;
+   } bo_cache;
 
    /* The periodic summary (radv_wddm2_bo.c): every BC250_DEFERRED_SUMMARY_S seconds (30 by default, 0
     * off) a submission writes the deferred-destroy and submit-path counters to the log, each line only

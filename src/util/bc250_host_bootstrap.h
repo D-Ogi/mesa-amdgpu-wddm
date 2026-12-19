@@ -154,6 +154,22 @@ struct bc250_host_lost_report {
    uint32_t handle, reserved;
    uint64_t value;
 };
+/* Optional argument of BC250_HOST_CHECK_STATUS: a fast non-blocking query (BC250_HOST_STATUS_FAST)
+ * checks the host's latched device-lost state and lock-free throttled adapter presence without
+ * locking or scanning every monitored fence. Passing 0 (bc250_host_check_status) always performs
+ * the full fence + BD-179 adapter-presence check. Older hosts ignore the argument and perform the
+ * full check. */
+#define BC250_HOST_STATUS_QUERY_STYPE 0x42434838u
+#define BC250_HOST_STATUS_FAST 1u
+struct bc250_host_status_query {
+   uint32_t sType, size;
+   uint32_t flags, reserved;
+};
+#ifdef __cplusplus
+static_assert(sizeof(bc250_host_status_query) == 16, "bc250_host_status_query ABI is 16 bytes");
+#else
+_Static_assert(sizeof(struct bc250_host_status_query) == 16, "bc250_host_status_query ABI is 16 bytes");
+#endif
 struct bc250_host_progress {
    uint32_t context, sync;
    uint64_t value;
@@ -217,6 +233,24 @@ struct bc250_host_queue_funcs {
 };
 #define BC250_HOST_CREATE_QUEUE_CONTEXT 6u  /* arguments: D3DKMT_CREATECONTEXTVIRTUAL */
 #define BC250_HOST_DESTROY_QUEUE_CONTEXT 7u /* arguments: D3DKMT_DESTROYCONTEXT */
+/* Optional BD-455 owner-tag/capture handoff for userspace BO reuse cache: PROBE (handle=0) checks
+ * host support once on the DDI thread at winsys init; RELEASE clears owner_tag when a transient BO
+ * enters the cache; ACQUIRE attaches the calling thread's current owner_tag/capture on reuse. Older
+ * hosts return STATUS_NOT_IMPLEMENTED. */
+#define BC250_HOST_RETAG_ALLOCATION 8u
+#define BC250_HOST_RETAG_STYPE 0x42434839u
+#define BC250_HOST_RETAG_RELEASE 1u
+#define BC250_HOST_RETAG_ACQUIRE 2u
+#define BC250_HOST_RETAG_PROBE 3u
+struct bc250_host_retag {
+   uint32_t sType, size;
+   uint32_t handle, action;
+};
+#ifdef __cplusplus
+static_assert(sizeof(bc250_host_retag) == 16, "bc250_host_retag ABI is 16 bytes");
+#else
+_Static_assert(sizeof(struct bc250_host_retag) == 16, "bc250_host_retag ABI is 16 bytes");
+#endif
 struct bc250_host_queue_context {
    void *queue; /* the cookie given to bind */
    void *arguments;
@@ -230,6 +264,15 @@ struct bc250_host_queue_binding {
 static inline int32_t bc250_host_check_status(const struct bc250_host *host)
 {
    return host->dispatch ? host->dispatch(host->userdata, BC250_HOST_CHECK_STATUS, 0) : 0;
+}
+static inline int32_t bc250_host_check_status_fast(const struct bc250_host *host)
+{
+   if (!host->dispatch)
+      return 0;
+   struct bc250_host_status_query query = {
+      BC250_HOST_STATUS_QUERY_STYPE, (uint32_t)sizeof(query), BC250_HOST_STATUS_FAST, 0
+   };
+   return host->dispatch(host->userdata, BC250_HOST_CHECK_STATUS, &query);
 }
 /* Reports a device the host considers lost, for a WAIT that then returns VK_ERROR_DEVICE_LOST. It is
  * not proof of anything about the GPU, and no release decision may rest on it (R4, BD-201): UINT64_MAX
@@ -248,6 +291,21 @@ static inline int bc250_host_fence_valid(const struct bc250_host *host, uint64_t
       return 0;
    }
    return bc250_host_check_status(host) >= 0;
+}
+/* Non-blocking hot-path variant: still reports UINT64_MAX immediately, otherwise checks only the
+ * host's latched lost state without locking or scanning every fence/adapter. Use full
+ * bc250_host_fence_valid on wait slices and explicit status queries. */
+static inline int bc250_host_fence_valid_fast(const struct bc250_host *host, uint64_t value, const char *site,
+                                              uint32_t handle)
+{
+   if (host->dispatch && value == UINT64_MAX) {
+      struct bc250_host_lost_report report = {
+         BC250_HOST_LOST_REPORT_STYPE, sizeof(report), site, handle, 0, value,
+      };
+      host->dispatch(host->userdata, BC250_HOST_REPORT_LOST, &report);
+      return 0;
+   }
+   return bc250_host_check_status_fast(host) >= 0;
 }
 #define BC250_HOST_CreateAllocation2 16u
 #define BC250_HOST_DestroyAllocation2 17u

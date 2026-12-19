@@ -300,6 +300,82 @@ test_move_carries_pending(void)
 }
 #endif
 
+struct dekker_stress {
+   struct mock_fence *fence;
+   uint64_t rounds;
+   volatile LONG failed;
+};
+
+static int
+dekker_signaler(void *arg)
+{
+   struct dekker_stress *s = arg;
+   for (uint64_t r = 1; r <= s->rounds; r++) {
+      /* Alternate immediate and slightly delayed signals to hit both the
+       * pre-lock waiter-registration window and the sleeping cnd_timedwait window. */
+      if ((r & 7u) == 0)
+         Sleep(0);
+      vk_wddm2_monitored_fence_note_submitted(&s->fence->fence, r);
+   }
+   return 0;
+}
+
+/* Wave 4B: Dekker ordering between vk_wddm2_pending_waiters and submitted
+ * value publication must never lose a wakeup across rapid signal/wait races. */
+static void
+test_pending_waiters_dekker_stress(void)
+{
+   group = "dekker-stress";
+   reset_mock();
+   struct mock_fence *f = new_fence(0, 0);
+   /* Zero-waiter fast path: 1000 note_submitted calls with 0 waiters must stay lock-free and clean. */
+   for (uint64_t i = 1; i <= 1000; i++)
+      vk_wddm2_monitored_fence_note_submitted(&f->fence, i);
+
+   struct mock_fence *g = new_fence(0, 0);
+   struct dekker_stress st = {g, 300, 0};
+   thrd_t sig;
+   CHECK(thrd_create(&sig, dekker_signaler, &st) == thrd_success);
+   for (uint64_t r = 1; r <= st.rounds; r++) {
+      struct vk_sync_wait w = {&g->fence.base, 0, r};
+      const VkResult res = vk_wddm2_monitored_fence_wait_many(
+         &device, 1, &w, VK_SYNC_WAIT_PENDING, os_time_get_nano() + 2000000000ull);
+      if (res != VK_SUCCESS) {
+         InterlockedIncrement(&st.failed);
+         break;
+      }
+   }
+   thrd_join(sig, NULL);
+   CHECK(st.failed == 0);
+}
+
+/* Wave 4B: non-blocking fence poll uses BC250_HOST_STATUS_FAST, catches
+ * UINT64_MAX immediately with BC250_HOST_REPORT_LOST, and sees sticky loss. */
+static void
+test_fast_status_query(void)
+{
+   group = "fast-status";
+   reset_mock();
+   struct mock_fence *f = new_fence(0, 0);
+   *f->fence.value_map = 10;
+   struct vk_sync_wait w = {&f->fence.base, 0, 10};
+   CHECK(vk_wddm2_monitored_fence_wait_many(&device, 1, &w, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS);
+#ifdef BC250_HOST_STATUS_QUERY_STYPE
+   CHECK(host_status_fast_calls > 0 && host_status_full_calls == 0);
+#endif
+   /* UINT64_MAX in fence page reports device lost immediately. */
+   *f->fence.value_map = UINT64_MAX;
+   CHECK(vk_wddm2_monitored_fence_wait_many(&device, 1, &w, VK_SYNC_WAIT_COMPLETE, 0) == VK_ERROR_DEVICE_LOST);
+   CHECK(host_reported_lost > 0);
+   /* Sticky host_lost fails fast check even on normal fence value. */
+   reset_mock();
+   struct mock_fence *g = new_fence(0, 0);
+   *g->fence.value_map = 5;
+   host_lost = true;
+   struct vk_sync_wait wg = {&g->fence.base, 0, 5};
+   CHECK(vk_wddm2_monitored_fence_wait_many(&device, 1, &wg, VK_SYNC_WAIT_COMPLETE, 0) == VK_ERROR_DEVICE_LOST);
+}
+
 int
 main(void)
 {
@@ -316,6 +392,8 @@ main(void)
 #ifdef HAVE_FENCE_MOVE
    test_move_carries_pending();
 #endif
+   test_pending_waiters_dekker_stress();
+   test_fast_status_query();
    printf("%ld checks, %ld failures\n", (long)checks, (long)failures);
    return failures != 0;
 }

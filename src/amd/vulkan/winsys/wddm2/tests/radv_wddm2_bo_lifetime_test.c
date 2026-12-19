@@ -381,7 +381,9 @@ static struct {
    unsigned violations;
 
    unsigned n_ev; /* host calls, for "no host call happened" checks */
-   unsigned evicts, va_frees, destroys, cpu_waits, creates;
+   unsigned evicts, va_frees, destroys, cpu_waits, creates, locks;
+   unsigned retag_releases, retag_acquires;
+   bool retag_unsupported;
    unsigned dead_alloc_use, dead_fence_use, unexpected;
    unsigned seq;          /* release calls so far, which orders them */
    unsigned assume_flag;  /* DestroyAllocation2 calls with AssumeNotInUse set */
@@ -1079,6 +1081,7 @@ dispatch_locked(void *userdata, uint32_t op, void *arg)
    }
    case BC250_HOST_Lock2: {
       D3DKMT_LOCK2 *l = arg;
+      h.locks++;
       struct obj *o = find(h.allocs, h.n_allocs, l->hAllocation);
       if (!o || !o->live) {
          h.dead_alloc_use++;
@@ -1150,6 +1153,38 @@ dispatch_locked(void *userdata, uint32_t op, void *arg)
                                                : D3DKMT_DEVICEEXECUTION_ACTIVE;
       return 0;
    }
+#ifdef BC250_HOST_RETAG_ALLOCATION
+   case BC250_HOST_RETAG_ALLOCATION: {
+      if (h.retag_unsupported)
+         return HOST_UNEXPECTED;
+      const struct bc250_host_retag *rt = arg;
+      if (!rt || rt->sType != BC250_HOST_RETAG_STYPE || rt->size != sizeof(*rt)) {
+         h.unexpected++;
+         return HOST_FAIL;
+      }
+      if (rt->action == BC250_HOST_RETAG_PROBE)
+         return rt->handle == 0 ? 0 : HOST_FAIL;
+      if (!rt->handle) {
+         h.unexpected++;
+         return HOST_FAIL;
+      }
+      struct obj *o = find(h.allocs, h.n_allocs, rt->handle);
+      if (!o || !o->live) {
+         h.dead_alloc_use++;
+         return HOST_FAIL;
+      }
+      if (rt->action == BC250_HOST_RETAG_RELEASE) {
+         h.retag_releases++;
+         return 0;
+      }
+      if (rt->action == BC250_HOST_RETAG_ACQUIRE) {
+         h.retag_acquires++;
+         return 0;
+      }
+      h.unexpected++;
+      return HOST_FAIL;
+   }
+#endif
    default:
       h.unexpected++;
       return HOST_UNEXPECTED;
@@ -3249,6 +3284,234 @@ test_preamble_flags_refused(void)
    preamble_case(true);
 }
 
+/* Wave 4B: bounded WDDM2 userspace BO reuse cache for transient internal BOs. */
+static void
+test_bo_cache(void)
+{
+   struct radv_wddm2_winsys *ws = make_ws();
+   struct radeon_winsys_ctx *ctx = new_ctx(ws);
+   check(submit_one(ws, ctx) == VK_SUCCESS, "bo_cache: initial queue submission #1");
+   struct radv_wddm2_queue *q = &((struct radv_wddm2_ctx *)ctx)->per_ip[AMD_IP_GFX].queue;
+   retire(q, 1);
+
+   const enum radeon_bo_flag cs_flags =
+      RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC |
+      RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_READ_ONLY;
+
+   /* 1. Hit path: retired eligible BO caches on destroy with warm map and zero syscalls on acquire. */
+   struct radeon_winsys_bo *b1 = NULL;
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &b1) == VK_SUCCESS && b1,
+         "bo_cache: create eligible 64 KiB CS BO");
+   void *map1 = ws->base.buffer_map(&ws->base, b1, false, NULL);
+   check(map1 != NULL, "bo_cache: initial map succeeds");
+   const uint32_t h1 = b1->handle;
+   const uint64_t va1 = b1->va;
+   const unsigned creates_before = h.creates;
+   const unsigned destroys_before = h.destroys;
+   const unsigned locks_before = h.locks;
+   ws->base.buffer_destroy(&ws->base, b1);
+   check(ws->bo_cache.count == 1 && ws->bo_cache.bytes == 65536 && h.destroys == destroys_before &&
+            h.retag_releases == 1 && alloc_live(h1),
+         "bo_cache: destroy inserted into cache with RETAG_RELEASE and 0 DestroyAllocation2");
+
+   struct radeon_winsys_bo *b2 = NULL;
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &b2) == VK_SUCCESS && b2,
+         "bo_cache: re-create eligible 64 KiB CS BO");
+   void *map2 = ws->base.buffer_map(&ws->base, b2, false, NULL);
+   check(b2->handle == h1 && b2->va == va1 && map2 == map1 && h.creates == creates_before && h.locks == locks_before &&
+            ws->bo_cache.hits == 1 && ws->bo_cache.count == 0 && h.retag_acquires == 1,
+         "bo_cache: cache hit returned same handle/VA/warm map with 0 creates, 0 Lock2, and RETAG_ACQUIRE");
+
+   /* 1b. Non-power-of-two page-aligned CS BO (80 KiB = radv_winsys_cs_get_initial_size in GTT) hits exact-size match. */
+   struct radeon_winsys_bo *cs80_a = NULL, *cs80_b = NULL;
+   check(ws->base.buffer_create(&ws->base, 81920, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &cs80_a) == VK_SUCCESS && cs80_a,
+         "bo_cache: create 80 KiB GTT CS BO");
+   const uint32_t h80 = cs80_a->handle;
+   const unsigned creates_80 = h.creates;
+   ws->base.buffer_destroy(&ws->base, cs80_a);
+   check(ws->base.buffer_create(&ws->base, 81920, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &cs80_b) == VK_SUCCESS && cs80_b && cs80_b->handle == h80 && h.creates == creates_80,
+         "bo_cache: 80 KiB GTT CS BO hits cache with exact size and 0 new creates");
+   ws->base.buffer_destroy(&ws->base, cs80_b);
+
+   /* 2. In-flight safety + UINT64_MAX loss-marker refusal: never hand out an unretired BO. */
+   check(submit_one(ws, ctx) == VK_SUCCESS, "bo_cache: queue submission #2 in flight");
+   const unsigned count_before_inflight = ws->bo_cache.count;
+   ws->base.buffer_destroy(&ws->base, b2);
+   check(ws->bo_cache.count == count_before_inflight + 1, "bo_cache: in-flight BO parked in cache with tracker wait");
+   struct radeon_winsys_bo *b3 = NULL;
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &b3) == VK_SUCCESS && b3 && b3->handle != h1,
+         "bo_cache: unretired cached BO is NOT reused (fresh allocation made)");
+   /* UINT64_MAX in fence value page proves nothing (R4) and must NOT unlock reuse. */
+   struct obj *qf = find(h.fences, h.n_fences, q->bc250_progress.handle);
+   check(qf != NULL, "bo_cache: queue fence located");
+   const uint64_t saved_val = qf ? qf->value : 0;
+   if (qf)
+      qf->value = UINT64_MAX;
+   struct radeon_winsys_bo *b4 = NULL;
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &b4) == VK_SUCCESS && b4 && b4->handle != h1,
+         "bo_cache: UINT64_MAX in tracker page does NOT prove retirement");
+   if (qf)
+      qf->value = saved_val;
+   /* Retire submission #2 -> now h1 IS provably retired and re-acquired cleanly. */
+   retire(q, 2);
+   struct radeon_winsys_bo *b5 = NULL;
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &b5) == VK_SUCCESS && b5 && b5->handle == h1,
+         "bo_cache: after retirement proof, h1 is reused");
+   ws->base.buffer_destroy(&ws->base, b3);
+   ws->base.buffer_destroy(&ws->base, b4);
+   ws->base.buffer_destroy(&ws->base, b5);
+
+   /* 3. Domain / flags / non-whitelisted priority isolation. */
+   struct radeon_winsys_bo *vram_bo = NULL;
+   const unsigned before_iso = h.creates;
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_VRAM, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &vram_bo) == VK_SUCCESS && vram_bo && h.creates == before_iso + 1,
+         "bo_cache: VRAM request does not hit cached GTT BO");
+   ws->base.buffer_destroy(&ws->base, vram_bo);
+   struct radeon_winsys_bo *app_bo = NULL;
+   const unsigned destroys_app = h.destroys;
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, PLAIN_FLAGS, RADV_BO_PRIORITY_DESCRIPTOR, 0,
+                                NULL, &app_bo) == VK_SUCCESS && app_bo,
+         "bo_cache: non-whitelisted BO created");
+   ws->base.buffer_destroy(&ws->base, app_bo);
+   check(h.destroys == destroys_app + 1, "bo_cache: non-INTERNAL/DESCRIPTOR BO bypasses cache and destroys immediately");
+
+   /* FENCE, SCRATCH, DESCRIPTOR, perf-counter (aliased to priority 30/31!), NO_CPU_ACCESS, and non-allowlisted flags
+    * MUST NOT be cached (VidMm zero-init invariant). */
+   const enum radeon_bo_flag internal_cpu =
+      RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS;
+   const enum radeon_bo_flag internal_nocpu =
+      RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_NO_CPU_ACCESS;
+   const unsigned destroys_zeroinit = h.destroys;
+   struct radeon_winsys_bo *fence_bo = NULL, *event_bo = NULL, *scratch_bo = NULL, *desc_bo = NULL, *perf_bo = NULL,
+                           *nocpu_bo = NULL, *discard_bo = NULL;
+   check(ws->base.buffer_create(&ws->base, 4096, 4096, RADEON_DOMAIN_VRAM, internal_nocpu, RADV_BO_PRIORITY_FENCE, 0,
+                                NULL, &fence_bo) == VK_SUCCESS && fence_bo,
+         "bo_cache: create device-only FENCE BO");
+   ws->base.buffer_destroy(&ws->base, fence_bo);
+   check(ws->base.buffer_create(&ws->base, 4096, 4096, RADEON_DOMAIN_GTT, internal_cpu | RADEON_FLAG_GL2_BYPASS,
+                                RADV_BO_PRIORITY_FENCE, 0, NULL, &event_bo) == VK_SUCCESS && event_bo,
+         "bo_cache: create CPU-visible event FENCE BO (radv_event.c)");
+   ws->base.buffer_destroy(&ws->base, event_bo);
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_VRAM, internal_cpu, RADV_BO_PRIORITY_SCRATCH, 0,
+                                NULL, &scratch_bo) == VK_SUCCESS && scratch_bo,
+         "bo_cache: create SCRATCH BO (task_rings_bo, priority==CS)");
+   ws->base.buffer_destroy(&ws->base, scratch_bo);
+   check(ws->base.buffer_create(&ws->base, 4096, 4096, RADEON_DOMAIN_VRAM, internal_cpu | RADEON_FLAG_READ_ONLY,
+                                RADV_BO_PRIORITY_DESCRIPTOR, 0, NULL, &desc_bo) == VK_SUCCESS && desc_bo,
+         "bo_cache: create internal DESCRIPTOR BO (radv_queue.c, priority==UPLOAD_BUFFER)");
+   ws->base.buffer_destroy(&ws->base, desc_bo);
+   check(ws->base.buffer_create(&ws->base, 4096, 4096, RADEON_DOMAIN_GTT, internal_cpu, RADV_BO_PRIORITY_UPLOAD_BUFFER,
+                                0, NULL, &perf_bo) == VK_SUCCESS && perf_bo,
+         "bo_cache: create non-32BIT perf_counter BO (radv_device.c:533)");
+   ws->base.buffer_destroy(&ws->base, perf_bo);
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_VRAM, internal_nocpu, RADV_BO_PRIORITY_CS, 0,
+                                NULL, &nocpu_bo) == VK_SUCCESS && nocpu_bo,
+         "bo_cache: create NO_CPU_ACCESS CS BO");
+   ws->base.buffer_destroy(&ws->base, nocpu_bo);
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT,
+                                internal_cpu | RADEON_FLAG_32BIT | RADEON_FLAG_DISCARDABLE,
+                                RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, NULL, &discard_bo) == VK_SUCCESS && discard_bo,
+         "bo_cache: create DISCARDABLE upload BO");
+   ws->base.buffer_destroy(&ws->base, discard_bo);
+   check(h.destroys == destroys_zeroinit + 7,
+         "bo_cache: FENCE/event/SCRATCH/DESCRIPTOR/perf/NO_CPU_ACCESS/DISCARDABLE bypass cache (destroys=%u, cached=%u)",
+         h.destroys - destroys_zeroinit, ws->bo_cache.count);
+
+   /* 4. Age-trim via deferred_drain purges expired cached entries cleanly. */
+   check(ws->bo_cache.count > 0, "bo_cache: non-empty before age trim");
+   ws->bo_cache.max_age_ns = 1;
+   p_atomic_set(&ws->bo_cache.trim_next_ns, 0);
+   Sleep(2);
+   radv_wddm2_deferred_drain(ws);
+   check(ws->bo_cache.count == 0 && ws->bo_cache.bytes == 0 && ws->bo_cache.purges > 0,
+         "bo_cache: deferred_drain age-trim purged expired BOs");
+   ws->bo_cache.max_age_ns = RADV_WDDM2_BO_CACHE_MAX_AGE_NS;
+
+   /* 5. OOM purge + retry: cached 64 KiB BO is purged before retry when a 128 KiB create hits STATUS_NO_MEMORY. */
+   struct radeon_winsys_bo *idle_bo = NULL;
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &idle_bo) == VK_SUCCESS && idle_bo,
+         "bo_cache: seed idle 64 KiB BO for OOM purge");
+   ws->base.buffer_destroy(&ws->base, idle_bo);
+   check(ws->bo_cache.count == 1, "bo_cache: idle BO cached before OOM");
+   h.fail_op = BC250_HOST_CreateAllocation2;
+   h.fail_status = (int32_t)0xC0000017u; /* STATUS_NO_MEMORY */
+   h.fail_left = 1;
+   struct radeon_winsys_bo *big_bo = NULL;
+   check(ws->base.buffer_create(&ws->base, 131072, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &big_bo) == VK_SUCCESS && big_bo && ws->bo_cache.count == 0,
+         "bo_cache: OOM purged cache and retried successfully");
+   ws->base.buffer_destroy(&ws->base, big_bo);
+
+   /* 6. Capacity cap (32 MiB): inserting 20 x 2 MiB upload BOs enforces <= 32 MiB via FIFO eviction. */
+   for (unsigned i = 0; i < 20; i++) {
+      struct radeon_winsys_bo *mb = NULL;
+      check(ws->base.buffer_create(&ws->base, 2ull << 20, 4096, RADEON_DOMAIN_GTT,
+                                   RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS |
+                                      RADEON_FLAG_32BIT,
+                                   RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, NULL, &mb) == VK_SUCCESS && mb,
+            "bo_cache: create 2 MiB upload BO #%u", i);
+      ws->base.buffer_destroy(&ws->base, mb);
+   }
+   check(ws->bo_cache.bytes <= RADV_WDDM2_BO_CACHE_MAX_BYTES &&
+            ws->bo_cache.count <= RADV_WDDM2_BO_CACHE_MAX_COUNT && ws->bo_cache.evictions >= 4,
+         "bo_cache: 32 MiB cap enforced (count=%u bytes=%" PRIu64 " evictions=%" PRIu64 ")", ws->bo_cache.count,
+         ws->bo_cache.bytes, ws->bo_cache.evictions);
+
+   /* 7. Teardown purge empties cache with zero leaked allocations or byte accounting. */
+   ws->base.ctx_destroy(ctx);
+   radv_wddm2_deferred_finish(ws);
+   radv_wddm2_bo_pool_finish(ws);
+   check(ws->bo_cache.count == 0 && ws->bo_cache.bytes == 0 && ws->allocated_vram == 0 &&
+            ws->allocated_vram_vis == 0 && ws->allocated_gtt == 0,
+         "bo_cache: teardown purged all cached BOs with zero residual accounting");
+   contract();
+   free(ws);
+
+   /* 8. Older-host auto-disable via init-time RETAG_PROBE (never hits worker threads) + fallback on RELEASE. */
+   struct radv_wddm2_winsys *ws2 = calloc(1, sizeof(*ws2));
+   memset(&h, 0, sizeof(h));
+   h.thread = GetCurrentThreadId();
+   h.retag_unsupported = true;
+   ws2->bc250 = true;
+   ws2->host.sType = BC250_HOST_STYPE;
+   ws2->host.version = BC250_HOST_VERSION;
+   ws2->host.size = sizeof(ws2->host);
+   ws2->host.identity = (void *)(uintptr_t)0x2;
+   ws2->host.userdata = &h;
+   ws2->host.dispatch = dispatch;
+   ws2->adapter_h = 0x10;
+   ws2->device_h = DEVICE_H;
+   ws2->paging_queue_h = PAGING_QUEUE_H;
+   ws2->paging_fence_h = PAGING_FENCE_H;
+   ws2->gpu_info.pte_fragment_size = 0x200000;
+   ws2->gpu_info.gart_page_size = 4096;
+   radv_wddm2_bo_init_functions(ws2);
+   radv_wddm2_cs_init_functions(ws2);
+   check(p_atomic_read(&ws2->bo_cache.disabled) == 1 && h.unexpected == 0,
+         "bo_cache: unsupported host disables cache during init probe with 0 unexpected ops");
+   struct radeon_winsys_bo *ob = NULL;
+   check(ws2->base.buffer_create(&ws2->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                 &ob) == VK_SUCCESS && ob,
+         "bo_cache: old-host create");
+   const unsigned d_old = h.destroys;
+   ws2->base.buffer_destroy(&ws2->base, ob);
+   check(ws2->bo_cache.count == 0 && h.destroys == d_old + 1 && h.unexpected == 0,
+         "bo_cache: disabled cache destroys normally with 0 unexpected ops");
+   radv_wddm2_deferred_finish(ws2);
+   radv_wddm2_bo_pool_finish(ws2);
+   contract();
+   free(ws2);
+}
+
 static const struct {
    const char *name;
    void (*fn)(void);
@@ -3276,6 +3539,7 @@ static const struct {
    {"opened_import", test_opened_import},
    {"preamble_wait_before_signal", test_preamble_wait_before_signal},
    {"preamble_flags_refused", test_preamble_flags_refused},
+   {"bo_cache", test_bo_cache},
 };
 
 int

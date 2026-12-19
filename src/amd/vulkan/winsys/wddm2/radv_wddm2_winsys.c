@@ -771,6 +771,7 @@ radv_wddm2_winsys_destroy(struct radeon_winsys *_ws)
    /* Held BOs go before the paging queue and the device: a CPU wait for their work, then the release. */
    radv_wddm2_deferred_finish(ws);
    radv_wddm2_bo_pool_finish(ws);
+   simple_mtx_destroy(&ws->bo_cache.lock);
    simple_mtx_destroy(&ws->deferred.lock);
    simple_mtx_destroy(&ws->summary.lock);
 

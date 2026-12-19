@@ -771,6 +771,34 @@ fake_dispatch(void *userdata, uint32_t op, void *arg)
    case BC250_HOST_GetDeviceState:
       record(op, 0, 0, 0, NULL);
       return 0;
+#ifdef BC250_HOST_RETAG_ALLOCATION
+   case BC250_HOST_RETAG_ALLOCATION: {
+      const struct bc250_host_retag *rt = arg;
+      if (!rt || rt->sType != BC250_HOST_RETAG_STYPE || rt->size != sizeof(*rt)) {
+         h.unexpected++;
+         return HOST_FAIL;
+      }
+      if (rt->action == BC250_HOST_RETAG_PROBE) {
+         if (rt->handle != 0) {
+            h.unexpected++;
+            return HOST_FAIL;
+         }
+         record(op, 0, 0, rt->action, NULL);
+         return 0;
+      }
+      if (!rt->handle || (rt->action != BC250_HOST_RETAG_RELEASE && rt->action != BC250_HOST_RETAG_ACQUIRE)) {
+         h.unexpected++;
+         return HOST_FAIL;
+      }
+      struct obj *o = find(h.allocs, h.n_allocs, rt->handle);
+      if (!o || !o->live) {
+         h.unexpected++;
+         return HOST_FAIL;
+      }
+      record(op, 0, rt->handle, rt->action, NULL);
+      return 0;
+   }
+#endif
    default:
       h.unexpected++;
       record(op, 0, 0, 0, NULL);
@@ -3500,7 +3528,10 @@ test_cs_vram_caller(void)
    if (cs)
       ws->base.cs_destroy(cs);
 
-   /* A recoverable residency failure: the stream gets the GTT IB of before. */
+   /* A recoverable residency failure on a fresh allocation: purge & pause BO cache so
+    * CreateAllocation2/MakeResident/Lock2 failure paths are exercised directly. */
+   radv_wddm2_deferred_finish(ws);
+   p_atomic_set(&ws->bo_cache.disabled, 1);
    fail_calls(BC250_HOST_MakeResident, 1);
    mark = h.n_ev;
    cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
