@@ -106,13 +106,10 @@ extern "C" {
 #define BC250_PRESET_RADV_BC250_TASK_TAIL "1"
 #define BC250_PRESET_RADV_BC250_EXPOSE_DGC "1"
 #define BC250_PRESET_RADV_BC250_MESH_COMPACT_LDS "1"
-/* RADV_BC250_NGGC_WIDE and RADV_BC250_DCC_32B are not in the preset, although the reference's preset sets both.
- * Neither has anything to do with mesh shaders: the first raises the NGG culling admission threshold from 8 to 12
- * for every pipeline (radv_device.c), the second makes every colour surface on GFX1013 use a 32-byte DCC minimum
- * compressed block (ac_descriptors.c). They would therefore change rendering for every DXVK and vkd3d-proton title
- * on the board, on the reference's unpublished "GDDR6 and 24 CUs" claim, and a wrong DCC minimum block size is an
- * image-corruption class in front of the release gates. Both switches stay available in the lab flavour for a
- * measured A/B against the b29 baseline. */
+/* RADV_BC250_DCC_32B is not in the preset, although the reference's preset sets it: it makes every colour
+ * surface on GFX1013 use a 32-byte DCC minimum compressed block (ac_descriptors.c), and a wrong DCC minimum
+ * block size is an image-corruption class in front of the release gates. It stays available in the lab flavour
+ * for a measured A/B against baseline. */
 
 /* Every name of the preset, in the order the lab build applies them. X(name) for each. */
 #define BC250_DIRECTMESH_PRESET(X) \

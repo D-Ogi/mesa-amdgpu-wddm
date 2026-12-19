@@ -394,6 +394,208 @@ test_fallback_guarded_by_if(nir_texop op, bool is_sparse, unsigned num_taps)
    ralloc_free(b.shader);
 }
 
+static unsigned
+count_op_in_block(nir_block *blk, nir_op op)
+{
+   unsigned n = 0;
+   nir_foreach_instr (instr, blk) {
+      if (instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == op)
+         n++;
+   }
+   return n;
+}
+
+static void
+test_pcf_cluster_single_if(void)
+{
+   /* 16 back-to-back PCF taps sharing (img, samp, dref) must stay in one basic block
+    * guarded by a single if (is_null) with a single deduplicated fallback evaluation. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "pcf_cluster_16");
+      nir_def *img = nir_load_ubo(&b, 8, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                  .align_mul = 32, .range_base = 0, .range = 32);
+      nir_def *samp = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 32),
+                                   .align_mul = 16, .range_base = 32, .range = 16);
+      nir_def *dref = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0, .range = 4);
+
+      nir_def *taps[16];
+      for (unsigned t = 0; t < 16; t++) {
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_tex;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->is_shadow = true;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.0625f * t, 0.5f));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator, dref);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, img);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+         nir_def_init(&tex->instr, &tex->def, 1, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         taps[t] = &tex->def;
+      }
+      nir_def *sum = taps[0];
+      for (unsigned t = 1; t < 16; t++)
+         sum = nir_fadd(&b, sum, taps[t]);
+      nir_store_ssbo(&b, sum, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 4, .write_mask = 1);
+
+      CHECK(radv_nir_lower_null_shadow_tex(b.shader));
+      nir_validate_shader(b.shader, "after 16-tap PCF cluster lowering");
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      unsigned if_count = 0, max_tex_in_one_block = 0, ubfe_in_if = 0, outside_alu = 0;
+      foreach_list_typed (nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_block) {
+            nir_block *blk = nir_cf_node_as_block(node);
+            unsigned blk_tex = 0;
+            nir_foreach_instr (instr, blk) {
+               if (instr->type == nir_instr_type_tex)
+                  blk_tex++;
+               if (instr->type == nir_instr_type_alu && is_fallback_alu_op(nir_instr_as_alu(instr)->op))
+                  outside_alu++;
+            }
+            if (blk_tex > max_tex_in_one_block)
+               max_tex_in_one_block = blk_tex;
+         } else if (node->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(node);
+            if_count++;
+            ubfe_in_if += count_op_in_block(nir_if_first_then_block(nif), nir_op_ubfe);
+         }
+      }
+      CHECK(if_count == 1);
+      CHECK(max_tex_in_one_block == 16);
+      CHECK(ubfe_in_if == 1);
+      CHECK(outside_alu == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 4 taps sharing a NULL img with distinct drefs: single if, exact folded results. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "pcf_varying_dref");
+      nir_def *img_words[8];
+      for (unsigned i = 0; i < 8; i++)
+         img_words[i] = nir_imm_int(&b, 0u);
+      nir_def *img = nir_vec(&b, img_words, 8);
+      nir_def *samp = nir_imm_ivec4(&b, S_008F30_DEPTH_COMPARE_FUNC(V_008F30_SQ_TEX_DEPTH_COMPARE_GREATER), 0, 0, 0);
+      const float drefs[4] = {-1.0f, 0.0f, 0.5f, 2.0f};
+      nir_def *taps[4];
+      for (unsigned t = 0; t < 4; t++) {
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_tex;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->is_shadow = true;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f * t, 0.5f));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator, nir_imm_float(&b, drefs[t]));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, img);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+         nir_def_init(&tex->instr, &tex->def, 1, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         taps[t] = &tex->def;
+      }
+      nir_def *vec = nir_vec(&b, taps, 4);
+      nir_store_ssbo(&b, vec, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 4, .write_mask = 0xf);
+
+      CHECK(radv_nir_lower_null_shadow_tex(b.shader));
+      nir_validate_shader(b.shader, "after varying-dref cluster lowering");
+
+      unsigned if_count = 0;
+      foreach_list_typed (nir_cf_node, node, node, &nir_shader_get_entrypoint(b.shader)->body) {
+         if (node->type == nir_cf_node_if)
+            if_count++;
+      }
+      CHECK(if_count == 1);
+      optimize(b.shader);
+      nir_intrinsic_instr *store = find_store_ssbo(b.shader);
+      CHECK(store && nir_src_is_const(store->src[0]));
+      CHECK(nir_src_comp_as_float(store->src[0], 0) == 0.0f);
+      CHECK(nir_src_comp_as_float(store->src[0], 1) == 0.0f);
+      CHECK(nir_src_comp_as_float(store->src[0], 2) == 1.0f);
+      CHECK(nir_src_comp_as_float(store->src[0], 3) == 1.0f);
+      ralloc_free(b.shader);
+   }
+
+   /* Consumer between two same-img taps forces a clean cluster flush with no dominance violation. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "pcf_consumer_split");
+      nir_def *img = nir_load_ubo(&b, 8, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                  .align_mul = 32, .range_base = 0, .range = 32);
+      nir_def *samp = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 32),
+                                   .align_mul = 16, .range_base = 32, .range = 16);
+      nir_def *dref = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0, .range = 4);
+
+      nir_def *accum = nir_imm_float(&b, 0.0f);
+      for (unsigned t = 0; t < 2; t++) {
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_tex;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->is_shadow = true;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.5f, 0.5f));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator, dref);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, img);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+         nir_def_init(&tex->instr, &tex->def, 1, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         accum = nir_fadd(&b, accum, &tex->def);
+      }
+      nir_store_ssbo(&b, accum, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 4, .write_mask = 1);
+
+      CHECK(radv_nir_lower_null_shadow_tex(b.shader));
+      nir_validate_shader(b.shader, "after consumer-split lowering");
+      unsigned if_count = 0;
+      foreach_list_typed (nir_cf_node, node, node, &nir_shader_get_entrypoint(b.shader)->body) {
+         if (node->type == nir_cf_node_if)
+            if_count++;
+      }
+      CHECK(if_count == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* img_desc defined by a phi followed by another phi in the same merge block must stay valid NIR. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "pcf_phi_desc");
+      nir_def *cond = nir_ine_imm(&b, nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 0, .range = 4), 0);
+      nir_def *dref = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .base = 4, .range = 4);
+
+      nir_push_if(&b, cond);
+      nir_def *img0 = nir_load_ubo(&b, 8, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                   .align_mul = 32, .range_base = 0, .range = 32);
+      nir_def *samp0 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 32),
+                                    .align_mul = 16, .range_base = 32, .range = 16);
+      nir_push_else(&b, NULL);
+      nir_def *img1 = nir_load_ubo(&b, 8, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 64),
+                                   .align_mul = 32, .range_base = 64, .range = 32);
+      nir_def *samp1 = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 96),
+                                    .align_mul = 16, .range_base = 96, .range = 16);
+      nir_pop_if(&b, NULL);
+
+      /* Two consecutive phis in the merge block: img_phi is followed by samp_phi. */
+      nir_def *img_phi = nir_if_phi(&b, img0, img1);
+      nir_def *samp_phi = nir_if_phi(&b, samp0, samp1);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->is_shadow = true;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.5f, 0.5f));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator, dref);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, img_phi);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_phi);
+      nir_def_init(&tex->instr, &tex->def, 1, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_ssbo(&b, &tex->def, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 4, .write_mask = 1);
+
+      CHECK(radv_nir_lower_null_shadow_tex(b.shader));
+      nir_validate_shader(b.shader, "after phi img_desc lowering");
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -409,6 +611,7 @@ main(void)
    test_fallback_guarded_by_if(nir_texop_tg4, false, 1);
    test_fallback_guarded_by_if(nir_texop_tex, true, 1);
    test_fallback_guarded_by_if(nir_texop_tex, false, 2);
+   test_pcf_cluster_single_if();
 
    printf("radv_nir_null_shadow_tex_test: PASS (%u checks)\n", checks);
    return 0;

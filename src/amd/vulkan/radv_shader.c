@@ -3262,15 +3262,52 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
    if (progress)
       constant_fold_for_push_const = true;
 
+   unsigned point_rounding_wqm_reserve = 0;
+   if (compiler_info->key.emulate_point_rounding &&
+       (stage->nir->info.stage == MESA_SHADER_FRAGMENT ||
+        stage->nir->info.derivative_group != DERIVATIVE_GROUP_NONE)) {
+      /* radv_nir_lower_point_rounding::query_raw_lod only duplicates strict_wqm_coord_amd
+       * for implicit-LOD tex/txb ops (and txd ops that ac_nir_lower_tex_coords::optimize_txd
+       * converts to tex) whose WQM allocation has a non-zero prefix (offset, bias, or shadow
+       * comparator). Reserve only the VGPRs actually needed instead of halving the 64-VGPR
+       * WQM budget globally.
+       */
+      nir_foreach_function_impl (impl, stage->nir) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txd)
+                  continue;
+               if (!nir_get_tex_src(tex, nir_tex_src_offset) &&
+                   !nir_get_tex_src(tex, nir_tex_src_bias) &&
+                   !nir_get_tex_src(tex, nir_tex_src_comparator))
+                  continue;
+               nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
+               if (coord)
+                  point_rounding_wqm_reserve += coord->num_components;
+               if (point_rounding_wqm_reserve >= 32) {
+                  point_rounding_wqm_reserve = 32;
+                  break;
+               }
+            }
+            if (point_rounding_wqm_reserve >= 32)
+               break;
+         }
+         if (point_rounding_wqm_reserve >= 32)
+            break;
+      }
+   }
+
    NIR_PASS(_, stage->nir, ac_nir_lower_tex_coords,
             &(ac_nir_lower_tex_coords_options){
                .lower_array_layer_round_even = !compiler_info->ac->conformant_trunc_coord,
                .fix_derivs_in_divergent_cf = stage->stage == MESA_SHADER_FRAGMENT && !use_llvm,
-               /* Reserve up to one extra coordinate allocation per sample for
-                * the prefix-free QueryLod variant. Its size never exceeds the
-                * original allocation. Keep the existing total budget of 64.
+               /* Reserve only the extra coordinate VGPRs that radv_nir_lower_point_rounding's
+                * prefix-free QueryLod variant can actually allocate, keeping total <= 64.
                 */
-               .max_wqm_vgprs = compiler_info->key.emulate_point_rounding ? 32 : 64,
+               .max_wqm_vgprs = 64 - point_rounding_wqm_reserve,
             });
 
    NIR_PASS(_, stage->nir, ac_nir_lower_image_tex,

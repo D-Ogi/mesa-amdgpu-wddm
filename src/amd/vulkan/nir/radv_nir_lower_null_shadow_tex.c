@@ -12,6 +12,8 @@
 #include "amdgfxregs.h"
 #include "nir_builder.h"
 #include "radv_nir.h"
+#include "util/hash_table.h"
+#include "util/set.h"
 #include "util/u_dynarray.h"
 
 static bool
@@ -48,19 +50,39 @@ is_eligible_shadow_tex(nir_tex_instr *tex)
    return true;
 }
 
-static void
-lower_null_shadow_tex_instr(nir_builder *b, nir_tex_instr *tex)
+static nir_def *
+get_or_emit_is_null(struct hash_table *null_cache, nir_def *img_desc)
 {
-   nir_def *img_desc = nir_get_tex_src(tex, nir_tex_src_texture_handle);
-   nir_def *samp_desc = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
-   nir_def *dref = nir_get_tex_src(tex, nir_tex_src_comparator);
+   struct hash_entry *entry = _mesa_hash_table_search(null_cache, img_desc);
+   if (entry)
+      return (nir_def *)entry->data;
 
    /* Every valid SQ_IMG_RSRC descriptor has non-zero format in word 1 and non-zero base
-    * address in word 0; NULL descriptors are zero-filled. Compute the 1-bit predicate before
-    * the texture fetch so img_desc does not need to stay live across the VMEM instruction.
+    * address in word 0; NULL descriptors are zero-filled. Hoist the 1-bit predicate right
+    * after img_desc (and after any trailing phis when img_desc is itself a phi) so
+    * multi-tap shadow loops check it once and img_desc does not need to stay live across
+    * VMEM clauses.
     */
-   b->cursor = nir_before_instr(&tex->instr);
-   nir_def *is_null = nir_ieq_imm(b, nir_ior(b, nir_channel(b, img_desc, 0), nir_channel(b, img_desc, 1)), 0);
+   nir_builder b = nir_builder_at(nir_after_instr_and_phis(nir_def_instr(img_desc)));
+   nir_def *is_null = nir_ieq_imm(&b, nir_ior(&b, nir_channel(&b, img_desc, 0), nir_channel(&b, img_desc, 1)), 0);
+   _mesa_hash_table_insert(null_cache, img_desc, is_null);
+   return is_null;
+}
+
+struct fallback_cache_entry {
+   nir_def *samp_desc;
+   nir_def *dref;
+   unsigned bit_size;
+   nir_def *scalar;
+};
+
+static nir_def *
+emit_fallback_scalar(nir_builder *b, struct util_dynarray *cache, nir_def *samp_desc, nir_def *dref, unsigned bit_size)
+{
+   util_dynarray_foreach (cache, struct fallback_cache_entry, e) {
+      if (e->samp_desc == samp_desc && e->dref == dref && e->bit_size == bit_size)
+         return e->scalar;
+   }
 
    /* SQ_IMG_SAMP_WORD0.DEPTH_COMPARE_FUNC is bits [14:12] across GFX6-GFX12:
     *   0 = NEVER        (000)   4 = GREATER      (100)
@@ -80,15 +102,6 @@ lower_null_shadow_tex_instr(nir_builder *b, nir_tex_instr *tex)
                  V_008F30_SQ_TEX_DEPTH_COMPARE_GREATEREQUAL == 6 &&
                  V_008F30_SQ_TEX_DEPTH_COMPARE_ALWAYS == 7,
                  "SQ_IMG_SAMP_WORD0.DEPTH_COMPARE_FUNC encoding mismatch");
-
-   b->cursor = nir_after_instr(&tex->instr);
-   nir_def *sparse_residency = NULL;
-
-   /* Guard all NULL-descriptor compare ALU inside if (is_null). For uniform descriptors ACO
-    * emits a single scalar branch skipping the entire block on every non-NULL shadow tap; for
-    * divergent descriptors only lanes with a NULL image descriptor execute the fallback.
-    */
-   nir_push_if(b, is_null);
 
    nir_def *func = nir_ubfe_imm(b, nir_channel(b, samp_desc, 0), 12, 3);
 
@@ -117,38 +130,148 @@ lower_null_shadow_tex_instr(nir_builder *b, nir_tex_instr *tex)
    nir_def *cmp_unord = nir_iand(b, is_unord, nir_iand(b, bit0, bit2));
    nir_def *cmp = nir_ior(b, cmp_ord, cmp_unord);
 
-   nir_def *fallback_scalar = nir_b2fN(b, cmp, tex->def.bit_size);
-   const unsigned total_comps = tex->def.num_components;
-   const unsigned data_comps = tex->is_sparse ? total_comps - 1 : total_comps;
+   nir_def *scalar = nir_b2fN(b, cmp, bit_size);
+   struct fallback_cache_entry entry = {
+      .samp_desc = samp_desc,
+      .dref = dref,
+      .bit_size = bit_size,
+      .scalar = scalar,
+   };
+   util_dynarray_append(cache, entry);
+   return scalar;
+}
 
-   nir_def *fallback;
-   if (total_comps == 1) {
-      fallback = fallback_scalar;
-   } else {
-      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-      for (unsigned i = 0; i < data_comps; i++)
-         comps[i] = fallback_scalar;
-      if (tex->is_sparse) {
-         sparse_residency = nir_channel(b, &tex->def, data_comps);
-         comps[data_comps] = sparse_residency;
+static bool
+instr_uses_any_def(nir_src *src, void *state)
+{
+   struct set *defs = state;
+   return _mesa_set_search(defs, src->ssa) == NULL;
+}
+
+static void
+lower_null_shadow_cluster(struct hash_table *null_cache, nir_tex_instr **texs, unsigned count)
+{
+   assert(count > 0);
+   nir_tex_instr *last_tex = texs[count - 1];
+   nir_def *img_desc = nir_get_tex_src(texs[0], nir_tex_src_texture_handle);
+   nir_def *is_null = get_or_emit_is_null(null_cache, img_desc);
+
+   nir_builder b = nir_builder_at(nir_after_instr(&last_tex->instr));
+
+   nir_def **fallbacks = malloc(count * sizeof(nir_def *));
+   nir_def **sparse_res = calloc(count, sizeof(nir_def *));
+   struct util_dynarray scalar_cache = UTIL_DYNARRAY_INIT;
+
+   /* Guard all NULL-descriptor compare ALU for the entire tap cluster inside a single
+    * if (is_null) placed after the last shadow tap. All taps in the cluster stay back-to-back
+    * in one basic block so ACO emits a single VMEM s_clause, and shared (samp_desc, dref)
+    * fallback evaluations are emitted once per cluster.
+    */
+   nir_push_if(&b, is_null);
+
+   for (unsigned i = 0; i < count; i++) {
+      nir_tex_instr *tex = texs[i];
+      nir_def *samp_desc = nir_get_tex_src(tex, nir_tex_src_sampler_handle);
+      nir_def *dref = nir_get_tex_src(tex, nir_tex_src_comparator);
+      nir_def *fallback_scalar = emit_fallback_scalar(&b, &scalar_cache, samp_desc, dref, tex->def.bit_size);
+
+      const unsigned total_comps = tex->def.num_components;
+      const unsigned data_comps = tex->is_sparse ? total_comps - 1 : total_comps;
+
+      if (total_comps == 1) {
+         fallbacks[i] = fallback_scalar;
+      } else {
+         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned c = 0; c < data_comps; c++)
+            comps[c] = fallback_scalar;
+         if (tex->is_sparse) {
+            sparse_res[i] = nir_channel(&b, &tex->def, data_comps);
+            comps[data_comps] = sparse_res[i];
+         }
+         fallbacks[i] = nir_vec(&b, comps, total_comps);
       }
-      fallback = nir_vec(b, comps, total_comps);
    }
 
-   nir_pop_if(b, NULL);
+   nir_pop_if(&b, NULL);
 
-   nir_def *res = nir_if_phi(b, fallback, &tex->def);
-   nir_instr *res_instr = nir_def_instr(res);
-   nir_instr *sparse_instr = sparse_residency ? nir_def_instr(sparse_residency) : NULL;
+   for (unsigned i = 0; i < count; i++) {
+      nir_tex_instr *tex = texs[i];
+      nir_def *res = nir_if_phi(&b, fallbacks[i], &tex->def);
+      nir_instr *res_instr = nir_def_instr(res);
+      nir_instr *sparse_instr = sparse_res[i] ? nir_def_instr(sparse_res[i]) : NULL;
 
-   nir_foreach_use_including_if_safe (use_src, &tex->def) {
-      if (!nir_src_is_if(use_src)) {
-         nir_instr *use_instr = nir_src_use_instr(use_src);
-         if (use_instr == res_instr || use_instr == sparse_instr)
-            continue;
+      nir_foreach_use_including_if_safe (use_src, &tex->def) {
+         if (!nir_src_is_if(use_src)) {
+            nir_instr *use_instr = nir_src_use_instr(use_src);
+            if (use_instr == res_instr || use_instr == sparse_instr)
+               continue;
+         }
+         nir_src_rewrite(use_src, res);
       }
-      nir_src_rewrite(use_src, res);
    }
+
+   util_dynarray_fini(&scalar_cache);
+   free(sparse_res);
+   free(fallbacks);
+}
+
+static bool
+lower_block_null_shadow_tex(struct hash_table *null_cache, nir_block *block)
+{
+   /* Partition all eligible shadow taps in this block into maximal same-img_desc clusters
+    * where no instruction between the first and last tap of a cluster consumes a tap result
+    * from the same cluster. Collect cluster slices before splitting the block with nir_push_if.
+    */
+   struct util_dynarray all_texs = UTIL_DYNARRAY_INIT;
+   struct util_dynarray cluster_counts = UTIL_DYNARRAY_INIT;
+   struct set *active_defs = _mesa_pointer_set_create(NULL);
+
+   nir_def *cluster_img = NULL;
+   unsigned cluster_len = 0;
+
+   nir_foreach_instr (instr, block) {
+      if (cluster_len > 0 && !nir_foreach_src(instr, instr_uses_any_def, active_defs)) {
+         /* This instruction consumes a tap in the active cluster: flush cluster before it. */
+         util_dynarray_append(&cluster_counts, cluster_len);
+         _mesa_set_clear(active_defs, NULL);
+         cluster_img = NULL;
+         cluster_len = 0;
+      }
+
+      if (instr->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         if (is_eligible_shadow_tex(tex)) {
+            nir_def *img_desc = nir_get_tex_src(tex, nir_tex_src_texture_handle);
+            if (cluster_len > 0 && img_desc != cluster_img) {
+               util_dynarray_append(&cluster_counts, cluster_len);
+               _mesa_set_clear(active_defs, NULL);
+               cluster_len = 0;
+            }
+            cluster_img = img_desc;
+            util_dynarray_append(&all_texs, tex);
+            _mesa_set_add(active_defs, &tex->def);
+            cluster_len++;
+         }
+      }
+   }
+
+   if (cluster_len > 0)
+      util_dynarray_append(&cluster_counts, cluster_len);
+
+   const bool progress = util_dynarray_num_elements(&cluster_counts, unsigned) > 0;
+   if (progress) {
+      nir_tex_instr **texs = all_texs.data;
+      unsigned offset = 0;
+      util_dynarray_foreach (&cluster_counts, unsigned, count_ptr) {
+         lower_null_shadow_cluster(null_cache, texs + offset, *count_ptr);
+         offset += *count_ptr;
+      }
+   }
+
+   _mesa_set_destroy(active_defs, NULL);
+   util_dynarray_fini(&cluster_counts);
+   util_dynarray_fini(&all_texs);
+   return progress;
 }
 
 bool
@@ -157,26 +280,18 @@ radv_nir_lower_null_shadow_tex(nir_shader *shader)
    bool progress = false;
 
    nir_foreach_function_impl (impl, shader) {
-      struct util_dynarray texs = UTIL_DYNARRAY_INIT;
+      struct util_dynarray blocks = UTIL_DYNARRAY_INIT;
+      nir_foreach_block (block, impl)
+         util_dynarray_append(&blocks, block);
 
-      nir_foreach_block (block, impl) {
-         nir_foreach_instr (instr, block) {
-            if (instr->type == nir_instr_type_tex) {
-               nir_tex_instr *tex = nir_instr_as_tex(instr);
-               if (is_eligible_shadow_tex(tex))
-                  util_dynarray_append(&texs, tex);
-            }
-         }
-      }
+      struct hash_table *null_cache = _mesa_pointer_hash_table_create(NULL);
+      bool impl_progress = false;
 
-      const bool impl_progress = util_dynarray_num_elements(&texs, nir_tex_instr *) > 0;
-      if (impl_progress) {
-         nir_builder b = nir_builder_create(impl);
-         util_dynarray_foreach (&texs, nir_tex_instr *, tex_ptr)
-            lower_null_shadow_tex_instr(&b, *tex_ptr);
-      }
+      util_dynarray_foreach (&blocks, nir_block *, block_ptr)
+         impl_progress |= lower_block_null_shadow_tex(null_cache, *block_ptr);
 
-      util_dynarray_fini(&texs);
+      _mesa_hash_table_destroy(null_cache, NULL);
+      util_dynarray_fini(&blocks);
       nir_progress(impl_progress, impl, nir_metadata_none);
       progress |= impl_progress;
    }
