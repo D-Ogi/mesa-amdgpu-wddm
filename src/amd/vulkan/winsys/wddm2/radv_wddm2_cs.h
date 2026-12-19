@@ -31,9 +31,26 @@
 #include "radv_wddm2_winsys.h"
 #include "util/bc250_host_bootstrap.h"
 #include "radv_radeon_winsys.h"
+#include "radv_winsys_cs.h"
 
 #include <stdint.h>
 #include "util/u_dynarray.h"
+
+struct set;
+struct radv_wddm2_bo;
+
+/* Matches D3DDDI_MAX_WRITTEN_PRIMARIES (D3DKMT_SUBMITCOMMAND::WrittenPrimaries[16]). */
+#define RADV_WDDM2_CS_MAX_PRIMARIES 16u
+/* Direct-mapped BO cache in front of cs->buffers when the deferred-destruction witness is active. */
+#define RADV_WDDM2_CS_RECENT_BOS 256u
+
+struct radv_wddm2_cs {
+   struct radv_winsys_cs base;
+   struct set *buffers; /* NULL unless ws->deferred.witness is active */
+   uint32_t written_primaries[RADV_WDDM2_CS_MAX_PRIMARIES];
+   uint8_t num_written_primaries;
+   struct radv_wddm2_bo *recent[RADV_WDDM2_CS_RECENT_BOS];
+};
 
 struct vk_wddm2_fence {
    uint32_t handle;

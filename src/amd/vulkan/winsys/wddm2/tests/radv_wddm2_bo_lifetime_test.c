@@ -1267,9 +1267,15 @@ gfx(struct radeon_winsys_ctx *ctx)
 struct fake_cs {
    struct radv_winsys_cs cs;
    struct set *buffers;
+   uint32_t written_primaries[RADV_WDDM2_CS_MAX_PRIMARIES];
+   uint8_t num_written_primaries;
    struct radv_winsys_ib ib;
    struct radv_wddm2_bo ib_bo;
 };
+_Static_assert(offsetof(struct fake_cs, buffers) == offsetof(struct radv_wddm2_cs, buffers) &&
+               offsetof(struct fake_cs, written_primaries) == offsetof(struct radv_wddm2_cs, written_primaries) &&
+               offsetof(struct fake_cs, num_written_primaries) == offsetof(struct radv_wddm2_cs, num_written_primaries),
+               "fake_cs prefix must match radv_wddm2_cs");
 
 static struct ac_cmdbuf *
 fake_cs(struct fake_cs *f, uint64_t va, unsigned cdw)
@@ -3076,8 +3082,14 @@ test_kmt_allocation(void)
 struct preamble_cs {
    struct radv_winsys_cs cs;
    struct set *buffers;
+   uint32_t written_primaries[RADV_WDDM2_CS_MAX_PRIMARIES];
+   uint8_t num_written_primaries;
    void *tail[64];
 };
+_Static_assert(offsetof(struct preamble_cs, buffers) == offsetof(struct radv_wddm2_cs, buffers) &&
+               offsetof(struct preamble_cs, written_primaries) == offsetof(struct radv_wddm2_cs, written_primaries) &&
+               offsetof(struct preamble_cs, num_written_primaries) == offsetof(struct radv_wddm2_cs, num_written_primaries),
+               "preamble_cs prefix must match radv_wddm2_cs");
 
 /* BD-200: radv_update_preamble_cs replaces a queue's preambles and their BOs
  * inside vkQueueSubmit, for example when the first tessellation draw needs the

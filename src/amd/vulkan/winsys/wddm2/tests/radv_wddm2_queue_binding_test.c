@@ -877,12 +877,19 @@ host_alloc(void)
    return o;
 }
 
-/* Laid out as radv_wddm2_cs: the stream, then its BO set (none unless a test makes one). */
+/* Laid out as radv_wddm2_cs: the stream, its BO set (none unless a test makes one),
+ * and its inline written_primaries array. */
 struct fake_cs {
    struct radv_winsys_cs cs;
    struct set *buffers;
+   uint32_t written_primaries[RADV_WDDM2_CS_MAX_PRIMARIES];
+   uint8_t num_written_primaries;
    struct radv_winsys_ib ib;
 };
+_Static_assert(offsetof(struct fake_cs, buffers) == offsetof(struct radv_wddm2_cs, buffers) &&
+               offsetof(struct fake_cs, written_primaries) == offsetof(struct radv_wddm2_cs, written_primaries) &&
+               offsetof(struct fake_cs, num_written_primaries) == offsetof(struct radv_wddm2_cs, num_written_primaries),
+               "fake_cs prefix must match radv_wddm2_cs");
 
 static struct ac_cmdbuf *
 fake_cs(struct fake_cs *f, struct radeon_winsys_bo *bo, uint64_t va, unsigned cdw)
@@ -7722,20 +7729,42 @@ static void
 test_ip_chain_ib_policy(void)
 {
    struct radv_wddm2_winsys *ws = make_compute_dgc_ws(true);
+   ws->bc250_multi_ib_submit = false;
    check(!radv_wddm2_ip_chain_ib(ws, AMD_IP_GFX) && radv_wddm2_ip_chain_ib(ws, AMD_IP_COMPUTE) &&
             !radv_wddm2_ip_chain_ib(ws, AMD_IP_SDMA),
-         "BC-250 with chain_ib=true: GFX false (IB2 gather), COMPUTE true (MEC IB1 chain), SDMA false");
+         "BC-250 without multi-IB and chain_ib=true: GFX false (IB2 gather), COMPUTE true (MEC IB1 chain), SDMA false");
 
    struct ac_cmdbuf *gfx_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
    struct ac_cmdbuf *comp_cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
    check(gfx_cs && comp_cs && !radv_winsys_cs(gfx_cs)->chain_ib && radv_winsys_cs(comp_cs)->chain_ib,
-         "cs_create applies per-IP chaining on BC-250 (GFX=%d COMPUTE=%d)",
+         "cs_create applies per-IP chaining on BC-250 legacy KMD (GFX=%d COMPUTE=%d)",
          gfx_cs ? (int)radv_winsys_cs(gfx_cs)->chain_ib : -1,
          comp_cs ? (int)radv_winsys_cs(comp_cs)->chain_ib : -1);
    if (gfx_cs)
       ws->base.cs_destroy(gfx_cs);
    if (comp_cs)
       ws->base.cs_destroy(comp_cs);
+
+   ws->bc250_multi_ib_submit = true;
+   ws->bc250_gather_copy = false;
+   ws->bc250_ib_dwords_cap = 0;
+   check(radv_wddm2_ip_chain_ib(ws, AMD_IP_GFX) && radv_wddm2_ip_chain_ib(ws, AMD_IP_COMPUTE) &&
+            !radv_wddm2_ip_chain_ib(ws, AMD_IP_SDMA),
+         "BC-250 with multi-IB enabled: GFX chains natively too, COMPUTE true, SDMA false");
+   gfx_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   check(gfx_cs && radv_winsys_cs(gfx_cs)->chain_ib,
+         "cs_create enables GFX CHAIN=1 when bc250_multi_ib_submit=true");
+   if (gfx_cs)
+      ws->base.cs_destroy(gfx_cs);
+   ws->bc250_gather_copy = true;
+   check(!radv_wddm2_ip_chain_ib(ws, AMD_IP_GFX),
+         "BC-250 with bc250_gather_copy=true forces GFX chain_ib off");
+   ws->bc250_gather_copy = false;
+   ws->bc250_ib_dwords_cap = 16;
+   check(!radv_wddm2_ip_chain_ib(ws, AMD_IP_GFX),
+         "BC-250 with bc250_ib_dwords_cap!=0 forces GFX chain_ib off");
+   ws->bc250_ib_dwords_cap = 0;
+   ws->bc250_multi_ib_submit = false;
 
    ws->chain_ib = false;
    check(!radv_wddm2_ip_chain_ib(ws, AMD_IP_GFX) && !radv_wddm2_ip_chain_ib(ws, AMD_IP_COMPUTE),
@@ -9042,6 +9071,104 @@ test_bc250_multi_ib_submit(void)
    compute_end(cws, cc, 2, cbo);
 }
 
+/* Perf Wave 2: release mode skips per-CS _mesa_set allocations and tracks WrittenPrimaries inline
+ * across direct add_buffer, execute_secondary, cs_merge_buffers, reset, and multi-IB submission. */
+static void
+test_inline_written_primaries(void)
+{
+   clear_ib_env();
+   clear_deferred_env();
+   struct radv_wddm2_winsys *ws = make_ib_ws();
+   ws->deferred.witness = false;
+   ws->bc250_multi_ib_submit = true;
+
+   struct ac_cmdbuf *primary_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *secondary_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, true);
+   struct ac_cmdbuf *merge_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   check(primary_cs && secondary_cs && merge_cs, "release-mode CS created");
+   check(((struct radv_wddm2_cs *)primary_cs)->buffers == NULL &&
+            ((struct radv_wddm2_cs *)secondary_cs)->buffers == NULL,
+         "release mode (witness=false) leaves cs->buffers NULL");
+
+   struct radv_wddm2_bo normal_bo = {0};
+   normal_bo.base.handle = 0x1111u;
+   normal_bo.host_primary = false;
+
+   struct radv_wddm2_bo p1 = {0}, p2 = {0}, p3 = {0};
+   p1.base.handle = 0x5001u;
+   p1.host_primary = true;
+   p2.base.handle = 0x5002u;
+   p2.host_primary = true;
+   p3.base.handle = 0x5003u;
+   p3.host_primary = true;
+   p_atomic_set(&ws->host_primary_count, 3);
+
+   ws->base.cs_add_buffer(primary_cs, &normal_bo.base);
+   ws->base.cs_add_buffer(primary_cs, &p1.base);
+   ws->base.cs_add_buffer(primary_cs, &p1.base); /* duplicate */
+   check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == 1 &&
+            ((struct radv_wddm2_cs *)primary_cs)->written_primaries[0] == 0x5001u,
+         "direct add_buffer tracks host_primary inline and deduplicates");
+
+   ws->base.cs_add_buffer(secondary_cs, &p2.base);
+   secondary_cs->buf[secondary_cs->cdw++] = PKT3_NOP_PAD;
+   check(ws->base.cs_finalize(secondary_cs) == VK_SUCCESS, "secondary finalized");
+   ws->base.cs_execute_secondary(primary_cs, secondary_cs, true);
+   check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == 2 &&
+            ((struct radv_wddm2_cs *)primary_cs)->written_primaries[1] == 0x5002u,
+         "execute_secondary propagates inline written_primaries without cs->buffers");
+
+   ws->base.cs_add_buffer(merge_cs, &p3.base);
+   ws->base.cs_merge_buffers(primary_cs, merge_cs);
+   check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == 3 &&
+            ((struct radv_wddm2_cs *)primary_cs)->written_primaries[2] == 0x5003u,
+         "cs_merge_buffers propagates inline written_primaries without cs->buffers");
+
+   primary_cs->buf[primary_cs->cdw++] = PKT3_NOP_PAD;
+   check(ws->base.cs_finalize(primary_cs) == VK_SUCCESS, "primary finalized");
+
+   struct radeon_winsys_ctx *ctx = new_ctx(ws);
+   void *const cookie = (void *)(uintptr_t)0x9999;
+   check(ctx != NULL, "ctx created");
+   check(bind(ws, ctx, cookie) == VK_SUCCESS, "ctx bound");
+
+   h.submit_num_primaries = 0;
+   memset(h.submit_primaries, 0, sizeof(h.submit_primaries));
+   struct ac_cmdbuf *arr[1] = {primary_cs};
+   check(submit_ip(ws, ctx, AMD_IP_GFX, 1, arr, 0, NULL, 0, NULL) == VK_SUCCESS,
+         "multi-IB GFX submit with inline primaries succeeds");
+   check(h.submit_num_primaries == 3 &&
+            h.submit_primaries[0] == 0x5001u &&
+            h.submit_primaries[1] == 0x5002u &&
+            h.submit_primaries[2] == 0x5003u,
+         "Submitted WrittenPrimaries received all 3 inline handles (%u: 0x%x 0x%x 0x%x)",
+         h.submit_num_primaries, h.submit_primaries[0],
+         h.submit_primaries[1], h.submit_primaries[2]);
+
+   ws->base.cs_reset(primary_cs);
+   check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == 0,
+         "cs_reset clears inline written_primaries");
+
+   /* Cap at RADV_WDDM2_CS_MAX_PRIMARIES (16). */
+   for (uint32_t k = 0; k < 20; k++) {
+      struct radv_wddm2_bo pk = {0};
+      pk.base.handle = 0x6000u + k;
+      pk.host_primary = true;
+      ws->base.cs_add_buffer(primary_cs, &pk.base);
+   }
+   check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == RADV_WDDM2_CS_MAX_PRIMARIES,
+         "inline written_primaries saturates cleanly at %u", RADV_WDDM2_CS_MAX_PRIMARIES);
+
+   check(ws->base.ctx_wait_idle(ctx, AMD_IP_GFX, 0), "queue idle");
+   check(unbind(ws, ctx, cookie) == VK_SUCCESS, "ctx unbound");
+   ws->base.ctx_destroy(ctx);
+   ws->base.cs_destroy(merge_cs);
+   ws->base.cs_destroy(secondary_cs);
+   ws->base.cs_destroy(primary_cs);
+   p_atomic_set(&ws->host_primary_count, 0);
+   contract();
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -9131,6 +9258,7 @@ static const struct {
    {"compute_chain_witness_primaries", test_compute_chain_witness_primaries},
    {"compute_dgc_edge_cases", test_compute_dgc_edge_cases},
    {"bc250_multi_ib_submit", test_bc250_multi_ib_submit},
+   {"inline_written_primaries", test_inline_written_primaries},
 };
 
 int

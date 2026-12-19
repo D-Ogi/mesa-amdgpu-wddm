@@ -1004,19 +1004,6 @@ radv_wddm2_ctx_wait_idle(struct radeon_winsys_ctx *rwctx, enum amd_ip_type ip_ty
    return ret;
 }
 
-/* Every bind of a vertex, index or copy buffer names its BO again (radv_cs_add_buffer): a game binds the same few
- * heap BOs thousands of times per stream, and a set insert per bind was 0.23 ms per frame of Witcher 3's main thread
- * (trial 291). recent is a direct-mapped cache in front of the set, as the amdgpu winsys keeps buffer_hash_table in
- * front of its handle list: a BO in recent is in buffers, so a hit skips the insert. Only add_buffer fills it, reset
- * clears it with the set. */
-#define RADV_WDDM2_CS_RECENT_BOS 256
-
-struct radv_wddm2_cs {
-   struct radv_winsys_cs base;
-   struct set *buffers; /* the prefix the queue tests' fake_cs mirrors */
-   struct radv_wddm2_bo *recent[RADV_WDDM2_CS_RECENT_BOS];
-};
-
 static inline struct radv_wddm2_cs *
 radv_wddm2_cs(struct ac_cmdbuf *base)
 {
@@ -1027,7 +1014,26 @@ static inline unsigned
 radv_wddm2_cs_recent_slot(const struct radv_wddm2_bo *bo)
 {
    const uintptr_t p = (uintptr_t)bo >> 4;
-   return (unsigned)(p ^ (p >> 8)) & (RADV_WDDM2_CS_RECENT_BOS - 1);
+   return (unsigned)(p ^ (p >> 8)) & (RADV_WDDM2_CS_RECENT_BOS - 1u);
+}
+
+static inline void
+radv_wddm2_cs_add_primary(struct radv_wddm2_cs *cs, uint32_t handle)
+{
+   if (!handle || cs->num_written_primaries >= RADV_WDDM2_CS_MAX_PRIMARIES)
+      return;
+   for (unsigned i = 0; i < cs->num_written_primaries; i++) {
+      if (cs->written_primaries[i] == handle)
+         return;
+   }
+   cs->written_primaries[cs->num_written_primaries++] = handle;
+}
+
+static inline void
+radv_wddm2_cs_merge_primaries(struct radv_wddm2_cs *dst, const struct radv_wddm2_cs *src)
+{
+   for (unsigned i = 0; i < src->num_written_primaries; i++)
+      radv_wddm2_cs_add_primary(dst, src->written_primaries[i]);
 }
 
 /* BD-226: the command buffers, the command buffer upload BO and the small BOs radv_cmd_buffer.c asks for with
@@ -1076,17 +1082,25 @@ radv_wddm2_cs_create(struct radeon_winsys *rws, enum amd_ip_type ip_type, bool i
    if (!cs)
       return NULL;
 
-   cs->buffers = _mesa_pointer_set_create(NULL);
+   if (ws->deferred.witness) {
+      cs->buffers = _mesa_pointer_set_create(NULL);
+      if (!cs->buffers) {
+         free(cs);
+         return NULL;
+      }
+   }
 
    VkResult result =
       radv_winsys_cs_init(&cs->base, rws, ip_type, is_secondary, radv_wddm2_ip_chain_ib(ws, ip_type));
    if (result != VK_SUCCESS) {
-      _mesa_set_destroy(cs->buffers, NULL);
+      if (cs->buffers)
+         _mesa_set_destroy(cs->buffers, NULL);
       free(cs);
       return NULL;
    }
 
-   _mesa_set_add(cs->buffers, radv_wddm2_bo(cs->base.ib_buffer));
+   if (cs->buffers)
+      _mesa_set_add(cs->buffers, radv_wddm2_bo(cs->base.ib_buffer));
 
    return &cs->base.base;
 }
@@ -1109,7 +1123,8 @@ radv_wddm2_cs_destroy(struct ac_cmdbuf *_cs)
    struct radv_wddm2_cs *cs = radv_wddm2_cs(_cs);
 
    radv_winsys_cs_destroy(&cs->base);
-   _mesa_set_destroy(cs->buffers, NULL);
+   if (cs->buffers)
+      _mesa_set_destroy(cs->buffers, NULL);
 
    FREE(cs);
 }
@@ -1123,7 +1138,8 @@ radv_wddm2_cs_destroy_queued(struct ac_cmdbuf *_cs)
    struct radv_wddm2_cs *cs = radv_wddm2_cs(_cs);
 
    radv_winsys_cs_release(&cs->base, true);
-   _mesa_set_destroy(cs->buffers, NULL);
+   if (cs->buffers)
+      _mesa_set_destroy(cs->buffers, NULL);
 
    FREE(cs);
 }
@@ -1134,8 +1150,11 @@ radv_wddm2_cs_reset(struct ac_cmdbuf *_cs)
    struct radv_wddm2_cs *cs = radv_wddm2_cs(_cs);
 
    radv_winsys_cs_reset(&cs->base);
-   _mesa_set_clear(cs->buffers, NULL);
-   memset(cs->recent, 0, sizeof(cs->recent));
+   cs->num_written_primaries = 0;
+   if (cs->buffers) {
+      _mesa_set_clear(cs->buffers, NULL);
+      memset(cs->recent, 0, sizeof(cs->recent));
+   }
 }
 
 static void
@@ -1143,6 +1162,13 @@ radv_wddm2_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
 {
    struct radv_wddm2_cs *cs = radv_wddm2_cs(_cs);
    struct radv_wddm2_bo *bo = radv_wddm2_bo(_bo);
+
+   if (unlikely(bo->host_primary && bo->base.handle))
+      radv_wddm2_cs_add_primary(cs, bo->base.handle);
+
+   if (likely(!cs->buffers))
+      return;
+
    struct radv_wddm2_bo **slot = &cs->recent[radv_wddm2_cs_recent_slot(bo)];
 
    if (*slot == bo)
@@ -1158,12 +1184,15 @@ radv_wddm2_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_ch
    struct radv_wddm2_cs *parent = radv_wddm2_cs(_parent), *child = radv_wddm2_cs(_child);
    radv_winsys_cs_execute_secondary(&parent->base, &child->base, allow_ib2);
 
+   /* Always propagate borrowed scan-out primary handles so WrittenPrimaries sees secondary renders
+    * without requiring a per-CS BO hash set in release builds. */
+   radv_wddm2_cs_merge_primaries(parent, child);
+
    /* For the deferred-destruction witness the primary's submission names the secondary's BOs, its
-    * command BOs too (an IB2 call reads them), as the amdgpu winsys's BO list does. Even without the
-    * witness, propagate any borrowed scan-out primary BOs so WrittenPrimaries sees secondary renders. */
-   if (parent->buffers && child->buffers) {
+    * command BOs too (an IB2 call reads them), as the amdgpu winsys's BO list does. */
+   if (child->buffers) {
       struct radv_wddm2_winsys *ws = radv_wddm2_winsys(parent->base.ws);
-      if (ws->deferred.witness) {
+      if (parent->buffers && ws->deferred.witness) {
          set_foreach (child->buffers, entry)
             _mesa_set_add(parent->buffers, entry->key);
          for (unsigned i = 0; i < child->base.num_ib_buffers; i++) {
@@ -1173,8 +1202,8 @@ radv_wddm2_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_ch
       } else if (p_atomic_read(&ws->host_primary_count) > 0) {
          set_foreach (child->buffers, entry) {
             const struct radv_wddm2_bo *bo = entry->key;
-            if (bo->host_primary)
-               _mesa_set_add(parent->buffers, entry->key);
+            if (bo->host_primary && bo->base.handle)
+               radv_wddm2_cs_add_primary(parent, bo->base.handle);
          }
       }
    }
@@ -1239,8 +1268,11 @@ radv_wddm2_cs_merge_buffers(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_child)
    struct radv_wddm2_cs *parent = radv_wddm2_cs(_parent);
    struct radv_wddm2_cs *child = radv_wddm2_cs(_child);
 
-   set_foreach (child->buffers, entry)
-      _mesa_set_add(parent->buffers, entry->key);
+   radv_wddm2_cs_merge_primaries(parent, child);
+   if (parent->buffers && child->buffers) {
+      set_foreach (child->buffers, entry)
+         _mesa_set_add(parent->buffers, entry->key);
+   }
 }
 
 static void
@@ -1578,31 +1610,38 @@ bc250_emit_progress_write(uint8_t *dst, uint64_t va, uint64_t value)
  * below it nothing changes: one IB1, one slot, one SubmitCommand.
  */
 static void
+bc250_append_written_primary(D3DKMT_SUBMITCOMMAND *cmd, uint32_t handle, unsigned max_primaries)
+{
+   if (!handle || cmd->NumPrimaries >= max_primaries)
+      return;
+   for (unsigned j = 0; j < cmd->NumPrimaries; j++) {
+      if (cmd->WrittenPrimaries[j] == handle)
+         return;
+   }
+   cmd->WrittenPrimaries[cmd->NumPrimaries++] = handle;
+}
+
+static void
 bc250_collect_written_primaries(const struct radv_winsys_submit_info *submit, D3DKMT_SUBMITCOMMAND *cmd)
 {
    const unsigned max_primaries = (unsigned)ARRAY_SIZE(cmd->WrittenPrimaries);
+   _Static_assert(ARRAY_SIZE(cmd->WrittenPrimaries) == RADV_WDDM2_CS_MAX_PRIMARIES,
+                  "radv_wddm2_cs::written_primaries matches D3DKMT_SUBMITCOMMAND::WrittenPrimaries");
    for (unsigned i = 0; i < submit->cs_count && cmd->NumPrimaries < max_primaries; i++) {
       for (const struct radv_winsys_cs *cur = radv_winsys_cs(submit->cs_array[i]);
            cur && cmd->NumPrimaries < max_primaries; cur = cur->chained_to) {
          const struct radv_wddm2_cs *cs = (const struct radv_wddm2_cs *)cur;
+         for (unsigned p = 0; p < cs->num_written_primaries && cmd->NumPrimaries < max_primaries; p++)
+            bc250_append_written_primary(cmd, cs->written_primaries[p], max_primaries);
          if (!cs->buffers)
             continue;
          set_foreach (cs->buffers, entry) {
             const struct radv_wddm2_bo *bo = entry->key;
             if (!bo->host_primary || !bo->base.handle)
                continue;
-            bool seen = false;
-            for (unsigned j = 0; j < cmd->NumPrimaries; j++) {
-               if (cmd->WrittenPrimaries[j] == bo->base.handle) {
-                  seen = true;
-                  break;
-               }
-            }
-            if (!seen) {
-               cmd->WrittenPrimaries[cmd->NumPrimaries++] = bo->base.handle;
-               if (cmd->NumPrimaries >= max_primaries)
-                  return;
-            }
+            bc250_append_written_primary(cmd, bo->base.handle, max_primaries);
+            if (cmd->NumPrimaries >= max_primaries)
+               return;
          }
       }
    }
