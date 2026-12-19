@@ -421,6 +421,37 @@ radv_wddm2_get_optimal_vm_alignment(struct radv_wddm2_winsys *ws, uint64_t size,
    return vm_alignment;
 }
 
+static inline void
+radv_wddm2_note_paging_fence(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo, uint64_t fence)
+{
+   if (!fence)
+      return;
+   if (bo && fence > bo->paging_fence)
+      bo->paging_fence = fence;
+   uint64_t cur = p_atomic_read(&ws->paging_fence_target);
+   while (fence > cur && p_atomic_cmpxchg(&ws->paging_fence_target, cur, fence) != cur)
+      cur = p_atomic_read(&ws->paging_fence_target);
+}
+
+static NTSTATUS
+radv_wddm2_wait_paging_fence_cpu(struct radv_wddm2_winsys *ws, uint64_t fence)
+{
+   if (!fence)
+      return STATUS_SUCCESS;
+   if (ws->paging_fence_cpu_va) {
+      const uint64_t seen = p_atomic_read(ws->paging_fence_cpu_va);
+      if (seen != UINT64_MAX && seen >= fence)
+         return STATUS_SUCCESS;
+   }
+   const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
+      .hDevice = ws->device_h,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &ws->paging_fence_h,
+      .FenceValueArray = &fence,
+   };
+   return BC250_WDDM_CALL(&ws->host, WaitForSynchronizationObjectFromCpu, &wait);
+}
+
 static uint64_t
 radv_wddm2_reserve_va_range(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo,
                            uint64_t size, unsigned alignment, enum radeon_bo_flag flags,
@@ -483,14 +514,8 @@ radv_wddm2_reserve_va_range(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *
    status = BC250_WDDM_CALL(&ws->host, MapGpuVirtualAddress, &map);
    if (NT_SUCCESS(status)) {
       /* Initial zero mapping is asynchronous, just like physical BO mapping.
-       * Do not return the BO before that paging operation has retired. */
-      const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
-         .hDevice = ws->device_h,
-         .ObjectCount = 1,
-         .ObjectHandleArray = &ws->paging_fence_h,
-         .FenceValueArray = &map.PagingFenceValue,
-      };
-      status = BC250_WDDM_CALL(&ws->host, WaitForSynchronizationObjectFromCpu, &wait);
+       * Wait here so subsequent UpdateGpuVirtualAddress calls on this sparse BO are ordered. */
+      status = radv_wddm2_wait_paging_fence_cpu(ws, map.PagingFenceValue);
    }
    if (!NT_SUCCESS(status)) {
       const D3DKMT_FREEGPUVIRTUALADDRESS release = {
@@ -586,13 +611,7 @@ radv_wddm2_init_sparse_alias(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo 
    }
 
    /* One paging-queue wait covers both initial views, not one per zero chunk. */
-   const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
-      .hDevice = ws->device_h,
-      .ObjectCount = 1,
-      .ObjectHandleArray = &ws->paging_fence_h,
-      .FenceValueArray = &fence,
-   };
-   status = BC250_WDDM_CALL(&ws->host, WaitForSynchronizationObjectFromCpu, &wait);
+   status = radv_wddm2_wait_paging_fence_cpu(ws, fence);
    if (!NT_SUCCESS(status))
       return false;
    bo->base.va = high;
@@ -899,18 +918,9 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
       radv_wddm2_require_paging_fence(&paging_fence_value, make_resident.PagingFenceValue);
    }
 
-   const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
-      .hDevice = ws->device_h,
-      .ObjectCount = 1,
-      .ObjectHandleArray = &ws->paging_fence_h,
-      .FenceValueArray = &paging_fence_value,
-   };
-   status = BC250_WDDM_CALL(&ws->host, WaitForSynchronizationObjectFromCpu, &wait);
-   if (!NT_SUCCESS(status)) {
-      amdgpu_wddm_log("WaitForSynchronizationObjectFromCpu failed 0x%X\n", status);
-      result = radv_wddm2_allocation_error(ws, status);
-      goto error_va_alloc;
-   }
+   /* Defer waiting on the paging fence to GPU submit (WaitForSynchronizationObjectFromGpu)
+    * or CPU Lock2 / teardown, avoiding synchronous CPU stalls on every BO creation. */
+   radv_wddm2_note_paging_fence(ws, bo, paging_fence_value);
 
    if (ws->debug_all_bos)
       radv_winsys_bo_list_add(&ws->global_bo_list, &bo->base);
@@ -1240,18 +1250,8 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
    }
    radv_wddm2_require_paging_fence(&paging_fence_value, make_resident.PagingFenceValue);
 
-   /* Wait for both paging operations to complete */
-   const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
-      .hDevice = ws->device_h,
-      .ObjectCount = 1,
-      .ObjectHandleArray = &ws->paging_fence_h,
-      .FenceValueArray = &paging_fence_value,
-   };
-   status = BC250_WDDM_CALL(&ws->host, WaitForSynchronizationObjectFromCpu, &wait);
-   if (!NT_SUCCESS(status)) {
-      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      goto error_map;
-   }
+   /* Defer waiting on the paging fence to GPU submit or CPU Lock2 / teardown. */
+   radv_wddm2_note_paging_fence(ws, bo, paging_fence_value);
 
    free(pdata);
    radv_wddm2_bo_account(ws, bo, true);
@@ -1311,6 +1311,15 @@ radv_wddm2_bo_lock(struct radv_wddm2_bo *bo, void *fixed_addr, NTSTATUS *lock_st
    *lock_status = STATUS_SUCCESS;
    /* A borrowed allocation is mapped only when its import asked for it. */
    if (bo->borrowed && !bo->host_mappable) return NULL;
+
+   if (bo->paging_fence) {
+      status = radv_wddm2_wait_paging_fence_cpu(bo->ws, bo->paging_fence);
+      if (!NT_SUCCESS(status)) {
+         *lock_status = status;
+         return NULL;
+      }
+      bo->paging_fence = 0;
+   }
 
    if (bo->map && !fixed_addr)
       return bo->map;
@@ -1404,16 +1413,14 @@ radv_wddm2_bo_make_resident(struct radeon_winsys *_ws, struct radeon_winsys_bo *
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       }
 
-      const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
-         .hDevice = ws->device_h,
-         .ObjectCount = 1,
-         .ObjectHandleArray = &ws->paging_fence_h,
-         .FenceValueArray = &make_resident.PagingFenceValue,
-      };
-      status = BC250_WDDM_CALL(&ws->host, WaitForSynchronizationObjectFromCpu, &wait);
-      if (!NT_SUCCESS(status))
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      radv_wddm2_note_paging_fence(ws, bo, make_resident.PagingFenceValue);
    } else {
+      if (bo->paging_fence) {
+         status = radv_wddm2_wait_paging_fence_cpu(ws, bo->paging_fence);
+         if (!NT_SUCCESS(status))
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         bo->paging_fence = 0;
+      }
       D3DKMT_EVICT evict = {
          .hDevice = ws->device_h,
          .NumAllocations = 1,
@@ -1593,6 +1600,12 @@ radv_wddm2_bo_destroy_now_status(struct radv_wddm2_winsys *ws, struct radv_wddm2
       radv_wddm2_bo_account(ws, bo, false);
       radv_wddm2_bo_struct_free(ws, bo);
       return true;
+   }
+
+   if (bo->paging_fence) {
+      /* Ensure pending async map/residency on this BO has completed before freeing its VA/allocation. */
+      if (NT_SUCCESS(radv_wddm2_wait_paging_fence_cpu(ws, bo->paging_fence)))
+         bo->paging_fence = 0;
    }
 
    if (radv_wddm2_bo_owns_va(bo) && !bo->va_gone) {

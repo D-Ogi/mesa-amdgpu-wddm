@@ -144,6 +144,8 @@ struct radv_wddm2_winsys {
    uint32_t device_h;
    uint32_t paging_queue_h;
    uint32_t paging_fence_h;
+   const volatile uint64_t *paging_fence_cpu_va;
+   uint64_t paging_fence_target; /* atomic max paging fence pending GPU wait */
 
    /* Real zero backing for the low SMEM view, shared for the winsys lifetime. */
    struct {

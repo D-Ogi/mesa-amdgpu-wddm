@@ -63,6 +63,7 @@ struct radv_wddm2_bo {
    void *map;
    uint32_t handle;
    uint32_t resource_handle; /* nonzero for an opened shared WDDM resource */
+   uint64_t paging_fence;    /* pending map/residency fence on ws->paging_fence_h */
 
    struct radeon_bo_metadata md;
 

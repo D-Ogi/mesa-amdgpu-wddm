@@ -997,6 +997,7 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
       status = host->dispatch(host->userdata, BC250_HOST_CREATE_PAGING, &paging);
       create_paging_queue.hPagingQueue = paging.queue;
       create_paging_queue.hSyncObject = paging.sync;
+      create_paging_queue.FenceValueCPUVirtualAddress = paging.cpu_address;
       amdgpu_wddm_log("BC250 hosted paging create identity=%p queue=%x status=%08x\n", host->identity, paging.queue, status);
    } else {
       status = WDDM2_DISPATCH(CreatePagingQueue(&create_paging_queue));
@@ -1009,6 +1010,8 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
 
    ws->paging_queue_h = create_paging_queue.hPagingQueue;
    ws->paging_fence_h = create_paging_queue.hSyncObject;
+   ws->paging_fence_cpu_va = (const volatile uint64_t *)create_paging_queue.FenceValueCPUVirtualAddress;
+   ws->paging_fence_target = 0;
 
    /* R1-c: no VA heaps of our own any more. The OS places every range (radv_wddm2_winsys.h). */
    simple_mtx_init(&ws->null_prt.lock, mtx_plain);

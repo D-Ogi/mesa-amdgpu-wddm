@@ -214,6 +214,7 @@ static struct {
     * version 2 run the kernel signal, a host without GPU addresses), 1 a valid one, 2 one off its 8-byte
     * alignment, 3 one beyond 48 bits. */
    unsigned gpu_va_mode;
+   uint64_t paging_fence_value; /* returned by MapGpuVirtualAddress / MakeResident when nonzero */
    const struct radv_wddm2_queue *watch[4];
    unsigned n_watch;
    struct gpu_write writes[MAX_WRITES];
@@ -706,13 +707,13 @@ fake_dispatch(void *userdata, uint32_t op, void *arg)
          m->VirtualAddress = h.next_va;
          h.next_va += align64(m->SizeInPages * 4096ull, 65536);
       }
-      m->PagingFenceValue = 0;
+      m->PagingFenceValue = h.paging_fence_value;
       record(op, 0, 0, m->VirtualAddress, NULL);
       return 0;
    }
    case BC250_HOST_MakeResident: {
       D3DDDI_MAKERESIDENT *r = arg;
-      r->PagingFenceValue = 0;
+      r->PagingFenceValue = h.paging_fence_value;
       record(op, 0, 0, 0, NULL);
       return 0;
    }
@@ -3021,7 +3022,7 @@ static void
 test_allocation_status(void)
 {
    const uint32_t ops[] = {BC250_HOST_CreateAllocation2, BC250_HOST_MapGpuVirtualAddress,
-                          BC250_HOST_MakeResident, BC250_HOST_WaitForSynchronizationObjectFromCpu};
+                          BC250_HOST_MakeResident};
    const int32_t statuses[] = {STATUS_DEVICE_REMOVED, STATUS_NO_MEMORY, HOST_FAIL};
    for (unsigned op = 0; op < ARRAY_SIZE(ops); op++) {
       for (unsigned st = 0; st < ARRAY_SIZE(statuses); st++) {
@@ -3547,6 +3548,94 @@ test_cs_domain(void)
    contract();
    radv_wddm2_deferred_finish(ws);
    radv_wddm2_bo_pool_finish(ws);
+   free(ws);
+}
+
+static void
+test_cs_needs_cpu_read(void)
+{
+   clear_deferred_env();
+   struct radv_wddm2_winsys *ws = make_ws();
+   check(ws->base.cs_needs_cpu_read != NULL, "cs_needs_cpu_read hook is populated");
+   check(!ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_GFX, false),
+         "primary GFX CS stays in BD-226 VRAM/USWC when gather_copy is off");
+   check(ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_COMPUTE, false),
+         "primary COMPUTE CS avoids USWC readback via cached WB GTT");
+   ws->bc250_gather_copy = true;
+   check(ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_GFX, false),
+         "primary GFX CS avoids USWC readback when bc250_gather_copy is on");
+   ws->bc250 = false;
+   check(!ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_COMPUTE, false),
+         "non-bc250 winsys does not force cached GTT");
+   contract();
+   radv_wddm2_deferred_finish(ws);
+   radv_wddm2_bo_pool_finish(ws);
+   free(ws);
+}
+
+static void
+test_async_paging_fence(void)
+{
+   void *const cookie = (void *)(uintptr_t)0xA1;
+   clear_deferred_env();
+   struct radv_wddm2_winsys *ws = make_ws();
+   volatile uint64_t paging_completed = 0;
+   ws->paging_fence_cpu_va = &paging_completed;
+   struct radeon_winsys_ctx *ctx = new_ctx(ws);
+   bind(ws, ctx, cookie);
+
+   /* Creating a BO with a pending paging fence must NOT block CPU on WaitForSynchronizationObjectFromCpu. */
+   h.paging_fence_value = 7;
+   const unsigned m0 = h.n_ev;
+   struct radeon_winsys_bo *bo = sized_bo(ws, 65536, RADEON_FLAG_NO_CPU_ACCESS, 0);
+   check(count_op(m0, BC250_HOST_WaitForSynchronizationObjectFromCpu) == 0,
+         "BO create defers pending paging fence off CPU");
+   check(p_atomic_read(&ws->paging_fence_target) == 7, "winsys tracks pending paging fence target 7");
+
+   /* First submit while paging_completed < 7 emits ONE GPU wait on PAGING_FENCE_H == 7 before SubmitCommand. */
+   const unsigned m1 = h.n_ev;
+   check(submit_one(ws, ctx) == VK_SUCCESS, "first submit orders behind paging fence");
+   const int w1 = find_naming(m1, BC250_HOST_WaitForSynchronizationObjectFromGpu, PAGING_FENCE_H);
+   const int s1 = find_op(m1, BC250_HOST_SubmitCommand, 0);
+   check(w1 >= 0 && w1 < s1 && event_names(w1, PAGING_FENCE_H, 7),
+         "first submit waits on PAGING_FENCE_H=7 on GPU before SubmitCommand");
+
+   /* Second submit with no newer paging fence skips the GPU wait entirely. */
+   const unsigned m2 = h.n_ev;
+   check(submit_one(ws, ctx) == VK_SUCCESS, "second submit succeeds");
+   check(find_naming(m2, BC250_HOST_WaitForSynchronizationObjectFromGpu, PAGING_FENCE_H) < 0,
+         "second submit skips redundant GPU paging wait");
+
+   /* New BO with fence 11, then CPU VA advances to 11 before submit: zero GPU wait emitted! */
+   h.paging_fence_value = 11;
+   struct radeon_winsys_bo *bo2 = sized_bo(ws, 65536, RADEON_FLAG_CPU_ACCESS, 0);
+   paging_completed = 11;
+   const unsigned m3 = h.n_ev;
+   check(submit_one(ws, ctx) == VK_SUCCESS, "submit after CPU VA retired skips GPU wait");
+   check(find_naming(m3, BC250_HOST_WaitForSynchronizationObjectFromGpu, PAGING_FENCE_H) < 0,
+         "retired paging fence CPU VA avoids GPU wait kernel call");
+
+   /* CPU Lock2 on a BO whose paging fence is NOT yet retired waits on CPU before Lock2. */
+   h.paging_fence_value = 15;
+   struct radeon_winsys_bo *bo3 = sized_bo(ws, 65536, RADEON_FLAG_CPU_ACCESS, 0);
+   const unsigned m4 = h.n_ev;
+   void *ptr = ws->base.buffer_map(&ws->base, bo3, false, NULL);
+   check(ptr != NULL, "Lock2 succeeds after CPU paging wait");
+   const int cpuw = find_op(m4, BC250_HOST_WaitForSynchronizationObjectFromCpu, 0);
+   const int lockop = find_op(m4, BC250_HOST_Lock2, 0);
+   check(cpuw >= 0 && lockop > cpuw, "Lock2 waits on pending paging fence on CPU before Lock2");
+   ws->base.buffer_unmap(&ws->base, bo3, false);
+
+   h.paging_fence_value = 0;
+   paging_completed = 15;
+   ws->base.buffer_destroy(&ws->base, bo3);
+   ws->base.buffer_destroy(&ws->base, bo2);
+   ws->base.buffer_destroy(&ws->base, bo);
+   check(unbind(ws, ctx, cookie) == VK_SUCCESS, "unbind cleanly");
+   ws->base.ctx_destroy(ctx);
+   radv_wddm2_deferred_finish(ws);
+   radv_wddm2_bo_pool_finish(ws);
+   contract();
    free(ws);
 }
 
@@ -8753,6 +8842,8 @@ static const struct {
    {"cs_vram_cleanup_held", test_cs_vram_cleanup_held},
    {"cs_vram_caller", test_cs_vram_caller},
    {"cs_domain", test_cs_domain},
+   {"cs_needs_cpu_read", test_cs_needs_cpu_read},
+   {"async_paging_fence", test_async_paging_fence},
    {"deferred_removed", test_deferred_removed},
    {"deferred_teardown", test_deferred_teardown},
    {"deferred_witness", test_deferred_witness},

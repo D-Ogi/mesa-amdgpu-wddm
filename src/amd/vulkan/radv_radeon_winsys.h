@@ -517,6 +517,7 @@ struct radeon_winsys {
    int (*ctx_set_pstate)(struct radeon_winsys_ctx *ctx, uint32_t pstate, uint64_t timeout);
 
    enum radeon_bo_domain (*cs_domain)(const struct radeon_winsys *ws);
+   bool (*cs_needs_cpu_read)(const struct radeon_winsys *ws, enum amd_ip_type ip_type, bool is_secondary);
 
    struct ac_cmdbuf *(*cs_create)(struct radeon_winsys *ws, enum amd_ip_type amd_ip_type, bool is_secondary);
 

@@ -134,9 +134,12 @@ radv_winsys_cs_bo_create(struct radv_winsys_cs *cs, uint32_t ib_size)
 {
    struct radeon_info *info = cs->ws->query_info(cs->ws);
 
-   /* Avoid memcpy from VRAM when a secondary cmdbuf can't always rely on IB2. */
+   /* Avoid memcpy from USWC VRAM/GTT when a command buffer will be read back by the CPU
+    * (secondary cmdbufs without IB2 or single-IB gather-copied streams). */
    const bool can_always_use_ib2 = info->gfx_level >= GFX8 && cs->hw_ip == AMD_IP_GFX;
-   const bool avoid_vram = cs->is_secondary && !can_always_use_ib2;
+   const bool avoid_vram =
+      (cs->is_secondary && !can_always_use_ib2) ||
+      (cs->ws->cs_needs_cpu_read && cs->ws->cs_needs_cpu_read(cs->ws, cs->hw_ip, cs->is_secondary));
    const enum radeon_bo_domain domain = avoid_vram ? RADEON_DOMAIN_GTT : cs->ws->cs_domain(cs->ws);
    const enum radeon_bo_flag gtt_wc_flag = avoid_vram ? 0 : RADEON_FLAG_GTT_WC;
    /* Bypass GL2 because command buffers are read only once and it's better for latency.

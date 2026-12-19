@@ -96,6 +96,8 @@ struct radv_wddm2_queue {
     * the engine's internal queue. */
    bool bc250_queue_context;
    void *bc250_queue_cookie;
+   /* Largest ws->paging_fence_target this queue has already observed retired or waited on via GPU. */
+   uint64_t synced_paging_fence;
 };
 
 struct radv_wddm2_ctx {

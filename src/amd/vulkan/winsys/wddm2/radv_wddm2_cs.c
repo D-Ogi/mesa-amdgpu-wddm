@@ -1054,6 +1054,17 @@ radv_wddm2_cs_domain(const struct radeon_winsys *_ws)
    return vram ? RADEON_DOMAIN_VRAM : RADEON_DOMAIN_GTT;
 }
 
+static bool
+radv_wddm2_cs_needs_cpu_read(const struct radeon_winsys *_ws, enum amd_ip_type ip_type, UNUSED bool is_secondary)
+{
+   const struct radv_wddm2_winsys *ws = radv_wddm2_winsys((struct radeon_winsys *)_ws);
+   if (!ws->bc250)
+      return false;
+   /* Single-IB BC2S gather-copies every AMD_IP_COMPUTE CS (and every CS when bc250_gather_copy is set).
+    * Place those command buffers in cached WB GTT instead of USWC VRAM/GTT to eliminate uncached CPU readbacks. */
+   return ws->bc250_gather_copy || ip_type == AMD_IP_COMPUTE;
+}
+
 static struct ac_cmdbuf *
 radv_wddm2_cs_create(struct radeon_winsys *rws, enum amd_ip_type ip_type, bool is_secondary)
 {
@@ -2656,9 +2667,24 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
          return VK_ERROR_DEVICE_LOST;
    }
 
-   if (wait_count > 0) {
-      STACK_ARRAY(D3DKMT_HANDLE, handles, wait_count);
-      STACK_ARRAY(uint64_t, values, wait_count);
+   const uint64_t paging_target = p_atomic_read(&ws->paging_fence_target);
+   bool need_paging_wait = false;
+   if (ws->paging_fence_h && paging_target > queue->synced_paging_fence) {
+      if (ws->paging_fence_cpu_va) {
+         const uint64_t seen = p_atomic_read(ws->paging_fence_cpu_va);
+         if (seen != UINT64_MAX && seen >= paging_target)
+            queue->synced_paging_fence = seen;
+         else
+            need_paging_wait = true;
+      } else {
+         need_paging_wait = true;
+      }
+   }
+
+   if (wait_count > 0 || need_paging_wait) {
+      const uint32_t max_waits = wait_count + (need_paging_wait ? 1u : 0u);
+      STACK_ARRAY(D3DKMT_HANDLE, handles, max_waits);
+      STACK_ARRAY(uint64_t, values, max_waits);
 
       /* BC250_SUBMIT_COALESCE: a wait whose value the fence's CPU mapping already shows needs no GPU
        * wait. The value of a monitored fence of this winsys only grows (a timeline: no reset, and a CPU
@@ -2678,10 +2704,16 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
          values[count] = waits[i].wait_value;
          count++;
       }
-      if (ws->bc250) {
+      if (need_paging_wait) {
+         handles[count] = ws->paging_fence_h;
+         values[count] = paging_target;
+         count++;
+      }
+      if (ws->bc250 && wait_count > 0) {
+         const uint32_t app_kept = count - (need_paging_wait ? 1u : 0u);
          p_atomic_add(&ws->submit_stats.wait_objects, (uint64_t)wait_count);
-         if (count < wait_count)
-            p_atomic_add(&ws->submit_stats.wait_dropped, (uint64_t)(wait_count - count));
+         if (app_kept < wait_count)
+            p_atomic_add(&ws->submit_stats.wait_dropped, (uint64_t)(wait_count - app_kept));
          p_atomic_inc(count ? &ws->submit_stats.wait_calls : &ws->submit_stats.wait_skipped);
       }
 
@@ -2709,9 +2741,11 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
 
       if (!NT_SUCCESS(status)) {
          amdgpu_wddm_log("bc250: GPU wait refused: NTSTATUS=0x%X, %u fences, ip %u\n", (unsigned)status,
-                         wait_count, (unsigned)submit->ip_type);
+                         count, (unsigned)submit->ip_type);
          return VK_ERROR_DEVICE_LOST;
       }
+      if (need_paging_wait)
+         queue->synced_paging_fence = paging_target;
    }
 
    bool merge_progress = false;
@@ -3004,6 +3038,7 @@ radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
    }
    ws->base.ctx_wait_idle = radv_wddm2_ctx_wait_idle;
    ws->base.cs_domain = radv_wddm2_cs_domain;
+   ws->base.cs_needs_cpu_read = radv_wddm2_cs_needs_cpu_read;
    ws->base.cs_create = radv_wddm2_cs_create;
    ws->base.cs_finalize = radv_wddm2_cs_finalize;
    ws->base.cs_reset = radv_wddm2_cs_reset;
