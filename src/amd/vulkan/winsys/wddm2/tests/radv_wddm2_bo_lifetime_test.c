@@ -108,10 +108,10 @@
 #undef VK_USE_PLATFORM_XLIB_KHR
 #undef VK_USE_PLATFORM_XLIB_XRANDR_EXT
 
+#include "winsys/common/radv_winsys_cs.h"
 #include "winsys/wddm2/radv_wddm2_bo.h"
 #include "winsys/wddm2/radv_wddm2_cs.h"
 #include "winsys/wddm2/radv_wddm2_winsys.h"
-#include "winsys/common/radv_winsys_cs.h"
 #include "vk_wddm2_monitored_fence.h"
 #include "util/bc250_host_bootstrap.h"
 #include "util/macros.h"

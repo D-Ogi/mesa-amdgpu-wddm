@@ -946,9 +946,11 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
    ws->adapter_h = open_adapter.hAdapter;
 
    status = radv_wddm2_fill_gpu_info(ws, adapter_info, !BITSET_TEST(debug_flags, RADV_DEBUG_NO_CACHE_COMPAT));
-   /* Per-IP IB chaining is decided in radv_wddm2_ip_chain_ib(): on BC-250, GFX keeps chaining off
-    * for IB2 gather packing while COMPUTE keeps MEC IB1 chaining enabled unless RADV_DEBUG=noibchaining
-    * cleared ws->chain_ib above (BD-577). Skipping the gfx-init IB is inline_gfx_preamble, below. */
+   /* Per-IP IB chaining is decided in radv_wddm2_ip_chain_ib(): on BC-250, COMPUTE keeps MEC IB1
+    * chaining enabled unless RADV_DEBUG=noibchaining cleared ws->chain_ib (BD-577), and GFX enables
+    * IB1 chaining whenever native multi-IB BC2S submission is active without gather-copy or an IB
+    * dword cap (falling back to non-chained IB2 gather packing otherwise). Skipping the gfx-init IB
+    * is inline_gfx_preamble, below. */
    if (!NT_SUCCESS(status)) {
       amdgpu_wddm_log("Can't fill info for luid %X%X\n", adapter_info->adapter_luid.LowPart, adapter_info->adapter_luid.HighPart);
       result = VK_ERROR_INITIALIZATION_FAILED;

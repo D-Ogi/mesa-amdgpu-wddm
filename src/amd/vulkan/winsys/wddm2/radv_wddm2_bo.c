@@ -3527,6 +3527,11 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
    witness = radv_wddm2_knob("BC250_DEFERRED_WITNESS", &witness_from);
    cap = radv_wddm2_knob("BC250_DEFERRED_CAP_MB", &cap_from);
    log_path = radv_wddm2_knob("BC250_DEFERRED_LOG", &log_from);
+   ws->deferred.witness = ws->bc250 && !(witness && !strcmp(witness, "0"));
+#else
+   /* Release builds disable the per-CS deferred-destruction witness BO set to avoid per-draw
+    * _mesa_set hashing and allocation; scan-out primaries are tracked inline on radv_wddm2_cs. */
+   ws->deferred.witness = false;
 #endif
    if (bc250_host_policy_has(policy, BC250_HOST_POLICY_HAS_DEFERRED_DESTROY)) {
       ws->deferred.enabled = ws->bc250 && policy->deferred_destroy != 0;
@@ -3534,7 +3539,6 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
    } else {
       ws->deferred.enabled = ws->bc250 && !(destroy && !strcmp(destroy, "0"));
    }
-   ws->deferred.witness = ws->bc250 && !(witness && !strcmp(witness, "0"));
    /* 512 MiB by default: the line above which the held bytes are worth a line. R7: a cap never forces a
     * release; it only reports. Under R v2 the held BOs are the ones with a range of their own, so this
     * figure is a sign of a sparse or capture-replay workload whose queues are behind, not of memory the

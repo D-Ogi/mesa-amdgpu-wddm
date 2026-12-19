@@ -34,11 +34,11 @@
 #undef VK_USE_PLATFORM_XLIB_KHR
 #undef VK_USE_PLATFORM_XLIB_XRANDR_EXT
 
+#include "winsys/common/radv_winsys_cs.h"
 #include "winsys/wddm2/radv_wddm2_bc250.h"
 #include "winsys/wddm2/radv_wddm2_bo.h"
 #include "winsys/wddm2/radv_wddm2_cs.h"
 #include "winsys/wddm2/radv_wddm2_winsys.h"
-#include "winsys/common/radv_winsys_cs.h"
 #include "vk_wddm2_monitored_fence.h"
 #include "util/bc250_host_bootstrap.h"
 #include "radv_host_import.h"
@@ -5685,6 +5685,7 @@ test_cs_add_buffer(void)
    unsigned stamped = 0;
    for (unsigned i = 0; i < NB; i++)
       stamped += bos[i].last_use_serial == 1 && bos[i].last_use_value == 5;
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
    check(stamped == NB && !stale, "%u of %u BOs added, repeated and colliding are stamped", stamped, NB);
 
    /* A reset empties the set and the cache: only the BOs added after it are named. The first eight were in the
@@ -5703,6 +5704,12 @@ test_cs_add_buffer(void)
    }
    check(renamed == 9 && kept == NB - 9, "after a reset: the %u BOs added again are stamped, %u others keep "
                                          "their value (expected 9 and %u)", renamed, kept, NB - 9);
+#else
+   check(!ws->deferred.witness && !((struct radv_wddm2_cs *)cs)->buffers && !((struct radv_wddm2_cs *)cs)->recent &&
+            stamped == 0 && !stale,
+         "release flavour skips per-CS BO set and recent cache (%u stamped)", stamped);
+   ws->base.cs_reset(cs);
+#endif
 
    /* The cost of a repeated add: eight BOs bound in turn, as a draw loop rebinds its vertex and index buffers. */
    LARGE_INTEGER frequency, t0, t1;
@@ -6446,8 +6453,13 @@ test_flavour_defaults(void)
    struct radv_wddm2_winsys *ws = make_ib_ws();
    for (unsigned i = 0; i < ARRAY_SIZE(knobs); i++)
       _putenv_s(knobs[i][0], "");
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
    check(ws->deferred.enabled && ws->deferred.witness && ws->deferred.cap_bytes == 512ull << 20,
          "%s: deferred destruction on, its witness on, a 512 MiB cap", how);
+#else
+   check(ws->deferred.enabled && !ws->deferred.witness && ws->deferred.cap_bytes == 512ull << 20,
+         "%s: deferred destruction on, its witness off, a 512 MiB cap", how);
+#endif
    check(ws->summary.interval_ns == 30ull * 1000000000ull && ws->summary.next_ns, "%s: a summary every 30 s", how);
    check(ws->bc250_merge_signals && ws->bc250_drop_waits, "%s: coalescing on", how);
    check(ws->bc250_gather_slots == BC250_GATHER_SLOTS_DEFAULT, "%s: %u gather slots", how, ws->bc250_gather_slots);
@@ -6669,8 +6681,17 @@ ib1_at(const struct radv_wddm2_queue *q, uint64_t va)
 struct fake_cs_n {
    struct radv_winsys_cs cs;
    struct set *buffers;
+   uint32_t written_primaries[RADV_WDDM2_CS_MAX_PRIMARIES];
+   uint8_t num_written_primaries;
+   struct radv_wddm2_bo **recent;
    struct radv_winsys_ib ib[8];
 };
+_Static_assert(offsetof(struct fake_cs_n, buffers) == offsetof(struct radv_wddm2_cs, buffers),
+               "fake_cs_n::buffers matches radv_wddm2_cs");
+_Static_assert(offsetof(struct fake_cs_n, written_primaries) == offsetof(struct radv_wddm2_cs, written_primaries),
+               "fake_cs_n::written_primaries matches radv_wddm2_cs");
+_Static_assert(offsetof(struct fake_cs_n, num_written_primaries) == offsetof(struct radv_wddm2_cs, num_written_primaries),
+               "fake_cs_n::num_written_primaries matches radv_wddm2_cs");
 
 /* count IBs of cdw[i] dwords, one after the other from the start of bo. */
 static struct ac_cmdbuf *
@@ -8495,7 +8516,11 @@ test_compute_chain_witness_primaries(void)
 {
    struct radv_wddm2_winsys *ws = make_compute_dgc_ws(true);
    h.gpu_va_mode = 1;
-   check(ws->deferred.witness, "deferred-destroy witness is enabled");
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+   check(ws->deferred.witness, "lab flavour: deferred-destroy witness is enabled");
+#else
+   check(!ws->deferred.witness, "release flavour: deferred-destroy witness is disabled");
+#endif
    struct radeon_winsys_ctx *c = device_ctx(ws);
    struct radv_wddm2_queue *q = compute(c);
    watch(q);
@@ -8531,10 +8556,15 @@ test_compute_chain_witness_primaries(void)
    struct radv_wddm2_bo *b_ib_bo = radv_wddm2_bo(radv_winsys_cs(cb_b)->ib_buffers[0].bo);
    check(res == VK_SUCCESS && submits == 2 && val == 1 && serial != 0,
          "chained [cb_a -> cb_b] submitted in 2 parts (res=%d submits=%u)", res, submits);
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
    check(tbo->last_use_serial == serial && tbo->last_use_value == val &&
             b_ib_bo->last_use_serial == serial && b_ib_bo->last_use_value == val,
          "witness stamps target_bo and cb_b IB BO through chained_to (serial=%u/%u val=%" PRIu64 "/%" PRIu64 ")",
          tbo->last_use_serial, serial, tbo->last_use_value, val);
+#else
+   check(!tbo->last_use_serial && !b_ib_bo->last_use_serial,
+         "release flavour skips per-BO witness stamping on chained_to targets");
+#endif
    check(!h.ev[first].primaries && h.ev[second].primaries == 1 && h.submit_num_primaries == 1 &&
             h.submit_primaries[0] == primary->handle,
          "WrittenPrimaries collects host_primary from chained_to target cb_b on final part");
@@ -8917,16 +8947,19 @@ test_bc250_multi_ib_submit(void)
    q->bc250_progress_va = saved_va;
    retire(q->bc250_progress.handle, q->bc250_progress.wait_value);
 
-   /* (d) Exact 15 user IBs + GPU progress fits natively (num_ibs == 16); 16 + GPU progress falls back (num_ibs == 1). */
+   /* (d) Exact 15 user IBs + GPU progress fits in 1 native BC2S batch (num_ibs == 16);
+    *     16 user IBs + GPU progress chunks into 2 native BC2S batches (16 user IBs, then 1 progress tail). */
    check(submit(ws, c, 15, cs16, 0, NULL, 0, NULL) == VK_SUCCESS && h.submit_blob.num_ibs == 16u &&
             h.submit_blob.size == 40u + 16u * 32u,
          "15 user IBs + GPU progress fits natively in exactly 16 BC2S entries");
    check(gpu_run(1) == 1 && fence_value(q->bc250_progress.handle) == q->bc250_progress.wait_value,
          "15+progress multi-IB advances GPU progress fence");
-   check(submit(ws, c, 16, cs16, 0, NULL, 0, NULL) == VK_SUCCESS && h.submit_blob.num_ibs == 1u,
-         "16 user IBs + GPU progress (17 > 16) falls back cleanly to single gather IB1");
+   mark = h.n_ev;
+   check(submit(ws, c, 16, cs16, 0, NULL, 0, NULL) == VK_SUCCESS &&
+            count_op(mark, BC250_HOST_SubmitCommand) == 2 && h.submit_blob.num_ibs == 1u,
+         "16 user IBs + GPU progress (17 > 16) chunks cleanly into 2 native BC2S batches");
    check(gpu_run(1) == 1 && fence_value(q->bc250_progress.handle) == q->bc250_progress.wait_value,
-         "16+progress gather fallback advances GPU progress fence");
+         "16+progress multi-batch native multi-IB advances GPU progress fence");
 
    /* (e) Zero-length IB skipping, all-empty with/without GPU progress, and bc250_gather_copy / cap fallbacks. */
    struct fake_cs fe0, fe1, fe2;
@@ -9129,8 +9162,10 @@ test_inline_written_primaries(void)
 
    struct radeon_winsys_ctx *ctx = new_ctx(ws);
    void *const cookie = (void *)(uintptr_t)0x9999;
+   h.gpu_va_mode = 1;
    check(ctx != NULL, "ctx created");
    check(bind(ws, ctx, cookie) == VK_SUCCESS, "ctx bound");
+   watch(gfx(ctx));
 
    h.submit_num_primaries = 0;
    memset(h.submit_primaries, 0, sizeof(h.submit_primaries));
@@ -9159,9 +9194,148 @@ test_inline_written_primaries(void)
    check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == RADV_WDDM2_CS_MAX_PRIMARIES,
          "inline written_primaries saturates cleanly at %u", RADV_WDDM2_CS_MAX_PRIMARIES);
 
+   /* Perf Wave 2: GFX CHAIN=1 multi-chunk primary (cs_grow) + multi-chunk secondary (allow_ib2 true/false)
+    * + inter-CS cs_chain(cb_a, cb_b) with cs->buffers == NULL, plus > 15 simultaneous-use multi-chunk GFX CSs
+    * under bc250_gather_slots == 8 with continue_preamble_cs and R3 marker refusal. */
+   ws->chain_ib = true;
+   ws->gpu_info.can_chain_ib2 = true;
+   ws->bc250_gather_slots = 8;
+
+   struct ac_cmdbuf *gfx_a = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *gfx_b = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *sec_ib2 = ws->base.cs_create(&ws->base, AMD_IP_GFX, true);
+   struct ac_cmdbuf *sec_copy = ws->base.cs_create(&ws->base, AMD_IP_GFX, true);
+   check(gfx_a && gfx_b && sec_ib2 && sec_copy &&
+            radv_winsys_cs(gfx_a)->chain_ib && radv_winsys_cs(sec_ib2)->chain_ib &&
+            ((struct radv_wddm2_cs *)gfx_a)->buffers == NULL,
+         "GFX CHAIN=1 creates chained primary/secondary CSs with cs->buffers == NULL");
+
+   struct radv_wddm2_bo p_sec_ib2 = {0}, p_sec_copy = {0}, p_chain_b = {0};
+   p_sec_ib2.base.handle = 0x7001u;
+   p_sec_ib2.host_primary = true;
+   p_sec_copy.base.handle = 0x7002u;
+   p_sec_copy.host_primary = true;
+   p_chain_b.base.handle = 0x7003u;
+   p_chain_b.host_primary = true;
+
+   /* Multi-chunk secondary with allow_ib2 == true and multi-chunk secondary with allow_ib2 == false. */
+   emit_nop_pads(sec_ib2, 8);
+   ws->base.cs_grow(sec_ib2, 8);
+   emit_nop_pads(sec_ib2, 8);
+   ws->base.cs_add_buffer(sec_ib2, &p_sec_ib2.base);
+   check(ws->base.cs_finalize(sec_ib2) == VK_SUCCESS && radv_winsys_cs(sec_ib2)->num_ib_buffers >= 2,
+         "multi-chunk GFX CHAIN=1 secondary (allow_ib2=true) finalized");
+
+   emit_nop_pads(sec_copy, 8);
+   ws->base.cs_grow(sec_copy, 8);
+   emit_nop_pads(sec_copy, 8);
+   ws->base.cs_add_buffer(sec_copy, &p_sec_copy.base);
+   check(ws->base.cs_finalize(sec_copy) == VK_SUCCESS && radv_winsys_cs(sec_copy)->num_ib_buffers >= 2,
+         "multi-chunk GFX CHAIN=1 secondary (allow_ib2=false) finalized");
+
+   emit_nop_pads(gfx_a, 8);
+   ws->base.cs_grow(gfx_a, 8);
+   emit_nop_pads(gfx_a, 8);
+   ws->base.cs_execute_secondary(gfx_a, sec_ib2, true);
+   ws->base.cs_execute_secondary(gfx_a, sec_copy, false);
+   check(ws->base.cs_finalize(gfx_a) == VK_SUCCESS && radv_winsys_cs(gfx_a)->num_ib_buffers >= 2 &&
+            radv_winsys_cs(gfx_a)->ib_buffers[0].chains_out,
+         "multi-chunk GFX CHAIN=1 primary chains out across cs_grow");
+
+   emit_nop_pads(gfx_b, 8);
+   ws->base.cs_add_buffer(gfx_b, &p_chain_b.base);
+   check(ws->base.cs_finalize(gfx_b) == VK_SUCCESS, "chained target gfx_b finalized");
+   check(ws->base.cs_chain(gfx_a, gfx_b, false), "gfx_a chained to gfx_b");
+
+   h.submit_num_primaries = 0;
+   memset(h.submit_primaries, 0, sizeof(h.submit_primaries));
+   struct ac_cmdbuf *chain_arr[1] = {gfx_a};
+   check(submit_ip(ws, ctx, AMD_IP_GFX, 1, chain_arr, 0, NULL, 0, NULL) == VK_SUCCESS,
+         "GFX CHAIN=1 multi-chunk + inter-CS chained submit succeeds");
+   check(h.submit_num_primaries == 3 &&
+            h.submit_primaries[0] == 0x7001u &&
+            h.submit_primaries[1] == 0x7002u &&
+            h.submit_primaries[2] == 0x7003u,
+         "GFX CHAIN=1 WrittenPrimaries collects sec_ib2, sec_copy and chained_to gfx_b (%u)",
+         h.submit_num_primaries);
+   ws->base.cs_unchain(gfx_a);
+
+   /* 20 simultaneous-use multi-chunk GFX CSs (> 15, chains_out == true) + continue_preamble + gpu_progress + markers
+    * under bc250_gather_slots == 8: must batch natively into 2 BC2S submits without VK_ERROR_DEVICE_LOST! */
+   struct ac_cmdbuf *sim20[20];
+   for (unsigned s = 0; s < 20; s++) {
+      sim20[s] = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+      emit_nop_pads(sim20[s], 8);
+      ws->base.cs_grow(sim20[s], 8);
+      emit_nop_pads(sim20[s], 8);
+      if (s == 19)
+         ws->base.cs_add_buffer(sim20[s], &p1.base);
+      check(ws->base.cs_finalize(sim20[s]) == VK_SUCCESS && radv_winsys_cs(sim20[s])->ib_buffers[0].chains_out,
+            "sim20[%u] multi-chunk GFX chains_out", s);
+   }
+   struct ac_cmdbuf *cont_pre = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   emit_nop_pads(cont_pre, 8);
+   check(ws->base.cs_finalize(cont_pre) == VK_SUCCESS, "continue_preamble finalized");
+
+   uint32_t mb_seq = 1u;
+   struct radv_winsys_submit_markers mb_mk = {
+      .history_bo = NULL,
+      .marker_log_type = 0u,
+      .history_header_seq = &mb_seq,
+   };
+   struct radv_winsys_submit_info mb_info = {
+      .ip_type = AMD_IP_GFX,
+      .cs_array = sim20,
+      .cs_count = 20,
+      .continue_preamble_cs = &cont_pre,
+      .continue_preamble_count = 1,
+      .bc250_markers = &mb_mk,
+   };
+   /* (1) 20 simultaneous-use multi-chunk GFX CSs without continue_preamble -> exact 2 submits (16 + 5). */
+   struct radv_winsys_submit_info mb2_info = {
+      .ip_type = AMD_IP_GFX,
+      .cs_array = sim20,
+      .cs_count = 20,
+      .bc250_markers = &mb_mk,
+   };
+   const uint64_t ref0 = ws->submit_stats.markers_refused;
+   const unsigned mb2_mark = h.n_ev;
+   h.submit_num_primaries = 0;
+   memset(h.submit_primaries, 0, sizeof(h.submit_primaries));
+   check(ws->base.cs_submit(ctx, &mb2_info, 0, NULL, 0, NULL) == VK_SUCCESS,
+         "20 multi-chunk chains_out GFX CSs + gpu_progress succeeds under 8 gather slots");
+   int mb2_first = -1, mb2_second = -1;
+   const unsigned mb2_submits = two_submits(mb2_mark, &mb2_first, &mb2_second);
+   /* Batch 0: 16 user IBs. Batch 1: 4 user IBs + 1 progress tail = 5 IBs. */
+   check(mb2_submits == 2 && h.submit_blob.num_ibs == 5u &&
+            !h.ev[mb2_first].primaries && h.ev[mb2_second].primaries == 1 &&
+            h.submit_num_primaries == 1 && h.submit_primaries[0] == 0x5001u &&
+            ws->submit_stats.markers_refused == ref0 + 1u,
+         "20-CS multi-IB batches into 2 submits (final=5 IBs, primaries final-only, R3 marker refused)");
+
+   /* (2) Same 20 CSs with continue_preamble (20 + 19 = 39 collected IBs) -> 3 submits (16, 1+15, 1+8+1=10). */
+   const uint64_t ref1 = ws->submit_stats.markers_refused;
+   const unsigned mb_mark = h.n_ev;
+   h.submit_num_primaries = 0;
+   memset(h.submit_primaries, 0, sizeof(h.submit_primaries));
+   check(ws->base.cs_submit(ctx, &mb_info, 0, NULL, 0, NULL) == VK_SUCCESS,
+         "20 multi-chunk chains_out GFX CSs + continue_preamble + gpu_progress succeeds under 8 gather slots");
+   const unsigned mb_submits = count_op(mb_mark, BC250_HOST_SubmitCommand);
+   check(mb_submits == 3 && h.submit_blob.num_ibs == 10u &&
+            h.submit_num_primaries == 1 && h.submit_primaries[0] == 0x5001u &&
+            ws->submit_stats.markers_refused == ref1 + 1u,
+         "20-CS + continue_preamble multi-IB batches into 3 submits (final=10 IBs, primaries final-only, R3 refused)");
+
    check(ws->base.ctx_wait_idle(ctx, AMD_IP_GFX, 0), "queue idle");
    check(unbind(ws, ctx, cookie) == VK_SUCCESS, "ctx unbound");
    ws->base.ctx_destroy(ctx);
+   ws->base.cs_destroy(cont_pre);
+   for (unsigned s = 0; s < 20; s++)
+      ws->base.cs_destroy(sim20[s]);
+   ws->base.cs_destroy(sec_copy);
+   ws->base.cs_destroy(sec_ib2);
+   ws->base.cs_destroy(gfx_b);
+   ws->base.cs_destroy(gfx_a);
    ws->base.cs_destroy(merge_cs);
    ws->base.cs_destroy(secondary_cs);
    ws->base.cs_destroy(primary_cs);

@@ -25,6 +25,7 @@
  * IN THE SOFTWARE.
  */
 
+#include "radv_winsys_cs.h"
 #include "radv_wddm2_cs.h"
 #include "sid.h"
 #include "radv_wddm2_bc250.h"
@@ -32,7 +33,6 @@
 #include "radv_wddm2_bo.h"
 #include "radv_wddm2_cs_placement.h"
 #include "radv_wddm2_winsys_public.h"
-#include "radv_winsys_cs.h"
 #include "vk_async_event.h"
 #include "vk_util.h"
 #include "vk_wddm2_monitored_fence.h"
@@ -1032,7 +1032,8 @@ radv_wddm2_cs_add_primary(struct radv_wddm2_cs *cs, uint32_t handle)
 static inline void
 radv_wddm2_cs_merge_primaries(struct radv_wddm2_cs *dst, const struct radv_wddm2_cs *src)
 {
-   for (unsigned i = 0; i < src->num_written_primaries; i++)
+   const unsigned n_prim = MIN2((unsigned)src->num_written_primaries, RADV_WDDM2_CS_MAX_PRIMARIES);
+   for (unsigned i = 0; i < n_prim; i++)
       radv_wddm2_cs_add_primary(dst, src->written_primaries[i]);
 }
 
@@ -1084,7 +1085,11 @@ radv_wddm2_cs_create(struct radeon_winsys *rws, enum amd_ip_type ip_type, bool i
 
    if (ws->deferred.witness) {
       cs->buffers = _mesa_pointer_set_create(NULL);
-      if (!cs->buffers) {
+      cs->recent = calloc(RADV_WDDM2_CS_RECENT_BOS, sizeof(*cs->recent));
+      if (!cs->buffers || !cs->recent) {
+         if (cs->buffers)
+            _mesa_set_destroy(cs->buffers, NULL);
+         free(cs->recent);
          free(cs);
          return NULL;
       }
@@ -1095,6 +1100,7 @@ radv_wddm2_cs_create(struct radeon_winsys *rws, enum amd_ip_type ip_type, bool i
    if (result != VK_SUCCESS) {
       if (cs->buffers)
          _mesa_set_destroy(cs->buffers, NULL);
+      free(cs->recent);
       free(cs);
       return NULL;
    }
@@ -1125,6 +1131,7 @@ radv_wddm2_cs_destroy(struct ac_cmdbuf *_cs)
    radv_winsys_cs_destroy(&cs->base);
    if (cs->buffers)
       _mesa_set_destroy(cs->buffers, NULL);
+   free(cs->recent);
 
    FREE(cs);
 }
@@ -1140,6 +1147,7 @@ radv_wddm2_cs_destroy_queued(struct ac_cmdbuf *_cs)
    radv_winsys_cs_release(&cs->base, true);
    if (cs->buffers)
       _mesa_set_destroy(cs->buffers, NULL);
+   free(cs->recent);
 
    FREE(cs);
 }
@@ -1153,7 +1161,8 @@ radv_wddm2_cs_reset(struct ac_cmdbuf *_cs)
    cs->num_written_primaries = 0;
    if (cs->buffers) {
       _mesa_set_clear(cs->buffers, NULL);
-      memset(cs->recent, 0, sizeof(cs->recent));
+      if (cs->recent)
+         memset(cs->recent, 0, RADV_WDDM2_CS_RECENT_BOS * sizeof(*cs->recent));
    }
 }
 
@@ -1169,12 +1178,16 @@ radv_wddm2_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
    if (likely(!cs->buffers))
       return;
 
-   struct radv_wddm2_bo **slot = &cs->recent[radv_wddm2_cs_recent_slot(bo)];
+   if (cs->recent) {
+      struct radv_wddm2_bo **slot = &cs->recent[radv_wddm2_cs_recent_slot(bo)];
 
-   if (*slot == bo)
-      return;
-   _mesa_set_add(cs->buffers, bo);
-   *slot = bo;
+      if (*slot == bo)
+         return;
+      _mesa_set_add(cs->buffers, bo);
+      *slot = bo;
+   } else {
+      _mesa_set_add(cs->buffers, bo);
+   }
 }
 
 static void
@@ -1269,9 +1282,17 @@ radv_wddm2_cs_merge_buffers(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_child)
    struct radv_wddm2_cs *child = radv_wddm2_cs(_child);
 
    radv_wddm2_cs_merge_primaries(parent, child);
-   if (parent->buffers && child->buffers) {
-      set_foreach (child->buffers, entry)
-         _mesa_set_add(parent->buffers, entry->key);
+   if (child->buffers) {
+      if (parent->buffers) {
+         set_foreach (child->buffers, entry)
+            _mesa_set_add(parent->buffers, entry->key);
+      } else if (parent->base.ws && p_atomic_read(&radv_wddm2_winsys(parent->base.ws)->host_primary_count) > 0) {
+         set_foreach (child->buffers, entry) {
+            const struct radv_wddm2_bo *bo = entry->key;
+            if (bo->host_primary && bo->base.handle)
+               radv_wddm2_cs_add_primary(parent, bo->base.handle);
+         }
+      }
    }
 }
 
@@ -1631,7 +1652,8 @@ bc250_collect_written_primaries(const struct radv_winsys_submit_info *submit, D3
       for (const struct radv_winsys_cs *cur = radv_winsys_cs(submit->cs_array[i]);
            cur && cmd->NumPrimaries < max_primaries; cur = cur->chained_to) {
          const struct radv_wddm2_cs *cs = (const struct radv_wddm2_cs *)cur;
-         for (unsigned p = 0; p < cs->num_written_primaries && cmd->NumPrimaries < max_primaries; p++)
+         const unsigned n_prim = MIN2((unsigned)cs->num_written_primaries, RADV_WDDM2_CS_MAX_PRIMARIES);
+         for (unsigned p = 0; p < n_prim && cmd->NumPrimaries < max_primaries; p++)
             bc250_append_written_primary(cmd, cs->written_primaries[p], max_primaries);
          if (!cs->buffers)
             continue;
@@ -2453,15 +2475,13 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
       }
    }
 
-   /* Native multi-IB BC2S fast path: when KMD advertises BC250_CAPS_F_MULTI_IB_SUBMIT and all
-    * non-empty IBs plus an optional GPU progress-write tail fit inside 16 BC2S entries, submit them
-    * directly on the hardware ring with zero IB2 gather indirection and zero CPU CS copies. Even
-    * CHAIN=1 compute/GFX IBs return cleanly to the ring before the next BC2S entry executes. */
+   /* Native multi-IB BC2S fast path: when KMD advertises BC250_CAPS_F_MULTI_IB_SUBMIT, submit all
+    * non-empty IBs directly on the hardware ring in native BC2S batches of up to 16 entries with zero
+    * IB2 gather indirection and zero CPU CS copies. Even CHAIN=1 compute/GFX IBs return cleanly to the
+    * ring before the next BC2S entry executes, and > 15 IBs chunk into consecutive native batches
+    * using 0 gather slots for non-final batches and at most 1 gather slot for the final progress tail. */
    if (ws->bc250_multi_ib_submit && !ws->bc250_gather_copy && !ws->bc250_ib_dwords_cap) {
-      struct bc250_ib_entry entries[BC250_SUBMIT_MAX_IBS];
-      const unsigned max_entries = BC250_SUBMIT_MAX_IBS - (gpu_progress ? 1u : 0u);
-      unsigned entry_count = 0;
-      bool fits_multi_ib = true;
+      unsigned non_empty = 0;
       for (i = 0; i < n; i++) {
          const struct radv_winsys_ib *ib = &ibs[i].ib;
          if (!ib->cdw)
@@ -2478,47 +2498,132 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
                             (const void *)ib->bo, ib->va, ib->cdw);
             return STATUS_INVALID_PARAMETER;
          }
-         if (entry_count == max_entries) {
-            fits_multi_ib = false;
-            break;
-         }
-         entries[entry_count].va = ib->va;
-         entries[entry_count].bytes = ib->cdw * 4u;
-         entry_count++;
+         non_empty++;
       }
-      if (fits_multi_ib) {
-         if (entry_count == 0 && !gpu_progress) {
-            if (use_markers)
-               radv_wddm2_note_markers_refused(ws, "empty-ib");
-            amdgpu_wddm_log("bc250: multi-IB submission has 0 non-empty IBs\n");
-            return STATUS_INVALID_PARAMETER;
+      if (non_empty == 0 && !gpu_progress) {
+         if (use_markers)
+            radv_wddm2_note_markers_refused(ws, "empty-ib");
+         amdgpu_wddm_log("bc250: multi-IB submission has 0 non-empty IBs\n");
+         return STATUS_INVALID_PARAMETER;
+      }
+
+      const bool multi_batch = (non_empty + (gpu_progress ? 1u : 0u)) > BC250_SUBMIT_MAX_IBS;
+      struct bc250_ib_entry cont_entries[BC250_SUBMIT_MAX_IBS];
+      unsigned cont_count = 0;
+      if (multi_batch) {
+         if (use_markers) {
+            radv_wddm2_note_markers_refused(ws, "split-submit");
+            use_markers = false;
          }
-         if (gpu_progress) {
-            unsigned pad = 0;
-            const uint64_t tail_dw =
-               bc250_ib1_padded(BC250_PROGRESS_WRITE_DW, true, ws->gpu_info.ip[queue->hw_ip].ib_pad_dw_mask, &pad);
-            struct bc250_gather_slot *slot = &queue->bc250_gather[queue->bc250_gather_index];
-            status = bc250_gather_reserve(ws, slot, (uint32_t)(tail_dw * 4u), 1u, 0u, 0u);
-            if (!NT_SUCCESS(status))
-               return status;
-            bc250_emit_tail(queue, slot->map, pad, progress_value);
-            entries[entry_count].va = slot->bo->va;
-            entries[entry_count].bytes = (uint32_t)(tail_dw * 4u);
+         if (submit->continue_preamble_count > 0) {
+            struct bc250_submit_ib local_cont[BC250_SUBMIT_MAX_IBS];
+            struct bc250_submit_ib *cont_ibs = local_cont;
+            unsigned cont_req = 0, cont_n = 0;
+            if (!bc250_collect_array(submit->continue_preamble_cs, submit->continue_preamble_count, NULL, &cont_req,
+                                     UINT_MAX)) {
+               p_atomic_inc(&ws->submit_stats.split_refused);
+               return STATUS_INVALID_PARAMETER;
+            }
+            if (cont_req > ARRAY_SIZE(local_cont)) {
+               cont_ibs = malloc((size_t)cont_req * sizeof(*cont_ibs));
+               if (!cont_ibs) {
+                  p_atomic_inc(&ws->submit_stats.split_refused);
+                  return STATUS_NO_MEMORY;
+               }
+            }
+            const bool ok = bc250_collect_array(submit->continue_preamble_cs, submit->continue_preamble_count,
+                                                cont_ibs, &cont_n, cont_req);
+            if (ok) {
+               for (unsigned ci = 0; ci < cont_n; ci++) {
+                  const struct radv_winsys_ib *cib = &cont_ibs[ci].ib;
+                  if (!cib->cdw)
+                     continue;
+                  if (cib->cdw > G_3F3_IB_SIZE(UINT32_MAX) || !cib->bo || cib->va == 0 || (cib->va & 3ull) != 0 ||
+                      cib->va < cib->bo->va || (cib->va - cib->bo->va) > cib->bo->size ||
+                      (uint64_t)cib->cdw * 4u > cib->bo->size - (cib->va - cib->bo->va) ||
+                      cont_count >= BC250_SUBMIT_MAX_IBS - 1u) {
+                     if (cont_ibs != local_cont)
+                        free(cont_ibs);
+                     p_atomic_inc(&ws->submit_stats.split_refused);
+                     return STATUS_INVALID_PARAMETER;
+                  }
+                  cont_entries[cont_count].va = cib->va;
+                  cont_entries[cont_count].bytes = cib->cdw * 4u;
+                  cont_count++;
+               }
+            }
+            if (cont_ibs != local_cont)
+               free(cont_ibs);
+            if (!ok) {
+               p_atomic_inc(&ws->submit_stats.split_refused);
+               return STATUS_INVALID_PARAMETER;
+            }
+         }
+      }
+
+      struct bc250_ib_entry progress_entry = {0};
+      if (gpu_progress) {
+         unsigned pad = 0;
+         const uint64_t tail_dw =
+            bc250_ib1_padded(BC250_PROGRESS_WRITE_DW, true, ws->gpu_info.ip[queue->hw_ip].ib_pad_dw_mask, &pad);
+         struct bc250_gather_slot *slot = &queue->bc250_gather[queue->bc250_gather_index];
+         status = bc250_gather_reserve(ws, slot, (uint32_t)(tail_dw * 4u), 1u, 0u, 0u);
+         if (!NT_SUCCESS(status)) {
+            if (multi_batch)
+               p_atomic_inc(&ws->submit_stats.split_refused);
+            return status;
+         }
+         bc250_emit_tail(queue, slot->map, pad, progress_value);
+         progress_entry.va = slot->bo->va;
+         progress_entry.bytes = (uint32_t)(tail_dw * 4u);
+      }
+
+      unsigned idx = 0;
+      unsigned remaining = non_empty;
+      unsigned batch_num = 0;
+      bool emitted_progress = !gpu_progress;
+      while (remaining > 0 || !emitted_progress) {
+         struct bc250_ib_entry entries[BC250_SUBMIT_MAX_IBS];
+         unsigned entry_count = 0;
+         if (batch_num > 0 && remaining > 0) {
+            for (unsigned ci = 0; ci < cont_count; ci++)
+               entries[entry_count++] = cont_entries[ci];
+         }
+         while (idx < n && entry_count < BC250_SUBMIT_MAX_IBS) {
+            const struct radv_winsys_ib *ib = &ibs[idx++].ib;
+            if (!ib->cdw)
+               continue;
+            entries[entry_count].va = ib->va;
+            entries[entry_count].bytes = ib->cdw * 4u;
             entry_count++;
+            remaining--;
          }
-         status = bc250_submit_ibs(ws, queue, entries, entry_count, n, submit, use_markers ? markers : NULL,
-                                   history_handle);
+         bool batch_has_progress = false;
+         if (remaining == 0 && !emitted_progress && entry_count < BC250_SUBMIT_MAX_IBS) {
+            entries[entry_count++] = progress_entry;
+            emitted_progress = true;
+            batch_has_progress = true;
+         }
+         const bool is_final = (remaining == 0 && emitted_progress);
+         status = bc250_submit_ibs(ws, queue, entries, entry_count, multi_batch ? entry_count : n,
+                                   is_final ? submit : NULL, (!multi_batch && use_markers) ? markers : NULL,
+                                   (!multi_batch && use_markers) ? history_handle : 0u);
          if (!NT_SUCCESS(status))
             return status;
-         *slots_used = gpu_progress ? 1u : 0u;
          if (ws->bc250_trace_submits) {
-            bc250_trace_ib1(entries[0].va, entries[0].bytes, entry_count, NULL, true, 0, 0, gpu_progress);
+            bc250_trace_ib1(entries[0].va, entries[0].bytes, entry_count, NULL, true, 0, 0, batch_has_progress);
             for (unsigned e = 0; e < entry_count; e++)
                amdgpu_wddm_log("bc250: multi-IB[%u/%u] va=0x%" PRIx64 " %u bytes%s\n", e, entry_count, entries[e].va,
-                               entries[e].bytes, (gpu_progress && e + 1u == entry_count) ? " (progress)" : "");
+                               entries[e].bytes, (batch_has_progress && e + 1u == entry_count) ? " (progress)" : "");
          }
-         return status;
+         batch_num++;
       }
+      if (multi_batch) {
+         p_atomic_inc(&ws->submit_stats.splits);
+         p_atomic_add(&ws->submit_stats.split_parts, (uint64_t)batch_num);
+      }
+      *slots_used = gpu_progress ? 1u : 0u;
+      return STATUS_SUCCESS;
    }
 
    const bool direct = n == 1 && !gpu_progress;
