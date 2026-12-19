@@ -12,6 +12,10 @@
 #define BC250_SUBMIT_MAGIC  0x53324342u /* "BC2S" */
 #define BC250_CAPS_MAGIC    0x35324342u /* "BC25" */
 
+/* bc250_umd_private::flags (offset 12) */
+#define BC250_CAPS_F_MULTI_IB_SUBMIT 0x00000010u /* KMD accepts 1..16 IBs in BC2S */
+#define BC250_SUBMIT_MAX_IBS         16u
+
 #define BC250_HEAP_GTT  0x2u
 #define BC250_HEAP_VRAM 0x4u
 #define BC250_IP_GFX    0u

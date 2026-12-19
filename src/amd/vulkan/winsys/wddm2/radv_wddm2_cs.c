@@ -1770,32 +1770,44 @@ bc250_gather_max(struct radv_wddm2_queue *queue, uint64_t dw, unsigned n, unsign
                    G_3F3_IB_SIZE(UINT32_MAX), n, calls, copies, nested);
 }
 
-/* One SubmitCommand: the IB1 of bytes at va, with its BC2S blob, on the queue's context. primaries is the
- * submission whose written primaries the call names (the last IB1 of a split names them, the others NULL).
- * When markers is non-NULL (BD-506), dispatches via BC250_HOST_SubmitCommandEx. */
+struct bc250_ib_entry {
+   uint64_t va;
+   uint32_t bytes;
+};
+
+/* One SubmitCommand carrying 1..BC250_SUBMIT_MAX_IBS IB1 entries in its BC2S blob, on the queue's
+ * context. primaries is the submission whose written primaries the call names (the last IB1 of a
+ * split names them, the others NULL). When markers is non-NULL (BD-506), dispatches via
+ * BC250_HOST_SubmitCommandEx. */
 static NTSTATUS
-bc250_submit_ib1(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue, uint64_t va, uint32_t bytes,
-                 unsigned n, const struct radv_winsys_submit_info *primaries,
+bc250_submit_ibs(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
+                 const struct bc250_ib_entry *entries, unsigned num_ibs, unsigned n,
+                 const struct radv_winsys_submit_info *primaries,
                  const struct radv_winsys_submit_markers *markers, uint32_t history_handle)
 {
    struct bc250_submit_blob blob;
    D3DKMT_SUBMITCOMMAND cmd;
+   if (!entries || num_ibs == 0 || num_ibs > BC250_SUBMIT_MAX_IBS)
+      return STATUS_INVALID_PARAMETER;
    memset(&blob, 0, sizeof(blob));
    _Static_assert(offsetof(struct bc250_submit_blob, ib) == 40, "BC2S prefix is 40 bytes");
    _Static_assert(sizeof(struct bc250_ib_blob) == 32, "BC2S ib is 32 bytes");
+   _Static_assert(ARRAY_SIZE(blob.ib) == BC250_SUBMIT_MAX_IBS, "BC2S ib array matches max");
    blob.magic = BC250_SUBMIT_MAGIC;
    blob.version = 1;
-   blob.num_ibs = 1;
+   blob.num_ibs = num_ibs;
    /* bc250kmd runs a BC2S blob only on the node of its IP: GFX on node 0, COMPUTE on node 2. */
    blob.ip_type = queue->hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
-   blob.size = 40 + sizeof(struct bc250_ib_blob);
-   blob.ib[0].va_start = va;
-   blob.ib[0].ib_bytes = bytes;
-   blob.ib[0].ip_type = blob.ip_type;
+   blob.size = 40 + num_ibs * sizeof(struct bc250_ib_blob);
+   for (unsigned i = 0; i < num_ibs; i++) {
+      blob.ib[i].va_start = entries[i].va;
+      blob.ib[i].ib_bytes = entries[i].bytes;
+      blob.ib[i].ip_type = blob.ip_type;
+   }
 
    memset(&cmd, 0, sizeof(cmd));
-   cmd.Commands = va;
-   cmd.CommandLength = bytes;
+   cmd.Commands = entries[0].va;
+   cmd.CommandLength = entries[0].bytes;
    cmd.pPrivateDriverData = &blob;
    cmd.PrivateDriverDataSize = blob.size;
    cmd.BroadcastContextCount = 1;
@@ -1824,13 +1836,22 @@ bc250_submit_ib1(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue, u
       if (NT_SUCCESS(status))
          p_atomic_inc(&ws->submit_stats.markers_submitted);
       else
-         amdgpu_wddm_log("bc250: SubmitCommandEx 0x%X (%u ibs packed, %u bytes)\n", status, n, bytes);
+         amdgpu_wddm_log("bc250: SubmitCommandEx 0x%X (%u/%u ibs, %u bytes)\n", status, num_ibs, n, entries[0].bytes);
    } else {
       status = BC250_WDDM_CALL(&ws->host, SubmitCommand, &cmd);
       if (!NT_SUCCESS(status))
-         amdgpu_wddm_log("bc250: SubmitCommand 0x%X (%u ibs packed, %u bytes)\n", status, n, bytes);
+         amdgpu_wddm_log("bc250: SubmitCommand 0x%X (%u/%u ibs, %u bytes)\n", status, num_ibs, n, entries[0].bytes);
    }
    return status;
+}
+
+static NTSTATUS
+bc250_submit_ib1(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue, uint64_t va, uint32_t bytes,
+                 unsigned n, const struct radv_winsys_submit_info *primaries,
+                 const struct radv_winsys_submit_markers *markers, uint32_t history_handle)
+{
+   const struct bc250_ib_entry entry = {.va = va, .bytes = bytes};
+   return bc250_submit_ibs(ws, queue, &entry, 1u, n, primaries, markers, history_handle);
 }
 
 /* BC250_TRACE_SUBMITS: the IB1 that SubmitCommand took and its first dwords (dw, NULL if not mapped); for a
@@ -2389,6 +2410,63 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
          use_markers = true;
       } else {
          radv_wddm2_note_markers_refused(ws, "missing-history-bo");
+      }
+   }
+
+   /* Native multi-IB BC2S fast path: when KMD advertises BC250_CAPS_F_MULTI_IB_SUBMIT and all
+    * non-empty IBs plus an optional GPU progress-write tail fit inside 16 BC2S entries, submit them
+    * directly on the hardware ring with zero IB2 gather indirection and zero CPU CS copies. Even
+    * CHAIN=1 compute/GFX IBs return cleanly to the ring before the next BC2S entry executes. */
+   if (ws->bc250_multi_ib_submit && !ws->bc250_gather_copy && !ws->bc250_ib_dwords_cap) {
+      struct bc250_ib_entry entries[BC250_SUBMIT_MAX_IBS];
+      unsigned entry_count = 0;
+      bool fits_multi_ib = true;
+      for (i = 0; i < n; i++) {
+         const struct radv_winsys_ib *ib = &ibs[i].ib;
+         if (!ib->cdw)
+            continue;
+         if (ib->va == 0 || (ib->va & 3ull) != 0 || ib->cdw > G_3F3_IB_SIZE(UINT32_MAX)) {
+            if (use_markers && ib->cdw > G_3F3_IB_SIZE(UINT32_MAX))
+               radv_wddm2_note_markers_refused(ws, "ib1-oversize");
+            amdgpu_wddm_log("bc250: multi-IB entry %u invalid (va=0x%" PRIx64 " cdw=%u)\n", i, ib->va, ib->cdw);
+            return STATUS_INVALID_PARAMETER;
+         }
+         if (entry_count < BC250_SUBMIT_MAX_IBS) {
+            entries[entry_count].va = ib->va;
+            entries[entry_count].bytes = ib->cdw * 4u;
+         }
+         entry_count++;
+      }
+      if (entry_count == 0 && !gpu_progress) {
+         if (use_markers)
+            radv_wddm2_note_markers_refused(ws, "empty-ib");
+         amdgpu_wddm_log("bc250: multi-IB submission has 0 non-empty IBs\n");
+         return STATUS_INVALID_PARAMETER;
+      }
+      if (entry_count + (gpu_progress ? 1u : 0u) > BC250_SUBMIT_MAX_IBS)
+         fits_multi_ib = false;
+      if (fits_multi_ib) {
+         if (gpu_progress) {
+            unsigned pad = 0;
+            const uint64_t tail_dw =
+               bc250_ib1_padded(BC250_PROGRESS_WRITE_DW, true, ws->gpu_info.ip[queue->hw_ip].ib_pad_dw_mask, &pad);
+            struct bc250_gather_slot *slot = &queue->bc250_gather[queue->bc250_gather_index];
+            status = bc250_gather_reserve(ws, slot, (uint32_t)(tail_dw * 4u), 1u, 0u, 0u);
+            if (!NT_SUCCESS(status))
+               return status;
+            bc250_emit_tail(queue, slot->map, pad, progress_value);
+            entries[entry_count].va = slot->bo->va;
+            entries[entry_count].bytes = (uint32_t)(tail_dw * 4u);
+            entry_count++;
+         }
+         status = bc250_submit_ibs(ws, queue, entries, entry_count, n, submit, use_markers ? markers : NULL,
+                                   history_handle);
+         if (!NT_SUCCESS(status))
+            return status;
+         *slots_used = 1;
+         if (ws->bc250_trace_submits)
+            bc250_trace_ib1(entries[0].va, entries[0].bytes, entry_count, NULL, true, 0, 0, gpu_progress);
+         return status;
       }
    }
 

@@ -8802,6 +8802,125 @@ test_compute_dgc_edge_cases(void)
    }
 }
 
+static void
+test_bc250_multi_ib_submit(void)
+{
+   void *const cookie = (void *)(uintptr_t)0xB5;
+   clear_ib_env();
+   clear_deferred_env();
+
+   /* (a) Backward compatibility: without BC250_CAPS_F_MULTI_IB_SUBMIT, multi-IB falls back to 1 gather IB1. */
+   struct radv_wddm2_winsys *ws = make_gpu_ws(1);
+   check(!ws->bc250_multi_ib_submit, "default mock caps without MULTI_IB_SUBMIT flag keeps multi-IB off");
+   struct radeon_winsys_ctx *c = new_ctx(ws);
+   bind(ws, c, cookie);
+   struct radv_wddm2_queue *q = gfx(c);
+   struct radeon_winsys_bo *bo[3];
+   uint32_t *map[3];
+   if (!pattern_bos(ws, 3, bo, map)) {
+      check(false, "three mapped BOs for multi-IB test");
+      return;
+   }
+   struct fake_cs f0, f1, f2;
+   struct ac_cmdbuf *cs3[3] = {
+      fake_cs(&f0, bo[0], bo[0]->va, 16),
+      fake_cs(&f1, bo[1], bo[1]->va, 24),
+      fake_cs(&f2, bo[2], bo[2]->va, 32),
+   };
+   check(submit(ws, c, 3, cs3, 0, NULL, 0, NULL) == VK_SUCCESS && h.submit_blob.num_ibs == 1,
+         "legacy KMD packs 3 GFX IBs into 1 gather IB1");
+
+   /* (b) With multi-IB enabled and GPU progress: 3 direct user IBs + 1 tiny progress tail IB = 4 BC2S entries. */
+   ws->bc250_multi_ib_submit = true;
+   f1.cs.calls_ib2 = true; /* even an IB calling IB2 stays zero-copy on the ring */
+   const uint64_t inline0 = ws->bc250_inline_submits;
+   unsigned mark = h.n_ev;
+   check(submit(ws, c, 3, cs3, 0, NULL, 0, NULL) == VK_SUCCESS, "multi-IB 3 GFX IBs + GPU progress succeeds");
+   check(count_op(mark, BC250_HOST_SubmitCommand) == 1 && h.submit_blob.magic == BC250_SUBMIT_MAGIC &&
+            h.submit_blob.num_ibs == 4u && h.submit_blob.size == 40u + 4u * 32u &&
+            h.submit_blob.ib[0].va_start == bo[0]->va && h.submit_blob.ib[0].ib_bytes == 16u * 4u &&
+            h.submit_blob.ib[1].va_start == bo[1]->va && h.submit_blob.ib[1].ib_bytes == 24u * 4u &&
+            h.submit_blob.ib[2].va_start == bo[2]->va && h.submit_blob.ib[2].ib_bytes == 32u * 4u &&
+            h.submit_blob.ib[3].va_start ==
+               q->bc250_gather[(q->bc250_gather_index + ws->bc250_gather_slots - 1) % ws->bc250_gather_slots].bo->va &&
+            ws->bc250_inline_submits == inline0,
+         "multi-IB GFX + GPU progress emits 3 direct IBs + 1 progress tail IB with 0 inline fallbacks");
+
+   /* (c) With multi-IB enabled and kernel progress (no GPU progress): 3 direct user IBs, 0 gather BO writes. */
+   const uint64_t saved_va = q->bc250_progress_va;
+   q->bc250_progress_va = 0;
+   const unsigned slot_before = q->bc250_gather_index;
+   check(submit(ws, c, 3, cs3, 0, NULL, 0, NULL) == VK_SUCCESS, "multi-IB 3 GFX IBs without GPU progress succeeds");
+   check(h.submit_blob.num_ibs == 3u && h.submit_blob.size == 40u + 3u * 32u &&
+            h.submit_blob.ib[0].va_start == bo[0]->va && h.submit_blob.ib[2].va_start == bo[2]->va &&
+            q->bc250_gather[slot_before].bo == NULL,
+         "multi-IB without GPU progress emits 3 direct IBs and allocates no gather BO");
+   q->bc250_progress_va = saved_va;
+
+   /* (d) Overflow (>16 IBs with GPU progress): cleanly falls back to gather IB1 (num_ibs == 1). */
+   struct fake_cs fmany[16];
+   struct ac_cmdbuf *cs16[16];
+   for (unsigned i = 0; i < 16; i++)
+      cs16[i] = fake_cs(&fmany[i], bo[i % 3], bo[i % 3]->va + (i / 3) * 128u, 16);
+   check(submit(ws, c, 16, cs16, 0, NULL, 0, NULL) == VK_SUCCESS && h.submit_blob.num_ibs == 1u,
+         "16 user IBs + GPU progress (17 > 16) falls back cleanly to single gather IB1");
+
+   /* (e) bc250_gather_copy (BC250_IB_NOCOPY=0) bypasses multi-IB fast path cleanly. */
+   ws->bc250_gather_copy = true;
+   check(submit(ws, c, 3, cs3, 0, NULL, 0, NULL) == VK_SUCCESS && h.submit_blob.num_ibs == 1u,
+         "bc250_gather_copy forces legacy gather copy path (num_ibs == 1)");
+   ws->bc250_gather_copy = false;
+
+   /* (f) Oversize IB is refused cleanly without submitting. */
+   struct fake_cs fbad;
+   struct ac_cmdbuf *csbad[1] = {fake_cs(&fbad, bo[0], bo[0]->va, 0x100000u)};
+   mark = h.n_ev;
+   check(submit(ws, c, 1, csbad, 0, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST &&
+            count_op(mark, BC250_HOST_SubmitCommand) == 0,
+         "multi-IB refuses oversize IB (>0xFFFFF dwords) without calling SubmitCommand");
+
+   for (unsigned i = 0; i < 3; i++)
+      ws->base.buffer_destroy(&ws->base, bo[i]);
+   retire(q->bc250_progress.handle, q->bc250_progress.wait_value);
+   unbind(ws, c, cookie);
+   ws->base.ctx_destroy(c);
+
+   /* (g) Compute queue multi-IB including chains_out: 1 SubmitCommand (no split!) with all IBs + progress tail. */
+   struct radv_wddm2_winsys *cws = make_compute_dgc_ws(false);
+   cws->bc250_multi_ib_submit = true;
+   struct radeon_winsys_ctx *cc = device_ctx(cws);
+   struct radv_wddm2_queue *cq = compute(cc);
+   struct radeon_winsys_bo *cbo[2];
+   uint32_t *cmap[2];
+   if (!pattern_bos(cws, 2, cbo, cmap)) {
+      check(false, "two compute BOs for multi-IB test");
+      return;
+   }
+   struct fake_cs cf0, cf1;
+   struct ac_cmdbuf *ccs[2] = {
+      fake_cs(&cf0, cbo[0], cbo[0]->va, 16),
+      fake_cs(&cf1, cbo[1], cbo[1]->va, 24),
+   };
+   cf0.cs.ib_buffers[0].chains_out = true;
+   const uint64_t splits0 = cws->submit_stats.splits;
+   mark = h.n_ev;
+   struct radv_winsys_submit_info cinfo = {
+      .ip_type = AMD_IP_COMPUTE,
+      .queue_index = 0,
+      .cs_array = ccs,
+      .cs_count = 2,
+   };
+   check(cws->base.cs_submit(cc, &cinfo, 0, NULL, 0, NULL) == VK_SUCCESS,
+         "compute multi-IB with chains_out succeeds");
+   check(count_op(mark, BC250_HOST_SubmitCommand) == 1 && h.submit_blob.ip_type == BC250_IP_COMPUTE &&
+            h.submit_blob.num_ibs == (cq->bc250_progress_va ? 3u : 2u) &&
+            h.submit_blob.ib[0].va_start == cbo[0]->va && h.submit_blob.ib[1].va_start == cbo[1]->va &&
+            cws->submit_stats.splits == splits0,
+         "compute multi-IB submits chains_out + second CS + progress in 1 SubmitCommand with 0 splits");
+   retire(cq->bc250_progress.handle, cq->bc250_progress.wait_value);
+   compute_end(cws, cc, 2, cbo);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -8890,6 +9009,7 @@ static const struct {
    {"compute_dgc_oom", test_compute_dgc_oom},
    {"compute_chain_witness_primaries", test_compute_chain_witness_primaries},
    {"compute_dgc_edge_cases", test_compute_dgc_edge_cases},
+   {"bc250_multi_ib_submit", test_bc250_multi_ib_submit},
 };
 
 int

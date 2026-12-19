@@ -230,6 +230,7 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
    /* Bit 2 of submittable_node_mask: node 2, the compute node, is open (bc250kmd
     * docs/design/compute-node.md). ac_fill_hw_ip_info keeps the COMPUTE IP only then. */
    info->has_bc250_compute_node = (bc250_rd32(blob, BC250_OFF_NODE_MASK) & (1u << BC250_COMPUTE_NODE)) != 0;
+   ws->bc250_multi_ib_submit = (bc250_rd32(blob, 12u) & BC250_CAPS_F_MULTI_IB_SUBMIT) != 0;
 
    mask = bc250_rd32(blob, BC250_OFF_HW_IP_MASK);
    for (i = 0; i < 10 && i < AMD_NUM_IP_TYPES; i++) {
