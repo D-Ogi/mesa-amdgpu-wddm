@@ -398,11 +398,16 @@ struct radv_cmd_state {
     * such a flush, unlike rb_noncoherent_dirty). xfer_cb_inv and xfer_db_inv: the CB or DB may hold lines
     * that a transfer write made stale or that a transfer wrote, so a barrier without an image whose source
     * has transfer writes still flushes and invalidates it. xfer_eop_pending: a buffer marker may have been
-    * written at the end of the pipe (a transfer write) after the last flush that waited there. */
+    * written at the end of the pipe (a transfer write) after the last flush that waited there. xfer_l2_inv:
+    * a CP write that bypasses GL2 (radv_update_memory_cp, vkCmdWriteMarkerToMemoryAMD, or
+    * radv_bc250_cmd_write_rtas_tools_visualization_size) wrote to DRAM since the last L2 invalidation
+    * (after any pending EOP write), so a subsequent barrier without an image, command-buffer end,
+    * or secondary-execution boundary must still invalidate L2. */
    bool rb_misaligned_dirty;
    bool xfer_cb_inv;
    bool xfer_db_inv;
    bool xfer_eop_pending;
+   bool xfer_l2_inv;
 
    /* Inheritance info. */
    VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
@@ -982,6 +987,8 @@ radv_cmd_buffer_image_transfer_done(struct radv_cmd_buffer *cmd_buffer)
    cmd_buffer->state.xfer_db_inv = true;
    RADV_DRAW_STATS_ADD(cmd_buffer, xfer_img, 1);
 }
+
+bool radv_barrier_track(const struct radv_device *device);
 
 struct radv_msrtss_transient {
    struct list_head link;

@@ -463,11 +463,19 @@ radv_update_memory_cp(struct radv_cmd_buffer *cmd_buffer, uint64_t va, const voi
 
    assert(size < RADV_BUFFER_UPDATE_THRESHOLD);
 
+   /* bc250: radv_barrier_track: PKT3_WRITE_DATA with V_371_MEM_GRBM / V_371_MEMORY bypasses GL2.
+    * Flush and invalidate GL2 before writing so no dirty GL2 line can later evict over this DRAM
+    * write, then mark xfer_l2_inv so the next transfer-write barrier (or command-buffer end)
+    * invalidates GL2 before any L2 client (CP DMA, compute, shaders) reads the updated bytes. */
+   if (radv_barrier_track(device))
+      cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
+
    radv_emit_cache_flush(cmd_buffer, false);
    radeon_check_space(device->ws, cs->b, words + 4);
 
    ac_emit_cp_write_data(cs->b, V_371_MICRO_ENGINE, cmd_buffer->is_mec ? V_371_MEMORY : V_371_MEM_GRBM, va, words, data,
                          false);
+   cmd_buffer->state.xfer_l2_inv = true;
 
    if (radv_device_fault_detection_enabled(device))
       radv_cmd_buffer_trace_emit(cmd_buffer);

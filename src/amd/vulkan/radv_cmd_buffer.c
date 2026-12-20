@@ -8629,15 +8629,19 @@ can_skip_buffer_l2_flushes(struct radv_device *device)
  * transfer writes in vkd3d-proton. With the tracking, the source side of an application barrier without
  * an image (radv_barrier: a memory, buffer or memory range barrier) asks for:
  *
- * - The L2 write-back and invalidation only while state.rb_misaligned_dirty is set, or when its
- *   destination stages include the host. On GFX10 and GFX10.3 without tcc_rb_non_coherent, L2 is coherent
- *   between all of its clients except for the images radv_image_is_l2_coherent calls not coherent, the
- *   pipe-misaligned ones, which the CB and DB address through other L2 channels than the shaders do
- *   (the destination side already relies on this, can_skip_buffer_l2_flushes). Buffers rest in L2, as the
- *   comment above defines it; the host sees them at the end of every submission, whose fence write is a
- *   CACHE_FLUSH_AND_INV_TS RELEASE_MEM with GL2_WB (the KMD's ring fence and bc250_emit_progress_write,
- *   as gfx_v10_0_ring_emit_fence upstream), and a barrier to the host stage keeps it. That leaves the two
- *   directions between the CB/DB and the other clients through a pipe-misaligned image:
+ * - The L2 write-back and invalidation only while state.rb_misaligned_dirty or state.xfer_l2_inv is set,
+ *   or when its destination stages include the host. On GFX10 and GFX10.3 without tcc_rb_non_coherent, L2
+ *   is coherent between all of its clients except for:
+ *   (a) the images radv_image_is_l2_coherent calls not coherent (the pipe-misaligned ones, which the CB and
+ *   DB address through other L2 channels than the shaders do; the destination side already relies on this,
+ *   can_skip_buffer_l2_flushes), and
+ *   (b) CP writes that bypass GL2 directly to DRAM (radv_update_memory_cp via PKT3_WRITE_DATA with
+ *   V_371_MEM_GRBM / V_371_MEMORY, vkCmdWriteMarkerToMemoryAMD via COPY_DATA_DST_MEM / EOP_DST_SEL_MEM,
+ *   and radv_bc250_cmd_write_rtas_tools_visualization_size via COPY_DATA_DST_MEM).
+ *   Buffers rest in L2, as the comment above defines it; the host sees them at the end of every submission,
+ *   whose fence write is a CACHE_FLUSH_AND_INV_TS RELEASE_MEM with GL2_WB (the KMD's ring fence and
+ *   bc250_emit_progress_write, as gfx_v10_0_ring_emit_fence upstream), and a barrier to the host stage
+ *   keeps it. That leaves:
  *   - CB/DB writes, then other clients: radv_mark_noncoherent_rb sets rb_misaligned_dirty (with
  *     rb_noncoherent_dirty) after a pass on such an attachment and for barriers inside one, and only a
  *     flush of CB, CB metadata, DB and L2 together clears it (radv_emit_cache_flush; a lone L2
@@ -8649,6 +8653,14 @@ can_skip_buffer_l2_flushes(struct radv_device *device)
  *     attachments it does not know) invalidates L2 before its first draw (radv_cmd_buffer_begin_rendering).
  *     The application's barrier between the write and the pass has already waited for the write; the
  *     invalidation joins or follows that barrier's flush.
+ *   - Non-L2 CP writes (state.xfer_l2_inv): each non-L2 CP write flushes and invalidates L2 before writing
+ *     so no dirty L2 line can later evict over the DRAM write, and sets state.xfer_l2_inv so the next
+ *     application barrier without an image (whether transfer, shader, AS, or micromap write),
+ *     vkEndCommandBuffer, or vkCmdExecuteCommands (inside or outside a pass) invalidates L2 before any L2
+ *     client reads the written bytes. If an EOP marker write is also pending (state.xfer_eop_pending),
+ *     xfer_l2_inv does not clear until a flush both waits for bottom-of-pipe and invalidates L2, and both
+ *     flags are drained at vkEndCommandBuffer and before vkCmdExecuteCommands so every command buffer
+ *     starts with xfer_l2_inv = false and xfer_eop_pending = false.
  *   Barriers with an image keep their rule (radv_image_is_l2_coherent), as do RADV's own meta operations,
  *   which call radv_src_access_flush.
  * - For transfer writes, the CB flush (with its metadata) only while state.xfer_cb_inv is set, the DB
@@ -8662,10 +8674,10 @@ can_skip_buffer_l2_flushes(struct radv_device *device)
  *   execution dependency stays: radv_stage_flush makes transfer stages wait with CS and PS partial
  *   flushes, radv_cp_dma_wait_for_stages waits for CP DMA, and a buffer marker written at the end of the
  *   pipe (vkCmdWriteMarkerToMemoryAMD, a transfer write), which neither of those waits for, sets
- *   state.xfer_eop_pending for a bottom-of-pipe wait until a flush that waits there.
+ *   state.xfer_eop_pending (alongside xfer_l2_inv) for a bottom-of-pipe wait until a flush that waits there.
  * GFX11 is left out: its flushes may defer their wait (PWS acquire at PRE_DEPTH), which clearing the
  * flags when a flush is emitted does not model. */
-static inline bool
+bool
 radv_barrier_track(const struct radv_device *device)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
@@ -8695,8 +8707,8 @@ radv_src_access_flush_tracked(struct radv_cmd_buffer *cmd_buffer, VkPipelineStag
    src_flags = vk_expand_src_access_flags2(src_stages, src_flags);
 
    bool has_CB_meta = true, has_DB_meta = true;
-   bool image_is_coherent =
-      image ? radv_image_is_l2_coherent(device, image, range) : tracked && !cmd_buffer->state.rb_misaligned_dirty;
+   bool image_is_coherent = image ? radv_image_is_l2_coherent(device, image, range)
+                                  : tracked && !cmd_buffer->state.rb_misaligned_dirty && !cmd_buffer->state.xfer_l2_inv;
    const bool xfer_cb = !tracked || cmd_buffer->state.xfer_cb_inv;
    const bool xfer_db = !tracked || cmd_buffer->state.xfer_db_inv;
    enum ac_barrier_flags flush_bits = 0;
@@ -8755,8 +8767,9 @@ radv_src_access_flush_tracked(struct radv_cmd_buffer *cmd_buffer, VkPipelineStag
          flush_bits |= AC_BARRIER_SYNC_AND_INV_CB;
       if (xfer_db)
          flush_bits |= AC_BARRIER_SYNC_AND_INV_DB;
-      /* A buffer marker's end-of-pipe write, which the partial flushes do not wait for. */
-      if (tracked && cmd_buffer->state.xfer_eop_pending)
+      /* A buffer marker's end-of-pipe write, which the partial flushes do not wait for
+       * (also needed on compute queues when tracked == false, since CB/DB bits are stripped). */
+      if (cmd_buffer->state.xfer_eop_pending)
          flush_bits |= AC_BARRIER_SYNC_BOTTOM_OF_PIPE;
 
       if (!image_is_coherent)
@@ -10032,11 +10045,11 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
 
    radv_init_default_state(cmd_buffer);
 
-   /* bc250: radv_barrier_track: what ran before in the submission may have left lines in the CB or DB, or a
-    * marker write at the end of the pipe. */
+   /* bc250: radv_barrier_track: what ran before in the submission may have left lines in the CB or DB.
+    * Non-L2 CP writes and EOP markers are drained at vkEndCommandBuffer and before vkCmdExecuteCommands,
+    * so xfer_l2_inv and xfer_eop_pending start clean. */
    cmd_buffer->state.xfer_cb_inv = true;
    cmd_buffer->state.xfer_db_inv = true;
-   cmd_buffer->state.xfer_eop_pending = true;
 
    if (cmd_buffer->qf == RADV_QUEUE_COMPUTE || device->vk.enabled_features.taskShader) {
       uint32_t pred_value = 0;
@@ -10690,6 +10703,16 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
          cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META |
                                          AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_L2;
          RADV_DRAW_STATS_ADD(cmd_buffer, cmdbuf_misaligned, 1);
+      }
+
+      /* bc250: radv_barrier_track: non-L2 CP writes (radv_update_memory_cp, vkCmdWriteMarkerToMemoryAMD,
+       * radv_bc250_cmd_write_rtas_tools_visualization_size) and EOP markers must leave L2 coherent at
+       * command-buffer end so subsequent command buffers in the submission start clean. */
+      if ((cmd_buffer->state.xfer_l2_inv || cmd_buffer->state.xfer_eop_pending) && radv_barrier_track(device)) {
+         if (cmd_buffer->state.xfer_l2_inv)
+            cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
+         if (cmd_buffer->state.xfer_eop_pending)
+            cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_BOTTOM_OF_PIPE;
       }
 
       /* Since NGG streamout uses GDS, we need to make GDS idle when
@@ -12436,6 +12459,7 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    uint32_t perfect_occlusion_queries_enabled_save = cmd_buffer->state.perfect_occlusion_queries_enabled;
    bool uses_draw_indirect = cmd_buffer->state.uses_draw_indirect;
    bool rb_misaligned_dirty = cmd_buffer->state.rb_misaligned_dirty;
+   bool xfer_l2_inv = cmd_buffer->state.xfer_l2_inv;
 
    /* From the Vulkan spec 1.4.349:
     *
@@ -12460,11 +12484,12 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    cmd_buffer->state.perfect_occlusion_queries_enabled = perfect_occlusion_queries_enabled_save;
    cmd_buffer->state.uses_draw_indirect = uses_draw_indirect;
    /* bc250: radv_barrier_track: the primary's own misaligned writes stay pending (each secondary flushes its own
-    * at its end), and the secondaries may have left lines in the CB or DB, or marker writes. */
+    * at its end, and primary flushed xfer_l2_inv/xfer_eop_pending before entering secondaries), while secondaries
+    * may have left lines in the CB or DB. */
    cmd_buffer->state.rb_misaligned_dirty = rb_misaligned_dirty;
    cmd_buffer->state.xfer_cb_inv = true;
    cmd_buffer->state.xfer_db_inv = true;
-   cmd_buffer->state.xfer_eop_pending = true;
+   cmd_buffer->state.xfer_l2_inv = xfer_l2_inv;
    /* bc250: BC250_DRAW_STATS: what the secondaries left running is not known either, and their flushes are done. */
    cmd_buffer->draw_stats.work_vs |= RADV_DRAW_STATS_WORK_PRIOR;
    cmd_buffer->draw_stats.work_ps |= RADV_DRAW_STATS_WORK_PRIOR;
@@ -12508,6 +12533,12 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
          primary->state.flush_bits |= AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META |
                                       AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_L2;
          RADV_DRAW_STATS_ADD(primary, cmdbuf_misaligned, 1);
+      }
+      if ((primary->state.xfer_l2_inv || primary->state.xfer_eop_pending) && radv_barrier_track(device)) {
+         if (primary->state.xfer_l2_inv)
+            primary->state.flush_bits |= AC_BARRIER_INV_L2;
+         if (primary->state.xfer_eop_pending)
+            primary->state.flush_bits |= AC_BARRIER_SYNC_BOTTOM_OF_PIPE;
       }
       /* Make sure CP DMA is idle on primary prior to executing secondary. */
       primary->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
@@ -19558,6 +19589,8 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
    if (cmd_buffer->state.flush_bits &
        (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_SYNC_BOTTOM_OF_PIPE))
       cmd_buffer->state.xfer_eop_pending = false;
+   if ((cmd_buffer->state.flush_bits & AC_BARRIER_INV_L2) && !cmd_buffer->state.xfer_eop_pending)
+      cmd_buffer->state.xfer_l2_inv = false;
 
    /* Clear the caches that have been flushed to avoid syncing too much
     * when there is some pending active queries.
@@ -20618,6 +20651,12 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
       return;
    }
 
+   /* bc250: radv_barrier_track: both COPY_DATA_DST_MEM and EOP_DST_SEL_MEM bypass GL2. Flush and invalidate
+    * GL2 before the write so no dirty GL2 line can later evict over the marker in DRAM, and mark xfer_l2_inv
+    * so subsequent L2 clients invalidate GL2 after the write completes. */
+   if (radv_barrier_track(device))
+      cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
+
    radv_emit_cache_flush(cmd_buffer, false);
 
    ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 12);
@@ -20632,6 +20671,7 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
       /* bc250: radv_barrier_track: a transfer-write barrier waits for this write at the end of the pipe. */
       cmd_buffer->state.xfer_eop_pending = true;
    }
+   cmd_buffer->state.xfer_l2_inv = true;
 
    assert(cs->b->cdw <= cdw_max);
 }

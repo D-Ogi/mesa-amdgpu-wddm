@@ -739,7 +739,8 @@ radv_init_scratch(VkCommandBuffer commandBuffer, const struct vk_acceleration_st
 
    cmd_buffer->state.flush_bits |= fill_flush_bits | AC_BARRIER_SYNC_CP_DMA;
 
-   if (pdev->info.cp_sdma_ge_use_system_memory_scope)
+   if (pdev->info.cp_sdma_ge_use_system_memory_scope ||
+       (cmd_buffer->state.xfer_l2_inv && radv_barrier_track(device)))
       cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
 
    /* Only wait for header init since updates always sync compute. */
@@ -1910,6 +1911,9 @@ radv_bc250_cmd_write_rtas_tools_visualization_size(VkCommandBuffer commandBuffer
    if (!accel_struct || !dstAddress)
       return;
 
+   if (radv_barrier_track(device))
+      cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
+
    radv_emit_cache_flush(cmd_buffer, false);
 
    ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6);
@@ -1918,6 +1922,7 @@ radv_bc250_cmd_write_rtas_tools_visualization_size(VkCommandBuffer commandBuffer
 
    ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM, src_va, dstAddress,
                         AC_CP_COPY_DATA_WR_CONFIRM | AC_CP_COPY_DATA_COUNT_SEL, false);
+   cmd_buffer->state.xfer_l2_inv = true;
    assert(cs->b->cdw <= cdw_max);
 }
 
