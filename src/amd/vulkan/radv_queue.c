@@ -1937,9 +1937,17 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
    }
 
    /* For fences on the same queue/vm amdgpu doesn't wait till all processing is finished
-    * before starting the next cmdbuffer, so we need to do it here.
+    * before starting the next cmdbuffer, so we need to do it here. When the winsys confirms
+    * every wait fence has already retired past its target value, all signalling waves have
+    * already drained to memory, so the lighter initial preamble suffices.
     */
-   const bool need_wait = wait_count > 0;
+   bool need_wait = false;
+   for (uint32_t i = 0; i < wait_count; i++) {
+      if (!device->ws->wait_is_signaled || !device->ws->wait_is_signaled(device->ws, &waits[i])) {
+         need_wait = true;
+         break;
+      }
+   }
    unsigned num_initial_preambles = 0;
    unsigned num_continue_preambles = 0;
    unsigned num_postambles = 0;

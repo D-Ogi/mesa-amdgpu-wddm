@@ -545,6 +545,12 @@ struct radeon_winsys {
                          uint32_t wait_count, const struct vk_sync_wait *waits, uint32_t signal_count,
                          const struct vk_sync_signal *signals);
 
+   /* Optional: true when this wait's fence value is already visible on the CPU (retired past
+    * wait_value, not device-lost) on a winsys path that drops already-signaled waits (such as
+    * BC-250 packet submission without HWS queue handles), so the signalling waves have already
+    * drained. NULL means conservative (treat every wait as pending). */
+   bool (*wait_is_signaled)(struct radeon_winsys *ws, const struct vk_sync_wait *wait);
+
    void (*cs_add_buffer)(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo);
 
    void (*cs_execute_secondary)(struct ac_cmdbuf *parent, struct ac_cmdbuf *child, bool allow_ib2);

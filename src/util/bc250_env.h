@@ -106,10 +106,9 @@ extern "C" {
 #define BC250_PRESET_RADV_BC250_TASK_TAIL "1"
 #define BC250_PRESET_RADV_BC250_EXPOSE_DGC "1"
 #define BC250_PRESET_RADV_BC250_MESH_COMPACT_LDS "1"
-/* RADV_BC250_DCC_32B is not in the preset, although the reference's preset sets it: it makes every colour
- * surface on GFX1013 use a 32-byte DCC minimum compressed block (ac_descriptors.c), and a wrong DCC minimum
- * block size is an image-corruption class in front of the release gates. It stays available in the lab flavour
- * for a measured A/B against baseline. */
+/* RADV_BC250_DCC_32B defaults to true on CHIP_GFX1013 (GDDR6 has a 32B minimum request size, matching
+ * ac_info_has_32b_vram in ac_gpu_info.h). It stays outside the preset as a lab-flavour A/B override
+ * (RADV_BC250_DCC_32B=0 restores 64B DCC on CHIP_GFX1013). */
 
 /* Every name of the preset, in the order the lab build applies them. X(name) for each. */
 #define BC250_DIRECTMESH_PRESET(X) \

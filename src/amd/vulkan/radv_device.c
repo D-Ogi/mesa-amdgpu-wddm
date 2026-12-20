@@ -1398,14 +1398,10 @@ radv_device_init_compiler_info(struct radv_device *device)
       /* Shader based culling efficiency can depend on PS throughput.
        * Estimate an upper limit for PS input param count based on GPU info.
        */
-      /* High-CU GDDR6/HBM APUs (such as BC-250 / Oberon with >= 24 CUs and GDDR6) have discrete-class
+      /* High-CU 32B GDDR6/HBM APUs (such as BC-250 / Oberon with >= 24 CUs) have discrete-class
        * memory bandwidth and PS throughput; admit the 12-param NGG culling ceiling alongside dGPUs. */
-      const bool high_bw_vram = pdev->info.vram_type == AMD_VRAM_TYPE_GDDR6 ||
-                                pdev->info.vram_type == AMD_VRAM_TYPE_HBM ||
-                                pdev->info.vram_type == AMD_VRAM_TYPE_HBM3E ||
-                                pdev->info.vram_type == AMD_VRAM_TYPE_HBM4;
       nggc_max_ps_params = (pdev->info.has_dedicated_vram ||
-         (pdev->info.num_cu >= 24 && high_bw_vram)) ? 12 : 8;
+         (pdev->info.num_cu >= 24 && ac_info_has_32b_vram(&pdev->info))) ? 12 : 8;
    }
 
    bool image_2d_view_of_3d = device->vk.enabled_features.image2DViewOf3D;

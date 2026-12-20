@@ -8169,7 +8169,8 @@ test_compute_dgc_submit_gpu_progress(void)
             "chain_ib=%d: [DGC, plain] progress write lands", (int)chain_ib);
 
       /* Reverse order: [plain, DGC] + preambles + postamble + gpu_progress ->
-       * Part 0 = [init_pre, plain, cont_pre, DGC.c0], Part 1 = [post, progress]. */
+       * Part 0 = [init_pre, plain, DGC.c0] (no redundant continue_preamble inside one kernel submit),
+       * Part 1 = [post, progress]. */
       struct ac_cmdbuf *pair_b[2] = {cb_plain, cb_single};
       const struct radv_winsys_submit_info multi_b = {
          .ip_type = AMD_IP_COMPUTE,
@@ -8188,11 +8189,11 @@ test_compute_dgc_submit_gpu_progress(void)
       p0 = part_ib1(q, first);
       p1 = part_ib1(q, second);
       check(res == VK_SUCCESS && submits == 2 && p0 && p1 &&
-               h.ev[first].bytes == (init_dw + plain_dw + cont_dw + wcs1->ib_buffers[0].cdw) * 4u &&
+               h.ev[first].bytes == (init_dw + plain_dw + wcs1->ib_buffers[0].cdw) * 4u &&
                !h.ev[first].progress_write && h.ev[second].bytes == (post_dw + 8u) * 4u &&
                h.ev[second].progress_write == q->bc250_progress.wait_value &&
                is_progress_write(p1 + post_dw, prog_va, q->bc250_progress.wait_value),
-            "chain_ib=%d: [plain, DGC] + pre/post packs Part 0=[init_pre, plain, cont_pre, DGC.c0] and Part "
+            "chain_ib=%d: [plain, DGC] + pre/post packs Part 0=[init_pre, plain, DGC.c0] and Part "
             "1=[post, progress]",
             (int)chain_ib);
       check(gpu_run(8) && fence_value(q->bc250_progress.handle) == q->bc250_progress.wait_value,
@@ -9391,7 +9392,8 @@ test_inline_written_primaries(void)
             ws->submit_stats.markers_refused == ref0 + 1u,
          "20-CS multi-IB batches into 2 submits (final=5 IBs, primaries final-only, R3 marker refused)");
 
-   /* (2) Same 20 CSs with continue_preamble (20 + 19 = 39 collected IBs) -> 3 submits (16, 1+15, 1+8+1=10). */
+   /* (2) Same 20 CSs with continue_preamble (20 collected IBs, cont_pre only on batch_num > 0) ->
+    * 2 submits (Batch 0: 16 user IBs; Batch 1: 1 cont_pre + 4 user IBs + 1 progress = 6 IBs). */
    const uint64_t ref1 = ws->submit_stats.markers_refused;
    const unsigned mb_mark = h.n_ev;
    h.submit_num_primaries = 0;
@@ -9399,10 +9401,12 @@ test_inline_written_primaries(void)
    check(ws->base.cs_submit(ctx, &mb_info, 0, NULL, 0, NULL) == VK_SUCCESS,
          "20 multi-chunk chains_out GFX CSs + continue_preamble + gpu_progress succeeds under 8 gather slots");
    const unsigned mb_submits = count_op(mb_mark, BC250_HOST_SubmitCommand);
-   check(mb_submits == 3 && h.submit_blob.num_ibs == 10u &&
+   const uint64_t cont_va = radv_winsys_cs(cont_pre)->ib_buffers[0].va;
+   check(mb_submits == 2 && h.submit_blob.num_ibs == 6u && h.submit_blob.ib[0].va_start == cont_va &&
             h.submit_num_primaries == 1 && h.submit_primaries[0] == 0x5001u &&
             ws->submit_stats.markers_refused == ref1 + 1u,
-         "20-CS + continue_preamble multi-IB batches into 3 submits (final=10 IBs, primaries final-only, R3 refused)");
+         "20-CS + continue_preamble multi-IB batches into 2 submits (final=6 IBs starting with cont_pre, "
+         "primaries final-only, R3 refused)");
 
    check(ws->base.ctx_wait_idle(ctx, AMD_IP_GFX, 0), "queue idle");
    check(unbind(ws, ctx, cookie) == VK_SUCCESS, "ctx unbound");
@@ -9419,6 +9423,266 @@ test_inline_written_primaries(void)
    ws->base.cs_destroy(primary_cs);
    p_atomic_set(&ws->host_primary_count, 0);
    contract();
+}
+
+/* Wave 8A + 8B: verify ac_info_has_32b_vram silicon classification, wait_is_signaled winsys hook
+ * edge cases, and zero intra-submit continue_preamble_cs injection in single-batch multi-CS submits. */
+static void
+test_wave8_32b_vram_wait_and_preambles(void)
+{
+   struct radeon_info info = {0};
+   info.family = CHIP_GFX1013;
+   info.has_dedicated_vram = false;
+   info.vram_type = AMD_VRAM_TYPE_UNKNOWN;
+   check(ac_info_has_32b_vram(&info), "CHIP_GFX1013 with vram_type=UNKNOWN has 32B VRAM");
+
+   memset(&info, 0, sizeof(info));
+   info.family = CHIP_STRIX_HALO;
+   check(ac_info_has_32b_vram(&info), "CHIP_STRIX_HALO has 32B VRAM");
+
+   memset(&info, 0, sizeof(info));
+   info.family = CHIP_NAVI21;
+   info.has_dedicated_vram = true;
+   check(ac_info_has_32b_vram(&info), "dedicated VRAM dGPU has 32B VRAM");
+
+   const enum amd_vram_type fast_types[] = {
+      AMD_VRAM_TYPE_GDDR6, AMD_VRAM_TYPE_HBM, AMD_VRAM_TYPE_HBM3E, AMD_VRAM_TYPE_HBM4
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(fast_types); i++) {
+      memset(&info, 0, sizeof(info));
+      info.family = CHIP_REMBRANDT;
+      info.vram_type = fast_types[i];
+      check(ac_info_has_32b_vram(&info), "APU with high-BW vram_type=%u has 32B VRAM", (unsigned)fast_types[i]);
+   }
+
+   const enum amd_vram_type ddr_types[] = {
+      AMD_VRAM_TYPE_UNKNOWN, AMD_VRAM_TYPE_DDR4, AMD_VRAM_TYPE_DDR5, AMD_VRAM_TYPE_LPDDR5
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(ddr_types); i++) {
+      memset(&info, 0, sizeof(info));
+      info.family = CHIP_REMBRANDT;
+      info.vram_type = ddr_types[i];
+      check(!ac_info_has_32b_vram(&info), "DDR/LPDDR/UNKNOWN non-BC250 APU vram_type=%u is 64B", (unsigned)ddr_types[i]);
+   }
+
+   /* wait_is_signaled edge cases */
+   clear_ib_env();
+   clear_deferred_env();
+   struct radv_wddm2_winsys *ws = make_ib_ws();
+   check(ws->base.wait_is_signaled != NULL, "wddm2 winsys exports wait_is_signaled");
+   uint64_t fence_val = 5u;
+   struct vk_wddm2_monitored_fence mf = {0};
+   mf.base.type = &vk_wddm2_monitored_fence_hosted_type;
+   mf.value_map = &fence_val;
+   struct vk_sync_wait w = { .sync = &mf.base, .wait_value = 5u };
+   ws->bc250_drop_waits = true;
+
+   check(!ws->base.wait_is_signaled(&ws->base, NULL), "wait_is_signaled(NULL) is false");
+   struct vk_sync_wait w_null = { .sync = NULL, .wait_value = 0u };
+   check(!ws->base.wait_is_signaled(&ws->base, &w_null), "wait_is_signaled(sync=NULL) is false");
+   check(ws->base.wait_is_signaled(&ws->base, &w), "wait_is_signaled true when seen == wait_value");
+   fence_val = 9u;
+   check(ws->base.wait_is_signaled(&ws->base, &w), "wait_is_signaled true when seen > wait_value");
+   fence_val = 4u;
+   check(!ws->base.wait_is_signaled(&ws->base, &w), "wait_is_signaled false when seen < wait_value");
+   fence_val = UINT64_MAX;
+   check(!ws->base.wait_is_signaled(&ws->base, &w), "wait_is_signaled false on device-lost UINT64_MAX");
+   fence_val = 9u;
+   mf.value_map = NULL;
+   check(!ws->base.wait_is_signaled(&ws->base, &w), "wait_is_signaled false when value_map is NULL");
+   mf.value_map = &fence_val;
+   ws->bc250_drop_waits = false;
+   check(!ws->base.wait_is_signaled(&ws->base, &w), "wait_is_signaled false when bc250_drop_waits is false");
+   ws->bc250_drop_waits = true;
+   ws->bc250 = false;
+   check(!ws->base.wait_is_signaled(&ws->base, &w), "wait_is_signaled false when ws->bc250 is false");
+   ws->bc250 = true;
+   struct vk_sync_type non_mf_type = {0};
+   struct vk_sync non_mf_sync = { .type = &non_mf_type };
+   struct vk_sync_wait w_other = { .sync = &non_mf_sync, .wait_value = 1u };
+   check(!ws->base.wait_is_signaled(&ws->base, &w_other), "wait_is_signaled false for non-monitored-fence vk_sync");
+
+   /* Single-batch multi-CS submit omits continue_preamble_cs completely. */
+   ws->bc250_multi_ib_submit = true;
+   ws->bc250_gather_copy = false;
+   ws->bc250_ib_dwords_cap = 0;
+   struct radeon_winsys_ctx *ctx = NULL;
+   check(ws->base.ctx_create_bindable(&ws->base, RADEON_CTX_PRIORITY_MEDIUM, &ctx) == VK_SUCCESS, "bindable ctx");
+   void *cookie = (void *)(uintptr_t)0x8810u;
+   check(bind(ws, ctx, cookie) == VK_SUCCESS, "gfx ctx bound");
+
+   struct ac_cmdbuf *init_pre = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *cont_pre = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *post_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *cbs[4];
+   emit_nop_pads(init_pre, 8);
+   emit_nop_pads(cont_pre, 8);
+   emit_nop_pads(post_cs, 8);
+   check(ws->base.cs_finalize(init_pre) == VK_SUCCESS && ws->base.cs_finalize(cont_pre) == VK_SUCCESS &&
+            ws->base.cs_finalize(post_cs) == VK_SUCCESS,
+         "wave8 preambles/postamble finalized");
+   for (unsigned i = 0; i < 4; i++) {
+      cbs[i] = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+      emit_nop_pads(cbs[i], 8);
+      check(ws->base.cs_finalize(cbs[i]) == VK_SUCCESS, "wave8 cb[%u] finalized", i);
+   }
+   const struct radv_winsys_submit_info sinfo = {
+      .ip_type = AMD_IP_GFX,
+      .cs_count = 4,
+      .cs_array = cbs,
+      .initial_preamble_count = 1,
+      .initial_preamble_cs = &init_pre,
+      .continue_preamble_count = 1,
+      .continue_preamble_cs = &cont_pre,
+      .postamble_count = 1,
+      .postamble_cs = &post_cs,
+   };
+   const unsigned mark = h.n_ev;
+   check(ws->base.cs_submit(ctx, &sinfo, 0, NULL, 0, NULL) == VK_SUCCESS, "wave8 4-CS multi-IB submit succeeds");
+   const unsigned submits = count_op(mark, BC250_HOST_SubmitCommand);
+   const uint64_t init_va = radv_winsys_cs(init_pre)->ib_buffers[0].va;
+   const uint64_t cont_va = radv_winsys_cs(cont_pre)->ib_buffers[0].va;
+   const uint64_t post_va = radv_winsys_cs(post_cs)->ib_buffers[0].va;
+   bool saw_cont = false;
+   for (unsigned i = 0; i < h.submit_blob.num_ibs; i++) {
+      if (h.submit_blob.ib[i].va_start == cont_va)
+         saw_cont = true;
+   }
+   /* 1 init_pre + 4 user CBs + 1 postamble = 6 IBs (kernel-merged progress), 0 cont_pre! */
+   check(submits == 1 && h.submit_blob.num_ibs == 6u && !saw_cont &&
+            h.submit_blob.ib[0].va_start == init_va &&
+            h.submit_blob.ib[1].va_start == radv_winsys_cs(cbs[0])->ib_buffers[0].va &&
+            h.submit_blob.ib[4].va_start == radv_winsys_cs(cbs[3])->ib_buffers[0].va &&
+            h.submit_blob.ib[5].va_start == post_va,
+         "4-CS single-batch submit emits [init_pre, 4xCS, post] = 6 IBs with zero continue_preamble");
+
+   /* Native multi-IB: (a) 16 user CSs + 1 postamble -> Batch 1 is postamble-only with zero continue_preamble;
+    * (b) 15 1-IB CSs + 1 2-IB non-chained CS -> whole 2-IB CS moves cleanly to Batch 1 with cont_pre (never split mid-CS). */
+   struct ac_cmdbuf *u16[16];
+   for (unsigned i = 0; i < 16; i++) {
+      u16[i] = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+      emit_nop_pads(u16[i], 8);
+      check(ws->base.cs_finalize(u16[i]) == VK_SUCCESS, "u16[%u] finalized", i);
+   }
+   const struct radv_winsys_submit_info post_trail = {
+      .ip_type = AMD_IP_GFX,
+      .cs_count = 16,
+      .cs_array = u16,
+      .continue_preamble_count = 1,
+      .continue_preamble_cs = &cont_pre,
+      .postamble_count = 1,
+      .postamble_cs = &post_cs,
+   };
+   const unsigned mark_pt = h.n_ev;
+   check(ws->base.cs_submit(ctx, &post_trail, 0, NULL, 0, NULL) == VK_SUCCESS, "16 CS + postamble submits");
+   check(count_op(mark_pt, BC250_HOST_SubmitCommand) == 2 && h.submit_blob.num_ibs == 1u &&
+            h.submit_blob.ib[0].va_start == post_va,
+         "postamble-only trailing multi-IB batch omits continue_preamble_cs");
+
+   ws->chain_ib = false;
+   struct ac_cmdbuf *two_chunk = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   emit_nop_pads(two_chunk, 8);
+   ws->base.cs_grow(two_chunk, 8);
+   emit_nop_pads(two_chunk, 8);
+   check(ws->base.cs_finalize(two_chunk) == VK_SUCCESS && radv_winsys_cs(two_chunk)->num_ib_buffers == 2,
+         "2-chunk noibchaining CS finalized");
+   ws->base.cs_destroy(u16[15]);
+   u16[15] = two_chunk;
+   const struct radv_winsys_submit_info whole_cs_info = {
+      .ip_type = AMD_IP_GFX,
+      .cs_count = 16,
+      .cs_array = u16,
+      .continue_preamble_count = 1,
+      .continue_preamble_cs = &cont_pre,
+   };
+   const unsigned mark_wc = h.n_ev;
+   check(ws->base.cs_submit(ctx, &whole_cs_info, 0, NULL, 0, NULL) == VK_SUCCESS, "15+2chunk submits");
+   /* Batch 0: 15 1-IB CSs; Batch 1: [cont_pre, chunk0, chunk1] = 3 IBs (not split mid-CS!). */
+   check(count_op(mark_wc, BC250_HOST_SubmitCommand) == 2 && h.submit_blob.num_ibs == 3u &&
+            h.submit_blob.ib[0].va_start == cont_va &&
+            h.submit_blob.ib[1].va_start == radv_winsys_cs(two_chunk)->ib_buffers[0].va &&
+            h.submit_blob.ib[2].va_start == radv_winsys_cs(two_chunk)->ib_buffers[1].va,
+         "multi-IB keeps 2-chunk noibchaining CS whole in Batch 1 with [cont_pre, c0, c1]");
+
+   check(ws->base.ctx_wait_idle(ctx, AMD_IP_GFX, 0), "wave8 queue idle");
+   check(unbind(ws, ctx, cookie) == VK_SUCCESS, "wave8 ctx unbound");
+   ws->base.ctx_destroy(ctx);
+   ws->base.cs_destroy(two_chunk);
+   for (unsigned i = 0; i < 15; i++)
+      ws->base.cs_destroy(u16[i]);
+   for (unsigned i = 0; i < 4; i++)
+      ws->base.cs_destroy(cbs[i]);
+   ws->base.cs_destroy(post_cs);
+   ws->base.cs_destroy(cont_pre);
+   ws->base.cs_destroy(init_pre);
+   contract();
+
+   /* Legacy bc250_plan_parts coverage: (1) multi-CS Part 1 packs [cont_pre, cs1, cs2, post] with cont_pre
+    * emitted ONCE (not before cs2), (2) empty-unit guard after split does not double-emit cont_pre,
+    * (3) cont_valid == false refuses !unit_has_chain split cleanly. */
+   {
+      const unsigned big = 0x80000;
+      struct radv_wddm2_winsys *sws = make_compute_ws();
+      sws->bc250_multi_ib_submit = false;
+      struct radeon_winsys_ctx *sc = device_ctx(sws);
+      struct radeon_winsys_bo *sbo[4];
+      const uint32_t *smap[4];
+      smap[0] = big_pattern_bo(sws, big, 10, &sbo[0]);
+      smap[1] = big_pattern_bo(sws, big, 11, &sbo[1]);
+      smap[2] = big_pattern_bo(sws, 64, 12, &sbo[2]);
+      smap[3] = big_pattern_bo(sws, 1024, 13, &sbo[3]);
+      check(smap[0] && smap[1] && smap[2] && smap[3], "wave8 split BOs mapped");
+      struct fake_cs f0, fempty, f1, f2, fi, fc, fp;
+      struct ac_cmdbuf *cs0 = fake_cs(&f0, sbo[0], sbo[0]->va, big);
+      struct ac_cmdbuf *cs_empty = fake_cs(&fempty, sbo[2], sbo[2]->va, 0);
+      fempty.cs.num_ib_buffers = 0;
+      struct ac_cmdbuf *cs1 = fake_cs(&f1, sbo[1], sbo[1]->va, big);
+      struct ac_cmdbuf *cs2 = fake_cs(&f2, sbo[2], sbo[2]->va, 32);
+      struct ac_cmdbuf *s_init = fake_cs(&fi, sbo[3], sbo[3]->va, 16);
+      struct ac_cmdbuf *s_cont = fake_cs(&fc, sbo[3], sbo[3]->va + 256, 24);
+      struct ac_cmdbuf *s_post = fake_cs(&fp, sbo[3], sbo[3]->va + 512, 8);
+      struct ac_cmdbuf *sall[] = {cs0, cs_empty, cs1, cs2, s_init, s_cont, s_post};
+      for (unsigned i = 0; i < ARRAY_SIZE(sall); i++)
+         radv_winsys_cs(sall[i])->hw_ip = AMD_IP_COMPUTE;
+
+      /* (1)+(2): [cs0 (0x80000), cs_empty (0 IBs), cs1 (0x80000), cs2 (32)] ->
+       * Part 0 = [init(16), cs0(big), post(8)]; Part 1 = [cont(24), cs1(big), cs2(32), post(8)]. */
+      struct ac_cmdbuf *arr4[4] = {cs0, cs_empty, cs1, cs2};
+      const struct radv_winsys_submit_info sp_info = {
+         .ip_type = AMD_IP_COMPUTE,
+         .cs_count = 4,
+         .cs_array = arr4,
+         .initial_preamble_count = 1,
+         .initial_preamble_cs = &s_init,
+         .continue_preamble_count = 1,
+         .continue_preamble_cs = &s_cont,
+         .postamble_count = 1,
+         .postamble_cs = &s_post,
+      };
+      const unsigned smark = h.n_ev;
+      const VkResult sres = sws->base.cs_submit(sc, &sp_info, 0, NULL, 0, NULL);
+      struct radv_wddm2_queue *sq = compute(sc);
+      int p0_idx = -1, p1_idx = -1;
+      const unsigned ssub = two_submits(smark, &p0_idx, &p1_idx);
+      const uint32_t *sp0 = part_ib1(sq, p0_idx), *sp1 = part_ib1(sq, p1_idx);
+      check(sres == VK_SUCCESS && ssub == 2 && sp0 && sp1 &&
+               h.ev[p0_idx].bytes == (16u + big + 8u) * 4u &&
+               h.ev[p1_idx].bytes == (24u + big + 32u + 8u) * 4u &&
+               !memcmp(sp1, smap[3] + 64, 24u * 4u) &&
+               !memcmp(sp1 + 24, smap[1], big * 4u) &&
+               !memcmp(sp1 + 24 + big, smap[2], 32u * 4u) &&
+               !memcmp(sp1 + 24 + big + 32, smap[3] + 128, 8u * 4u),
+            "bc250_plan_parts skips empty unit and packs Part 1=[cont, cs1, cs2, post] with single cont_pre");
+
+      /* (3): cont_valid == false (chains_out on continue_preamble) refuses !unit_has_chain split cleanly. */
+      fc.cs.ib_buffers[0].chains_out = true;
+      const uint64_t ref_before = sws->submit_stats.split_refused;
+      const VkResult sref = sws->base.cs_submit(sc, &sp_info, 0, NULL, 0, NULL);
+      check(sref != VK_SUCCESS && sws->submit_stats.split_refused == ref_before + 1u,
+            "bc250_plan_parts refuses invalid continue_preamble (chains_out) on !unit_has_chain split");
+
+      compute_end(sws, sc, 4, sbo);
+   }
 }
 
 static const struct {
@@ -9511,6 +9775,7 @@ static const struct {
    {"compute_dgc_edge_cases", test_compute_dgc_edge_cases},
    {"bc250_multi_ib_submit", test_bc250_multi_ib_submit},
    {"inline_written_primaries", test_inline_written_primaries},
+   {"wave8_32b_vram_wait_and_preambles", test_wave8_32b_vram_wait_and_preambles},
 };
 
 int

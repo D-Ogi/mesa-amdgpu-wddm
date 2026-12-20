@@ -586,6 +586,21 @@ void ac_get_task_info(const struct radeon_info *info,
 
 uint32_t ac_memory_ops_per_clock(uint32_t vram_type);
 
+/* True when the GPU's memory subsystem has a 32-byte minimum request size and discrete-class
+ * bandwidth (dedicated VRAM, GDDR6/HBM APUs, or families whose kernel DEV_INFO leaves vram_type
+ * unset despite 32B GDDR/high-bandwidth memory such as CHIP_STRIX_HALO and CHIP_GFX1013). */
+static inline bool
+ac_info_has_32b_vram(const struct radeon_info *info)
+{
+   return info->has_dedicated_vram ||
+          info->vram_type == AMD_VRAM_TYPE_GDDR6 ||
+          info->vram_type == AMD_VRAM_TYPE_HBM ||
+          info->vram_type == AMD_VRAM_TYPE_HBM3E ||
+          info->vram_type == AMD_VRAM_TYPE_HBM4 ||
+          info->family == CHIP_STRIX_HALO ||
+          info->family == CHIP_GFX1013;
+}
+
 uint32_t ac_gfx103_get_cu_mask_ps(const struct radeon_info *info);
 
 /* Number of entries in the mesh shader scratch ring.
