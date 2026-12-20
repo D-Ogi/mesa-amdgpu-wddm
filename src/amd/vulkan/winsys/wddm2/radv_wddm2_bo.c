@@ -707,7 +707,7 @@ static void radv_wddm2_bo_keep_refused(struct radv_wddm2_winsys *ws, struct radv
 
 /* outcome (may be NULL): what a failure left (struct radv_wddm2_create_outcome). */
 static bool radv_wddm2_bo_cache_try_acquire(struct radv_wddm2_winsys *ws, uint64_t phys_size, uint32_t phys_alignment,
-                                            uint32_t virt_alignment, enum radeon_bo_domain initial_domain,
+                                            enum radeon_bo_domain initial_domain,
                                             enum radeon_bo_flag flags, unsigned priority,
                                             struct radeon_winsys_bo **out_bo);
 static bool radv_wddm2_bo_cache_purge(struct radv_wddm2_winsys *ws, bool all);
@@ -752,14 +752,10 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
          phys_alignment = MAX2(phys_alignment, 0x40000);
    }
 
-   uint32_t virt_alignment = phys_alignment;
-   if (size >= ws->gpu_info.pte_fragment_size)
-      virt_alignment = MAX2(virt_alignment, ws->gpu_info.pte_fragment_size);
    const uint64_t phys_size = align64(size, phys_alignment);
 
    if (!cpu_ptr && !address &&
-       radv_wddm2_bo_cache_try_acquire(ws, phys_size, phys_alignment, virt_alignment, initial_domain, flags, priority,
-                                       out_bo))
+       radv_wddm2_bo_cache_try_acquire(ws, phys_size, phys_alignment, initial_domain, flags, priority, out_bo))
       return VK_SUCCESS;
 
    bo = radv_wddm2_bo_struct_alloc(ws);
@@ -1014,14 +1010,20 @@ radv_wddm2_bo_create_checked(struct radeon_winsys *_ws, uint64_t size, unsigned 
       *out_bo = NULL;
       return VK_ERROR_UNKNOWN;
    }
-   radv_wddm2_deferred_drain(ws);
+   radv_wddm2_deferred_drain_budgeted(ws, RADV_WDDM2_SUBMIT_DRAIN_MAX_BOS, RADV_WDDM2_SUBMIT_DRAIN_MAX_CACHE_PURGES);
    VkResult result =
       radv_wddm2_bo_create_once(_ws, size, alignment, initial_domain, flags, priority, address, out_bo, outcome);
-   /* Before failing OOM or waiting on held ranges, purge any idle BOs sitting in the userspace reuse cache. */
+   /* Before failing OOM or waiting on held ranges, drain all retired deferred BOs and purge idle cached BOs. */
    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !outcome->cleanup_refused &&
-       !radv_wddm2_status_ends_device(outcome->status) && radv_wddm2_bo_cache_purge(ws, true)) {
-      result =
-         radv_wddm2_bo_create_once(_ws, size, alignment, initial_domain, flags, priority, address, out_bo, outcome);
+       !radv_wddm2_status_ends_device(outcome->status)) {
+      const uint32_t deferred_before = p_atomic_read(&ws->deferred.count);
+      radv_wddm2_deferred_drain(ws);
+      const bool drained = p_atomic_read(&ws->deferred.count) < deferred_before;
+      const bool purged = radv_wddm2_bo_cache_purge(ws, true);
+      if (drained || purged) {
+         result =
+            radv_wddm2_bo_create_once(_ws, size, alignment, initial_domain, flags, priority, address, out_bo, outcome);
+      }
    }
    /* R7: the sweep runs after a failed allocation and after a failed VA reservation alike. Both report
     * VK_ERROR_OUT_OF_DEVICE_MEMORY here (radv_wddm2_allocation_error, radv_wddm2_virtual_bo_create), and
@@ -1353,6 +1355,7 @@ radv_wddm2_bo_lock(struct radv_wddm2_bo *bo, void *fixed_addr, NTSTATUS *lock_st
    };
    status = BC250_WDDM_CALL(&bo->ws->host, Lock2, &lock);
    if (!NT_SUCCESS(status)) {
+      bo->lock_failed = true;
       *lock_status = status;
       return NULL;
    }
@@ -2278,8 +2281,10 @@ radv_wddm2_bo_cache_destroy_list(struct radv_wddm2_winsys *ws, struct list_head 
 }
 
 static bool
-radv_wddm2_bo_cache_purge(struct radv_wddm2_winsys *ws, bool all)
+radv_wddm2_bo_cache_purge_budgeted(struct radv_wddm2_winsys *ws, bool all, unsigned max_purges, bool *hit_limit)
 {
+   if (hit_limit)
+      *hit_limit = false;
    if (!p_atomic_read(&ws->bo_cache.count))
       return false;
    struct list_head to_destroy;
@@ -2287,30 +2292,76 @@ radv_wddm2_bo_cache_purge(struct radv_wddm2_winsys *ws, bool all)
    const uint64_t max_age = ws->bo_cache.max_age_ns ? ws->bo_cache.max_age_ns : RADV_WDDM2_BO_CACHE_MAX_AGE_NS;
    const uint64_t now = all ? 0 : os_time_get_nano();
    uint32_t purged = 0;
+   bool more_expired = false;
    simple_mtx_lock(&ws->bo_cache.lock);
-   for (unsigned b = 0; b < RADV_WDDM2_BO_CACHE_BUCKETS; b++) {
-      list_for_each_entry_safe (struct radv_wddm2_bo, bo, &ws->bo_cache.buckets[b], pool_link) {
-         if (!all && (now < bo->cache_entered_ns || now - bo->cache_entered_ns < max_age))
-            break; /* FIFO: entries after this one are newer */
-         list_del(&bo->pool_link);
-         bo->cached = false;
-         list_addtail(&bo->pool_link, &to_destroy);
+   if (!all && max_purges) {
+      /* Global FIFO across all buckets so small-bucket churn never starves expired large BOs. */
+      while (purged < max_purges) {
+         struct radv_wddm2_bo *oldest = NULL;
+         for (unsigned b = 0; b < RADV_WDDM2_BO_CACHE_BUCKETS; b++) {
+            if (list_is_empty(&ws->bo_cache.buckets[b]))
+               continue;
+            struct radv_wddm2_bo *head =
+               list_first_entry(&ws->bo_cache.buckets[b], struct radv_wddm2_bo, pool_link);
+            if (now < head->cache_entered_ns || now - head->cache_entered_ns < max_age)
+               continue;
+            if (!oldest || head->cache_entered_ns < oldest->cache_entered_ns)
+               oldest = head;
+         }
+         if (!oldest)
+            break;
+         list_del(&oldest->pool_link);
+         oldest->cached = false;
+         list_addtail(&oldest->pool_link, &to_destroy);
          p_atomic_set(&ws->bo_cache.count, ws->bo_cache.count - 1);
-         ws->bo_cache.bytes -= bo->base.size;
+         ws->bo_cache.bytes -= oldest->base.size;
          purged++;
+      }
+      if (purged >= max_purges) {
+         for (unsigned b = 0; b < RADV_WDDM2_BO_CACHE_BUCKETS; b++) {
+            if (list_is_empty(&ws->bo_cache.buckets[b]))
+               continue;
+            struct radv_wddm2_bo *head =
+               list_first_entry(&ws->bo_cache.buckets[b], struct radv_wddm2_bo, pool_link);
+            if (now >= head->cache_entered_ns && now - head->cache_entered_ns >= max_age) {
+               more_expired = true;
+               break;
+            }
+         }
+      }
+   } else {
+      for (unsigned b = 0; b < RADV_WDDM2_BO_CACHE_BUCKETS; b++) {
+         list_for_each_entry_safe (struct radv_wddm2_bo, bo, &ws->bo_cache.buckets[b], pool_link) {
+            if (!all && (now < bo->cache_entered_ns || now - bo->cache_entered_ns < max_age))
+               break; /* FIFO: entries after this one are newer */
+            list_del(&bo->pool_link);
+            bo->cached = false;
+            list_addtail(&bo->pool_link, &to_destroy);
+            p_atomic_set(&ws->bo_cache.count, ws->bo_cache.count - 1);
+            ws->bo_cache.bytes -= bo->base.size;
+            purged++;
+         }
       }
    }
    if (purged)
       ws->bo_cache.purges += purged;
    simple_mtx_unlock(&ws->bo_cache.lock);
+   if (hit_limit)
+      *hit_limit = more_expired;
    radv_wddm2_bo_cache_destroy_list(ws, &to_destroy);
    return purged > 0;
 }
 
 static bool
+radv_wddm2_bo_cache_purge(struct radv_wddm2_winsys *ws, bool all)
+{
+   return radv_wddm2_bo_cache_purge_budgeted(ws, all, 0u, NULL);
+}
+
+static bool
 radv_wddm2_bo_cache_try_insert(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo)
 {
-   if (bo->borrowed || bo->resource_handle || bo->lock_kept || bo->va_leaked || bo->va_gone ||
+   if (bo->borrowed || bo->resource_handle || bo->lock_kept || bo->lock_failed || bo->va_leaked || bo->va_gone ||
        bo->base.is_virtual || radv_wddm2_bo_owns_va(bo) || radv_wddm2_device_is_lost(&ws->base))
       return false;
    uint32_t key_flags = 0;
@@ -2406,7 +2457,7 @@ radv_wddm2_bo_cache_try_insert(struct radv_wddm2_winsys *ws, struct radv_wddm2_b
 
 static bool
 radv_wddm2_bo_cache_try_acquire(struct radv_wddm2_winsys *ws, uint64_t phys_size, uint32_t phys_alignment,
-                                uint32_t virt_alignment, enum radeon_bo_domain initial_domain,
+                                enum radeon_bo_domain initial_domain,
                                 enum radeon_bo_flag flags, unsigned priority,
                                 struct radeon_winsys_bo **out_bo)
 {
@@ -2420,7 +2471,7 @@ radv_wddm2_bo_cache_try_acquire(struct radv_wddm2_winsys *ws, uint64_t phys_size
    list_for_each_entry_safe (struct radv_wddm2_bo, cand, &ws->bo_cache.buckets[bucket], pool_link) {
       if (cand->base.initial_domain != initial_domain || cand->cache_flags != key_flags ||
           cand->base.size != phys_size || cand->phys_alignment < phys_alignment ||
-          (virt_alignment && (cand->base.va % virt_alignment) != 0))
+          (phys_alignment && (cand->base.va % phys_alignment) != 0))
          continue;
       bool ready = true;
       if (cand->cache_wait_count) {
@@ -2520,15 +2571,19 @@ radv_wddm2_deferred_unhold_locked(struct radv_wddm2_winsys *ws, struct radv_wddm
  * forced release and no release on a failed wait, a timeout or a missing tracker; an entry whose proof
  * never arrives is leaked at teardown (radv_wddm2_deferred_finish), never released on a guess. */
 static void
-radv_wddm2_deferred_take_locked(struct radv_wddm2_winsys *ws, struct list_head *ready)
+radv_wddm2_deferred_take_locked(struct radv_wddm2_winsys *ws, struct list_head *ready, unsigned max_take)
 {
    const uint64_t now = os_time_get_nano();
+   unsigned taken = 0;
    list_for_each_entry_safe (struct radv_wddm2_deferred_bo, e, &ws->deferred.entries, link) {
+      if (max_take && taken >= max_take)
+         return;
       for (unsigned i = 0; i < e->wait_count; i++) {
          if (!radv_wddm2_tracker_retired_locked(e->waits[i].tracker, e->waits[i].value))
             return;
       }
       radv_wddm2_deferred_unhold_locked(ws, e, now, ready, false);
+      taken++;
    }
 }
 
@@ -2634,7 +2689,7 @@ radv_wddm2_va_refused_retry(struct radv_wddm2_winsys *ws, bool final)
 }
 
 static void
-radv_wddm2_bo_cache_maybe_trim(struct radv_wddm2_winsys *ws)
+radv_wddm2_bo_cache_maybe_trim(struct radv_wddm2_winsys *ws, unsigned max_purges)
 {
    if (!p_atomic_read(&ws->bo_cache.count))
       return;
@@ -2642,12 +2697,19 @@ radv_wddm2_bo_cache_maybe_trim(struct radv_wddm2_winsys *ws)
    const uint64_t now = os_time_get_nano();
    const uint64_t interval =
       ws->bo_cache.trim_interval_ns ? ws->bo_cache.trim_interval_ns : RADV_WDDM2_BO_CACHE_TRIM_INTERVAL_NS;
-   if (now >= next && p_atomic_cmpxchg(&ws->bo_cache.trim_next_ns, next, now + interval) == next)
-      radv_wddm2_bo_cache_purge(ws, false);
+   const uint64_t deadline = now + interval;
+   if (now >= next && p_atomic_cmpxchg(&ws->bo_cache.trim_next_ns, next, deadline) == next) {
+      bool hit_limit = false;
+      radv_wddm2_bo_cache_purge_budgeted(ws, false, max_purges, &hit_limit);
+      /* When budgeted trimming stopped early with expired entries remaining, rewind only our own
+       * deadline token (avoiding 0 sentinel collision) so subsequent submits continue trimming. */
+      if (hit_limit)
+         p_atomic_cmpxchg(&ws->bo_cache.trim_next_ns, deadline, MAX2(now, 1ull));
+   }
 }
 
 void
-radv_wddm2_deferred_drain(struct radv_wddm2_winsys *ws)
+radv_wddm2_deferred_drain_budgeted(struct radv_wddm2_winsys *ws, unsigned max_bo_destroys, unsigned max_cache_purges)
 {
    /* In the order of a destroy: the unlock, the range frees, the allocation destroy. A retry that gets
     * further and is refused there puts the BO on the next list. */
@@ -2657,7 +2719,7 @@ radv_wddm2_deferred_drain(struct radv_wddm2_winsys *ws)
       radv_wddm2_va_refused_retry(ws, false);
    if (p_atomic_read(&ws->deferred.refused_count))
       radv_wddm2_refused_retry(ws, false);
-   radv_wddm2_bo_cache_maybe_trim(ws);
+   radv_wddm2_bo_cache_maybe_trim(ws, max_cache_purges);
    const bool reap = p_atomic_read(&ws->deferred.abandoned) != 0;
    if (!reap && !p_atomic_read(&ws->deferred.count))
       return;
@@ -2667,10 +2729,23 @@ radv_wddm2_deferred_drain(struct radv_wddm2_winsys *ws)
    /* BD-212: an abandoned tracker's reference goes here, once its work retired. */
    if (reap)
       radv_wddm2_tracker_reap_locked(ws);
-   if (ws->deferred.count)
-      radv_wddm2_deferred_take_locked(ws, &ready);
+   if (ws->deferred.count) {
+      /* Under memory or VA pressure, lift the per-submit cap so allocation-heavy workloads reclaim promptly. */
+      const unsigned effective_max =
+         (ws->deferred.bytes >= RADV_WDDM2_SUBMIT_DRAIN_PRESSURE_BYTES ||
+          ws->deferred.held_va_bytes >= RADV_WDDM2_SUBMIT_DRAIN_PRESSURE_VA_BYTES)
+            ? 0u
+            : max_bo_destroys;
+      radv_wddm2_deferred_take_locked(ws, &ready, effective_max);
+   }
    simple_mtx_unlock(&ws->deferred.lock);
    radv_wddm2_deferred_destroy_list(ws, &ready);
+}
+
+void
+radv_wddm2_deferred_drain(struct radv_wddm2_winsys *ws)
+{
+   radv_wddm2_deferred_drain_budgeted(ws, 0u, 0u);
 }
 
 /* One CPU wait of a held BO on one queue's fence, with references that keep the tracker and its fence. */
@@ -3299,9 +3374,10 @@ radv_wddm2_bo_destroy_common(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo 
       if (p_atomic_read(&ws->deferred.count) || p_atomic_read(&ws->deferred.abandoned) ||
           p_atomic_read(&ws->deferred.locked_count) || p_atomic_read(&ws->deferred.va_refused_count) ||
           p_atomic_read(&ws->deferred.refused_count))
-         radv_wddm2_deferred_drain(ws);
+         radv_wddm2_deferred_drain_budgeted(ws, RADV_WDDM2_SUBMIT_DRAIN_MAX_BOS,
+                                           RADV_WDDM2_SUBMIT_DRAIN_MAX_CACHE_PURGES);
       else
-         radv_wddm2_bo_cache_maybe_trim(ws);
+         radv_wddm2_bo_cache_maybe_trim(ws, RADV_WDDM2_SUBMIT_DRAIN_MAX_CACHE_PURGES);
       if (enabled)
          p_atomic_inc(&ws->deferred.immediate);
       if (radv_wddm2_bo_cache_try_insert(ws, bo))
@@ -3310,7 +3386,7 @@ radv_wddm2_bo_destroy_common(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo 
       return;
    }
 
-   radv_wddm2_deferred_drain(ws);
+   radv_wddm2_deferred_drain_budgeted(ws, RADV_WDDM2_SUBMIT_DRAIN_MAX_BOS, RADV_WDDM2_SUBMIT_DRAIN_MAX_CACHE_PURGES);
 
    struct radv_wddm2_witness_note note = {0};
    struct radv_wddm2_witness_totals totals;

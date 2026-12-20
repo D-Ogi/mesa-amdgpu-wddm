@@ -74,6 +74,7 @@ struct radv_wddm2_bo {
    uint8_t priority;          /* the RADV priority at creation, for the witness's class */
    bool destroyed;            /* buffer_destroy ran: the struct is held or waits in the pool */
    bool lock_kept;            /* destroy_now kept it: Unlock2 failed on it at least once (BD-045) */
+   bool lock_failed;          /* Lock2 failed on this BO: never insert into userspace bo_cache */
    /* R2/R5: this BO owns a GPU VA range (radv_wddm2_bo_owns_va) that was given up without being freed,
     * because no proof of retirement was ever established for it (teardown, or no entry at the destroy).
     * ws->deferred.leaked_ranges counts it. */
@@ -172,6 +173,8 @@ bool radv_wddm2_fence_wait_value(struct radv_wddm2_winsys *ws, uint32_t fence, c
 
 /* Destroys the held BOs whose waits retired. Makes no host call when none did. */
 void radv_wddm2_deferred_drain(struct radv_wddm2_winsys *ws);
+void radv_wddm2_deferred_drain_budgeted(struct radv_wddm2_winsys *ws, unsigned max_bo_destroys,
+                                        unsigned max_cache_purges);
 /* Teardown: CPU-waits for every held BO's work, destroys every held BO (one whose wait failed too) and
  * writes the finish lines. */
 void radv_wddm2_deferred_finish(struct radv_wddm2_winsys *ws);

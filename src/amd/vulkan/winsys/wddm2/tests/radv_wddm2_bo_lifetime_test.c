@@ -3451,20 +3451,160 @@ test_bo_cache(void)
          "bo_cache: OOM purged cache and retried successfully");
    ws->base.buffer_destroy(&ws->base, big_bo);
 
-   /* 6. Capacity cap (32 MiB): inserting 20 x 2 MiB upload BOs enforces <= 32 MiB via FIFO eviction. */
-   for (unsigned i = 0; i < 20; i++) {
-      struct radeon_winsys_bo *mb = NULL;
-      check(ws->base.buffer_create(&ws->base, 2ull << 20, 4096, RADEON_DOMAIN_GTT,
-                                   RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS |
-                                      RADEON_FLAG_32BIT,
-                                   RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, NULL, &mb) == VK_SUCCESS && mb,
-            "bo_cache: create 2 MiB upload BO #%u", i);
-      ws->base.buffer_destroy(&ws->base, mb);
+   /* 6. Max-size cache hit (4 MiB on x64, 2 MiB on x86) + deterministic capacity cap via live BOs. */
+   const uint64_t max_bo_size = 1ull << RADV_WDDM2_BO_CACHE_MAX_SHIFT;
+   const enum radeon_bo_flag upload_flags =
+      RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT;
+   {
+      struct radeon_winsys_bo *big1 = NULL, *big2 = NULL;
+      const uint64_t hits_before = ws->bo_cache.hits;
+      check(ws->base.buffer_create(&ws->base, max_bo_size, 4096, RADEON_DOMAIN_GTT, upload_flags,
+                                   RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, NULL, &big1) == VK_SUCCESS && big1,
+            "bo_cache: create max-size upload BO for hit test");
+      const uint32_t big1_handle = radv_wddm2_bo(big1)->base.handle;
+      ws->base.buffer_destroy(&ws->base, big1);
+      check(ws->base.buffer_create(&ws->base, max_bo_size, 4096, RADEON_DOMAIN_GTT, upload_flags,
+                                   RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, NULL, &big2) == VK_SUCCESS && big2 &&
+               radv_wddm2_bo(big2)->base.handle == big1_handle && ws->bo_cache.hits == hits_before + 1,
+            "bo_cache: max-size upload BO hits cache regardless of 2 MiB VA alignment (hits=%" PRIu64 ")",
+            ws->bo_cache.hits);
+      ws->base.buffer_destroy(&ws->base, big2);
+      ws->bo_cache.max_age_ns = 1;
+      p_atomic_set(&ws->bo_cache.trim_next_ns, 0);
+      Sleep(2);
+      radv_wddm2_deferred_drain(ws);
+      ws->bo_cache.max_age_ns = RADV_WDDM2_BO_CACHE_MAX_AGE_NS;
    }
-   check(ws->bo_cache.bytes <= RADV_WDDM2_BO_CACHE_MAX_BYTES &&
-            ws->bo_cache.count <= RADV_WDDM2_BO_CACHE_MAX_COUNT && ws->bo_cache.evictions >= 4,
-         "bo_cache: 32 MiB cap enforced (count=%u bytes=%" PRIu64 " evictions=%" PRIu64 ")", ws->bo_cache.count,
-         ws->bo_cache.bytes, ws->bo_cache.evictions);
+   {
+      const unsigned cap_n = (unsigned)(RADV_WDDM2_BO_CACHE_MAX_BYTES / max_bo_size) + 4u;
+      struct radeon_winsys_bo **live_bos = calloc(cap_n, sizeof(*live_bos));
+      check(live_bos != NULL, "bo_cache: alloc live_bos array (%u)", cap_n);
+      const uint64_t evict_before = ws->bo_cache.evictions;
+      for (unsigned i = 0; i < cap_n; i++) {
+         check(ws->base.buffer_create(&ws->base, max_bo_size, 4096, RADEON_DOMAIN_GTT, upload_flags,
+                                      RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, NULL, &live_bos[i]) == VK_SUCCESS &&
+                  live_bos[i],
+               "bo_cache: create live max-size upload BO #%u", i);
+      }
+      for (unsigned i = 0; i < cap_n; i++)
+         ws->base.buffer_destroy(&ws->base, live_bos[i]);
+      free(live_bos);
+      check(ws->bo_cache.bytes <= RADV_WDDM2_BO_CACHE_MAX_BYTES &&
+               ws->bo_cache.count <= RADV_WDDM2_BO_CACHE_MAX_COUNT && ws->bo_cache.evictions >= evict_before + 4u,
+            "bo_cache: capacity cap enforced (count=%u bytes=%" PRIu64 " evictions=%" PRIu64 ")", ws->bo_cache.count,
+            ws->bo_cache.bytes, ws->bo_cache.evictions);
+      ws->bo_cache.max_age_ns = 1;
+      p_atomic_set(&ws->bo_cache.trim_next_ns, 0);
+      Sleep(2);
+      radv_wddm2_deferred_drain(ws);
+      ws->bo_cache.max_age_ns = RADV_WDDM2_BO_CACHE_MAX_AGE_NS;
+   }
+
+   /* 6b. Budgeted submit drain: spreads retired deferred BOs in slices of 4 via both direct helper and cs_submit. */
+   radv_wddm2_deferred_drain(ws);
+   check(submit_one(ws, ctx) == VK_SUCCESS, "bo_cache: budgeted drain submit in flight");
+   const uint64_t pub_budget = published_of(q);
+   for (unsigned i = 0; i < 10; i++) {
+      struct radeon_winsys_bo *tmp = new_bo(ws, 65536);
+      watch_bo(tmp, "budgeted")->queued = true;
+      ws->base.buffer_destroy_queued(&ws->base, tmp);
+   }
+   check(ws->deferred.count == 10, "bo_cache: 10 deferred BOs queued before budgeted drain (count=%u)",
+         ws->deferred.count);
+   retire(q, pub_budget);
+   /* First slice via production cs_submit (submit_one). */
+   check(submit_one(ws, ctx) == VK_SUCCESS && ws->deferred.count == 6,
+         "bo_cache: cs_submit budgeted drain released 4 of 10 (left=%u)", ws->deferred.count);
+   retire(q, published_of(q));
+   radv_wddm2_deferred_drain_budgeted(ws, 4u, 4u);
+   check(ws->deferred.count == 2, "bo_cache: second budgeted drain released 4 more (left=%u)", ws->deferred.count);
+   radv_wddm2_deferred_drain_budgeted(ws, 4u, 4u);
+   check(ws->deferred.count == 0, "bo_cache: third budgeted drain emptied queue (left=%u)", ws->deferred.count);
+
+   /* 6c. Pressure threshold lift: both bytes >= 128 MiB and held_va_bytes >= 256 MiB lift the 4-BO cap. */
+   {
+      check(submit_one(ws, ctx) == VK_SUCCESS, "bo_cache: byte-pressure submit in flight");
+      const uint64_t pub_bytes = published_of(q);
+      for (unsigned i = 0; i < 8; i++) {
+         struct radeon_winsys_bo *tmp = new_bo(ws, 16ull << 20);
+         watch_bo(tmp, "pressure_bytes")->queued = true;
+         ws->base.buffer_destroy_queued(&ws->base, tmp);
+      }
+      check(ws->deferred.count == 8 && ws->deferred.bytes >= RADV_WDDM2_SUBMIT_DRAIN_PRESSURE_BYTES &&
+               ws->deferred.held_va_bytes == 0,
+            "bo_cache: 8 x 16 MiB queued BOs hit byte pressure only (count=%u bytes=%" PRIu64 " va=%" PRIu64 ")",
+            ws->deferred.count, ws->deferred.bytes, ws->deferred.held_va_bytes);
+      retire(q, pub_bytes);
+      radv_wddm2_deferred_drain_budgeted(ws, 4u, 4u);
+      check(ws->deferred.count == 0, "bo_cache: byte pressure lifted 4-BO cap and drained all 8 (left=%u)",
+            ws->deferred.count);
+
+      check(submit_one(ws, ctx) == VK_SUCCESS, "bo_cache: va-pressure submit in flight");
+      const uint64_t pub_va = published_of(q);
+      for (unsigned i = 0; i < 8; i++) {
+         struct radeon_winsys_bo *vbo = NULL;
+         check(ws->base.buffer_create(&ws->base, 32ull << 20, 65536, RADEON_DOMAIN_GTT, RADEON_FLAG_VIRTUAL, 0, 0,
+                                      NULL, &vbo) == VK_SUCCESS && vbo,
+               "bo_cache: create 32 MiB virtual BO #%u", i);
+         ws->base.buffer_destroy(&ws->base, vbo);
+      }
+      check(ws->deferred.count == 8 && ws->deferred.bytes == 0 &&
+               ws->deferred.held_va_bytes >= RADV_WDDM2_SUBMIT_DRAIN_PRESSURE_VA_BYTES,
+            "bo_cache: 8 x 32 MiB virtual BOs hit VA pressure only (count=%u bytes=%" PRIu64 " va=%" PRIu64 ")",
+            ws->deferred.count, ws->deferred.bytes, ws->deferred.held_va_bytes);
+      retire(q, pub_va);
+      radv_wddm2_deferred_drain_budgeted(ws, 4u, 4u);
+      check(ws->deferred.count == 0, "bo_cache: VA pressure lifted 4-BO cap and drained all 8 (left=%u)",
+            ws->deferred.count);
+   }
+
+   /* 6d. Multi-bucket global FIFO budgeted age-trim + exact-boundary trim_next_ns advancement. */
+   {
+      ws->bo_cache.max_age_ns = 1;
+      p_atomic_set(&ws->bo_cache.trim_next_ns, 0);
+      Sleep(2);
+      radv_wddm2_deferred_drain(ws);
+      ws->bo_cache.max_age_ns = RADV_WDDM2_BO_CACHE_MAX_AGE_NS;
+      struct radeon_winsys_bo *large_bos[4] = {0};
+      struct radeon_winsys_bo *small_bos[4] = {0};
+      for (unsigned i = 0; i < 4; i++)
+         check(ws->base.buffer_create(&ws->base, max_bo_size, 4096, RADEON_DOMAIN_GTT, upload_flags,
+                                      RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, NULL, &large_bos[i]) == VK_SUCCESS &&
+                  large_bos[i],
+               "bo_cache: create large trim BO #%u", i);
+      for (unsigned i = 0; i < 4; i++)
+         ws->base.buffer_destroy(&ws->base, large_bos[i]);
+      Sleep(2);
+      for (unsigned i = 0; i < 4; i++)
+         check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0,
+                                      NULL, &small_bos[i]) == VK_SUCCESS && small_bos[i],
+               "bo_cache: create small trim BO #%u", i);
+      for (unsigned i = 0; i < 4; i++)
+         ws->base.buffer_destroy(&ws->base, small_bos[i]);
+
+      check(ws->bo_cache.count == 8 && ws->bo_cache.bytes == 4u * max_bo_size + 4u * 65536u,
+            "bo_cache: seeded 4 older large + 4 newer small BOs (count=%u bytes=%" PRIu64 ")", ws->bo_cache.count,
+            ws->bo_cache.bytes);
+
+      ws->bo_cache.max_age_ns = 1;
+      p_atomic_set(&ws->bo_cache.trim_next_ns, 0);
+      Sleep(2);
+      /* Slice 1: global FIFO purges the 4 OLDER large BOs first (no small-bucket starvation) and leaves trim due. */
+      radv_wddm2_deferred_drain_budgeted(ws, 4u, 4u);
+      check(ws->bo_cache.count == 4 && ws->bo_cache.bytes == 4u * 65536u,
+            "bo_cache: multi-bucket global FIFO purged 4 older large BOs first (count=%u bytes=%" PRIu64 ")",
+            ws->bo_cache.count, ws->bo_cache.bytes);
+
+      /* Slice 2: exact boundary (4 remaining == max_purges 4) drains to 0 and keeps trim_next_ns advanced. */
+      const uint64_t before_exact = os_time_get_nano();
+      radv_wddm2_deferred_drain_budgeted(ws, 4u, 4u);
+      const uint64_t next_after_exact = p_atomic_read(&ws->bo_cache.trim_next_ns);
+      check(ws->bo_cache.count == 0 && ws->bo_cache.bytes == 0 && next_after_exact > before_exact,
+            "bo_cache: exact-boundary trim emptied 4 entries and kept trim_next_ns advanced (count=%u next=%" PRIu64
+            " now=%" PRIu64 ")",
+            ws->bo_cache.count, next_after_exact, before_exact);
+      ws->bo_cache.max_age_ns = RADV_WDDM2_BO_CACHE_MAX_AGE_NS;
+   }
 
    /* 7. Teardown purge empties cache with zero leaked allocations or byte accounting. */
    ws->base.ctx_destroy(ctx);

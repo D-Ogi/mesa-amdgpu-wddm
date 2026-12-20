@@ -2194,6 +2194,7 @@ test_ib2_calls(void)
    ws->base.ctx_destroy(c);
    for (unsigned i = 0; i < 3; i++)
       ws->base.buffer_destroy(&ws->base, bo[i]);
+   radv_wddm2_deferred_finish(ws);
    check(!live(h.contexts, h.n_contexts, false) && !live(h.syncs, h.n_syncs, false) &&
             !live(h.allocs, h.n_allocs, false),
          "nothing left");
@@ -6456,6 +6457,7 @@ test_cs_create_failure(void)
    check(cs && h.n_allocs == 1 && live(h.allocs, h.n_allocs, false) == 1, "without a failure the stream has its IB");
    if (cs)
       ws->base.cs_destroy(cs);
+   radv_wddm2_deferred_finish(ws);
    check(!live(h.allocs, h.n_allocs, false), "and its destroy releases it");
    contract();
 }
@@ -7618,6 +7620,9 @@ test_preamble_destroy_defers(void)
       check(bind(ws, a, cookie) == VK_SUCCESS, "the queue binds");
       struct radv_wddm2_queue *q = gfx(a);
 
+      /* Test the direct OS-deferral DestroyAllocation2 path without BO reuse caching intercepting cs_destroy. */
+      p_atomic_set(&ws->bo_cache.disabled, 1);
+
       struct ac_cmdbuf *preamble = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
       if (!preamble) {
          check(false, "a real GFX stream");
@@ -7836,6 +7841,7 @@ test_ip_chain_ib_policy(void)
          "non-BC-250 WDDM2 with chain_ib=false: both false");
 
    ws->bc250 = true;
+   radv_wddm2_deferred_finish(ws);
    check(!live(h.allocs, h.n_allocs, false), "no BO leaked (%u live)", live(h.allocs, h.n_allocs, false));
    contract();
 }
@@ -7910,6 +7916,7 @@ test_compute_dgc_chain_alignments(void)
       }
       check(all_ok, "chain_ib=%d: all 8 cdw%%8 alignments x empty/non-empty post-DGC chunk pass PM4 and size checks",
             (int)chain_ib);
+      radv_wddm2_deferred_finish(ws);
       check(!live(h.allocs, h.n_allocs, false), "chain_ib=%d: no BO leaked (%u live)", (int)chain_ib,
             live(h.allocs, h.n_allocs, false));
       contract();
@@ -7965,6 +7972,7 @@ test_compute_dgc_reset(void)
             "chain_ib=%d: re-recorded CS after post-finalize reset is a clean non-chaining IB", (int)chain_ib);
 
       ws->base.cs_destroy(cs);
+      radv_wddm2_deferred_finish(ws);
       check(!live(h.allocs, h.n_allocs, false), "chain_ib=%d: no BO leaked (%u live)", (int)chain_ib,
             live(h.allocs, h.n_allocs, false));
       contract();
@@ -8270,6 +8278,7 @@ test_compute_dgc_submit_gpu_progress(void)
       ws->base.cs_destroy(post_cs);
       ws->base.cs_destroy(cb_plain);
       compute_end(ws, c, 0, NULL);
+      radv_wddm2_deferred_finish(ws);
       check(!live(h.allocs, h.n_allocs, false), "chain_ib=%d: no BO leaked (%u live)", (int)chain_ib,
             live(h.allocs, h.n_allocs, false));
    }
@@ -8444,6 +8453,7 @@ test_compute_dgc_noibchaining_grow(void)
    ws->base.cs_destroy(cont_pre);
    ws->base.cs_destroy(post_cs);
    compute_end(ws, c, 0, NULL);
+   radv_wddm2_deferred_finish(ws);
    check(!live(h.allocs, h.n_allocs, false), "no BO leaked (%u live)", live(h.allocs, h.n_allocs, false));
 }
 
@@ -8458,6 +8468,8 @@ test_compute_dgc_oom(void)
    for (unsigned mode = 0; mode < 2; mode++) {
       const bool chain_ib = mode != 0;
       struct radv_wddm2_winsys *ws = make_compute_dgc_ws(chain_ib);
+      /* Exercise fresh CreateAllocation2 and Lock2 OOM paths directly without BO cache hits. */
+      p_atomic_set(&ws->bo_cache.disabled, 1);
 
       /* 1. cs_chain_dgc_ib with CreateAllocation2 failure -> emit -> cs_finalize -> cs_reset -> re-record. */
       struct ac_cmdbuf *cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
@@ -8533,6 +8545,7 @@ test_compute_dgc_oom(void)
          ws->base.cs_destroy(cs);
       }
 
+      radv_wddm2_deferred_finish(ws);
       check(!live(h.allocs, h.n_allocs, false), "chain_ib=%d: OOM paths leak 0 BOs (%u live)", (int)chain_ib,
             live(h.allocs, h.n_allocs, false));
       contract();
@@ -8607,6 +8620,7 @@ test_compute_chain_witness_primaries(void)
    ws->base.buffer_destroy(&ws->base, pbo);
    ws->base.buffer_destroy(&ws->base, target_bo);
    compute_end(ws, c, 0, NULL);
+   radv_wddm2_deferred_finish(ws);
    check(!live(h.allocs, h.n_allocs, false), "no BO leaked (%u live)", live(h.allocs, h.n_allocs, false));
 }
 

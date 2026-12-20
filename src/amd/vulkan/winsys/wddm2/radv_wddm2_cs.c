@@ -2887,8 +2887,9 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       amdgpu_wddm_log("bc250: compute queue context 0x%x on node %u\n", queue->context_h, BC250_COMPUTE_NODE);
    }
 
-   /* Destroy the held BOs whose waits retired (no host call when none did). */
-   radv_wddm2_deferred_drain(ws);
+   /* Destroy a bounded slice of retired BOs and expired cache entries per submit so render/submit
+    * threads do not stall on unbounded DestroyAllocation2 bursts (full drain runs on pressure/OOM/teardown). */
+   radv_wddm2_deferred_drain_budgeted(ws, RADV_WDDM2_SUBMIT_DRAIN_MAX_BOS, RADV_WDDM2_SUBMIT_DRAIN_MAX_CACHE_PURGES);
    /* The periodic summary: one clock read, the lines only once the period has passed. */
    radv_wddm2_summary_tick(ws);
 

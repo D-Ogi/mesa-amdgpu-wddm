@@ -49,15 +49,27 @@ struct vk_sync_type;
 /* deferred.assume_used and deferred.assume_refused exist (BD-200): the host tests read them. */
 #define RADV_WDDM2_HAS_ASSUME_COUNTS 1
 
-/* Bounded userspace reuse cache for transient internal WDDM2 BOs (4 KiB .. 2 MiB). */
+/* Bounded userspace reuse cache for transient internal WDDM2 BOs.
+ * Keep conservative 32-bit WoW64 limits so persistent Lock2 CPU mappings never starve 2-4 GiB user VA. */
 #define RADV_WDDM2_BO_CACHE_MIN_SHIFT 12u
+#if defined(_WIN64) || INTPTR_MAX == INT64_MAX
+#define RADV_WDDM2_BO_CACHE_MAX_SHIFT 22u
+#define RADV_WDDM2_BO_CACHE_MAX_BYTES (96ull << 20)
+#define RADV_WDDM2_BO_CACHE_MAX_COUNT 192u
+#define RADV_WDDM2_BO_CACHE_MAX_AGE_NS 8000000000ull
+#else
 #define RADV_WDDM2_BO_CACHE_MAX_SHIFT 21u
-#define RADV_WDDM2_BO_CACHE_BUCKETS   (RADV_WDDM2_BO_CACHE_MAX_SHIFT - RADV_WDDM2_BO_CACHE_MIN_SHIFT + 1u)
-#define RADV_WDDM2_BO_CACHE_MAX_WAITS 4u
 #define RADV_WDDM2_BO_CACHE_MAX_BYTES (32ull << 20)
 #define RADV_WDDM2_BO_CACHE_MAX_COUNT 64u
 #define RADV_WDDM2_BO_CACHE_MAX_AGE_NS 2000000000ull
+#endif
+#define RADV_WDDM2_BO_CACHE_BUCKETS   (RADV_WDDM2_BO_CACHE_MAX_SHIFT - RADV_WDDM2_BO_CACHE_MIN_SHIFT + 1u)
+#define RADV_WDDM2_BO_CACHE_MAX_WAITS 4u
 #define RADV_WDDM2_BO_CACHE_TRIM_INTERVAL_NS 1000000000ull
+#define RADV_WDDM2_SUBMIT_DRAIN_MAX_BOS 4u
+#define RADV_WDDM2_SUBMIT_DRAIN_MAX_CACHE_PURGES 4u
+#define RADV_WDDM2_SUBMIT_DRAIN_PRESSURE_BYTES (128ull << 20)
+#define RADV_WDDM2_SUBMIT_DRAIN_PRESSURE_VA_BYTES (256ull << 20)
 
 struct radv_wddm2_winsys {
    struct radeon_winsys base;
