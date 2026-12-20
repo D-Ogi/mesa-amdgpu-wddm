@@ -3515,6 +3515,24 @@ test_cs_vram_caller(void)
          "a compute secondary stream keeps a GTT IB without write combining (avoid_vram)");
    if (cs)
       ws->base.cs_destroy(cs);
+   /* Under uncapped multi-IB BC2S, primary compute CS uses VRAM + GTT_WC while secondary compute CS
+    * stays in cached WB GTT (no IB2 on compute). */
+   ws->bc250_multi_ib_submit = true;
+   ws->bc250_ib_dwords_cap = 0;
+   ws->bc250_gather_copy = false;
+   cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, false);
+   check(cs && cs_ib(cs) && cs_ib(cs)->initial_domain == RADEON_DOMAIN_VRAM &&
+            (radv_wddm2_bo(cs_ib(cs))->flags & RADEON_FLAG_GTT_WC) && !ws->cs_vram_fallbacks,
+         "a primary compute stream uses VRAM + WC under uncapped multi-IB BC2S");
+   if (cs)
+      ws->base.cs_destroy(cs);
+   cs = ws->base.cs_create(&ws->base, AMD_IP_COMPUTE, true);
+   check(cs && cs_ib(cs) && cs_ib(cs)->initial_domain == RADEON_DOMAIN_GTT &&
+            !(radv_wddm2_bo(cs_ib(cs))->flags & RADEON_FLAG_GTT_WC) && !ws->cs_vram_fallbacks,
+         "a secondary compute stream stays in cached WB GTT even under uncapped multi-IB BC2S");
+   if (cs)
+      ws->base.cs_destroy(cs);
+   ws->bc250_multi_ib_submit = false;
    ws->gpu_info.gfx_level = GFX7;
    cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, true);
    check(cs && cs_ib(cs) && cs_ib(cs)->initial_domain == RADEON_DOMAIN_GTT &&
@@ -3610,11 +3628,26 @@ test_cs_needs_cpu_read(void)
    check(ws->base.cs_needs_cpu_read != NULL, "cs_needs_cpu_read hook is populated");
    check(!ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_GFX, false),
          "primary GFX CS stays in BD-226 VRAM/USWC when gather_copy is off");
-   check(ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_COMPUTE, false),
-         "primary COMPUTE CS avoids USWC readback via cached WB GTT");
+   ws->bc250_multi_ib_submit = true;
+   ws->bc250_ib_dwords_cap = 0;
+   check(!ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_COMPUTE, false),
+         "primary COMPUTE CS stays in fast cs_domain VRAM under uncapped multi-IB BC2S");
+   check(!ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_COMPUTE, true),
+         "secondary COMPUTE CS hook returns false under uncapped multi-IB (avoid_vram guards GTT)");
    ws->bc250_gather_copy = true;
+   check(ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_COMPUTE, false),
+         "primary COMPUTE CS forces cached WB GTT when bc250_gather_copy is on even with multi-IB");
    check(ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_GFX, false),
          "primary GFX CS avoids USWC readback when bc250_gather_copy is on");
+   ws->bc250_gather_copy = false;
+   ws->bc250_ib_dwords_cap = 4096;
+   check(ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_COMPUTE, false),
+         "primary COMPUTE CS uses cached WB GTT when bc250_ib_dwords_cap is active");
+   ws->bc250_ib_dwords_cap = 0;
+   ws->bc250_multi_ib_submit = false;
+   check(ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_COMPUTE, false),
+         "legacy single-IB COMPUTE CS avoids USWC readback via cached WB GTT");
+   ws->bc250_gather_copy = true;
    ws->bc250 = false;
    check(!ws->base.cs_needs_cpu_read(&ws->base, AMD_IP_COMPUTE, false),
          "non-bc250 winsys does not force cached GTT");

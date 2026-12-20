@@ -1068,9 +1068,10 @@ radv_wddm2_cs_needs_cpu_read(const struct radeon_winsys *_ws, enum amd_ip_type i
    if (!ws->bc250)
       return false;
    /* Legacy single-IB BC2S gather-copies every AMD_IP_COMPUTE CS (and every CS when bc250_gather_copy is set),
-    * and multi-IB BC2S still falls back to gather copy when >16 IBs are submitted or on older KMDs.
-    * Place those command buffers in cached WB GTT instead of USWC VRAM/GTT to eliminate uncached CPU readbacks. */
-   return ws->bc250_gather_copy || ip_type == AMD_IP_COMPUTE;
+    * and capped multi-IB BC2S still gather-copies when bc250_ib_dwords_cap is active. Native multi-IB BC2S
+    * chunks arbitrary IB counts directly without CPU readback, so compute CS BOs use fast cs_domain VRAM. */
+   return ws->bc250_gather_copy ||
+          (ip_type == AMD_IP_COMPUTE && (!ws->bc250_multi_ib_submit || ws->bc250_ib_dwords_cap != 0));
 }
 
 static struct ac_cmdbuf *
@@ -3249,7 +3250,7 @@ radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
       if (!ws->adapter_query) {
          if (!ws->bc250_gather_copy)
             radv_wddm2_notice(ws->bc250_multi_ib_submit
-                                 ? "IB submission: native multi-IB BC2S (<=16 IBs), IB2 gather fallback"
+                                 ? "IB submission: native multi-IB BC2S (chunked)"
                                    " (BC250_IB_NOCOPY=0 copies every IB)"
                                  : "IB submission: IB2 calls from the gather slot (BC250_IB_NOCOPY=0 copies every IB)");
          else if (nocopy && !strcmp(nocopy, "0"))
@@ -3264,7 +3265,7 @@ radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
       ws->bc250_gather_copy = false;
       if (!ws->adapter_query)
          radv_wddm2_notice(ws->bc250_multi_ib_submit
-                              ? "IB submission: native multi-IB BC2S (<=16 IBs), IB2 gather fallback"
+                              ? "IB submission: native multi-IB BC2S (chunked)"
                               : "IB submission: IB2 calls from the gather slot");
 #endif
    }
