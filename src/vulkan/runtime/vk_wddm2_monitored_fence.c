@@ -25,7 +25,9 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <wchar.h>
 
 #include "c11/threads.h"
 #include "util/os_time.h"
@@ -69,6 +71,29 @@ typedef struct _OBJECT_ATTRIBUTES {
   PVOID           SecurityQualityOfService;
 } OBJECT_ATTRIBUTES;
 
+/* Opt-in lab diagnostics for shared-fence admission. Compiled out in release flavour. */
+static void
+vk_wddm2_fence_trace(const char *operation, NTSTATUS status, uint32_t flags,
+                     uint32_t access, uint32_t affinity, bool cpu, bool gpu)
+{
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+   const char *trace = getenv("MESA_WDDM_FENCE_TRACE");
+   if (trace && strcmp(trace, "1") == 0) {
+      unsigned long pid = 0;
+#ifdef _WIN32
+      pid = (unsigned long)GetCurrentProcessId();
+#endif
+      fprintf(stderr, "wddm-fence: pid=%lu op=%s status=0x%08x flags=0x%08x "
+              "access=0x%08x affinity=0x%x cpu-map=%u gpu-map=%u\n",
+              pid, operation, (unsigned)status,
+              flags, access, affinity, cpu, gpu);
+      fflush(stderr);
+   }
+#else
+   (void)operation; (void)status; (void)flags;
+   (void)access; (void)affinity; (void)cpu; (void)gpu;
+#endif
+}
 
 static struct vk_wddm2_monitored_fence *
 to_wddm2_monitored_fence(struct vk_sync *sync)
@@ -102,15 +127,21 @@ vk_wddm2_monitored_fence_init(struct vk_device *device,
    struct vk_wddm2_monitored_fence *fence = to_wddm2_monitored_fence(sync);
    NTSTATUS status;
 
+   /* The payload must be shareable before export parameters are applied.
+    * Create the NT handle only after its security and name are known. */
+   const bool shareable = !device->bc250_host.dispatch &&
+                          (sync->flags & VK_SYNC_IS_SHAREABLE) != 0;
+
    D3DKMT_CREATESYNCHRONIZATIONOBJECT2 create = {
       .hDevice = device->wddm2_handle,
       .Info = {
          .Type = D3DDDI_MONITORED_FENCE,
          .Flags = {
-            .Shared = (sync->flags & VK_SYNC_IS_SHARED) != 0,
-            .NtSecuritySharing = (sync->flags & VK_SYNC_IS_SHARED) != 0,
-            /* This gets us 64-bit fences */
-            .NoGPUAccess = false,
+            .Shared = shareable,
+            .NtSecuritySharing = shareable,
+            /* Shared timelines use scheduler packets on both APIs; private queue
+             * fences keep their GPU VA mapping. */
+            .NoGPUAccess = shareable,
          },
          .MonitoredFence = {
             .InitialFenceValue = initial_value,
@@ -118,7 +149,11 @@ vk_wddm2_monitored_fence_init(struct vk_device *device,
          },
       }
    };
+   const uint32_t create_flags = create.Info.Flags.Value;
    status = BC250_WDDM_CALL(&device->bc250_host, CreateSynchronizationObject2, &create);
+   vk_wddm2_fence_trace("create-monitored", status, create_flags, 0, 1,
+                        create.Info.MonitoredFence.FenceValueCPUVirtualAddress != NULL,
+                        create.Info.MonitoredFence.FenceValueGPUVirtualAddress != 0);
    if (unlikely(!NT_SUCCESS(status)))
        return NTSTATUS_to_VkResult(device, status);
 
@@ -126,19 +161,11 @@ vk_wddm2_monitored_fence_init(struct vk_device *device,
    fence->value_map = create.Info.MonitoredFence.FenceValueCPUVirtualAddress;
    fence->pending_value = initial_value;
 #ifdef _WIN32
+   fence->shared_handle = NULL;
+   fence->export_access = GENERIC_ALL;
+   fence->shared_handle_inheritable = false;
    fence->shared_handle_imported = false;
-   {
-      if (!device->bc250_host.dispatch) {
-      OBJECT_ATTRIBUTES oa = { sizeof(OBJECT_ATTRIBUTES) };
-      WDDM2_DISPATCH(ShareObjects(
-         1,
-         &fence->handle,
-         &oa,
-         D3DDDI_SYNC_OBJECT_ALL_ACCESS,
-         &fence->shared_handle
-      ));
-      }
-   }
+   fence->export_access_explicit = false;
 #endif
 
    return VK_SUCCESS;
@@ -161,6 +188,7 @@ vk_wddm2_monitored_fence_finish(struct vk_device *device,
       .hSyncObject = fence->handle,
    };
    ASSERTED NTSTATUS status = BC250_WDDM_CALL(&device->bc250_host, DestroySynchronizationObject, &destroy);
+   vk_wddm2_fence_trace("destroy", status, 0, 0, 0, false, false);
    assert(NT_SUCCESS(status));
 }
 
@@ -174,11 +202,14 @@ vk_wddm2_monitored_fence_move(struct vk_device *device,
 
    SWAP(dst->handle, src->handle);
    SWAP(dst->value_map, src->value_map);
-   /* BD-200: the submitted value belongs to the payload. */
+   /* The submitted value belongs to the payload. */
    SWAP(dst->pending_value, src->pending_value);
 #ifdef _WIN32
    SWAP(dst->shared_handle, src->shared_handle);
+   SWAP(dst->shared_handle_inheritable, src->shared_handle_inheritable);
    SWAP(dst->shared_handle_imported, src->shared_handle_imported);
+   SWAP(dst->export_access_explicit, src->export_access_explicit);
+   SWAP(dst->export_access, src->export_access);
 #endif
 
    return VK_SUCCESS;
@@ -420,38 +451,226 @@ fail_close_event:
 
 #ifdef _WIN32
 static VkResult
+vk_wddm2_fence_object_name(struct vk_device *device, const wchar_t *name,
+                           UNICODE_STRING *object_name)
+{
+   *object_name = (UNICODE_STRING){0};
+   if (!name)
+      return VK_SUCCESS;
+
+   bool global = wcsncmp(name, L"Global\\", 7) == 0;
+   if (global)
+      name += 7;
+   else if (wcsncmp(name, L"Local\\", 6) == 0)
+      name += 6;
+   if (!*name)
+      return vk_errorf(device, VK_ERROR_UNKNOWN, "unsupported semaphore namespace");
+
+   DWORD session = 0;
+   if (!global && !ProcessIdToSessionId(GetCurrentProcessId(), &session))
+      return vk_errorf(device, VK_ERROR_UNKNOWN, "cannot resolve semaphore session");
+
+   wchar_t prefix[64];
+   int prefix_len = session == 0 ?
+      swprintf(prefix, ARRAY_SIZE(prefix), L"\\BaseNamedObjects\\") :
+      swprintf(prefix, ARRAY_SIZE(prefix), L"\\Sessions\\%lu\\BaseNamedObjects\\",
+               (unsigned long)session);
+   if (prefix_len < 0)
+      return vk_error(device, VK_ERROR_UNKNOWN);
+
+   size_t name_len = 0;
+   const size_t max_chars = UINT16_MAX / sizeof(wchar_t) - 1;
+   while (name_len <= max_chars && name[name_len]) {
+      if (name[name_len] == L'\\')
+         return vk_errorf(device, VK_ERROR_UNKNOWN, "unsupported semaphore namespace");
+      name_len++;
+   }
+   if (name_len > max_chars - (size_t)prefix_len)
+      return vk_errorf(device, VK_ERROR_UNKNOWN, "semaphore name too long");
+
+   size_t chars = (size_t)prefix_len + name_len;
+   wchar_t *buffer = malloc((chars + 1) * sizeof(wchar_t));
+   if (!buffer)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   memcpy(buffer, prefix, (size_t)prefix_len * sizeof(wchar_t));
+   memcpy(buffer + prefix_len, name, (name_len + 1) * sizeof(wchar_t));
+   object_name->Length = (USHORT)(chars * sizeof(wchar_t));
+   object_name->MaximumLength = (USHORT)((chars + 1) * sizeof(wchar_t));
+   object_name->Buffer = buffer;
+   return VK_SUCCESS;
+}
+
+static VkResult
+vk_wddm2_monitored_fence_set_win32_export_params(struct vk_device *device,
+                                                 struct vk_sync *sync,
+                                                 const void *security_attributes,
+                                                 uint32_t access,
+                                                 const wchar_t *name)
+{
+   struct vk_wddm2_monitored_fence *fence = to_wddm2_monitored_fence(sync);
+   if (device->bc250_host.dispatch || fence->shared_handle)
+      return vk_error(device, VK_ERROR_UNKNOWN);
+
+   const SECURITY_ATTRIBUTES *sa = security_attributes;
+   UNICODE_STRING object_name;
+   VkResult result = vk_wddm2_fence_object_name(device, name, &object_name);
+   if (result != VK_SUCCESS)
+      return result;
+
+   OBJECT_ATTRIBUTES oa = {
+      .Length = sizeof(OBJECT_ATTRIBUTES),
+      .ObjectName = name ? &object_name : NULL,
+      .Attributes = 0,
+      .SecurityDescriptor = sa ? sa->lpSecurityDescriptor : NULL,
+   };
+   HANDLE shared_handle = NULL;
+   NTSTATUS status = WDDM2_DISPATCH(ShareObjects(
+      1, &fence->handle, &oa, access, &shared_handle));
+   vk_wddm2_fence_trace("share-named-or-attributes", status, oa.Attributes,
+                        access, 0, false, false);
+   free(object_name.Buffer);
+   if (!NT_SUCCESS(status))
+      return vk_error(device, status == STATUS_NO_MEMORY ?
+                      VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_UNKNOWN);
+
+   assert(fence->shared_handle == NULL);
+   fence->shared_handle = shared_handle;
+   fence->export_access = access;
+   fence->export_access_explicit = true;
+   fence->shared_handle_inheritable = sa && sa->bInheritHandle;
+   return VK_SUCCESS;
+}
+
+static VkResult
 vk_wddm2_monitored_fence_import_opaque_win32_handle(struct vk_device *device,
                                                     struct vk_sync *sync,
                                                     void *handle,
-                                                   const wchar_t *name)
+                                                    const wchar_t *name)
 {
    struct vk_wddm2_monitored_fence *fence = to_wddm2_monitored_fence(sync);
-   bool shared = (sync->flags & VK_SYNC_IS_SHARED) != 0;
    NTSTATUS status;
-   
-   assert(name == NULL);
+
+   HANDLE owned_handle = NULL;
+   if (name) {
+      if (device->bc250_host.dispatch)
+         return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      UNICODE_STRING object_name;
+      VkResult result = vk_wddm2_fence_object_name(device, name, &object_name);
+      if (result != VK_SUCCESS)
+         return result == VK_ERROR_OUT_OF_HOST_MEMORY ? result :
+                vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      OBJECT_ATTRIBUTES oa = {
+         .Length = sizeof(OBJECT_ATTRIBUTES),
+         .ObjectName = &object_name,
+      };
+      D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME named = {
+         /* Match full-access name-open used by D3D12. The object DACL still controls access. */
+         .dwDesiredAccess = D3DDDI_SYNC_OBJECT_ALL_ACCESS,
+         .pObjAttrib = &oa,
+      };
+      status = WDDM2_DISPATCH(OpenSyncObjectNtHandleFromName(&named));
+      vk_wddm2_fence_trace("open-name", status, oa.Attributes,
+                           named.dwDesiredAccess, 0, false, false);
+      free(object_name.Buffer);
+      if (!NT_SUCCESS(status))
+         return vk_error(device, status == STATUS_NO_MEMORY ?
+                         VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      owned_handle = named.hNtHandle;
+   } else {
+      HANDLE process = GetCurrentProcess();
+      if (!DuplicateHandle(process, (HANDLE)handle, process, &owned_handle,
+                           0, false, DUPLICATE_SAME_ACCESS)) {
+         DWORD error = GetLastError();
+         vk_wddm2_fence_trace("duplicate-import-win32-error", (NTSTATUS)error,
+                              DUPLICATE_SAME_ACCESS, 0, 0, false, false);
+         return vk_error(device, error == ERROR_NOT_ENOUGH_MEMORY ||
+                         error == ERROR_OUTOFMEMORY ? VK_ERROR_OUT_OF_HOST_MEMORY :
+                         VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      }
+      vk_wddm2_fence_trace("duplicate-import", STATUS_SUCCESS,
+                           DUPLICATE_SAME_ACCESS, 0, 0, false, false);
+   }
 
    D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 open = {
-      .hNtHandle = (HANDLE) handle,
+      .hNtHandle = owned_handle,
       .hDevice = device->wddm2_handle,
       .Flags = {
-         .Shared = shared,
-         .NtSecuritySharing = shared,
-         /* This gets us 64-bit fences */
+         .Shared = true,
+         .NtSecuritySharing = true,
          .NoGPUAccess = true,
       },
    };
 
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+   const char *probe_enabled = getenv("MESA_WDDM_FENCE_IMPORT_PROBE");
+   if (probe_enabled && strcmp(probe_enabled, "1") == 0) {
+      D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 probe = open;
+      probe.Flags.Shared = (sync->flags & VK_SYNC_IS_SHARED) != 0;
+      probe.Flags.NtSecuritySharing = probe.Flags.Shared;
+      const uint32_t probe_flags = probe.Flags.Value;
+      NTSTATUS probe_status = BC250_WDDM_CALL(&device->bc250_host, OpenSyncObjectFromNtHandle2, &probe);
+      vk_wddm2_fence_trace("open-nt-legacy-probe", probe_status, probe_flags, 0, 0,
+                           probe.MonitoredFence.FenceValueCPUVirtualAddress != NULL,
+                           probe.MonitoredFence.FenceValueGPUVirtualAddress != 0);
+      if (NT_SUCCESS(probe_status) && probe.hSyncObject) {
+         const D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = { .hSyncObject = probe.hSyncObject };
+         probe_status = BC250_WDDM_CALL(&device->bc250_host, DestroySynchronizationObject, &destroy);
+         vk_wddm2_fence_trace("destroy-legacy-probe", probe_status, 0, 0, 0, false, false);
+         if (!NT_SUCCESS(probe_status)) {
+            CloseHandle(owned_handle);
+            return NTSTATUS_to_VkResult(device, probe_status);
+         }
+      }
+   }
+#endif
+
+   const uint32_t packet_flags = open.Flags.Value;
    status = BC250_WDDM_CALL(&device->bc250_host, OpenSyncObjectFromNtHandle2, &open);
-   if (unlikely(!NT_SUCCESS(status)))
-      return NTSTATUS_to_VkResult(device, status);
+   vk_wddm2_fence_trace("open-nt-packet", status, packet_flags, 0, 0,
+                        open.MonitoredFence.FenceValueCPUVirtualAddress != NULL,
+                        open.MonitoredFence.FenceValueGPUVirtualAddress != 0);
+   if (status == STATUS_INVALID_PARAMETER) {
+      open = (D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2) {
+         .hNtHandle = owned_handle,
+         .hDevice = device->wddm2_handle,
+         .Flags = { .Shared = true, .NtSecuritySharing = true },
+      };
+      const uint32_t mapped_flags = open.Flags.Value;
+      status = BC250_WDDM_CALL(&device->bc250_host, OpenSyncObjectFromNtHandle2, &open);
+      vk_wddm2_fence_trace("open-nt-mapped", status, mapped_flags, 0, 0,
+                           open.MonitoredFence.FenceValueCPUVirtualAddress != NULL,
+                           open.MonitoredFence.FenceValueGPUVirtualAddress != 0);
+   }
+   if (unlikely(!NT_SUCCESS(status))) {
+      CloseHandle(owned_handle);
+      if (status == STATUS_DEVICE_REMOVED)
+         return vk_device_set_lost(device, "Shared monitored fence import lost the device");
+      return vk_error(device, status == STATUS_NO_MEMORY ?
+                      VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
+
+   if (!open.hSyncObject || !open.MonitoredFence.FenceValueCPUVirtualAddress ||
+       ((uintptr_t)open.MonitoredFence.FenceValueCPUVirtualAddress & 7u)) {
+      const D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = {
+         .hSyncObject = open.hSyncObject,
+      };
+      NTSTATUS cleanup = open.hSyncObject ?
+         BC250_WDDM_CALL(&device->bc250_host, DestroySynchronizationObject, &destroy) :
+         STATUS_INVALID_HANDLE;
+      vk_wddm2_fence_trace("destroy-rejected-import", cleanup, 0, 0, 0, false, false);
+      CloseHandle(owned_handle);
+      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+   }
 
    vk_wddm2_monitored_fence_finish(device, sync);
 
    fence->handle = open.hSyncObject;
-   fence->shared_handle = handle;
-   fence->value_map = open.MonitoredFence.FenceValueCPUVirtualAddress;
+   fence->shared_handle = owned_handle;
+   fence->shared_handle_inheritable = false;
    fence->shared_handle_imported = true;
+   fence->export_access_explicit = false;
+   fence->export_access = GENERIC_ALL;
+   fence->value_map = open.MonitoredFence.FenceValueCPUVirtualAddress;
 
    return VK_SUCCESS;
 }
@@ -463,10 +682,29 @@ vk_wddm2_monitored_fence_export_opaque_win32_handle(struct vk_device *device,
 {
    struct vk_wddm2_monitored_fence *fence = to_wddm2_monitored_fence(sync);
 
+   if (!fence->shared_handle) {
+      if (device->bc250_host.dispatch)
+         return vk_error(device, VK_ERROR_UNKNOWN);
+      OBJECT_ATTRIBUTES oa = { .Length = sizeof(OBJECT_ATTRIBUTES) };
+      HANDLE exported = NULL;
+      NTSTATUS status = WDDM2_DISPATCH(ShareObjects(
+         1, &fence->handle, &oa, fence->export_access, &exported));
+      vk_wddm2_fence_trace("share-unnamed", status, 0, fence->export_access,
+                           0, false, false);
+      if (!NT_SUCCESS(status))
+         return vk_error(device, status == STATUS_NO_MEMORY ?
+                         VK_ERROR_OUT_OF_HOST_MEMORY : VK_ERROR_UNKNOWN);
+      *handle = exported;
+      return VK_SUCCESS;
+   }
+
    HANDLE process = GetCurrentProcess();
+   const bool same_access = fence->shared_handle_imported && !fence->export_access_explicit;
    BOOL ok = DuplicateHandle(process, (HANDLE)fence->shared_handle,
-                             process, (HANDLE *)handle, 0,
-                             false, DUPLICATE_SAME_ACCESS);
+                             process, (HANDLE *)handle,
+                             same_access ? 0 : fence->export_access,
+                             fence->shared_handle_inheritable,
+                             same_access ? DUPLICATE_SAME_ACCESS : 0);
    if (!ok)
       return vk_errorf(device, VK_ERROR_UNKNOWN, "DuplicateHandle failed");
 
@@ -497,8 +735,11 @@ const struct vk_sync_type vk_wddm2_monitored_fence_type = {
    .signal = vk_wddm2_monitored_fence_signal,
    .get_value = vk_wddm2_monitored_fence_get_value,
    .wait_many = vk_wddm2_monitored_fence_wait_many,
+#ifdef _WIN32
    .export_win32_handle = vk_wddm2_monitored_fence_export_opaque_win32_handle,
    .import_win32_handle = vk_wddm2_monitored_fence_import_opaque_win32_handle,
+   .set_win32_export_params = vk_wddm2_monitored_fence_set_win32_export_params,
+#endif
 };
 
 const struct vk_sync_type vk_wddm2_monitored_fence_hosted_type = {

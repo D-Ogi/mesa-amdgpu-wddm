@@ -302,6 +302,7 @@ def main():
       ('CreateSynchronizationObject2', 'D3DKMT_CREATESYNCHRONIZATIONOBJECT2 *arg', 'sync'),
       ('DestroySynchronizationObject', None, 'sync'),
       ('OpenSyncObjectFromNtHandle2', 'D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2 *arg', 'sync'),
+      ('OpenSyncObjectNtHandleFromName', 'D3DKMT_OPENSYNCOBJECTNTHANDLEFROMNAME *arg', 'sync'),
       ('WaitForSynchronizationObjectFromCpu', None, 'wait'),
       ('WaitForSynchronizationObjectFromGpu', None, 'sync'),
       ('SubmitWaitForSyncObjectsToHwQueue', None, 'sync'),

@@ -52,8 +52,11 @@ struct vk_wddm2_monitored_fence {
    uint32_t handle;
 #ifdef _WIN32
    HANDLE shared_handle;
-   /* BD-200: the payload came from another process (an import). */
+   bool shared_handle_inheritable;
+   /* The payload came from another process (an import). */
    bool shared_handle_imported;
+   bool export_access_explicit;
+   uint32_t export_access;
 #endif
    uint64_t *value_map;
 
