@@ -261,6 +261,7 @@ if with_vulkan_dx
   libradv_files += files(
     'winsys/wddm2/radv_wddm2_bo.c',
     'winsys/wddm2/radv_wddm2_bo.h',
+    'winsys/wddm2/radv_wddm2_budget.h',
     'winsys/wddm2/radv_wddm2_cs.c',
     'winsys/wddm2/radv_wddm2_cs.h',
     'winsys/wddm2/radv_wddm2_winsys.c',
@@ -573,6 +574,19 @@ if with_tests
     suite : ['amd'],
     timeout : 3,
   )
+  if with_vulkan_dx
+    test(
+      'radv_wddm2_budget_test',
+      executable(
+        'radv_wddm2_budget_test',
+        files('winsys/wddm2/tests/radv_wddm2_budget_test.c'),
+        c_args : [c_msvc_compat_args],
+        include_directories : [include_directories('.')],
+      ),
+      suite : ['amd'],
+      timeout : 3,
+    )
+  endif
   test(
     'radv_compute_border_color_test',
     executable(

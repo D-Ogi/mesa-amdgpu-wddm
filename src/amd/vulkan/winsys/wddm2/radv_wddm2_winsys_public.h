@@ -32,6 +32,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
 #include "util/bitset.h"
+#include "radv_wddm2_budget.h"
 
 struct bc250_host;
 struct bc250_host_policy_values;
@@ -51,8 +52,8 @@ const struct vk_sync_type *const *radv_wddm2_winsys_get_bound_sync_types(struct 
 void radv_wddm2_query_allocated(struct radeon_winsys *ws, uint64_t *vram,
                                 uint64_t *vram_vis, uint64_t *gtt);
 
-/* BD-096: the process's video memory budget, local plus non-local (QueryVideoMemoryInfo). */
-bool radv_wddm2_query_budget(struct radeon_winsys *ws, uint64_t *budget);
+void radv_wddm2_query_memory_info(struct radeon_winsys *ws,
+                                  struct radv_wddm2_memory_info *out);
 
 /* BD-226: the process's local budget and current local usage (QueryVideoMemoryInfo, LOCAL group). */
 bool radv_wddm2_query_local(struct radeon_winsys *ws, uint64_t *budget, uint64_t *usage);
