@@ -429,12 +429,16 @@ radv_wddm2_queue_release(struct radv_wddm2_queue *queue, bool in_scope, bool *re
  * completion wakes it (context-monitoring.md); the application's fences, imported and shared ones
  * among them, stay with the kernel signal. */
 static uint64_t
-radv_wddm2_progress_gpu_va(struct radv_wddm2_winsys *ws, uint32_t context, uint64_t va)
+radv_wddm2_progress_gpu_va(struct radv_wddm2_winsys *ws, enum amd_ip_type hw_ip, uint32_t context, uint64_t va)
 {
    const char *why;
    if (!ws->bc250_progress_gpu)
       return 0;
-   if (ws->bc250_ib_dwords_cap) /* BC250_IB_DWORDS: only a lab build sets it */
+   if (hw_ip != AMD_IP_GFX && hw_ip != AMD_IP_COMPUTE)
+      why = "RELEASE_MEM progress write is GFX/COMPUTE only";
+   else if (ws->gpu_info.gfx_level != GFX10 && ws->gpu_info.gfx_level != GFX10_3)
+      why = "GFX10 RELEASE_MEM packet unsupported on this GPU generation";
+   else if (ws->bc250_ib_dwords_cap) /* BC250_IB_DWORDS: only a lab build sets it */
       why = "the IB dword cap may cut the write off";
    else if (!va)
       why = "no FenceValueGPUVirtualAddress";
@@ -568,7 +572,7 @@ radv_wddm2_queue_init(struct radv_wddm2_winsys *ws, enum amd_ip_type hw_ip,
       queue->bc250_progress.handle = create_progress.hSyncObject;
       queue->bc250_progress.value_map = create_progress.Info.MonitoredFence.FenceValueCPUVirtualAddress;
       queue->bc250_progress_va = radv_wddm2_progress_gpu_va(
-         ws, queue->context_h, create_progress.Info.MonitoredFence.FenceValueGPUVirtualAddress);
+         ws, hw_ip, queue->context_h, create_progress.Info.MonitoredFence.FenceValueGPUVirtualAddress);
       /* Deferred destruction waits on this fence from now on (radv_wddm2_bo.c). */
       queue->bc250_tracker = radv_wddm2_tracker_attach(ws, queue->bc250_progress.handle,
                                                        queue->bc250_progress.value_map, queue->context_h);
