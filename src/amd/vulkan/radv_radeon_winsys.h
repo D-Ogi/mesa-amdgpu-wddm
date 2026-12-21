@@ -606,6 +606,12 @@ struct radeon_winsys {
     * sets it unless BC250_BARRIER_TRACK=0. */
    bool barrier_track;
 
+   /* True when a D3D11/D3D12 resource that this stack shares is a linear surface whose pitch and
+    * size the allocation carries (LB7A record read in radv_wddm2_bo_from_handle). The WDDM2 winsys
+    * sets it on BC-250; every other winsys leaves it false and nothing changes there.
+    */
+   bool shared_surfaces_are_linear;
+
    /* True when RADEON_DOMAIN_GDS allocations give the submission a real GDS partition, so a shader
     * may execute a DS instruction with the GDS bit (nir_gds_atomic_add_amd) and a COPY_DATA may read
     * GDS. The amdgpu winsys has it: the kernel programs GDS_VMID<n>_BASE/SIZE for the submission's

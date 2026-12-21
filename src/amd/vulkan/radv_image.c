@@ -23,8 +23,10 @@
 #include "radv_formats.h"
 #include "radv_image_view.h"
 #include "radv_radeon_winsys.h"
+#include "radv_shared_layout.h"
 #include "radv_video.h"
 #include "radv_wsi.h"
+#include "util/amdgpu_wddm_stdio.h"
 #include "vk_android.h"
 #include "vk_debug_utils.h"
 #include "vk_format.h"
@@ -40,6 +42,31 @@ radv_choose_tiling(struct radv_device *device, const struct radv_image *image, V
    if (image->vk.tiling == VK_IMAGE_TILING_LINEAR) {
       assert(image->vk.samples <= 1);
       return RADEON_SURF_MODE_LINEAR_ALIGNED;
+   }
+
+   /* An image that will alias a D3D11 or D3D12 shared resource of this driver has the layout that
+    * side gave the allocation, and on this driver a shared D3D resource is a linear surface.
+    * The import still applies and verifies the exporter's own record (radv_image_apply_shared_layout),
+    * which stays authoritative. Only the shape the exporter can actually share is taken
+    * (radv_shared_shape_is_linear); VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT is absent
+    * because this winsys does not export memory and our D3D backends tag shared resources with it.
+    */
+   if (device->ws->shared_surfaces_are_linear &&
+       (image->vk.external_handle_types & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT |
+                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT |
+                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT))) {
+      const struct radv_shared_shape shape = {
+         .is_2d = image->vk.image_type == VK_IMAGE_TYPE_2D,
+         .is_depth_or_stencil = vk_format_is_depth_or_stencil(format),
+         .samples = image->vk.samples,
+         .mip_levels = image->vk.mip_levels,
+         .array_layers = image->vk.array_layers,
+         .width = image->vk.extent.width,
+         .height = image->vk.extent.height,
+      };
+
+      if (radv_shared_shape_is_linear(&shape))
+         return RADEON_SURF_MODE_LINEAR_ALIGNED;
    }
 
    if (pdev->info.vcn_ip_version < VCN_2_0_0 &&
@@ -1511,6 +1538,156 @@ radv_image_init_layout(struct radv_device *device, struct radv_image_create_info
    return radv_image_create_layout(device, create_info, mod_info, profile_list, image);
 }
 
+/* The two halves of a cross-API shared surface, as the comparison sees them. */
+static struct radv_shared_layout
+radv_image_shared_layout(const struct radv_image *image, uint64_t memory_size, uint64_t memory_offset)
+{
+   const struct radeon_surf *surf = &image->planes[0].surface;
+   const struct radv_shared_layout layout = {
+      .is_linear = surf->is_linear,
+      .swizzle_mode = surf->u.gfx9.swizzle_mode,
+      .pitch_bytes = (uint64_t)surf->u.gfx9.surf_pitch * surf->bpe,
+      .surf_size = image->size,
+      .memory_size = memory_size,
+      .memory_offset = memory_offset,
+   };
+   return layout;
+}
+
+static struct radv_shared_layout
+radv_exporter_shared_layout(const struct radeon_bo_metadata *md)
+{
+   const struct radv_shared_layout layout = {
+      /* radv_wddm2_bo_from_handle records the exporter's mode in u.gfx9.swizzle_mode, where
+       * radv_patch_surface_from_metadata reads it: 0 is linear, anything else is a tiled mode.
+       */
+      .is_linear = md->u.gfx9.swizzle_mode == 0,
+      .swizzle_mode = md->u.gfx9.swizzle_mode,
+      .pitch_bytes = md->kmw.pitch_bytes,
+      .surf_size = md->kmw.surf_size,
+   };
+   return layout;
+}
+
+/* Give an imported image the layout the exporting side recorded for the allocation, and refuse the
+ * import when the two still disagree afterwards. A refused import leaves the VkImage unchanged.
+ */
+VkResult
+radv_image_apply_shared_layout(struct radv_device *device, struct radv_image *image,
+                               const struct radeon_bo_metadata *md, uint64_t memory_size,
+                               uint64_t memory_offset, const char *where)
+{
+   uint8_t saved[sizeof(struct radv_image) + ARRAY_SIZE(image->bindings) * sizeof(image->planes[0])];
+   const struct radv_shared_layout exporter = radv_exporter_shared_layout(md);
+   struct radv_shared_layout importer = radv_image_shared_layout(image, memory_size, memory_offset);
+   enum radv_shared_layout_verdict verdict;
+   size_t saved_bytes;
+
+   if (md->metadata_type != RADEON_METADATA_TYPE_KMW)
+      return VK_SUCCESS;
+
+   if (!device->ws->shared_surfaces_are_linear) {
+      amdgpu_wddm_log("shared import (%s): non-linear winsys, image linear %u swizzle %u pitch %" PRIu64
+                      " size %" PRIu64 "; exporter linear %u swizzle %u pitch %" PRIu64 " size %" PRIu64 "\n",
+                      where, importer.is_linear, importer.swizzle_mode, importer.pitch_bytes, importer.surf_size,
+                      exporter.is_linear, exporter.swizzle_mode, exporter.pitch_bytes, exporter.surf_size);
+      return VK_SUCCESS;
+   }
+
+   if (!exporter.pitch_bytes) {
+      amdgpu_wddm_log("BC250 shared import (%s): the allocation carries no surface layout; the image "
+                      "keeps its own (linear %u swizzle %u pitch %" PRIu64 " size %" PRIu64 ")\n",
+                      where, importer.is_linear, importer.swizzle_mode, importer.pitch_bytes,
+                      importer.surf_size);
+      return VK_SUCCESS;
+   }
+
+   amdgpu_wddm_log("BC250 shared import (%s): image linear %u swizzle %u pitch %" PRIu64 " size %" PRIu64
+                   "; exporter linear %u swizzle %u pitch %" PRIu64 " size %" PRIu64 "; allocation %" PRIu64
+                   " offset %" PRIu64 "\n",
+                   where, importer.is_linear, importer.swizzle_mode, importer.pitch_bytes, importer.surf_size,
+                   exporter.is_linear, exporter.swizzle_mode, exporter.pitch_bytes, exporter.surf_size,
+                   memory_size, memory_offset);
+
+   if (image->planes[0].surface.flags & RADEON_SURF_Z_OR_SBUFFER) {
+      amdgpu_wddm_log("BC250 shared import ERROR (%s): the image is a depth or stencil surface, which "
+                      "this contract never shares; the import is refused\n",
+                      where);
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
+
+   {
+      const struct radv_shared_shape shape = {
+         .is_2d = image->vk.image_type == VK_IMAGE_TYPE_2D,
+         .is_depth_or_stencil = vk_format_is_depth_or_stencil(image->vk.format),
+         .samples = image->vk.samples,
+         .mip_levels = image->vk.mip_levels,
+         .array_layers = image->vk.array_layers,
+         .width = image->vk.extent.width,
+         .height = image->vk.extent.height,
+      };
+
+      if (!radv_shared_shape_is_linear(&shape)) {
+         amdgpu_wddm_log("BC250 shared import ERROR (%s): the image is outside the shared linear shape "
+                         "(type %u, depth/stencil %u, %u samples, %u mips, %u layers, %ux%u); this "
+                         "contract shares a 2D single-sample single-mip single-layer colour surface up "
+                         "to %u on an edge, so there is no layout to reconcile; the import is refused\n",
+                         where, image->vk.image_type, shape.is_depth_or_stencil, shape.samples,
+                         shape.mip_levels, shape.array_layers, shape.width, shape.height,
+                         RADV_SHARED_SURFACE_MAX_EDGE);
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      }
+   }
+
+   saved_bytes = sizeof(*image) + (size_t)image->plane_count * sizeof(image->planes[0]);
+   if (saved_bytes > sizeof(saved)) {
+      amdgpu_wddm_log("BC250 shared import ERROR (%s): %u planes cannot be reconciled with the "
+                      "exporter's single-plane record; the import is refused\n",
+                      where, image->plane_count);
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
+
+   if (radv_shared_layout_compare(&importer, &exporter) != RADV_SHARED_LAYOUT_AGREE) {
+      const struct radv_image_create_info create_info = {
+         .bo_metadata = md,
+         .no_metadata_planes = true,
+         .scanout = (image->planes[0].surface.flags & RADEON_SURF_SCANOUT) != 0,
+      };
+      VkResult result;
+
+      memcpy(saved, image, saved_bytes);
+      result = radv_image_create_layout(device, create_info, NULL, NULL, image);
+      if (result != VK_SUCCESS) {
+         memcpy(image, saved, saved_bytes);
+         amdgpu_wddm_log("BC250 shared import ERROR (%s): the exporter's layout could not be applied "
+                         "(0x%x); the image keeps its own layout and the import is refused\n",
+                         where, result);
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      }
+      importer = radv_image_shared_layout(image, memory_size, memory_offset);
+
+      verdict = radv_shared_layout_compare(&importer, &exporter);
+      if (verdict != RADV_SHARED_LAYOUT_AGREE) {
+         amdgpu_wddm_log("BC250 shared import ERROR (%s): %s mismatch: image linear %u swizzle %u pitch "
+                         "%" PRIu64 " size %" PRIu64 "; exporter linear %u swizzle %u pitch %" PRIu64
+                         " size %" PRIu64 "; allocation %" PRIu64 " offset %" PRIu64
+                         "; the image keeps its own layout and the import is refused\n",
+                         where, radv_shared_layout_verdict_name(verdict), importer.is_linear,
+                         importer.swizzle_mode, importer.pitch_bytes, importer.surf_size,
+                         exporter.is_linear, exporter.swizzle_mode, exporter.pitch_bytes,
+                         exporter.surf_size, memory_size, memory_offset);
+         memcpy(image, saved, saved_bytes);
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      }
+   }
+
+   amdgpu_wddm_log("BC250 shared import (%s): the layouts agree (linear %u swizzle %u pitch %" PRIu64
+                   " size %" PRIu64 ")\n",
+                   where, importer.is_linear, importer.swizzle_mode, importer.pitch_bytes,
+                   importer.surf_size);
+   return VK_SUCCESS;
+}
+
 VkResult
 radv_image_create(VkDevice _device, const struct radv_image_create_info *create_info,
                   const VkAllocationCallbacks *alloc, VkImage *pImage, bool is_internal)
@@ -2002,6 +2179,23 @@ radv_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount, const VkBindImag
       }
 #endif
       assert(mem);
+      /* An import without a dedicated allocation reaches its image only here. The dedicated case
+       * was settled in radv_alloc_memory, where this returns at once because the layouts already
+       * agree.
+       */
+      if (mem && mem->bo && mem->vk.import_handle_type && !image->disjoint && device->ws->buffer_get_metadata) {
+         struct radeon_bo_metadata md;
+         VkResult result;
+
+         memset(&md, 0, sizeof(md));
+         device->ws->buffer_get_metadata(device->ws, mem->bo, &md);
+         result = radv_image_apply_shared_layout(device, image, &md, mem->bo->size, offset, "bind");
+         if (result != VK_SUCCESS) {
+            if (status)
+               *status->pResult = result;
+            return vk_error(device, result);
+         }
+      }
 
       const VkBindImagePlaneMemoryInfo *plane_info = NULL;
       uint32_t bind_idx = 0;

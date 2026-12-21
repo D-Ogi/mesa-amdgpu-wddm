@@ -426,6 +426,10 @@ VkResult radv_image_init_layout(struct radv_device *device, struct radv_image_cr
                                 uint64_t modifier, const struct VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_info,
                                 const struct VkVideoProfileListInfoKHR *profile_list, struct radv_image *image);
 
+VkResult radv_image_apply_shared_layout(struct radv_device *device, struct radv_image *image,
+                                        const struct radeon_bo_metadata *md, uint64_t memory_size,
+                                        uint64_t memory_offset, const char *where);
+
 VkResult radv_image_create_layout(struct radv_device *device, struct radv_image_create_info create_info,
                                   const struct VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_info,
                                   const struct VkVideoProfileListInfoKHR *profile_list, struct radv_image *image);

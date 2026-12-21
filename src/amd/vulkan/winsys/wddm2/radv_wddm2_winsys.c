@@ -1049,6 +1049,11 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
    ws->base.query_gpuvm_fault = radv_wddm2_winsys_query_gpuvm_fault;
    ws->base.init_wsi = radv_wddm2_wsi_init;
    ws->base.inline_gfx_preamble = radv_wddm2_inline_gfx_preamble;
+   /* On BC-250 a shared D3D11/D3D12 resource of this stack is a linear surface and the allocation
+    * carries its pitch and size (LB7A, read in radv_wddm2_bo_from_handle). ws->bc250 is set by
+    * radv_wddm2_fill_gpu_info above, which runs before this.
+    */
+   ws->base.shared_surfaces_are_linear = ws->bc250;
    /* No GDS on WDDM (BD-119). RADEON_DOMAIN_GDS reaches no heap in fill_alloc_heaps() and the blob
     * path maps it to BC250_HEAP_GTT, so a "GDS" buffer is ordinary GTT memory, and nothing in this
     * stack programs GDS_VMID<n>_BASE/SIZE for the submission's VMID (the KMD carries those register

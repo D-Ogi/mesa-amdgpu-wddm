@@ -178,6 +178,21 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
          /* Vulkan Win32 import retains the payload, not ownership of the NT
           * handle. The importing application remains responsible for closing it.
           */
+
+         /* A dedicated allocation names the image that aliases this resource, so the layout the
+          * exporting side recorded for the allocation can be applied to it here, and the import
+          * refused when the two cannot be made to agree.
+          */
+         if (mem->image && device->ws->buffer_get_metadata) {
+            struct radeon_bo_metadata md;
+
+            memset(&md, 0, sizeof(md));
+            device->ws->buffer_get_metadata(device->ws, mem->bo, &md);
+            /* A dedicated allocation holds this image alone, so the image starts at offset 0. */
+            result = radv_image_apply_shared_layout(device, mem->image, &md, mem->bo->size, 0, "dedicated");
+            if (result != VK_SUCCESS)
+               goto fail;
+         }
       }
    } else if (mem->vk.host_ptr) {
       result = radv_bo_from_ptr(device, mem->vk.host_ptr, pAllocateInfo->allocationSize, priority, mem);
