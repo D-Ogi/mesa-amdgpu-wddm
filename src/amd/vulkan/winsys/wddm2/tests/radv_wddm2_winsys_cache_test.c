@@ -180,6 +180,49 @@ test_address_reuse(void)
    CHECK(cache == NULL);
 }
 
+/* Standalone adapters are keyed by the full 64-bit LUID in their own table: two adapters with the
+ * same LowPart and different HighPart must not collide (including on 32-bit builds), and releasing
+ * the last reference destroys the table cleanly. */
+static void
+test_standalone_luid_64bit(void)
+{
+   struct {
+      uint32_t low;
+      int32_t high;
+   } luid_a = {0x12345678u, 1}, luid_b = {0x12345678u, 2};
+   struct hash_table *luid_cache = NULL;
+
+   CHECK(radv_wddm2_cache_prepare_luid(&luid_cache));
+   struct fake_ws *ws_a = calloc(1, sizeof(*ws_a));
+   struct fake_ws *ws_b = calloc(1, sizeof(*ws_b));
+   CHECK(ws_a && ws_b);
+   ws_a->refcount = 1;
+   ws_a->generation = ++made;
+   ws_b->refcount = 1;
+   ws_b->generation = ++made;
+   radv_wddm2_cache_insert(luid_cache, &luid_a, ws_a);
+   radv_wddm2_cache_insert(luid_cache, &luid_b, ws_b);
+   CHECK(radv_wddm2_cache_find(luid_cache, &luid_a) == ws_a);
+   CHECK(radv_wddm2_cache_find(luid_cache, &luid_b) == ws_b);
+
+   /* Distinct stack copy with identical 8-byte LUID matches by value, not pointer identity. */
+   struct {
+      uint32_t low;
+      int32_t high;
+   } luid_a_copy = {0x12345678u, 1};
+   CHECK(radv_wddm2_cache_find(luid_cache, &luid_a_copy) == ws_a);
+
+   CHECK(radv_wddm2_cache_release(&luid_cache, &luid_a, &ws_a->refcount));
+   free(ws_a);
+   CHECK(luid_cache != NULL);
+   CHECK(radv_wddm2_cache_find(luid_cache, &luid_a) == NULL);
+   CHECK(radv_wddm2_cache_find(luid_cache, &luid_b) == ws_b);
+
+   CHECK(radv_wddm2_cache_release(&luid_cache, &luid_b, &ws_b->refcount));
+   free(ws_b);
+   CHECK(luid_cache == NULL);
+}
+
 static const struct {
    const char *name;
    void (*fn)(void);
@@ -188,6 +231,7 @@ static const struct {
    {"shared_lost", test_shared_lost},
    {"two_keys", test_two_keys},
    {"address_reuse", test_address_reuse},
+   {"standalone_luid_64bit", test_standalone_luid_64bit},
 };
 
 int

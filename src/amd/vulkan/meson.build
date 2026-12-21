@@ -582,6 +582,31 @@ if with_tests
         files('winsys/wddm2/tests/radv_wddm2_budget_test.c'),
         c_args : [c_msvc_compat_args],
         include_directories : [include_directories('.')],
+        dependencies : [idep_mesautil],
+      ),
+      suite : ['amd'],
+      timeout : 3,
+    )
+    test(
+      'radv_wddm2_wsi_route_test',
+      executable(
+        'radv_wddm2_wsi_route_test',
+        files('winsys/wddm2/tests/radv_wddm2_wsi_route_test.c'),
+        c_args : [c_msvc_compat_args],
+        include_directories : [inc_include, include_directories('.')],
+        dependencies : [idep_mesautil],
+      ),
+      suite : ['amd'],
+      timeout : 3,
+    )
+    test(
+      'radv_wddm2_app_settings_test',
+      executable(
+        'radv_wddm2_app_settings_test',
+        files('winsys/wddm2/tests/radv_wddm2_app_settings_test.c'),
+        c_args : [c_msvc_compat_args],
+        include_directories : [inc_include, include_directories('.')],
+        dependencies : [idep_mesautil],
       ),
       suite : ['amd'],
       timeout : 3,

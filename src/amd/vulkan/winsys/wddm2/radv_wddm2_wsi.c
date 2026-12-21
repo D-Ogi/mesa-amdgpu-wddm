@@ -125,8 +125,6 @@ radv_wddm2_wsi_d3d12_impl_now(ID3D12Device *device, wchar_t *impl_path)
 static void
 radv_wddm2_wsi_ensure_d3d12(struct radv_wddm2_winsys *ws)
 {
-   typedef HRESULT(WINAPI * PFN_D3D12_CREATE_DEVICE)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
-
    AcquireSRWLockExclusive(radv_wddm2_wsi_lock(ws));
    if (!ws->wsi.d3d12_tried) {
       HRESULT hr = S_OK;

@@ -79,6 +79,15 @@ FORBIDDEN = (
     'BC250_MAKERESIDENT_LEGACY',     # the MakeResident flags of before the overflow policy
     'BC250_DRAW_STATS',              # counts what the application records, for the summary
     'BC250_BARRIER_TRACK',           # turns the barrier tracking off
+    'BC250_WSI_IFLIP',               # turns the independent flip shape of a swap chain off
+    'BC250_WSI_IFLIP_SCALING',       # the scaling of an independent flip chain
+    'BC250_WSI_IFLIP_TEARING',       # creates every independent flip chain with tearing
+    'BC250_WSI_IFLIP_BUFFERS',       # the buffer count of an independent flip chain
+    'BC250_WSI_IFLIP_WINDOWHOOK',    # turns the window hook of an independent flip chain off
+    'BC250_WSI_PRESENT_LOG',         # writes a present log to a file the environment names
+    'MESA_GDI_WORKER_STATS',         # writes GDI worker present stats to a file the environment names
+    'MESA_WDDM_FENCE_TRACE',         # logs monitored fence signal/wait/export/import trace lines
+    'MESA_WDDM_FENCE_IMPORT_PROBE',  # logs monitored fence Win32 import probe diagnostics
     'AMDGPU_WDDM_LOG_PDD',           # dumps the private driver data of every submission as hex
     'AMDGPU_WDDM_PROFILE_DIR',       # reads the run-time driver configuration files from another directory
 )

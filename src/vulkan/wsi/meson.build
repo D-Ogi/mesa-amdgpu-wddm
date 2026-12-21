@@ -40,6 +40,7 @@ if with_platform_windows
     test('wsi_win32_image_lifetime', executable(
       'wsi_win32_image_lifetime_test', win32_image_lifetime_source,
       cpp_args : cpp.get_supported_arguments('-Wno-unused-parameter', '-Wno-missing-field-initializers'),
+      dependencies : [idep_mesautil],
     ))
   endif
 else
