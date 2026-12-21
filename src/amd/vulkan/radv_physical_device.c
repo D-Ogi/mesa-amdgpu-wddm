@@ -3351,17 +3351,20 @@ struct radeon_winsys_heap_info {
    uint64_t vram_vis_usage;
    uint64_t allocated_gtt;
    uint64_t gtt_usage;
+   struct radv_wddm2_memory_info wddm2;
 };
 
 static void
 radv_query_heap_info(struct radv_physical_device *pdev, struct radeon_winsys_heap_info *heap_info)
 {
    struct radeon_winsys *ws = pdev->ws;
+   memset(heap_info, 0, sizeof(*heap_info));
    radv_wddm2_query_allocated(ws, &heap_info->allocated_vram,
                               &heap_info->allocated_vram_vis, &heap_info->allocated_gtt);
-   heap_info->vram_usage = ws->query_value(ws, RADEON_VRAM_USAGE);
-   heap_info->vram_vis_usage = ws->query_value(ws, RADEON_VRAM_VIS_USAGE);
-   heap_info->gtt_usage = ws->query_value(ws, RADEON_GTT_USAGE);
+   radv_wddm2_query_memory_info(ws, &heap_info->wddm2);
+   heap_info->vram_usage = heap_info->wddm2.local_usage;
+   heap_info->vram_vis_usage = heap_info->wddm2.local_usage;
+   heap_info->gtt_usage = heap_info->wddm2.nonlocal_usage;
 }
 #else
 static void
@@ -3453,6 +3456,18 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
          uint64_t total_heap_size = pdev->memory_properties.memoryHeaps[vram_vis_heap_idx].size;
 
          /* Get the different memory usages. */
+#ifdef _WIN32
+         uint64_t vram_vis_internal_usage =
+            radv_wddm2_sat_add(heap_info.allocated_vram_vis, heap_info.allocated_vram);
+         uint64_t gtt_internal_usage = heap_info.allocated_gtt;
+         uint64_t total_internal_usage = radv_wddm2_sat_add(vram_vis_internal_usage, gtt_internal_usage);
+         uint64_t total_system_usage = radv_wddm2_sat_add(heap_info.vram_vis_usage, heap_info.gtt_usage);
+         radv_wddm2_compute_apu_unified_budget(total_heap_size, total_internal_usage, total_system_usage,
+                                               heap_info.wddm2.local_valid && heap_info.wddm2.nonlocal_valid,
+                                               heap_info.wddm2.total_budget,
+                                               &memoryBudget->heapBudget[vram_vis_heap_idx],
+                                               &memoryBudget->heapUsage[vram_vis_heap_idx]);
+#else
          uint64_t vram_vis_internal_usage = heap_info.allocated_vram_vis + heap_info.allocated_vram;
          uint64_t gtt_internal_usage = heap_info.allocated_gtt;
          uint64_t total_internal_usage = vram_vis_internal_usage + gtt_internal_usage;
@@ -3464,6 +3479,7 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
 
          memoryBudget->heapBudget[vram_vis_heap_idx] = total_free_space + total_internal_usage;
          memoryBudget->heapUsage[vram_vis_heap_idx] = total_internal_usage;
+#endif
       } else {
          /* On APUs, the driver exposes fake heaps to the application because usually the carveout
           * is too small for games but the budgets need to be redistributed accordingly.
@@ -3477,13 +3493,26 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
          uint64_t gtt_heap_size = pdev->memory_properties.memoryHeaps[gtt_heap_idx].size;
          uint64_t vram_vis_heap_size = pdev->memory_properties.memoryHeaps[vram_vis_heap_idx].size;
 
+#ifdef _WIN32
+         uint64_t vram_vis_internal_usage =
+            radv_wddm2_sat_add(heap_info.allocated_vram_vis, heap_info.allocated_vram);
+         uint64_t gtt_internal_usage = heap_info.allocated_gtt;
+         uint64_t total_system_usage = radv_wddm2_sat_add(heap_info.vram_vis_usage, heap_info.gtt_usage);
+         radv_wddm2_compute_apu_split_budget(vram_vis_heap_size, gtt_heap_size, vram_vis_internal_usage,
+                                             gtt_internal_usage, total_system_usage, pdev->info.gart_page_size,
+                                             heap_info.wddm2.local_valid && heap_info.wddm2.nonlocal_valid,
+                                             heap_info.wddm2.total_budget,
+                                             &memoryBudget->heapBudget[vram_vis_heap_idx],
+                                             &memoryBudget->heapUsage[vram_vis_heap_idx],
+                                             &memoryBudget->heapBudget[gtt_heap_idx],
+                                             &memoryBudget->heapUsage[gtt_heap_idx]);
+#else
          uint64_t vram_vis_internal_usage = heap_info.allocated_vram_vis + heap_info.allocated_vram;
          uint64_t gtt_internal_usage = heap_info.allocated_gtt;
-
+         uint64_t total_system_usage = heap_info.vram_vis_usage + heap_info.gtt_usage;
          /* Compute the total heap size, internal and system usage. */
          uint64_t total_heap_size = vram_vis_heap_size + gtt_heap_size;
          uint64_t total_internal_usage = vram_vis_internal_usage + gtt_internal_usage;
-         uint64_t total_system_usage = heap_info.vram_vis_usage + heap_info.gtt_usage;
 
          uint64_t total_usage = MAX2(total_internal_usage, total_system_usage);
 
@@ -3504,8 +3533,58 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
          memoryBudget->heapUsage[vram_vis_heap_idx] = vram_vis_internal_usage;
          memoryBudget->heapBudget[gtt_heap_idx] = gtt_free_space + gtt_internal_usage;
          memoryBudget->heapUsage[gtt_heap_idx] = gtt_internal_usage;
+#endif
       }
    } else {
+#ifdef _WIN32
+      unsigned mask = pdev->heaps;
+      unsigned heap = 0;
+      int vram_idx = -1, vram_vis_idx = -1, gtt_idx = -1;
+      while (mask) {
+         unsigned type = 1u << u_bit_scan(&mask);
+         if (type == RADV_HEAP_VRAM)
+            vram_idx = (int)heap;
+         else if (type == RADV_HEAP_VRAM_VIS)
+            vram_vis_idx = (int)heap;
+         else if (type == RADV_HEAP_GTT)
+            gtt_idx = (int)heap;
+         ++heap;
+      }
+      assert(heap == memory_properties->memoryHeapCount);
+
+      if (gtt_idx >= 0) {
+         radv_wddm2_compute_dgpu_heap_budget(memory_properties->memoryHeaps[gtt_idx].size,
+                                             heap_info.allocated_gtt, heap_info.gtt_usage,
+                                             heap_info.wddm2.nonlocal_valid, heap_info.wddm2.nonlocal_budget,
+                                             &memoryBudget->heapBudget[gtt_idx],
+                                             &memoryBudget->heapUsage[gtt_idx]);
+      }
+      if (vram_idx >= 0 && vram_vis_idx >= 0) {
+         radv_wddm2_compute_dgpu_dual_local_budget(memory_properties->memoryHeaps[vram_idx].size,
+                                                   memory_properties->memoryHeaps[vram_vis_idx].size,
+                                                   heap_info.allocated_vram, heap_info.allocated_vram_vis,
+                                                   heap_info.vram_usage, heap_info.wddm2.local_valid,
+                                                   heap_info.wddm2.local_budget,
+                                                   &memoryBudget->heapBudget[vram_idx],
+                                                   &memoryBudget->heapUsage[vram_idx],
+                                                   &memoryBudget->heapBudget[vram_vis_idx],
+                                                   &memoryBudget->heapUsage[vram_vis_idx]);
+      } else if (vram_idx >= 0) {
+         uint64_t internal_usage = radv_wddm2_sat_add(heap_info.allocated_vram, heap_info.allocated_vram_vis);
+         radv_wddm2_compute_dgpu_heap_budget(memory_properties->memoryHeaps[vram_idx].size,
+                                             internal_usage, heap_info.vram_usage,
+                                             heap_info.wddm2.local_valid, heap_info.wddm2.local_budget,
+                                             &memoryBudget->heapBudget[vram_idx],
+                                             &memoryBudget->heapUsage[vram_idx]);
+      } else if (vram_vis_idx >= 0) {
+         uint64_t internal_usage = radv_wddm2_sat_add(heap_info.allocated_vram_vis, heap_info.allocated_vram);
+         radv_wddm2_compute_dgpu_heap_budget(memory_properties->memoryHeaps[vram_vis_idx].size,
+                                             internal_usage, heap_info.vram_vis_usage,
+                                             heap_info.wddm2.local_valid, heap_info.wddm2.local_budget,
+                                             &memoryBudget->heapBudget[vram_vis_idx],
+                                             &memoryBudget->heapUsage[vram_vis_idx]);
+      }
+#else
       if (pdev->info.all_vram_visible && pdev->drirc.debug.hide_rebar_on_dgpu) {
          /* When resizable BAR is explicitly hidden to workaround game bugs, clamp the VRAM visible
           * system usage to the heap size because AMDGPU reports the same usage for both
@@ -3583,6 +3662,7 @@ radv_get_memory_budget_properties(VkPhysicalDevice physicalDevice,
 
          assert(heap == memory_properties->memoryHeapCount);
       }
+#endif
    }
 
    /* The heapBudget value must be less than or equal to VkMemoryHeap::size for each heap. */

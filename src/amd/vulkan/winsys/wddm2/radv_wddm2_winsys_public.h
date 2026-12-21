@@ -30,6 +30,7 @@
 
 #include <vulkan/vulkan_core.h>
 #include "util/bitset.h"
+#include "radv_wddm2_budget.h"
 
 struct bc250_host;
 struct radeon_winsys;
@@ -40,5 +41,8 @@ VkResult radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
 
 void radv_wddm2_query_allocated(struct radeon_winsys *ws, uint64_t *vram,
                                 uint64_t *vram_vis, uint64_t *gtt);
+
+void radv_wddm2_query_memory_info(struct radeon_winsys *ws,
+                                  struct radv_wddm2_memory_info *out);
 
 #endif /* RADV_WDDM2_WINSYS_PUBLIC_H */

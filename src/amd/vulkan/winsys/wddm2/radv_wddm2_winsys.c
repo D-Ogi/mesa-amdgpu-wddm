@@ -676,12 +676,37 @@ radv_wddm2_query_allocated(struct radeon_winsys *base, uint64_t *vram,
          struct radv_wddm2_winsys *ws = entry->data;
          if (memcmp(&ws->adapter_luid, &source->adapter_luid, sizeof(LUID)))
             continue;
-         *vram += p_atomic_read(&ws->allocated_vram);
-         *vram_vis += p_atomic_read(&ws->allocated_vram_vis);
-         *gtt += p_atomic_read(&ws->allocated_gtt);
+         *vram = radv_wddm2_sat_add(*vram, p_atomic_read(&ws->allocated_vram));
+         *vram_vis = radv_wddm2_sat_add(*vram_vis, p_atomic_read(&ws->allocated_vram_vis));
+         *gtt = radv_wddm2_sat_add(*gtt, p_atomic_read(&ws->allocated_gtt));
       }
    }
    simple_mtx_unlock(&winsys_creation_mutex);
+}
+
+/* Query this process's WDDM2 LOCAL and NON_LOCAL video memory budget and
+ * current usage in one pair of QueryVideoMemoryInfo calls. Zeroes *out first
+ * and never exposes partial totals if either segment group query fails. */
+void
+radv_wddm2_query_memory_info(struct radeon_winsys *base,
+                             struct radv_wddm2_memory_info *out)
+{
+   struct radv_wddm2_winsys *ws = radv_wddm2_winsys(base);
+   D3DKMT_QUERYVIDEOMEMORYINFO local_info = {
+      .hAdapter = ws->adapter_h,
+      .MemorySegmentGroup = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL,
+   };
+   D3DKMT_QUERYVIDEOMEMORYINFO nonlocal_info = {
+      .hAdapter = ws->adapter_h,
+      .MemorySegmentGroup = D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+   };
+
+   const bool local_ok = NT_SUCCESS(WDDM2_DISPATCH(QueryVideoMemoryInfo(&local_info)));
+   const bool nonlocal_ok = NT_SUCCESS(WDDM2_DISPATCH(QueryVideoMemoryInfo(&nonlocal_info)));
+
+   radv_wddm2_memory_info_assemble(local_ok, local_info.Budget, local_info.CurrentUsage,
+                                   nonlocal_ok, nonlocal_info.Budget, nonlocal_info.CurrentUsage,
+                                   out);
 }
 
 static void
