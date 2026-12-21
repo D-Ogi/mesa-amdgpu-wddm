@@ -168,9 +168,13 @@ radv_wddm2_wsi_ensure_d3d12(struct radv_wddm2_winsys *ws)
                                               (void **)&ws->wsi.d3d12_queue);
          if (FAILED(hr) || !ws->wsi.d3d12_queue) {
             ws->wsi.d3d12_queue = NULL;
+            ID3D12Device_Release(device);
+            device = NULL;
             ws->wsi.d3d12_failure = "d3d12-queue";
          }
       }
+      if (!device && d3d12)
+         FreeLibrary(d3d12);
       ws->wsi.d3d12_device = device;
 
       const wchar_t *base = impl_path;
@@ -334,7 +338,7 @@ radv_wddm2_wsi_query_scanout_caps(void *ctx, void *caps, size_t size)
    return NT_SUCCESS(WDDM2_DISPATCH(QueryAdapterInfo(&query)));
 }
 
-/* BD-197: does the scan-out plane of this start take RGBA8 as well as BGRA8. The trailer is read at
+/* Does the scan-out plane of this start take RGBA8 as well as BGRA8? The trailer is read at
  * every call, as the D3D12 shell reads it for every primary: the start that answers is the one the
  * chain will be presented on. A device that is not ours, or a failed query, reads UNKNOWN, which
  * keeps the formats listed (radv_wddm2_scanout_lists_rgba8).
@@ -376,7 +380,7 @@ radv_wddm2_wsi_check_blit_image(VkDevice _device, VkImage _image, VkDeviceMemory
    const struct radeon_surf *surf = &image->planes[0].surface;
    const uint64_t pitch = (uint64_t)surf->u.gfx9.surf_pitch * surf->bpe;
 
-   /* BD-118: the same comparison the general import refuses with
+   /* Use the same comparison as general shared-memory imports
     * (src/amd/vulkan/radv_shared_layout.h), so the two paths cannot drift apart. The chain keeps
     * its own two extra demands: a record must be there at all, and a swapchain image of this route
     * is linear by construction.
@@ -564,8 +568,10 @@ radv_wddm2_wsi_read_route(void)
    if (status == ERROR_SUCCESS) {
       reg[sizeof(reg) - 1] = 0;
       reg_value = reg;
-   } else if (status != ERROR_FILE_NOT_FOUND) {
-      /* Present but not a short REG_SZ: never guess a route from it. */
+   } else if (status == ERROR_MORE_DATA || status == ERROR_UNSUPPORTED_TYPE) {
+      /* Present but not a short REG_SZ: never guess a route from it.
+       * Missing or inaccessible keys (e.g. AppContainer sandbox) are treated as absent.
+       */
       reg_value = "invalid";
    }
    return radv_wddm2_wsi_route_choose(env, reg_value);
@@ -576,18 +582,25 @@ radv_wddm2_wsi_init(struct radeon_winsys *_ws, struct wsi_device *wsi)
 {
    struct radv_wddm2_winsys *ws = radv_wddm2_winsys(_ws);
 
-   /* A hosted device never presents: its shell applies the settings. */
-   if (ws->host.dispatch == NULL)
-      radv_wddm2_wsi_present_settings(wsi);
+   /* A hosted device never presents: its shell applies the settings and no WSI route is needed. */
+   if (ws->host.dispatch != NULL) {
+      if (ws->bc250) {
+         ws->wsi.route = (int)RADV_WDDM2_WSI_ROUTE_GDI;
+         wsi->sw = true;
+         wsi->blit = NULL;
+      }
+      return;
+   }
+
+   radv_wddm2_wsi_present_settings(wsi);
 
    if (ws->bc250) {
       const struct radv_wddm2_wsi_route_choice choice = radv_wddm2_wsi_read_route();
-      const bool hosted = ws->host.dispatch != NULL;
       const bool dxgi_ready = !wsi->sw; /* wsi_win32_init_wsi made the DXGI factory and DComp device */
-      const bool dxgi = !hosted && dxgi_ready && choice.route != RADV_WDDM2_WSI_ROUTE_GDI;
+      const bool dxgi = dxgi_ready && choice.route != RADV_WDDM2_WSI_ROUTE_GDI;
 
       ws->wsi.route = dxgi ? (int)choice.route : (int)RADV_WDDM2_WSI_ROUTE_GDI;
-      if (!hosted) {
+      {
          unsigned loaded = 0, files = 0;
          char local[96];
          radv_wddm2_wsi_app_local_now(&loaded, &files);
@@ -608,9 +621,7 @@ radv_wddm2_wsi_init(struct radeon_winsys *_ws, struct wsi_device *wsi)
       }
 
       if (!dxgi) {
-         /* The CPU-image path: a CPU copy into a DIB, BitBlt, DwmFlush (ADR 0015, M10). It is the
-          * hosted ICD's only answer as well, because a hosted device never presents.
-          */
+         /* The CPU-image path: a CPU copy into a DIB, BitBlt, DwmFlush. */
          wsi->sw = true;
          wsi->blit = NULL;
          return;

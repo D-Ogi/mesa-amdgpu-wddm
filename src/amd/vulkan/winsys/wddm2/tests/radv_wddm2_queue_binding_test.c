@@ -104,6 +104,13 @@ const struct vk_sync_type vk_wddm2_monitored_fence_type = {0};
 const struct vk_sync_type vk_wddm2_monitored_fence_hosted_type = {0};
 const struct vk_sync_type vk_wddm2_monitored_fence_hosted_bound_type = {0};
 
+void
+vk_wddm2_monitored_fence_note_submitted(struct vk_wddm2_monitored_fence *fence, uint64_t value)
+{
+   (void)fence;
+   (void)value;
+}
+
 #define HOST_FAIL        ((int32_t)0xC0000001) /* STATUS_UNSUCCESSFUL */
 #define HOST_UNEXPECTED  ((int32_t)0xC0000002) /* STATUS_NOT_IMPLEMENTED */
 #define DEVICE_H         0x20u

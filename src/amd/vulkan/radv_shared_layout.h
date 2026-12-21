@@ -3,15 +3,14 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* BD-118: the layout agreement of a cross-API shared surface.
+/* Cross-API shared-surface layout agreement.
  *
  * A D3D12 or D3D11 resource that this driver shares is a LINEAR surface with a recorded pitch and
- * size (driver/contract/bc250_shared_surface.h, BD-075; the KMD publishes it per allocation as the
+ * size (driver/contract/bc250_shared_surface.h; the KMD publishes it per allocation as the
  * LB7A v1 record, which radv_wddm2_bo_from_handle copies into radeon_bo_metadata). A Vulkan image
  * created over that memory computes its own layout from VkImageCreateInfo alone, and
  * VK_IMAGE_TILING_OPTIMAL gives a tiled surface. The two layouts then describe the same bytes at
- * different addresses, and every texel but the first few arrives in the wrong place (BD-118, arm S
- * of the dxgi-r1 round: 65520 of 65536 texels differ, first at (4,0)).
+ * different addresses, and texels arrive in the wrong place.
  *
  * This header holds the comparison and the shape rule alone: no radv, no Vulkan and no winsys
  * types, so the host gate (src/amd/common/tools/bc250_shared_layout_test.c) decides with the same
@@ -78,7 +77,7 @@ radv_shared_shape_is_linear(const struct radv_shared_shape *shape)
    return true;
 }
 
-/* The shape rule of the first BD-118 round (r1), kept for the host gate's negative control. It asked
+/* Legacy shape rule (r1), kept for the host gate's negative control. It asked
  * only for a 2D single-sampled image, so it also forced a linear surface for a depth or stencil
  * image, for a mip chain, for an array and for an edge no shared surface can have. The gate runs the
  * sweep with this rule under --negative-control and must fail with it.
@@ -145,25 +144,27 @@ radv_shared_layout_compare(const struct radv_shared_layout *importer,
     * what the GPU may touch (the KMD rounds the record's Size up to whole pages, and
     * radv_wddm2_bo_from_handle keeps that rounded size), while the record's Size is reported for
     * the log alone. A rule against the record's Size would refuse a swapchain image that the WSI
-    * DXGI route presents correctly today (BD-105 dxgi-r1 arm A2).
+    * DXGI route presents correctly.
     *
     * The image starts at memory_offset inside that allocation (vkBindImageMemory2's memoryOffset),
-    * so the bound is offset + size: this is the only size check an imported allocation gets, since
-    * radv_BindImageMemory2's own one needs mem->alloc_size, which an import never sets.
+    * so the bound is offset + size (checked without uint64_t wrap): this is the only size check an
+    * imported allocation gets, since radv_BindImageMemory2's own one needs mem->alloc_size, which
+    * an import never sets.
     */
    if (importer->memory_size &&
-       importer->memory_offset + importer->surf_size > importer->memory_size)
+       (importer->memory_offset > importer->memory_size ||
+        importer->surf_size > importer->memory_size - importer->memory_offset))
       return RADV_SHARED_LAYOUT_SIZE;
 
    return RADV_SHARED_LAYOUT_AGREE;
 }
 
-/* What the driver did before BD-118: the import applied no layout and compared nothing, so every
+/* Legacy driver behaviour: the import applied no layout and compared nothing, so every
  * pair was accepted. The host gate's negative control calls this one and must fail with it.
  */
 static inline enum radv_shared_layout_verdict
-radv_shared_layout_compare_pre_bd118(const struct radv_shared_layout *importer,
-                                     const struct radv_shared_layout *exporter)
+radv_shared_layout_compare_legacy(const struct radv_shared_layout *importer,
+                                  const struct radv_shared_layout *exporter)
 {
    (void)importer;
    (void)exporter;

@@ -5,7 +5,7 @@
 /* Transaction for a presenter-owned shared timeline. Ops implements the API
  * calls and owns temporary objects until publish. No queue work is submitted.
  * Success from opening an object is insufficient: both views must read the
- * initial value before the pair can become a dependency (BD-105).
+ * initial value before the pair can become a dependency.
  *
  * The D3D12 runtime creates the fence. Vulkan permanently imports its D3D12_FENCE
  * handle. Import does not transfer ownership of the application's NT handle.

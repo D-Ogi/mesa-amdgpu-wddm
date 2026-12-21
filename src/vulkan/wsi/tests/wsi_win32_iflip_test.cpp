@@ -11,7 +11,7 @@
  *
  * The cases are numbered in the order of the rules: the switches (1), the advertised image count
  * (1b), the two arms of 2026-10-11 (2), the formats (3), the formats of a plane that takes BGRA8
- * alone (3b, BD-197), one case per refusal clause (4), the
+ * alone (3b), one case per refusal clause (4), the
  * scaling and extent interaction (5), the buffer counts and the array bound (6), the heap reading
  * (7), the chain as it stands against the chain as it was asked for (7b), the coverage arithmetic
  * (8), the reason names (9), the copy-list selection and its bounds (10) and the acquire fallback
@@ -211,9 +211,9 @@ main(int argc, char **argv)
       check(wsi_iflip_plan_of(&knobs, &in).reason == WSI_IFLIP_FORMAT, "an unknown format");
    }
 
-   /* 3b. BD-197: a start whose plane takes BGRA8 alone (the 31v3 kernel driver while its connector
-    * drives the output: caps 0x1). The shell stands RGBA8 and RGB10A2 down on its FORMAT clause,
-    * so the local verdict must say format for them and nothing new for BGRA8.
+   /* 3b. A start whose plane takes BGRA8 alone (caps 0x1). The shell stands RGBA8 and RGB10A2
+    * down on its FORMAT clause, so the local verdict must say format for them and nothing new for
+    * BGRA8.
     */
    {
       struct wsi_iflip_inputs in = borderless_1920x1200(WSI_IFLIP_DXGI_R8G8B8A8_UNORM, 2);
@@ -255,7 +255,7 @@ main(int argc, char **argv)
       in.hwnd_target = false;
       check(!wsi_iflip_plan_of(&knobs, &in).window_changes,
             "a composition chain keeps NO_WINDOW_CHANGES");
-      /* BD-197: a tearing chain is eligible (ALLOW_TEARING is no refusal), so it is the chain
+      /* A tearing chain is eligible (ALLOW_TEARING is no refusal), so it is the chain
        * under test and drops the flag like any other.
        */
       in = borderless_1920x1200(WSI_IFLIP_DXGI_B8G8R8A8_UNORM, 2);
@@ -271,9 +271,8 @@ main(int argc, char **argv)
       in = borderless_1920x1200(WSI_IFLIP_DXGI_B8G8R8A8_UNORM, 2);
       in.alpha_ignore = false;
       check(wsi_iflip_plan_of(&knobs, &in).reason == WSI_IFLIP_ALPHA, "blended by the compositor");
-      /* BD-197: no tearing clause. An IMMEDIATE chain keeps ALLOW_TEARING and stays eligible:
-       * arm A5g (2026-10-11) and BD-197 (2026-10-21) measured such a Quake II RTX chain in
-       * independent flip, and the 31v3 kernel driver declares FlipImmediateMmIo (BD-170).
+      /* No tearing clause. An IMMEDIATE chain keeps ALLOW_TEARING and stays eligible when the
+       * kernel driver declares FlipImmediateMmIo.
        */
       in = borderless_1920x1200(WSI_IFLIP_DXGI_B8G8R8A8_UNORM, 2);
       in.may_tear = true;
@@ -398,7 +397,7 @@ main(int argc, char **argv)
       got.scaling = WSI_IFLIP_SCALING_NONE;
       got.allow_tearing = true;
       check(wsi_iflip_chain_reason(&plan, &got) == WSI_IFLIP_ELIGIBLE,
-            "a reused chain that kept ALLOW_TEARING is still eligible (BD-197)");
+            "a reused chain that kept ALLOW_TEARING is still eligible");
       got.allow_tearing = false;
       got.buffer_count = 1;
       check(wsi_iflip_chain_reason(&plan, &got) == WSI_IFLIP_BUFFERS,

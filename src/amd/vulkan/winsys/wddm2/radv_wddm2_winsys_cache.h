@@ -3,7 +3,7 @@
  * Copyright 2026 amdgpu-wddm contributors
  *
  * The process-wide winsys cache of radv_wddm2_winsys.c: one winsys per key (the host identity of a hosted device,
- * one key for every system device), shared by the radv devices and physical devices of that key and counted by
+ * one key per standalone adapter LUID), shared by the radv devices and physical devices of that key and counted by
  * them. The caller holds winsys_creation_mutex around each call.
  *
  * The D3D12 and D3D11 shells pin this ICD for the process (bc250-win BD-315), so the cache now lives as long as the

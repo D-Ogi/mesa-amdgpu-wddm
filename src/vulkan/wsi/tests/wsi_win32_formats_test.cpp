@@ -7,11 +7,11 @@
  * dxgiformat.h, and no Vulkan runtime, no DXGI and no lab.
  *
  *   wsi_win32_formats_test.exe                   every case must pass
- *   wsi_win32_formats_test.exe --pre-bd197       the same cases against a driver that does not
+ *   wsi_win32_formats_test.exe --legacy-scanout  the same cases against a driver that does not
  *                                                answer the plane question and a WSI that keeps
  *                                                the first answer; it must fail
  *
- * BD-197. The DXGI route asks the driver whether the scan-out plane takes RGBA8 as well as BGRA8.
+ * The DXGI route asks the driver whether the scan-out plane takes RGBA8 as well as BGRA8.
  * The cases: (1) a plane that takes BGRA8 alone withdraws R8G8B8A8_UNORM and R8G8B8A8_SRGB and
  * nothing else, in every combination of the other inputs; the 10-bit, FP16 and HDR pairs stay;
  * (2) a plane that takes all formats, and a driver without the hook, give the list of 042227dc;
@@ -41,7 +41,7 @@ check(bool ok, const char *what)
 struct fake_plane {
    bool all_formats;
    unsigned asked;
-   /* --pre-bd197: keep the first answer, the shape this gate exists to refuse. */
+   /* --legacy-scanout: keep the first answer, the shape this gate exists to refuse. */
    bool cache;
    bool cached;
    bool cached_answer;
@@ -124,7 +124,7 @@ has_rgba8(const struct list *l)
 int
 main(int argc, char **argv)
 {
-   const bool control = argc > 1 && !std::strcmp(argv[1], "--pre-bd197");
+   const bool control = argc > 1 && !std::strcmp(argv[1], "--legacy-scanout");
    /* The control's driver does not answer the plane question at all (the ICD of 042227dc). */
    bool (*const hook)(VkPhysicalDevice, const char **) = control ? NULL : fake_plane_formats;
    int device = 0;
@@ -235,7 +235,7 @@ main(int argc, char **argv)
             "the two states differ by the two RGBA8 pairs alone");
    }
 
-   std::printf("formats%s: %u checks, %u failures\n", control ? " (pre-BD-197 control)" : "",
+   std::printf("formats%s: %u checks, %u failures\n", control ? " (legacy-scanout control)" : "",
                checks, failures);
    return failures ? 1 : 0;
 }

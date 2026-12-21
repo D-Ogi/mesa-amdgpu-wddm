@@ -37,14 +37,11 @@ enum radv_wddm2_wsi_route {
    RADV_WDDM2_WSI_ROUTE_DXGI_COMPOSITION = 2,
 };
 
-/* The default route is DXGI (project decision, 2026-10-07), because a GPU route that has to be
- * switched on gets forgotten. From BD-105 (2026-10-09: the first lab trial of this route froze every
- * client before its first present, GPU idle, no TDR) the default was GDI, until a lab arm presented
- * through DXGI. BD-197 did, on the release KMD 22BA3CDB (2026-10-21, block D2, the route asked for
- * by the environment and by the registry): Quake II RTX 1.8.1 at 1920x1200 borderless at 103-104
- * frames per second with independent flip on 629 of 631 presents, where GDI gave 52-55; vkcube with
- * independent flip on 1472 of 1482; a 1280x720 window composed by DWM at 209 frames per second
- * (docs/design/vulkan-wsi-dxgi.md in bc250-win, section "The switch and the fallback").
+/* The default route is DXGI, because a GPU route that has to be switched on gets forgotten.
+ * After the initial DXGI route bring-up resolved the first-present freeze and scan-out format
+ * matching, DXGI became the default: Quake II RTX 1.8.1 at 1920x1200 borderless reached 103-104
+ * frames per second with independent flip, where GDI gave 52-55; vkcube ran in independent flip;
+ * and windowed composition ran via DWM at high frame rates.
  *
  * GDI stays the rollback that a person asks for ("gdi" in the environment or in the registry), and
  * a real failure of the DXGI route still ends on GDI for that swapchain: no DXGI factory, no D3D12
@@ -380,7 +377,7 @@ radv_wddm2_lb7a_valid(const struct radv_wddm2_lb7a *s)
    return true;
 }
 
-/* BD-197: the formats the scan-out plane takes on this start, read from the kernel driver's
+/* The formats the scan-out plane takes on this start, read from the kernel driver's
  * scan-out caps trailer (bc250-win driver/contract/bc250_scanout_caps.h at 31abd669). The trailer
  * is 24 bytes at offset 1496 of the private adapter caps, written only into a query buffer of at
  * least 1520 bytes and only while the start offers a client scan-out flip: magic "B2SF", version 1,

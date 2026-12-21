@@ -3,12 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* BD-118 host gate: the two layouts of a cross-API shared surface, from the real surface code.
+/* Cross-API shared-surface layout host gate, driven from the real surface code.
  *
  * It answers three questions without a GPU:
  *
- *   1. What layout does each side of the BD-105 dxgi-r1 arm S cell choose? The exporting side (our
- *      D3D12 shell) shares a LINEAR surface and records its pitch and size (BD-075, LB7A); the
+ *   1. What layout does each side of the shared 256x256 BGRA8 cell choose? The exporting side (our
+ *      D3D12 shell) shares a LINEAR surface and records its pitch and size (LB7A); the
  *      importing side computes its own layout from VkImageCreateInfo, and VK_IMAGE_TILING_OPTIMAL
  *      gives a tiled surface. Both layouts are computed here with ac_compute_surface and addrlib,
  *      the same code the ICD runs, for unit A's measured chip values.
@@ -22,7 +22,7 @@
  *   3. Does the fix make the two sides agree, for this cell and for a sweep of shared formats and
  *      sizes, and would the code before the fix have accepted the mismatch? The decision function
  *      and the shape rule are the driver's own (src/amd/vulkan/radv_shared_layout.h), and the
- *      pre-BD-118 behaviour is kept next to them as the negative control.
+ *      legacy behaviour is kept next to them as the negative control.
  *
  * What this gate does not do: it never calls radv_choose_tiling. The mode of every surface here is
  * given to ac_compute_surface by this file, and the shape rule is called directly. That the driver
@@ -77,7 +77,7 @@ check(bool ok, const char *what)
    }
 }
 
-/* --negative-control runs the whole gate over the driver as it was before BD-118: the import
+/* --negative-control runs the whole gate over the legacy driver behaviour: the import
  * applies no layout (the image keeps the tiled surface of VK_IMAGE_TILING_OPTIMAL) and the decision
  * accepts every pair. Every check that the fix exists for then fails, which is what makes the gate
  * a gate and not a tautology.
@@ -88,7 +88,7 @@ static enum radv_shared_layout_verdict (*g_decide)(const struct radv_shared_layo
    radv_shared_layout_compare;
 
 /* The shape rule decides which descriptions the importer lays out linearly at all. Under
- * --negative-control it is the rule of the first BD-118 round (2D and single-sampled, nothing
+ * --negative-control it is the legacy r1 rule (2D and single-sampled, nothing
  * else), which admitted depth, mip chains and arrays; the sweep then asks addrlib for a linear
  * depth surface, which GFX10 does not have, and the control fails on that too.
  *
@@ -270,8 +270,8 @@ compute_surface_samples(struct ac_addrlib *addrlib, const struct radeon_info *in
  * leaves an ineligible image tiled; the late entry is then reached with that tiled image and an
  * exporter record it does not match, reads a MODE disagreement, and - before R1 of the review -
  * went on to ask addrlib for a linear surface of a description addrlib refuses. The shape rule
- * travels through g_shape_decide, so --negative-control drives this entry with the rule of the
- * first BD-118 round and the step below fails with it.
+ * travels through g_shape_decide, so --negative-control drives this entry with the legacy r1
+ * shape rule and the step below fails with it.
  */
 static bool
 late_entry_refuses(const struct radv_shared_shape *shape, bool depth_or_stencil_flag)
@@ -443,10 +443,9 @@ main(int argc, char **argv)
    struct radeon_info info;
    if (negative_control) {
       g_old_code = true;
-      g_decide = radv_shared_layout_compare_pre_bd118;
+      g_decide = radv_shared_layout_compare_legacy;
       g_shape_decide = radv_shared_shape_is_linear_r1;
-      printf("STEP negative control: the driver as it was before BD-118, with the shape rule of the "
-             "first BD-118 round\n");
+      printf("STEP negative control: legacy shared-import behaviour with the r1 shape rule\n");
    }
 
    struct ac_addrlib *addrlib;
@@ -508,15 +507,15 @@ main(int argc, char **argv)
 
       before = g_decide(&importer, &exporter);
       after = g_decide(&importer_fixed, &exporter);
-      old = radv_shared_layout_compare_pre_bd118(&importer, &exporter);
-      printf("INFO verdicts: before the fix %s, after the fix %s, pre-BD-118 decision %s\n",
+      old = radv_shared_layout_compare_legacy(&importer, &exporter);
+      printf("INFO verdicts: before the fix %s, after the fix %s, legacy decision %s\n",
              radv_shared_layout_verdict_name(before), radv_shared_layout_verdict_name(after),
              radv_shared_layout_verdict_name(old));
 
       check(before == RADV_SHARED_LAYOUT_MODE, "the driver refuses the tiled image over the linear surface");
       check(after == RADV_SHARED_LAYOUT_AGREE, "the driver accepts the image the fix gives it");
       check(old == RADV_SHARED_LAYOUT_AGREE,
-            "negative control: the code before BD-118 accepted the mismatch");
+            "negative control: legacy code accepted the mismatch");
 
       {
          /* The cell's own description must be inside the shape the exporter shares, or the fix would
@@ -548,6 +547,9 @@ main(int argc, char **argv)
          bound.memory_offset = 4096;
          check(g_decide(&bound, &exporter) == RADV_SHARED_LAYOUT_SIZE,
                "the same image bound at offset 4096 does not fit the allocation and is refused");
+         bound.memory_offset = UINT64_MAX - 4095;
+         check(g_decide(&bound, &exporter) == RADV_SHARED_LAYOUT_SIZE,
+               "a wrapping uint64_t bind offset does not bypass the allocation size check");
       }
 
       printf("STEP the measured failure, replayed through the two layouts\n");
@@ -873,12 +875,12 @@ done:
        * is reported as a failure of the control itself, with exit 2.
        */
       if (failures) {
-         printf("NEGATIVE CONTROL: the gate fails on the code before BD-118, as it must (%u of %u "
+         printf("NEGATIVE CONTROL: the gate fails on the legacy code, as it must (%u of %u "
                 "checks)\n",
                 failures, checks);
          return 1;
       }
-      printf("NEGATIVE CONTROL BROKEN: the gate passes on the code before BD-118, so it does not "
+      printf("NEGATIVE CONTROL BROKEN: the gate passes on the legacy code, so it does not "
              "test the fix\n");
       return 2;
    }

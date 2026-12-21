@@ -1639,11 +1639,18 @@ radv_image_apply_shared_layout(struct radv_device *device, struct radv_image *im
       }
    }
 
-   saved_bytes = sizeof(*image) + (size_t)image->plane_count * sizeof(image->planes[0]);
-   if (saved_bytes > sizeof(saved)) {
+   if (image->plane_count != 1) {
       amdgpu_wddm_log("BC250 shared import ERROR (%s): %u planes cannot be reconciled with the "
                       "exporter's single-plane record; the import is refused\n",
                       where, image->plane_count);
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
+
+   saved_bytes = sizeof(*image) + (size_t)image->plane_count * sizeof(image->planes[0]);
+   if (saved_bytes > sizeof(saved)) {
+      amdgpu_wddm_log("BC250 shared import ERROR (%s): image layout state (%zu bytes) exceeds "
+                      "reconciliation scratch buffer; the import is refused\n",
+                      where, saved_bytes);
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    }
 

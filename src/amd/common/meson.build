@@ -305,7 +305,7 @@ executable(
 )
 
 # Host gate of the cross-API shared-surface layout: needs no GPU or device node.
-executable(
+bc250_shared_layout_test_exe = executable(
   'bc250_shared_layout_test',
   ['tools/bc250_shared_layout_test.c'],
   link_with: [libamd_common, libamdgpu_addrlib],
@@ -315,6 +315,14 @@ executable(
   dependencies : [idep_amd_generated_headers, idep_mesautil, idep_nir_headers],
   build_by_default: false
 )
+
+if with_tests
+  test(
+    'bc250_shared_layout',
+    bc250_shared_layout_test_exe,
+    suite : ['amd'],
+  )
+endif
 
 if with_tests and not with_platform_windows
   test(

@@ -65,7 +65,7 @@ struct wsi_win32_format_inputs {
    bool colorspace_ext;            /* the instance enabled VK_EXT_swapchain_colorspace */
    bool output_hdr;                /* the window's output runs in HDR10 (asked only with the two above) */
    /* wsi_device.win32.scanout_plane_formats and its device. Asked at each listing on the DXGI
-    * route, never on the GDI route, and never kept from one listing to the next (BD-197).
+    * route, never on the GDI route, and never kept from one listing to the next.
     */
    bool (*scanout_plane_formats)(VkPhysicalDevice pdevice, const char **reason);
    VkPhysicalDevice pdevice;
@@ -74,7 +74,7 @@ struct wsi_win32_format_inputs {
 /* The (format, color space) pairs of a surface, in the order they are reported. Returns the count;
  * out holds room for WSI_WIN32_SURFACE_FORMATS_MAX.
  *
- * BD-197. On the DXGI route a chain that covers its output is scanned out only in a layout the plane
+ * On the DXGI route a chain that covers its output is scanned out only in a layout the plane
  * takes. Where that is BGRA8 alone, an RGBA8 chain stays composed (the D3D12 shell's FORMAT clause),
  * and an application that prefers RGBA8 - Quake II RTX asks for R8G8B8A8_SRGB first - would never
  * reach an independent flip. The RGBA8 formats hold the same pixels as their BGRA8 twins, which stay

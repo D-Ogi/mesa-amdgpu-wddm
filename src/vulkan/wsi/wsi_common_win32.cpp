@@ -219,7 +219,7 @@ struct wsi_win32_swapchain {
    /* One bit per enum wsi_win32_present_stage: the stage lines this chain has already written. */
    uint32_t                     stage_log_bits;
    /* When the chain was created (os_time_get_nano): each stage line says how long after that it
-    * came, so the time to the first present is in the log (BD-197; the BD-105 freeze class).
+    * came, so the time to the first present is in the log.
     */
    uint64_t                     created_ns;
    /* BC250_WSI_PRESENT_LOG=<file>: one CSV line per queued present with the
@@ -246,7 +246,7 @@ struct wsi_win32_swapchain {
    bool                       acquire_empty_logged;
    /* The one window read the plan was made from, kept for the chain's own log line. */
    struct wsi_iflip_geometry  iflip_geometry;
-   /* The driver's reading of the scan-out plane's formats the plan was made from (BD-197). */
+   /* The driver's reading of the scan-out plane's formats the plan was made from. */
    const char                *iflip_plane;
    /* The present overrides of the per-application graphics settings (wsi_win32_present_policy.h):
     * the release time of the previous frame of the frame rate limit (QueryPerformanceCounter ticks),
@@ -259,13 +259,15 @@ struct wsi_win32_swapchain {
    struct wsi_win32_latency   latency;
    HANDLE                     latency_event;
    bool                       latency_logged;
-   /* BD-206: a GDI present worker thread that runs the CPU copy, BitBlt, GdiFlush and DwmFlush off
-    * the application thread. The ring holds at most image_count entries (one per image in flight). */
+   /* GDI present worker thread that runs the CPU copy, BitBlt, GdiFlush and DwmFlush off
+    * the application thread. The ring holds at most ARRAY_SIZE(ring) entries; poster blocks on
+    * space_cond if full. */
    struct {
       thrd_t thread;
       bool alive;
       mtx_t mutex;
       struct u_cnd_monotonic cond;
+      struct u_cnd_monotonic space_cond;
       bool stop;
       unsigned head, tail, count;
       struct {
@@ -400,8 +402,9 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
                                    !wsi_device->win32.create_image_memory);
    } else {
       caps->surfaceCapabilities.minImageCount = 1;
-      /* Software callbacke, there is no real maximum */
-      caps->surfaceCapabilities.maxImageCount = 0;
+      /* Bounded to the GDI worker ring depth to match in-flight queue capacity. */
+      caps->surfaceCapabilities.maxImageCount =
+         (uint32_t)ARRAY_SIZE(((struct wsi_win32_swapchain *)0)->gdi_worker.ring);
    }
 
    caps->surfaceCapabilities.currentExtent = {
@@ -631,7 +634,7 @@ wsi_win32_list_surface_formats(VkIcdSurfaceBase *icd_surface, struct wsi_device 
    in.output_hdr = in.dxgi && in.colorspace_ext && win32 &&
                    wsi_win32_output_is_hdr(win32->dxgi.factory,
                                            ((VkIcdSurfaceWin32 *)icd_surface)->hwnd);
-   /* BD-197: the plane reading is asked by the rule itself, on the DXGI route only. */
+   /* The plane reading is asked by the rule itself, on the DXGI route only. */
    in.scanout_plane_formats = wsi_device->win32.scanout_plane_formats;
    in.pdevice = wsi_device->pdevice;
    return wsi_win32_surface_formats_of(&in, out);
@@ -781,7 +784,7 @@ wsi_win32_route_log(struct wsi_win32_swapchain *chain, const char *fmt, ...)
 }
 
 /* One line per stage per chain, while the route has not proved itself, so that a freeze names the
- * call that did not return without a debugger on the machine (BD-105). Silent for the GDI path and
+ * call that did not return without a debugger on the machine. Silent for the GDI path and
  * for a route that has completed a present and an acquire.
  *
  * The gate is a bit per stage of this chain, not the route's presented flag: on 2026-10-09 the flag
@@ -884,8 +887,7 @@ wsi_win32_route_failed(struct wsi_win32_swapchain *chain, const char *call, HRES
  * application's second submission per presented image waits for the value only the presenter's D3D12
  * Signal can reach, and a presenter that is gone leaves that wait outstanding for the life of the
  * process. The application then freezes not in a call of ours but in its own recovery -
- * vkDeviceWaitIdle of a resize path, which has no timeout - and no deadline of this route reaches it
- * (BD-105, the lab round of 2026-10-09).
+ * vkDeviceWaitIdle of a resize path, which has no timeout - and no deadline of this route reaches it.
  *
  * Every image of the chain is considered, not only the one whose wait expired: a two-image chain had
  * both presented, and the one that is not being acquired carries the same outstanding wait.
@@ -1572,7 +1574,7 @@ wsi_win32_image_init(VkDevice device_h,
  *
  * The wait has a deadline (WSI_WIN32_ROUTE_DEADLINE_NS). It was SetEventOnCompletion(1, NULL), which
  * blocks the calling thread with no deadline at all, and a queue whose own wait never completed then
- * froze the process with the GPU idle (BD-105).
+ * froze the process with the GPU idle.
  *
  * V5: what this function ANSWERS is now the point of it. Round 4 returned void, and returned early
  * on a fence it could not create and on a Signal that failed, after which every caller released the
@@ -1632,14 +1634,17 @@ wsi_win32_flush_d3d12_queue(struct wsi_win32_swapchain *chain)
 
    const uint32_t deadline_ms = wsi_win32_wait_ms(WSI_WIN32_ROUTE_DEADLINE_NS);
    bool done = false;
+   bool event_armed = false;
    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
    if (event) {
       hr = fence->SetEventOnCompletion(1, event);
       if (FAILED(hr))
          wsi_win32_route_failed(chain, "ID3D12Fence::SetEventOnCompletion (queue drain)", hr,
                                 WSI_WIN32_ROUTE_ERROR_NO_IMAGE);
+      else
+         event_armed = true;
    }
-   if (event && SUCCEEDED(hr)) {
+   if (event_armed) {
       done = WaitForSingleObject(event, deadline_ms) == WAIT_OBJECT_0;
    } else {
       /* No event to wait on: poll the fence to the same deadline instead of blocking. UINT64_MAX is
@@ -1654,8 +1659,6 @@ wsi_win32_flush_d3d12_queue(struct wsi_win32_swapchain *chain)
          Sleep(1);
       } while (os_time_get_nano() < end);
    }
-   if (event)
-      CloseHandle(event);
 
    if (done) {
       result = WSI_WIN32_FLUSH_DRAINED;
@@ -1666,13 +1669,15 @@ wsi_win32_flush_d3d12_queue(struct wsi_win32_swapchain *chain)
                           dead ? ", route off for this process (CPU images from now on)" : "");
       result = wsi_win32_presenter_read(chain, WSI_WIN32_ROUTE_ERROR_NO_IMAGE) ==
                WSI_WIN32_PRESENTER_REMOVED ? WSI_WIN32_FLUSH_REMOVED : WSI_WIN32_FLUSH_UNPROVEN;
-      /* The Signal(fence, 1) is still outstanding: the queue may write this fence after this
-       * call returns, so the last reference stays with it instead of being dropped here. One
-       * fence per expiry is the price of not freeing an object the GPU scheduler still names,
-       * and an expiry means the route is being abandoned anyway.
+      /* The Signal(fence, 1) is still outstanding: the queue may write this fence and signal the
+       * armed event after this call returns, so keep both alive instead of dropping them here.
+       * One fence/event per expiry is the price of not freeing objects the GPU scheduler still
+       * names, and an expiry means the route is being abandoned anyway.
        */
       queue_keeps_fence = true;
    }
+   if (event && (!event_armed || !queue_keeps_fence))
+      CloseHandle(event);
    if (!queue_keeps_fence)
       fence->Release();
 
@@ -1986,20 +1991,22 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
    uint32_t index = picked;
    /* The wait is bounded while the route has never completed a present: the image becomes free when
     * the D3D12 queue has copied it and signalled the shared fence, so an application that asks for
-    * UINT64_MAX would otherwise wait here for ever if that copy never runs (BD-105). On expiry the
+    * UINT64_MAX would otherwise wait here for ever if that copy never runs. On expiry the
     * route is retired for this instance and the swapchain goes out of date, which is the answer
     * that sends the application back through swapchain creation and onto CPU images.
     *
-    * This is the call the lab found frozen on 2026-10-09, one frame after a present that ran to the
-    * end: the flag that took its deadline away was set by Present1 returning. It is now set below,
-    * after this wait has returned and the blit fence of the present before it has completed.
+    * The presented flag is set below, after this wait has returned and the blit fence of the
+    * present before it has completed.
     */
    wsi_win32_stage_log(chain, WSI_WIN32_STAGE_ACQUIRE);
    const bool presented = wsi_win32_route_presented(&chain->wsi->route);
    const uint64_t timeout = wsi_win32_acquire_timeout_ns(info->timeout, presented);
-   if (chain->wsi->wsi->WaitForFences(chain->base.device, 1,
-                                      &chain->base.fences[index],
-                                      false, timeout) != VK_SUCCESS) {
+   const VkResult wait_res = chain->wsi->wsi->WaitForFences(chain->base.device, 1,
+                                                            &chain->base.fences[index],
+                                                            false, timeout);
+   if (wait_res != VK_SUCCESS) {
+      if (wait_res != VK_TIMEOUT)
+         return wait_res;
       if (!wsi_win32_acquire_timeout_capped(info->timeout, presented))
          return VK_TIMEOUT;
       const bool dead = wsi_win32_route_wait_expired(&chain->wsi->route);
@@ -2007,8 +2014,8 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
                           "route has never completed a present%s", (void *)chain, index,
                           timeout / 1000000ull,
                           dead ? ", route off for this process (CPU images from now on)" : "");
-      /* The one measurement BD-105 still needs, written where the freeze happens instead of asking
-       * for a debugger on the lab. want is the value the presenter's Signal of the copy should have
+      /* Diagnostic snapshot written where the timeout happens without requiring a debugger.
+       * want is the value the presenter's Signal of the copy should have
        * reached on this image's shared blit fence (one past the application's own signal), have is
        * where the fence really is, and the three cases decide between the candidates:
        *
@@ -2169,7 +2176,7 @@ wsi_win32_limit_frame_rate(struct wsi_win32_swapchain *chain)
          due.QuadPart = -(LONGLONG)(left - 10000);
          if (chain->limit_timer &&
              SetWaitableTimerEx(chain->limit_timer, &due, 0, NULL, NULL, NULL, 0))
-            WaitForSingleObject(chain->limit_timer, 1);
+            WaitForSingleObject(chain->limit_timer, wsi_win32_wait_ms((left - 10000) * 100ull));
          else
             Sleep(1);
       } else if (left > 2000) {
@@ -2296,7 +2303,7 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
 
    /* Present1 took the frame. That is a QUEUED present and nothing more: neither the GPU copy this
     * route asked for before it nor the flip need have run, so the route is not proved here and the
-    * deadlines stay on (BD-105, the lab arm of 2026-10-09, which froze one frame after this point).
+    * deadlines stay on.
     * What is recorded is the fence value that will say this image's copy completed, for the
     * expired-acquire line to print. The proof of the route is read from the acquired image's own
     * timeline value, not from this pair.
@@ -2400,7 +2407,7 @@ wsi_win32_wait_for_present(struct wsi_swapchain *base,
    return result;
 }
 
-/* BD-206: present one GDI frame on the worker thread. The fence was already waited for in
+/* Present one GDI frame on the worker thread. The fence was already waited for in
  * wsi_common.c (cpu_present), so cpu_map is stable. */
 static VkResult
 wsi_win32_gdi_present_one(struct wsi_win32_swapchain *chain,
@@ -2475,8 +2482,9 @@ wsi_win32_gdi_worker_main(void *data)
       uint32_t image_index = chain->gdi_worker.ring[idx].image_index;
       uint64_t present_id = chain->gdi_worker.ring[idx].present_id;
       uint64_t t_enter = chain->gdi_worker.ring[idx].t_enter;
-      chain->gdi_worker.tail = (idx + 1) % 16;
+      chain->gdi_worker.tail = (idx + 1) % ARRAY_SIZE(chain->gdi_worker.ring);
       chain->gdi_worker.count--;
+      u_cnd_monotonic_signal(&chain->gdi_worker.space_cond);
       mtx_unlock(&chain->gdi_worker.mutex);
 
       (void)wsi_win32_gdi_present_one(chain, image_index, present_id, t_enter);
@@ -2503,7 +2511,13 @@ wsi_win32_gdi_worker_start(struct wsi_win32_swapchain *chain)
       mtx_destroy(&chain->gdi_worker.mutex);
       return false;
    }
+   if (u_cnd_monotonic_init(&chain->gdi_worker.space_cond) != thrd_success) {
+      u_cnd_monotonic_destroy(&chain->gdi_worker.cond);
+      mtx_destroy(&chain->gdi_worker.mutex);
+      return false;
+   }
    if (thrd_create(&chain->gdi_worker.thread, wsi_win32_gdi_worker_main, chain) != thrd_success) {
+      u_cnd_monotonic_destroy(&chain->gdi_worker.space_cond);
       u_cnd_monotonic_destroy(&chain->gdi_worker.cond);
       mtx_destroy(&chain->gdi_worker.mutex);
       return false;
@@ -2520,6 +2534,7 @@ wsi_win32_gdi_worker_stop(struct wsi_win32_swapchain *chain)
    mtx_lock(&chain->gdi_worker.mutex);
    chain->gdi_worker.stop = true;
    u_cnd_monotonic_broadcast(&chain->gdi_worker.cond);
+   u_cnd_monotonic_broadcast(&chain->gdi_worker.space_cond);
    mtx_unlock(&chain->gdi_worker.mutex);
    thrd_join(chain->gdi_worker.thread, NULL);
 
@@ -2534,6 +2549,7 @@ wsi_win32_gdi_worker_stop(struct wsi_win32_swapchain *chain)
    }
 #endif
 
+   u_cnd_monotonic_destroy(&chain->gdi_worker.space_cond);
    u_cnd_monotonic_destroy(&chain->gdi_worker.cond);
    mtx_destroy(&chain->gdi_worker.mutex);
    chain->gdi_worker.alive = false;
@@ -2545,11 +2561,19 @@ wsi_win32_gdi_worker_post(struct wsi_win32_swapchain *chain,
                           uint64_t t_enter)
 {
    mtx_lock(&chain->gdi_worker.mutex);
+   while (chain->gdi_worker.count >= ARRAY_SIZE(chain->gdi_worker.ring) &&
+          !chain->gdi_worker.stop) {
+      u_cnd_monotonic_wait(&chain->gdi_worker.space_cond, &chain->gdi_worker.mutex);
+   }
+   if (chain->gdi_worker.stop) {
+      mtx_unlock(&chain->gdi_worker.mutex);
+      return;
+   }
    unsigned idx = chain->gdi_worker.head;
    chain->gdi_worker.ring[idx].image_index = image_index;
    chain->gdi_worker.ring[idx].present_id = present_id;
    chain->gdi_worker.ring[idx].t_enter = t_enter;
-   chain->gdi_worker.head = (idx + 1) % 16;
+   chain->gdi_worker.head = (idx + 1) % ARRAY_SIZE(chain->gdi_worker.ring);
    chain->gdi_worker.count++;
    u_cnd_monotonic_signal(&chain->gdi_worker.cond);
    mtx_unlock(&chain->gdi_worker.mutex);
@@ -2586,12 +2610,14 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
       return wsi_win32_submit_present(chain, present_id, result);
    }
 
-   /* BD-206: post the GDI present to the worker thread. The image stays DRAWING (not IDLE) until the
+   /* Post the GDI present to the worker thread. The image stays QUEUED (not IDLE) until the
     * worker completes the copy and BitBlt, so acquire blocks if all images are busy. The image count
     * serves as the queue depth. If the worker failed to start, fall back to the synchronous path.
     */
    if (chain->gdi_worker.alive) {
+      mtx_lock(&chain->acquire_mutex);
       image->state = WSI_IMAGE_QUEUED;
+      mtx_unlock(&chain->acquire_mutex);
       wsi_win32_gdi_worker_post(chain, image_index, present_id, t_enter);
       return VK_SUCCESS;
    }
@@ -2691,7 +2717,7 @@ wsi_win32_take_old_dxgi(struct wsi_win32_swapchain *old_chain, HWND hwnd)
    return dxgi;
 }
 
-/* BD-105: a successful OpenSharedHandle can yield a NON_MONITORED fence whose
+/* A successful OpenSharedHandle can yield a NON_MONITORED fence whose
  * completed value is UINT64_MAX while the device remains healthy. Such an object
  * cannot be a presenter dependency. Let the presenter's runtime create its fence
  * and import that payload into Vulkan instead. This changes only internal WSI
@@ -2799,7 +2825,7 @@ wsi_iflip_knobs_now(void)
                             getenv("BC250_WSI_IFLIP_TEARING"), getenv("BC250_WSI_IFLIP_BUFFERS"),
                             getenv("BC250_WSI_IFLIP_WINDOWHOOK"));
 #else
-   /* The release flavour reads no diagnostic variable (BD-167): the shape of an unset environment. */
+   /* The release flavour reads no diagnostic variable: use the default unset configuration. */
    static const struct wsi_iflip_knobs knobs = wsi_iflip_knobs_parse(NULL, NULL, NULL, NULL, NULL);
 #endif
    return &knobs;
@@ -3037,8 +3063,8 @@ wsi_win32_surface_create_swapchain_dxgi(
     * present mode, so that the mode could change per present (VK_KHR_swapchain_maintenance1) and a
     * chain that takes over the window's swap chain kept its flags for ResizeBuffers. A FIFO chain
     * has no use for the flag, so the plan gives it only to a chain that may actually tear
-    * (wsi_win32_iflip.h). The flag does not keep a chain from an independent flip (BD-197: the
-    * kernel driver declares FlipImmediateMmIo, and a tearing chain's flips are immediate). The
+    * (wsi_win32_iflip.h). The flag does not keep a chain from an independent flip: the
+    * kernel driver declares FlipImmediateMmIo, and a tearing chain's flips are immediate. The
     * compatible present modes of a maintenance1 chain are part of that answer, so a mode switch
     * still needs no new chain.
     */
@@ -3185,22 +3211,25 @@ wsi_win32_surface_create_swapchain_dxgi(
    if (!d3d12_device)
       return VK_ERROR_INITIALIZATION_FAILED;
 
-   /* One fence per image, which is the chain's own count and not the application's minimum: the
-    * plan may have given the chain more buffers than the application asked images for (M15.14).
+   /* One fence per image when using the device blit hook, which is the chain's own count and not
+    * the application's minimum: the plan may have given the chain more buffers than the
+    * application asked images for.
     */
-   chain->d3d12_blit_fences = (ID3D12Fence**)vk_zalloc(&chain->base.alloc,
-         chain->base.image_count * sizeof(ID3D12Fence *),
-         8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   if (!chain->d3d12_blit_fences)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (!d3d12_device || !wsi->wsi->ImportSemaphoreWin32HandleKHR ||
-       !wsi->wsi->GetSemaphoreCounterValue)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
-   for (unsigned i = 0; i < chain->base.image_count; i++) {
-      wsi_win32_blit_fence_ops ops{chain, wsi->wsi, device, d3d12_device, i};
-      VkResult result = wsi_win32_create_shared_fence(ops);
-      if (result != VK_SUCCESS)
-         return result;
+   if (chain->base.blit.use_device_hook) {
+      chain->d3d12_blit_fences = (ID3D12Fence**)vk_zalloc(&chain->base.alloc,
+            chain->base.image_count * sizeof(ID3D12Fence *),
+            8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!chain->d3d12_blit_fences)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      if (!d3d12_device || !wsi->wsi->ImportSemaphoreWin32HandleKHR ||
+          !wsi->wsi->GetSemaphoreCounterValue)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      for (unsigned i = 0; i < chain->base.image_count; i++) {
+         wsi_win32_blit_fence_ops ops{chain, wsi->wsi, device, d3d12_device, i};
+         VkResult result = wsi_win32_create_shared_fence(ops);
+         if (result != VK_SUCCESS)
+            return result;
+      }
    }
 
    wsi_win32_route_log(chain, "chain %p: %s swap chain %ux%u format %u images %u flags 0x%x "
@@ -3265,17 +3294,14 @@ wsi_win32_surface_create_swapchain_dxgi(
 
       /* The one WARN of the creation: the chain covers the output and every input this route
        * controls is at its scan-out value, and the heap query of back buffer 0 came back without
-       * ALLOW_DISPLAY. The line reports that reading and nothing more: no local reference states
-       * what a flip-model back buffer reports back through GetHeapProperties, and no measurement of
-       * this project has read it on a chain that is known to reach independent flip, so this is not
-       * yet a calibrated verdict on the compositor (review of r1; LAB-PLAN.md section 3 reads the
-       * ETW witness and the kernel driver's counters next to it).
+       * ALLOW_DISPLAY. The line reports that reading and nothing more: the actual presentation
+       * mode is established externally via ETW and display counters.
        */
       if (chain->iflip_reason == WSI_IFLIP_NOT_DISPLAYABLE) {
          chain->iflip_warned = true;
          wsi_win32_route_log(chain, "chain %p: WARN iflip: the chain covers the output and asks "
                              "for nothing that forbids a flip, and the heap of back buffer 0 reads "
-                             "without ALLOW_DISPLAY (not calibrated: see LAB-PLAN.md section 3)",
+                             "without ALLOW_DISPLAY (local readback; not a compositor verdict)",
                              (void *)chain);
       }
 
@@ -3341,7 +3367,7 @@ wsi_win32_create_chain(wsi_win32_surface *surface,
       wsi_dxgi_image_needs_blit(wsi_device, &dxgi_image_params, device) != WSI_SWAPCHAIN_NO_BLIT;
    /* One window read, kept on the chain: the plan, the reason and the log line all come from it. */
    const struct wsi_iflip_geometry geometry = wsi_iflip_geometry_of(surface->base.hwnd);
-   /* The plane's formats, read once for the chain like the window (BD-197). */
+   /* The plane's formats, read once for the chain like the window. */
    const char *plane_reading = "not-asked";
    const bool plane_formats = !use_dxgi || !wsi_device->win32.scanout_plane_formats ||
       wsi_device->win32.scanout_plane_formats(wsi_device->pdevice, &plane_reading);
@@ -3355,7 +3381,9 @@ wsi_win32_create_chain(wsi_win32_surface *surface,
 
    const unsigned num_images = use_dxgi ? plan.buffer_count : create_info->minImageCount;
    struct wsi_win32_swapchain *chain;
-   size_t size = sizeof(*chain) + num_images * sizeof(chain->images[0]);
+   if (num_images > (SIZE_MAX - sizeof(*chain)) / sizeof(chain->images[0]))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   size_t size = sizeof(*chain) + (size_t)num_images * sizeof(chain->images[0]);
 
    chain = (wsi_win32_swapchain *)vk_zalloc(allocator, size,
                      8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -3423,7 +3451,7 @@ wsi_win32_create_chain(wsi_win32_surface *surface,
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
    const char *present_log_path = getenv("BC250_WSI_PRESENT_LOG");
 #else
-   const char *present_log_path = NULL; /* no file that the environment names in a release build (BD-167) */
+   const char *present_log_path = NULL; /* no file that the environment names in a release build */
 #endif
    if (present_log_path && present_log_path[0]) {
       chain->present_log = fopen(present_log_path, "a");
@@ -3484,8 +3512,7 @@ wsi_win32_create_chain(wsi_win32_surface *surface,
       wsi_win32_gdi_worker_start(chain);
 
    /* The images and their D3D12 blit contexts exist. Before this line the chain was only the swap
-    * chain; after it the next route line comes from the first present (BD-105: the evidence of the
-    * freeze ended at the swap chain line, which left both halves open).
+    * chain; after it the next route line comes from the first present.
     */
    wsi_win32_stage_log(chain, WSI_WIN32_STAGE_IMAGES);
 
@@ -3546,7 +3573,7 @@ wsi_win32_surface_create_swapchain(
        !wsi_device->win32.route_allowed(wsi_device->pdevice, &reason))
       use_dxgi = false;
    /* A wait of the route expired before it had ever presented: this instance does not try the DXGI
-    * route again (wsi_win32_deadline.h, BD-105).
+    * route again (wsi_win32_deadline.h).
     */
    if (use_dxgi && !wsi_win32_route_usable(&wsi->route)) {
       use_dxgi = false;
@@ -3683,6 +3710,7 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
          wsi->dxgi.factory->Release();
          wsi->dxgi.factory = NULL;
          wsi_device->sw = true;
+         goto sw_fallback;
       }
 
       if (!wsi->wsi->win32.create_image_memory)

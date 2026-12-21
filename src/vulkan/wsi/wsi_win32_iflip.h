@@ -9,18 +9,14 @@
 /* M15.14 for the Vulkan WSI DXGI route: the swap-chain shape that lets the operating system scan
  * out the chain's own buffers instead of composing them.
  *
- * What the lab measured on 2026-10-11 (BD-105 dxgi-r1, arms A5w and A5g). A borderless
- * 1920x1200 chain on this route presented a correct picture and stayed COMPOSED: 2440 of 2443
- * presents were Windowed_Dx_Flip_Consumed, the compositor's own surface update said direct flip
- * TRUE and independent FALSE, and the kernel driver's scan-out counters did not move at all
- * (scanout_requests 0, scanout_flips 0).
+ * Background: a borderless
+ * 1920x1200 chain on this route presented a correct picture and stayed COMPOSED when its swap-chain
+ * description used legacy defaults instead of the flip-eligible shape.
  *
- * Why the chain was composed is NOT established. The first reading of that round inferred from the
- * absence of a "M15.14 scanout" line and a "heap import refused" line that the D3D12 runtime had
- * created the back buffers on a heap without D3D12_HEAP_FLAG_ALLOW_DISPLAY. That inference is
- * withdrawn (CONTRACT.md of this round, C3): the shell writes its scan-out note with
- * OutputDebugStringA, so it never reaches the AMDGPU_WDDM_LOG file that was read, and the refusal
- * lines that were there belong to the route's own shared images, not to the chain's back buffers.
+ * The earlier inference that the D3D12 runtime had created the back buffers without
+ * D3D12_HEAP_FLAG_ALLOW_DISPLAY was withdrawn: the shell logs scan-out notes via
+ * OutputDebugStringA rather than the ICD log file, and the refusal lines seen in the ICD log
+ * belonged to the route's own shared images rather than the swap-chain back buffers.
  * The zero scan-out counters are per flip transaction, so they are equally consistent with a
  * composed chain whose buffers were primaries: they do not decide it either. The heap flags of the
  * back buffers were not read in that round. The arm that decides it captures the debugger channel
@@ -44,12 +40,9 @@
  *   2. Flags            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING on every chain, whatever the present
  *                       mode, so a FIFO chain was made tearing-capable without asking. The flag
  *                       does NOT keep a chain from an independent flip, and this header no longer
- *                       treats it as a refusal (BD-197): arm A5g (2026-10-11, a kernel driver
- *                       without FlipImmediateMmIo) measured an IMMEDIATE Quake II RTX chain with the
- *                       flag in independent flip for 637 of 640 packets, and BD-197 (2026-10-21,
- *                       0.7.216.103) 631 of 633 presents. The 31v3 kernel driver declares
- *                       FlipImmediateMmIo with FlipOnVSyncMmIo and FlipIndependent (BD-170,
- *                       driver/kmd/wddm.c:4237-4239 at e08e3bb0), so such a chain's flips are
+ *                       treats it as a refusal: an IMMEDIATE chain with ALLOW_TEARING reaches
+ *                       independent flip when the kernel driver declares FlipImmediateMmIo
+ *                       alongside FlipOnVSyncMmIo and FlipIndependent, so such a chain's flips are
  *                       immediate and may tear, which is what IMMEDIATE asks for. The earlier
  *                       reading here ("this driver has no immediate flip, so a tearing chain is
  *                       not a flip candidate") is withdrawn.
@@ -79,8 +72,7 @@
  * receives "any miscellaneous heap flags"). No measurement of this project has read that value on a
  * chain that is known to reach independent flip, so "NO" and "this flag is not observable this way"
  * cannot yet be told apart. The route therefore reports the reading, the WARN says what was read,
- * and the verdict of an arm stays with the ETW witness and the kernel driver's counters
- * (LAB-PLAN.md section 3).
+ * and the verdict stays with the ETW witness and the kernel driver's counters.
  */
 
 #include <stdbool.h>
@@ -190,7 +182,7 @@ struct wsi_iflip_plan {
 /* The D3D12 shell's FORMAT clause for this chain (bc250_scanout_primary.h): BGRA8 always, the
  * other two rows only on a start whose plane takes them. Without plane_formats the shell stands an
  * RGBA8 chain down, and the chain is composed although every other input is at its scan-out value
- * (BD-197: the 31v3 kernel driver withholds PLANE_FORMATS while its connector drives the output).
+ * (a kernel driver may withhold PLANE_FORMATS while its connector drives the output).
  */
 static inline bool
 wsi_iflip_format_is_primary(uint32_t dxgi_format, bool plane_formats)

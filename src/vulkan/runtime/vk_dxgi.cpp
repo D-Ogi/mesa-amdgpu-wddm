@@ -85,20 +85,41 @@ vk_kmt_query_adapter(D3DKMT_HANDLE adapter, KMTQUERYADAPTERINFOTYPE type, void *
    return WDDM2_DISPATCH(QueryAdapterInfo(&query));
 }
 
+#ifndef STATUS_BUFFER_TOO_SMALL
+#define STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023L)
+#endif
+
 VkResult
 vk_dxgi_adapter_foreach(vk_dxgi_adapter_cb func, void *user_data)
 {
    D3DKMT_ENUMADAPTERS2 enum_adapters = {};
-   NTSTATUS status = WDDM2_DISPATCH(EnumAdapters2(&enum_adapters));
-   if (!NT_SUCCESS(status) || !enum_adapters.NumAdapters)
-      return VK_ERROR_INITIALIZATION_FAILED;
+   D3DKMT_ADAPTERINFO *adapters = NULL;
+   NTSTATUS status = STATUS_BUFFER_TOO_SMALL;
 
-   D3DKMT_ADAPTERINFO *adapters =
-      (D3DKMT_ADAPTERINFO *)calloc(enum_adapters.NumAdapters, sizeof(*adapters));
-   if (!adapters)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   enum_adapters.pAdapters = adapters;
-   status = WDDM2_DISPATCH(EnumAdapters2(&enum_adapters));
+   for (unsigned attempt = 0; attempt < 2; attempt++) {
+      free(adapters);
+      adapters = NULL;
+      enum_adapters.NumAdapters = 0;
+      enum_adapters.pAdapters = NULL;
+
+      status = WDDM2_DISPATCH(EnumAdapters2(&enum_adapters));
+      if (!NT_SUCCESS(status))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      if (!enum_adapters.NumAdapters)
+         return VK_SUCCESS;
+
+      adapters = (D3DKMT_ADAPTERINFO *)calloc(enum_adapters.NumAdapters, sizeof(*adapters));
+      if (!adapters)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      enum_adapters.pAdapters = adapters;
+      status = WDDM2_DISPATCH(EnumAdapters2(&enum_adapters));
+      if (NT_SUCCESS(status))
+         break;
+      if (status != STATUS_BUFFER_TOO_SMALL) {
+         free(adapters);
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+   }
    if (!NT_SUCCESS(status)) {
       free(adapters);
       return VK_ERROR_INITIALIZATION_FAILED;
@@ -127,7 +148,8 @@ vk_dxgi_adapter_foreach(vk_dxgi_adapter_cb func, void *user_data)
              NT_SUCCESS(vk_kmt_query_adapter(handle, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, &ids, sizeof(ids)))) {
             info.vendor_id = ids.DeviceIds.VendorID;
             info.device_id = ids.DeviceIds.DeviceID;
-            info.subsys_id = ids.DeviceIds.SubSystemID;
+            info.subsys_id = ((uint32_t)ids.DeviceIds.SubSystemID << 16) |
+                             ((uint32_t)ids.DeviceIds.SubVendorID & 0xffffu);
             info.revision = ids.DeviceIds.RevisionID;
          } else {
             usable = false;
@@ -140,9 +162,17 @@ vk_dxgi_adapter_foreach(vk_dxgi_adapter_cb func, void *user_data)
                info.shared_system_memory = segments.SharedSystemMemorySize;
             }
             if (NT_SUCCESS(vk_kmt_query_adapter(handle, KMTQAITYPE_ADAPTERREGISTRYINFO, &registry, sizeof(registry)))) {
-               WideCharToMultiByte(CP_ACP, 0, registry.AdapterString, -1,
-                                   info.description, sizeof(info.description), NULL, NULL);
-               info.description[sizeof(info.description) - 1] = '\0';
+               const size_t wlen = wcsnlen(registry.AdapterString, ARRAYSIZE(registry.AdapterString));
+               int written = 0;
+               if (wlen > 0) {
+                  written = WideCharToMultiByte(CP_ACP, 0, registry.AdapterString, (int)wlen,
+                                                info.description, (int)(sizeof(info.description) - 1),
+                                                NULL, NULL);
+                  if (written < 0)
+                     written = 0;
+               }
+               info.description[(size_t)written < sizeof(info.description) ? (size_t)written
+                                                                            : sizeof(info.description) - 1] = '\0';
             }
             result = func(&info, NULL, user_data);
          }

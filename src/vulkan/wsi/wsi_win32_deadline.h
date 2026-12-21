@@ -6,9 +6,9 @@
  * present route, as plain C with no Windows, Vulkan or Mesa header, so a host test drives the
  * production rules (src/amd/vulkan/winsys/wddm2/tests/radv_wddm2_wsi_route_test.c).
  *
- * Why the route has deadlines at all: on 2026-10-09 the first lab trial of the DXGI route froze
- * every client that used it (Quake II RTX and vkcube) before their first present, with the GPU
- * idle, no packet outstanding and therefore no TDR to end it (BD-105). A wait with no deadline
+ * Why the route has deadlines at all: a stall on the DXGI route can freeze
+ * every client that uses it before its first present, with the GPU
+ * idle, no packet outstanding and therefore no TDR to end it. A wait with no deadline
  * between the application's Vulkan device and the presenter's D3D12 device cannot be recovered
  * from by anything: the process stays alive and shows nothing. The rule this header carries is
  * that no CPU wait this route owns may be unbounded, and that a route whose first present never
@@ -183,10 +183,9 @@ wsi_win32_wait_ms(uint64_t ns)
  * take CPU images, so an application that stops in one of the two waits this route bounds gets a
  * usable window back instead of a frozen thread, and the next swapchain does not try the route again.
  *
- * PRESENTED used to be set the moment IDXGISwapChain3::Present1 returned, and the lab arm of
- * 2026-10-09 (scratch\b27\vk-wsi-dxgi\lab-results-2026-10-09\RESULT.md) is what that cost: the first
- * present of the route ran to present1-returned, presented went true, the deadline of the acquire
- * went away with it, and the client froze one frame later in an acquire that was unbounded again.
+ * PRESENTED used to be set the moment IDXGISwapChain3::Present1 returned, which caused
+ * the first present to clear the acquire deadline before any GPU copy completed, leaving
+ * the next acquire unbounded.
  * Present1 only queues a present; it says nothing about the copy, the flip or the fence. The flag
  * that disables a wait is now set only by something that proves that very wait can finish.
  *
@@ -262,8 +261,8 @@ wsi_win32_acquire_timeout_capped(uint64_t app_timeout_ns, bool route_presented)
  *   Vulkan timeline semaphore of the same image, and the chain holds it in d3d12_blit_fences[i].
  *   So fence_completed_value >= image_present_value says, in one read of one object the route already
  *   owns: the presenter queue's Wait for the application's signal was satisfied, the copy executed,
- *   and the queue retired the Signal. That is the end of the route's own GPU work and it is exactly
- *   the thing BD-105 says never happens (the kernel driver counted blits 0 while both stacks waited).
+ *   and the queue retired the Signal. That is the end of the route's own GPU work and directly
+ *   rules out the mutual-wait stall where both stacks wait while zero blits run.
  *
  * The two alternatives were rejected from the code, not on taste:
  *
@@ -611,7 +610,7 @@ wsi_win32_retire_action_name(enum wsi_win32_retire_action action)
  * next chain of this instance takes CPU images because the route is retired. It is only honest when
  * nothing of ours is left outstanding on the application's queue - otherwise the application's own
  * recreate path waits for that submission in vkDeviceWaitIdle, which has no timeout, and the process
- * freezes in its own code (BD-105 round 3).
+ * freezes in its own code.
  *
  * DEVICE_LOST is the answer for the state round 4b refuses to fix by force: a submission of this
  * device waits for a value only a presenter that cannot be proved removed could signal. Then no
@@ -721,8 +720,8 @@ wsi_win32_route_error_taken(struct wsi_win32_route_error *error)
 }
 
 /* The stages of a first present, in the order the route runs them, and then the acquire of the next
- * frame, which is where the route froze once the present itself ran to the end (BD-105, the lab arm
- * of 2026-10-09). The route logs each stage once per chain while it has not proved itself, so a
+ * frame, which is where the route stalled once the present itself ran to the end. The route logs
+ * each stage once per chain while it has not proved itself, so a
  * freeze names the call that did not return instead of needing a debugger on the lab.
  *
  * ACQUIRE is the seventh name and the one the round-2 arm lacked. Its line is written only when the

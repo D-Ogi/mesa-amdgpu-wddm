@@ -4,8 +4,8 @@
  *
  * Host test of radv_wddm2_wsi_route.h and wsi_win32_deadline.h: the present route switch, the
  * report of application-local runtime modules, the D3D12 implementation check, the LB7A checks of
- * the shared-resource import, the reading of the scan-out caps trailer (BD-197), and the deadlines, the degrade rule and the retirement rules of the
- * DXGI route (BD-105). No GPU, no Vulkan and no Windows header: the one thing outside the C library
+ * the shared-resource import, the reading of the scan-out caps trailer, and the deadlines, the degrade rule and the retirement rules of the
+ * DXGI route. No GPU, no Vulkan and no Windows header: the one thing outside the C library
  * is _beginthread from <process.h>, which the concurrency case of round 4b needs to run the route
  * flags from two threads at once (V3). Run through
  * bc250-win tools/build/build-radv-wsi-route-test.ps1.
@@ -56,9 +56,7 @@ test_choose(void)
 {
    struct radv_wddm2_wsi_route_choice c;
 
-   /* Nothing set: the default is DXGI (the project default since 2026-10-07, back since the BD-197 lab
-    * arm presented through it). An application reaches GDI by asking for it, or by a DXGI failure.
-    */
+   /* Nothing set: the default is DXGI. An application reaches GDI by asking for it, or by a DXGI failure. */
    c = radv_wddm2_wsi_route_choose(NULL, NULL);
    CHECK(c.route == RADV_WDDM2_WSI_ROUTE_DXGI && c.source == RADV_WDDM2_WSI_SOURCE_DEFAULT &&
          !c.invalid);
@@ -126,10 +124,10 @@ test_app_local(void)
    CHECK(radv_wddm2_wsi_app_local(sys, L"C:\\Windows\\System32\\dxgi.dll",
                                   L"C:\\Windows\\System32\\d3d12.dll",
                                   L"C:\\Windows\\System32\\D3D12Core.dll") == 0);
-   /* DXVK next to the game (facts M792, M793). */
+   /* DXVK next to the game. */
    CHECK(radv_wddm2_wsi_app_local(sys, L"D:\\Games\\Foo\\dxgi.dll", NULL, NULL) ==
          RADV_WDDM2_WSI_LOCAL_DXGI);
-   /* vkd3d-proton next to the game (facts M793, M794). */
+   /* vkd3d-proton next to the game. */
    CHECK(radv_wddm2_wsi_app_local(sys, L"C:\\Windows\\System32\\dxgi.dll",
                                   L"D:\\Games\\Foo\\d3d12.dll",
                                   L"D:\\Games\\Foo\\d3d12core.dll") ==
@@ -257,7 +255,7 @@ scanout_caps(unsigned char *caps, uint32_t magic, uint32_t version, uint32_t fla
          caps[RADV_WDDM2_SCANOUT_CAPS_OFFSET + 4 * i + b] = (unsigned char)(word[i] >> (8 * b));
 }
 
-/* BD-197: the scan-out caps trailer, read the way the D3D12 shell reads it
+/* The scan-out caps trailer, read the way the D3D12 shell reads it
  * (bc250_scanout_primary_rule, bc250-win driver/contract/bc250_scanout_primary.h at 31abd669).
  * The two starts the lab measured: 2026-10-11 published 0x3 and Quake II RTX's RGBA8 chain flipped;
  * the 31v3 start of 2026-10-20 publishes 0x1 and the same chain was composed.
@@ -328,7 +326,7 @@ fake_trailer_query(void *ctx, void *caps, size_t size)
    return t->ok;
 }
 
-/* BD-197: the trailer is read again at each reading, never kept. Two queries with two trailer
+/* The trailer is read again at each reading, never kept. Two queries with two trailer
  * states give two answers, in both orders, and a later query that finds no trailer reads UNKNOWN
  * rather than the earlier answer (the buffer is zeroed for each reading). The WSI asks this at
  * every surface-format listing and once per swapchain, so each listing and each chain gets the
@@ -544,8 +542,7 @@ test_presenter_state(void)
 /* V1, the second half: retiring the work a dead route queued, which round 3 left undone and round 4
  * did by breaking a signal rule. The route retired itself on its deadline, the application took the
  * error, and then it froze in its own vkDeviceWaitIdle waiting for the submission whose shared blit
- * timeline only the dead presenter could signal (BD-105, lab round 3 of 2026-10-09,
- * stack-vkcube-12308). The host may release that wait, and only with the two proofs below.
+ * timeline only the dead presenter could signal. The host may release that wait, and only with the two proofs below.
  */
 static void
 test_retire_action(void)

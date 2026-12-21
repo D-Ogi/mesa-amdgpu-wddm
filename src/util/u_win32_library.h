@@ -11,8 +11,8 @@
  * Use a full system path: a bare name can return an already-loaded proxy DLL.
  * The module's own dependencies that are not loaded yet are searched in
  * System32 only, never in the application directory. A dependency that the
- * process already holds under the same base name still binds to that module
- * (facts M792); callers take their entry points from the returned handle.
+ * process already holds under the same base name still binds to that module;
+ * callers take their entry points from the returned handle.
  */
 static inline HMODULE
 util_load_system_library(const wchar_t *name)

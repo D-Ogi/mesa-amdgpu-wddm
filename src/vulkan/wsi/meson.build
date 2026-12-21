@@ -42,6 +42,27 @@ if with_platform_windows
       cpp_args : cpp.get_supported_arguments('-Wno-unused-parameter', '-Wno-missing-field-initializers'),
       dependencies : [idep_mesautil],
     ))
+    test('wsi_win32_cpu_copy', executable(
+      'wsi_win32_cpu_copy_test', 'tests/wsi_win32_cpu_copy_test.cpp',
+      cpp_args : cpp.get_supported_arguments('-Wno-unused-parameter', '-Wno-missing-field-initializers'),
+      dependencies : [idep_mesautil],
+    ))
+    test('wsi_win32_formats', executable(
+      'wsi_win32_formats_test', 'tests/wsi_win32_formats_test.cpp',
+      include_directories : [inc_include, inc_src],
+      cpp_args : cpp.get_supported_arguments('-Wno-unused-parameter', '-Wno-missing-field-initializers'),
+      dependencies : [idep_mesautil, dep_dxheaders],
+    ))
+    test('wsi_win32_iflip', executable(
+      'wsi_win32_iflip_test', 'tests/wsi_win32_iflip_test.cpp',
+      cpp_args : cpp.get_supported_arguments('-Wno-unused-parameter', '-Wno-missing-field-initializers'),
+      dependencies : [idep_mesautil],
+    ))
+    test('wsi_win32_shared_fence', executable(
+      'wsi_win32_shared_fence_test', 'tests/wsi_win32_shared_fence_test.cpp',
+      cpp_args : cpp.get_supported_arguments('-Wno-unused-parameter', '-Wno-missing-field-initializers'),
+      dependencies : [idep_mesautil],
+    ))
   endif
 else
   files_vulkan_wsi += files('wsi_common_headless.c')
