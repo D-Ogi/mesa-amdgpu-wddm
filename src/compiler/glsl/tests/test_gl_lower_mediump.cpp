@@ -101,6 +101,32 @@ namespace
          return alu->src[0].src.ssa->bit_size;
       }
 
+      void check_mediump_conversion_sources()
+      {
+         nir_foreach_function_impl(impl, nir) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_alu)
+                     continue;
+
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  switch (alu->op) {
+                  case nir_op_f2fmp:
+                  case nir_op_f2imp:
+                  case nir_op_f2ump:
+                  case nir_op_i2fmp:
+                  case nir_op_i2imp:
+                  case nir_op_u2fmp:
+                     EXPECT_EQ(nir_src_bit_size(alu->src[0].src), 32);
+                     break;
+                  default:
+                     break;
+                  }
+               }
+            }
+         }
+      }
+
       int count_float_input_precision(unsigned prec)
       {
          int count = 0;
@@ -429,6 +455,95 @@ TEST_F(gl_nir_lower_mediump_test, func_return)
    EXPECT_PRED_FORMAT2(glsl_ir_contains, fs_ir, "expression float16_t * ");
 
    EXPECT_EQ(op_dest_bits(nir_op_fmul), 16);
+}
+
+TEST_F(gl_nir_lower_mediump_test, lowered_array_mediump_index_expression)
+{
+   ASSERT_NO_FATAL_FAILURE(compile(
+       R"(#version 310 es
+         precision mediump float;
+         precision mediump int;
+         uniform float a, b;
+         uniform highp float c;
+         uniform int index;
+         out highp float result;
+
+         void main()
+         {
+            float values[2];
+            values[0] = a;
+            values[1] = b;
+            int i = index;
+            result = values[(i + 1) & 1] + c;
+         }
+    )"));
+
+   EXPECT_EQ(op_dest_bits(nir_op_iadd), 16);
+   EXPECT_EQ(op_dest_bits(nir_op_fadd), 32);
+}
+
+TEST_F(gl_nir_lower_mediump_test, lowered_array_of_arrays_mediump_indices)
+{
+   ASSERT_NO_FATAL_FAILURE(compile(
+       R"(#version 310 es
+         precision mediump float;
+         precision mediump int;
+         uniform float a, b;
+         uniform highp float c;
+         uniform int row, column;
+         out highp float result;
+
+         void main()
+         {
+            float values[2][2];
+            values[0][0] = a;
+            values[0][1] = b;
+            values[1][0] = b;
+            values[1][1] = a;
+            int i = row;
+            int j = column;
+            result = values[i][j] + c;
+         }
+    )"));
+
+   EXPECT_EQ(op_dest_bits(nir_op_fadd), 32);
+}
+
+/* Returning a lowered array element from a highp function also moves the
+ * dereference into a new assignment that copies it to a highp temporary:
+ *
+ *    (assign (x) (var_ref lowerp)
+ *       (expression float f162f
+ *          (array_ref (var_ref values) (var_ref lowerp@2))))
+ *    (return (var_ref lowerp))
+ */
+TEST_F(gl_nir_lower_mediump_test, lowered_array_mediump_index_return)
+{
+   ASSERT_NO_FATAL_FAILURE(compile(
+       R"(#version 310 es
+         precision mediump float;
+         precision mediump int;
+         uniform float a, b;
+         uniform highp float c;
+         uniform int index;
+         out highp float result;
+
+         highp float func()
+         {
+            float values[2];
+            values[0] = a;
+            values[1] = b;
+            int i = index;
+            return values[i];
+         }
+
+         void main()
+         {
+            result = func() + c;
+         }
+    )"));
+
+   EXPECT_EQ(op_dest_bits(nir_op_fadd), 32);
 }
 
 TEST_F(gl_nir_lower_mediump_test, func_args_in_mediump)
@@ -864,6 +979,91 @@ TEST_F(gl_nir_lower_mediump_test, packUnorm4x8)
    EXPECT_PRED_FORMAT2(glsl_ir_contains, fs_ir, "expression uint &");
 
    EXPECT_EQ(op_dest_bits(nir_op_pack_unorm_4x8), 32);
+}
+
+TEST_F(gl_nir_lower_mediump_test, array_indices)
+{
+   ASSERT_NO_FATAL_FAILURE(compile(
+       R"(#version 310 es
+         precision highp float;
+         precision mediump int;
+         uniform vec3 indices;
+         uniform vec2 values;
+         out vec4 result;
+
+         mediump float copy(mediump float x) { return x; }
+
+         void main()
+         {
+            mediump float f = float(indices.x > 0.0 ? 1 : 0);
+            mediump int i = int(indices.y);
+            mediump uint u = uint(indices.z);
+            mediump float a[2];
+            a[0] = values.x;
+            a[1] = values.y;
+            float r = copy(a[int(f)]);
+            result = vec4(r + a[int(f)], copy(a[i]) + a[i],
+                          copy(a[u]) + a[u], 1.0);
+         }
+    )"));
+
+   check_mediump_conversion_sources();
+}
+
+TEST_F(gl_nir_lower_mediump_test, array_copy_to_highp)
+{
+   ASSERT_NO_FATAL_FAILURE(compile(
+       R"(#version 310 es
+         precision highp float;
+         precision mediump int;
+         uniform vec4 v;
+         out vec4 result;
+
+         void main()
+         {
+            mediump float f = float(v.x > 0.0 ? 1 : 0);
+            mediump float g = float(v.y > 0.0 ? 1 : 0);
+            mediump float a[2][2];
+            highp float h[2][2];
+            a[0][0] = v.x; a[0][1] = v.y;
+            a[1][0] = v.z; a[1][1] = v.w;
+            h[0][0] = v.x; h[0][1] = v.y;
+            h[1][0] = v.z; h[1][1] = v.w;
+            h[int(f)] = a[int(g)];
+            result = vec4(h[0][0], h[0][1], h[1][0], h[1][1]);
+         }
+    )"));
+
+   /* Splitting the copy must also lower the index on the highp side. */
+   check_mediump_conversion_sources();
+}
+
+TEST_F(gl_nir_lower_mediump_test, array_copy_to_mediump)
+{
+   ASSERT_NO_FATAL_FAILURE(compile(
+       R"(#version 310 es
+         precision highp float;
+         precision mediump int;
+         uniform vec4 v;
+         out vec4 result;
+
+         void main()
+         {
+            mediump float f = float(v.x > 0.0 ? 1 : 0);
+            mediump float g = float(v.y > 0.0 ? 1 : 0);
+            mediump float a[2][2];
+            highp float h[2][2];
+            a[0][0] = v.x; a[0][1] = v.y;
+            a[1][0] = v.z; a[1][1] = v.w;
+            h[0][0] = v.x; h[0][1] = v.y;
+            h[1][0] = v.z; h[1][1] = v.w;
+            a[int(f)] = h[int(g)];
+            result = vec4(a[0][0], a[0][1], a[1][0], a[1][1]);
+         }
+    )"));
+
+   /* Splitting the copy must also lower the index on the highp side. */
+   check_mediump_conversion_sources();
 }
 
 /* XXX: Add unit tests getting at precision of temporaries inside builtin function impls. */

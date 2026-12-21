@@ -172,6 +172,7 @@ calculate_urb_setup(const struct intel_device_info *devinfo,
                     const struct brw_fs_prog_key *key,
                     struct intel_shader_info *info,
                     nir_shader *nir,
+                    const struct intel_vue_map *prev_stage_vue_map,
                     const struct brw_mue_map *mue_map,
                     int *per_primitive_offsets)
 {
@@ -187,7 +188,9 @@ calculate_urb_setup(const struct intel_device_info *devinfo,
       key->mesh_input == INTEL_NEVER ? 0 : VARYING_BIT_PRIMITIVE_ID;
    const uint64_t inputs_read =
       nir->info.inputs_read &
-      (~nir->info.per_primitive_inputs | per_vert_primitive_id);
+      (~nir->info.per_primitive_inputs | per_vert_primitive_id) &
+      BRW_FS_VARYING_INPUT_MASK &
+      ~BRW_VUE_HEADER_VARYING_MASK;
    const uint64_t per_primitive_header_bits =
       VARYING_BIT_PRIMITIVE_SHADING_RATE |
       VARYING_BIT_LAYER |
@@ -225,8 +228,16 @@ calculate_urb_setup(const struct intel_device_info *devinfo,
          first_read_offset = per_primitive_stride = 0;
       }
    } else {
-      brw_compute_vue_map(devinfo, &vue_map, inputs_read, key->base.vue_layout,
-                          1 /* pos_slots, TODO */);
+      if (prev_stage_vue_map) {
+         brw_compute_vue_map(devinfo, &vue_map,
+                             prev_stage_vue_map->slots_valid |
+                             (inputs_read & BRW_FS_ONLY_VARYING_INPUT_MASK),
+                             key->base.vue_layout,
+                             prev_stage_vue_map->num_pos_slots);
+      } else {
+         brw_compute_vue_map(devinfo, &vue_map, inputs_read,
+                             key->base.vue_layout, 1 /* pos_slots */);
+      }
       brw_compute_per_primitive_map(per_primitive_offsets,
                                     &per_primitive_stride, &first_read_offset,
                                     0, nir, nir_var_shader_in,
@@ -286,13 +297,15 @@ calculate_urb_setup(const struct intel_device_info *devinfo,
          }
       }
 
+      int last_slot = first_slot;
       for (int slot = first_slot; slot < vue_map.num_slots; slot++) {
          int varying = vue_map.slot_to_varying[slot];
          if (varying > 0 && (inputs_read & BITFIELD64_BIT(varying))) {
             info->fs.urb_setup[varying] = slot - first_slot;
+            last_slot = slot;
          }
       }
-      urb_next = vue_map.num_slots - first_slot;
+      urb_next = last_slot - first_slot + 1;
    }
 
    info->fs.num_varying_inputs = urb_next;
@@ -306,6 +319,7 @@ static void
 populate_fs_info(nir_shader *shader,
                  const struct intel_device_info *devinfo,
                  const struct brw_fs_prog_key *key,
+                 const struct intel_vue_map *prev_stage_vue_map,
                  const struct brw_mue_map *mue_map,
                  int *per_primitive_offsets,
                  struct intel_shader_info *info)
@@ -485,7 +499,7 @@ populate_fs_info(nir_shader *shader,
       info->fs.uses_src_depth = false;
    }
 
-   calculate_urb_setup(devinfo, key, info, shader, mue_map,
+   calculate_urb_setup(devinfo, key, info, shader, prev_stage_vue_map, mue_map,
                        per_primitive_offsets);
    brw_compute_flat_inputs(info, shader);
 
@@ -599,11 +613,13 @@ populate_gs_info(nir_shader *nir,
 
 void
 jay_populate_shader_info(const struct intel_device_info *devinfo,
-                         nir_shader *nir,
                          struct intel_shader_info *info,
-                         union brw_any_prog_key *key,
+                         const struct jay_compile_params *params,
                          struct jay_fs_perprim_data *fs_perprim)
 {
+   nir_shader *nir = params->nir;
+   union brw_any_prog_key *key = params->key;
+
    info->is_jay = true;
 
    if (nir->info.stage == MESA_SHADER_VERTEX) {
@@ -614,8 +630,8 @@ jay_populate_shader_info(const struct intel_device_info *devinfo,
       int32_t *per_primitive_offsets = fs_perprim->per_primitive_offsets;
       memset(per_primitive_offsets, -1, VARYING_SLOT_MAX * sizeof(int));
 
-      populate_fs_info(nir, devinfo, &key->fs,
-                       fs_perprim->mue, per_primitive_offsets, info);
+      populate_fs_info(nir, devinfo, &key->fs, params->fs.vue_map,
+                       params->fs.mue_map, per_primitive_offsets, info);
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
       populate_gs_info(nir, &key->gs, info);
    }

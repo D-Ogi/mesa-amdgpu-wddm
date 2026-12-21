@@ -52,11 +52,13 @@ operand_width(const jay_shader *shader, jay_def def, enum jay_type type)
 static unsigned
 max_simd_width(const jay_shader *shader, const jay_inst *I)
 {
-   /* Only certain "complex" quad swizzles require splitting down to SIMD4 */
-   if (I->op == JAY_OPCODE_QUAD_SWIZZLE &&
-       (jay_quad_swizzle_swizzle(I) == JAY_QUAD_SWIZZLE_XYXY ||
-        jay_quad_swizzle_swizzle(I) == JAY_QUAD_SWIZZLE_ZWZW)) {
-      return 4;
+   /* Quad swaps take either 2 or 4 instructions depending on the direction */
+   if (I->op == JAY_OPCODE_QUAD_SWAP) {
+      unsigned base = jay_simd_width_logical(shader, I);
+      unsigned splits =
+         (jay_quad_swap_direction(I) == JAY_QUAD_SWAP_HORIZONTAL) ? 2 : 4;
+
+      return base / splits;
    }
 
    unsigned grf_simd = shader->devinfo->ver >= 20 ? 16 : 8;
@@ -260,7 +262,15 @@ pass(jay_function *func)
          } else {
             unsigned offset_B = jay_reg_offset_B(func->shader, I, 0);
 
-            jay_inst *add = jay_ADD(&b, JAY_TYPE_U16, a0, I->src[1], offset_B);
+            jay_inst *add;
+            if (jay_is_imm(I->src[1])) {
+               /* Fold now to avoid two immediates. */
+               add = jay_MOV(&b, a0,
+                             (offset_B + jay_as_uint(I->src[1])) & 0xffffu);
+               add->type = JAY_TYPE_U16;
+            } else {
+               add = jay_ADD(&b, JAY_TYPE_U16, a0, I->src[1], offset_B);
+            }
             add->uniform = !VxH;
             add->simd_split = I->simd_split;
             add->simd_offs = I->simd_offs;

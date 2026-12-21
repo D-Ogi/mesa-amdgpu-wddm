@@ -43,8 +43,8 @@ struct radv_image_view {
    unsigned plane_id;
    VkExtent3D extent; /**< Extent of VkImageViewCreateInfo::baseMipLevel. */
 
-   /* Whether the image iview supports fast clear. */
-   bool support_fast_clear;
+   bool support_image_fast_clear;
+   bool support_attachment_fast_clear;
 
    bool disable_dcc_mrt;
    bool disable_tc_compat_cmask_mrt;
@@ -81,6 +81,7 @@ struct radv_image_view_extra_create_info {
    bool stencil_compress_disable;
    bool fmask_as_storage_image;
    bool gfx6_bc_1d_workaround;
+   bool gfx103_mall_non_temporal;
    bool from_client; /**< Set only if this came from vkCreateImage */
 };
 
@@ -105,7 +106,7 @@ void radv_make_texture_descriptor(struct radv_device *device, struct radv_image 
                                   uint32_t *state, uint32_t *fmask_state, const struct ac_surf_nbc_view *nbc_view,
                                   const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
                                   bool gfx6_bc_1d_workaround, bool subsampled_rgb_border, bool upgraded_depth,
-                                  bool center_sample_locations);
+                                  bool center_sample_locations, bool gfx103_mall_non_temporal);
 
 void radv_initialise_vrs_surface(struct radv_image *image, struct radv_buffer *htile_buffer,
                                  struct radv_ds_buffer_info *ds);

@@ -661,8 +661,10 @@ impl DeviceBase {
         add_spirv(c"SPV_KHR_bit_instructions");
         add_spirv(c"SPV_KHR_expect_assume");
         add_spirv(c"SPV_KHR_float_controls");
+        add_spirv(c"SPV_KHR_float_controls2");
         add_spirv(c"SPV_KHR_integer_dot_product");
         add_spirv(c"SPV_KHR_no_integer_wrap_decoration");
+        add_spirv(c"SPV_INTEL_fp_fast_math_mode");
 
         if Platform::dbg().untyped_pointers {
             add_spirv(c"SPV_KHR_untyped_pointers");
@@ -675,6 +677,8 @@ impl DeviceBase {
         add_cap(SpvCapability::SpvCapabilityDotProductInput4x8BitPacked);
         add_cap(SpvCapability::SpvCapabilityExpectAssumeKHR);
         add_cap(SpvCapability::SpvCapabilityFloat16Buffer);
+        add_cap(SpvCapability::SpvCapabilityFloatControls2);
+        add_cap(SpvCapability::SpvCapabilityFPFastMathModeINTEL);
         add_cap(SpvCapability::SpvCapabilityInt8);
         add_cap(SpvCapability::SpvCapabilityInt16);
         add_cap(SpvCapability::SpvCapabilityLinkage);

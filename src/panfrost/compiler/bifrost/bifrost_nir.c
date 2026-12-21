@@ -164,6 +164,8 @@ bi_vectorize_filter(const nir_instr *instr, const void *data)
    case nir_op_ishl:
    case nir_op_ishr:
    case nir_op_ushr:
+   case nir_op_urol:
+   case nir_op_uror:
    case nir_op_extract_u16:
    case nir_op_extract_i16:
    case nir_op_insert_u16:
@@ -1031,7 +1033,7 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *texel_addr, *icd;
    if (*arch >= 9) {
       texel_addr = nir_lea_buf_pan(b, res_handle, buf_index);
-      icd = pan_nir_load_va_buf_cvt(b, res_handle);
+      icd = NULL; /* To be filled depending on intrinsic */
    } else {
       nir_def *attr = nir_lea_attr_pan(b, res_handle, buf_index,
                                        nir_imm_int(b, 0),
@@ -1047,13 +1049,20 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def_replace(&intr->def, texel_addr);
       break;
    case nir_intrinsic_image_load: {
+      nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
+      if (*arch >= 9)
+         icd = pan_nir_load_va_buf_cvt(b, res_handle, dest_type);
+
       nir_def *loaded_mem = nir_load_global_cvt_pan(
          b, intr->def.num_components, intr->def.bit_size, texel_addr, icd,
-         .dest_type = nir_intrinsic_dest_type(intr));
+         .dest_type = dest_type);
       nir_def_replace(&intr->def, loaded_mem);
       break;
    }
    case nir_intrinsic_image_store: {
+      nir_alu_type src_type = nir_intrinsic_src_type(intr);
+      if (*arch >= 9)
+         icd = pan_nir_load_va_buf_cvt(b, res_handle, src_type);
       nir_def *value = intr->src[3].ssa;
       nir_store_global_cvt_pan(b, value, texel_addr, icd,
                                .src_type = cvt_type);
@@ -1203,7 +1212,7 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
    b->cursor = nir_before_impl(impl);
    nir_def *shader_output = nir_load_shader_output_pan(b);
 
-   nir_block *out_blocks[VA_SHADER_OUTPUT_COUNT] = {NULL};
+   nir_if *out_ifs[VA_SHADER_OUTPUT_COUNT] = {NULL};
 
    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
       nir_def *cond =
@@ -1213,7 +1222,7 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
                                      NULL);
       nir_pop_if(b, NULL);
 
-      out_blocks[out] = nir_if_first_then_block(nif);
+      out_ifs[out] = nif;
    }
 
    /* After messing around with the CFG, reindex blocks. */
@@ -1224,10 +1233,10 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
     * instruction is in.
     */
    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
-      nir_block *out_block = out_blocks[out];
-      assert(out_block);
+      nir_if *out_if = out_ifs[out];
+      assert(out_if);
 
-      nir_foreach_block_in_cf_node_safe(block, &out_block->cf_node) {
+      nir_foreach_block_in_cf_node_safe(block, &out_if->cf_node) {
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;

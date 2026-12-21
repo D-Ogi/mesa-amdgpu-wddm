@@ -423,14 +423,13 @@ wsi_win32_surface_get_capabilities(VkIcdSurfaceBase *surf,
    caps->surfaceCapabilities.supportedCompositeAlpha =
       VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
    /* A swap chain created for a window takes no alpha mode but IGNORE: only composition swap
-    * chains blend with the desktop.
+    * chains blend with the desktop, and DXGI CreateSwapChainForComposition does not support
+    * DXGI_ALPHA_MODE_STRAIGHT.
     */
    if (!wsi_device->sw && wsi_device->win32.get_d3d12_command_queue &&
        !wsi_device->win32.hwnd_target)
       caps->surfaceCapabilities.supportedCompositeAlpha |=
-         VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR |
-         VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
-
+         VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
    VkImageUsageFlags image_usage = wsi_caps_get_image_usage();
 
    VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
@@ -3048,9 +3047,6 @@ wsi_win32_surface_create_swapchain_dxgi(
    switch (create_info->compositeAlpha) {
    case VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR:
       alpha_mode = DXGI_ALPHA_MODE_PREMULTIPLIED;
-      break;
-   case VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR:
-      alpha_mode = DXGI_ALPHA_MODE_STRAIGHT;
       break;
    default:
       alpha_mode = DXGI_ALPHA_MODE_IGNORE;

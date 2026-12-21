@@ -40,7 +40,7 @@ struct split_task {
    unsigned input_height;
    unsigned input_channels;
    unsigned input_channels_real;
-   unsigned input_zero_point;
+   uint8_t input_zero_point;
    float input_scale;
    unsigned input_data_entries;
    int input_line_stride;
@@ -51,7 +51,7 @@ struct split_task {
    unsigned output_height;
    unsigned output_channels;
    unsigned output_channels_real;
-   unsigned output_zero_point;
+   uint8_t output_zero_point;
    float output_scale;
    int output_surface_stride;
    unsigned output_offset;
@@ -72,44 +72,59 @@ struct split_task {
    uint32_t regcfg_addr;
 };
 
+struct rkt_feature_map {
+   int index;
+   unsigned width;
+   unsigned height;
+   unsigned channels;
+   int zero_point;
+   float scale;
+};
+
+enum rkt_operation_type {
+   RKT_OPERATION_TYPE_CONVOLUTION,
+   RKT_OPERATION_TYPE_ELTWISE,
+};
+
+enum rkt_eltwise_type {
+   RKT_ELTWISE_TYPE_ADD,
+};
+
 struct rkt_operation {
+   enum rkt_operation_type type;
+
    struct pipe_resource *regcmd;
-   struct pipe_resource *weights;
-   struct pipe_resource *biases;
 
-   bool depthwise;
    bool reuse_weights_cbuf;
-   unsigned truncate_bits;
-   unsigned padding_top;
-   unsigned padding_bottom;
-   unsigned padding_left;
-   unsigned padding_right;
-   unsigned stride;
 
-   bool addition_input;
-   int addition_offset;
-   float addition_scale;
+   struct rkt_feature_map input;
+   struct rkt_feature_map input2;
+   struct rkt_feature_map output;
 
-   unsigned input_index;
-   unsigned input_width;
-   unsigned input_height;
-   unsigned input_channels;
-   uint8_t input_zero_point;
-   float input_scale;
+   union {
+      struct {
+         struct pipe_resource *weights;
+         struct pipe_resource *biases;
 
-   unsigned output_index;
-   unsigned output_width;
-   unsigned output_height;
-   unsigned output_channels;
-   uint8_t output_zero_point;
-   float output_scale;
+         bool depthwise;
+         unsigned truncate_bits;
+         unsigned padding_top;
+         unsigned padding_bottom;
+         unsigned padding_left;
+         unsigned padding_right;
+         unsigned stride;
 
-   unsigned weights_width;
-   unsigned weights_height;
-   uint8_t weights_zero_point;
-   float weights_scale;
+         bool addition_input;
 
-   int add_tensor;
+         unsigned weights_width;
+         unsigned weights_height;
+         uint8_t weights_zero_point;
+         float weights_scale;
+      } conv;
+      struct {
+         enum rkt_eltwise_type type;
+      } eltwise;
+   };
 
    struct util_dynarray tasks; /* struct split_task */
 };
@@ -146,6 +161,9 @@ void rkt_ml_subgraph_destroy(struct pipe_ml_device *pdevice,
 
 struct rkt_resource *rkt_get_tensor(struct rkt_ml_subgraph *subgraph,
                                     unsigned idx);
+
+struct rkt_operation *rkt_find_producer(struct rkt_ml_subgraph *subgraph,
+                                        unsigned tensor_index);
 
 bool rkt_is_depthwise(const struct pipe_ml_operation *poperation);
 

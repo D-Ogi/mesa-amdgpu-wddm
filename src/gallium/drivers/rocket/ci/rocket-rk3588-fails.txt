@@ -109,32 +109,7 @@ teflon/yolox_nano.0121,Fail
 teflon/yolox_nano.0122,Fail
 
 # rkt_ml_subgraph_create: Assertion `input_op_2' failed.
-teflon/deeplabv3.0009,Crash
-teflon/deeplabv3.0016,Crash
-teflon/deeplabv3.0020,Crash
-teflon/deeplabv3.0027,Crash
-teflon/deeplabv3.0031,Crash
-teflon/deeplabv3.0035,Crash
-teflon/deeplabv3.0042,Crash
-teflon/deeplabv3.0046,Crash
-teflon/deeplabv3.0053,Crash
-teflon/deeplabv3.0057,Crash
-teflon/deeplabv3.whole,Crash
-teflon/ssd_mobilenet_v3.0016,Crash
-teflon/ssd_mobilenet_v3.0039,Crash
-teflon/ssd_mobilenet_v3.0051,Crash
-teflon/ssd_mobilenet_v3.0074,Crash
-teflon/ssd_mobilenet_v3.0103,Crash
-teflon/ssd_mobilenet_v3.0115,Crash
-teflon/ssd_mobilenet_v3.whole,Crash
-teflon/micronet_vww.0011,Crash
-teflon/micronet_vww.0019,Crash
-teflon/micronet_vww.0024,Crash
-teflon/micronet_vww.0032,Crash
-teflon/micronet_vww.0037,Crash
-teflon/micronet_vww.0042,Crash
-teflon/micronet_vww.0049,Crash
-teflon/micronet_vww.0054,Crash
-teflon/micronet_vww.0061,Crash
-teflon/micronet_vww.0066,Crash
-teflon/micronet_vww.whole,Crash
+teflon/deeplabv3.whole,Fail
+teflon/movenet_lightning.whole,Fail
+teflon/movenet_thunder.whole,Fail
+teflon/yolox_nano.whole,Fail

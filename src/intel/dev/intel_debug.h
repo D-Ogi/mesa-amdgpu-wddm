@@ -151,6 +151,11 @@ extern uint64_t intel_shader_dump_filter;
 extern uint32_t intel_threads_per_eu_min;
 extern uint32_t intel_threads_per_eu_set;
 extern uint64_t intel_threads_per_eu_srchash;
+extern uint64_t intel_simd_srchash;
+extern uint64_t intel_simd_srchash_flags;
+
+/* Sentinel for unset *_SRCHASH debug variables */
+#define INTEL_SRCHASH_EMPTY ((uint64_t)-1)
 
 #define INTEL_SIMD(type, size)        (!!(intel_simd & (DEBUG_ ## type ## _SIMD ## size)))
 
@@ -186,40 +191,75 @@ extern uint64_t intel_threads_per_eu_srchash;
 #define DEBUG_RT_SIMD  (DEBUG_RT_SIMD8  | DEBUG_RT_SIMD16  | DEBUG_RT_SIMD32)
 
 /**
- * Returns the INTEL_SIMD_DEBUG modes for a given stage as a bitmask.
+ * Returns the modes that the given INTEL_SIMD_DEBUG flags enable for a stage
+ * as a bitmask: bit 0 is SIMD8, bit 1 SIMD16 and bit 2 SIMD32, plus the
+ * multipolygon modes in bits 3-5 for fragment shaders. This always fits in a
+ * uint8_t.
  */
-static inline unsigned
-intel_simd_debug_allowed_modes(mesa_shader_stage stage)
+static inline uint8_t
+intel_simd_stage_modes(uint64_t simd, mesa_shader_stage stage)
 {
    switch (stage) {
    case MESA_SHADER_COMPUTE:
    case MESA_SHADER_KERNEL:
-      return (intel_simd & DEBUG_CS_SIMD) >> (ffsll(DEBUG_CS_SIMD8) - 1);
+      return (simd & DEBUG_CS_SIMD) >> (ffsll(DEBUG_CS_SIMD8) - 1);
    case MESA_SHADER_TASK:
-      return (intel_simd & DEBUG_TS_SIMD) >> (ffsll(DEBUG_TS_SIMD8) - 1);
+      return (simd & DEBUG_TS_SIMD) >> (ffsll(DEBUG_TS_SIMD8) - 1);
    case MESA_SHADER_MESH:
-      return (intel_simd & DEBUG_MS_SIMD) >> (ffsll(DEBUG_MS_SIMD8) - 1);
+      return (simd & DEBUG_MS_SIMD) >> (ffsll(DEBUG_MS_SIMD8) - 1);
    case MESA_SHADER_RAYGEN:
    case MESA_SHADER_ANY_HIT:
    case MESA_SHADER_CLOSEST_HIT:
    case MESA_SHADER_MISS:
    case MESA_SHADER_INTERSECTION:
    case MESA_SHADER_CALLABLE:
-      return (intel_simd & DEBUG_RT_SIMD) >> (ffsll(DEBUG_RT_SIMD8) - 1);
+      return (simd & DEBUG_RT_SIMD) >> (ffsll(DEBUG_RT_SIMD8) - 1);
    case MESA_SHADER_FRAGMENT:
-      return (intel_simd & DEBUG_FS_SIMD) >> (ffsll(DEBUG_FS_SIMD8) - 1);
+      return (simd & DEBUG_FS_SIMD) >> (ffsll(DEBUG_FS_SIMD8) - 1);
    default:
       return 0;
    }
 }
 
 /**
- * Return true if INTEL_SIMD_DEBUG force-enables the given SIMD mode.
+ * Returns the SIMD modes allowed for a shader as a bitmask, in the layout of
+ * intel_simd_stage_modes(): the shader's own modes if the driver gave it a
+ * per-shader override (non-zero), INTEL_SIMD_DEBUG otherwise.
+ */
+static inline unsigned
+intel_simd_debug_allowed_modes_for_shader(mesa_shader_stage stage,
+                                          uint8_t simd_override)
+{
+   return simd_override ? simd_override :
+                          intel_simd_stage_modes(intel_simd, stage);
+}
+
+/**
+ * Return true if the shader's SIMD modes are forced, by its per-shader
+ * override or by INTEL_SIMD_DEBUG.
  */
 static inline bool
-intel_simd_debug_forced(mesa_shader_stage stage)
+intel_simd_debug_forced_for_shader(mesa_shader_stage stage,
+                                   uint8_t simd_override)
 {
-   return intel_simd_overridden & (1 << stage);
+   return simd_override != 0 || (intel_simd_overridden & (1 << stage));
+}
+
+/**
+ * Returns the per-shader SIMD modes for a shader with the given stage and
+ * source hash, in the layout of intel_simd_stage_modes(): the modes
+ * INTEL_SIMD_DEBUG gives that stage if the hash matches
+ * INTEL_SIMD_DEBUG_SRCHASH, 0 otherwise. A stage INTEL_SIMD_DEBUG doesn't
+ * mention also gets 0, so it keeps its default modes.
+ */
+static inline uint8_t
+intel_simd_override_for_shader(mesa_shader_stage stage, uint64_t source_hash)
+{
+   if (intel_simd_srchash == INTEL_SRCHASH_EMPTY ||
+       intel_simd_srchash != source_hash)
+      return 0;
+
+   return intel_simd_stage_modes(intel_simd_srchash_flags, stage);
 }
 
 #define SIMD_DISK_CACHE_MASK ((1ull << 18) - 1)

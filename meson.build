@@ -32,6 +32,14 @@ else
   libname_suffix = 'so'
 endif
 
+# X servers and DRI loaders open DRI drivers as <driver>_dri.so, even on
+# Darwin where loadable modules use .so instead of .dylib.
+if host_machine.system() == 'darwin'
+  dri_driver_suffix = 'so'
+else
+  dri_driver_suffix = libname_suffix
+endif
+
 cc = meson.get_compiler('c')
 cpp = meson.get_compiler('cpp')
 fs = import('fs')
@@ -384,7 +392,7 @@ if with_virtio_vk
 endif
 
 with_dri = false
-if with_gallium and (system_has_kms_drm or (with_gallium_zink and (freedreno_kmds.contains('kgsl') or host_machine.system() == 'darwin')))
+if with_gallium and (system_has_kms_drm or freedreno_kmds.contains('kgsl') or host_machine.system() == 'darwin')
   _glx = get_option('glx')
   _egl = get_option('egl')
   if _glx == 'dri' or _egl.enabled() or (_glx == 'disabled' and _egl.allowed())
@@ -504,7 +512,7 @@ if _platforms.contains('auto')
   elif host_machine.system() == 'windows'
     _platforms = ['windows']
   elif host_machine.system() == 'darwin'
-    _platforms = ['x11', 'macos']
+    _platforms = ['x11', 'macos', 'wayland']
   else
     error('Unknown OS @0@. Please pass -Dplatforms to set platforms. Patches gladly accepted to fix this.'.format(
           host_machine.system()))
@@ -738,11 +746,12 @@ endif
 
 dep_dxheaders = null_dep
 if with_gallium_d3d12 or with_microsoft_clc or with_microsoft_vk or with_vulkan_dx or (with_any_vk and host_machine.system() == 'windows')
-  dep_dxheaders = dependency('directx-headers', required : false)
+  dep_dxheaders = dependency('directx-headers', required : false, include_type : 'system')
   if not dep_dxheaders.found()
     dep_dxheaders = dependency('DirectX-Headers',
-      version : '>= 1.619.1',
+      version : '>= 1.620.2',
       fallback : ['DirectX-Headers', 'dep_dxheaders'],
+      include_type : 'system',
       required : with_gallium_d3d12 or with_microsoft_vk
     )
   endif
@@ -892,6 +901,7 @@ dep_va = dependency(
   _dep_va_name, version : '>= 1.8.0',
   required : _va,
   allow_fallback : allow_fallback_for_libva,
+  include_type : 'system',
   default_options : [ 'c_std=none' ]
 )
 if dep_va.found()
@@ -1036,6 +1046,21 @@ if with_any_rust
 
     # Being explicit has value, allow it.
     '-Aclippy::question_mark',
+
+    # While using iter().enumerate() is prefered it shouldn't be linted.
+    '-Aclippy::needless_range_loop',
+
+    # Not important enough to warn about.
+    '-Aclippy::get_first',
+
+    # We know it's bad, no point in complaining.
+    '-Aclippy::too_many_arguments',
+
+    # This is more useful for libraries, we don't care
+    '-Aclippy::new_without_default',
+
+    # This will be a programming bug in 99.9% of all cases
+    '-Dclippy::reversed_empty_ranges',
   ]
 
   rust_2024_lint_args = [
@@ -1180,7 +1205,7 @@ if with_platform_android
   endif
   pre_args += '-DANDROID_API_LEVEL=' + get_option('platform-sdk-version').to_string()
   if get_option('android-strict')
-    pre_args += '-DANDROID_STRICT'
+    pre_args += '-DMESA_ANDROID_STRICT'
   endif
 endif
 
@@ -1480,7 +1505,6 @@ else
     '-Wno-unknown-pragmas',
     '-fzero-init-padding-bits=unions',
     # Clang
-    '-Wno-microsoft-enum-value',
     '-Wno-unused-function',
     '-fansi-escape-codes',
   ]
@@ -1503,7 +1527,6 @@ else
     '-Wno-unknown-pragmas',
     '-fzero-init-padding-bits=unions',
     # Clang
-    '-Wno-microsoft-enum-value',
     '-fansi-escape-codes',
   ]
 

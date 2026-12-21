@@ -43,11 +43,6 @@
  * This file checks for invalid IR indicating a bug somewhere in the compiler.
  */
 
-/* Since this file is just a pile of asserts, don't bother compiling it if
- * we're not building a debug build.
- */
-#ifndef NDEBUG
-
 typedef struct {
    void *mem_ctx;
 
@@ -1731,6 +1726,21 @@ validate_block(nir_block *block, validate_state *state)
          }
       }
    }
+
+   nir_block *expected_cf_tree_next, *expected_cf_tree_prev;
+   if (state->impl->structured) {
+      expected_cf_tree_next = nir_block_cf_tree_next_for_validation(block);
+      expected_cf_tree_prev = nir_block_cf_tree_prev_for_validation(block);
+   } else {
+      expected_cf_tree_next = (nir_block*) nir_cf_node_next(&block->cf_node);
+      expected_cf_tree_prev = (nir_block*) nir_cf_node_prev(&block->cf_node);
+   }
+   nir_block *actual_cf_tree_next
+      = exec_node_data_next(nir_block, block, cf_tree_order);
+   nir_block *actual_cf_tree_prev
+      = exec_node_data_prev(nir_block, block, cf_tree_order);
+   validate_assert(state, actual_cf_tree_next == expected_cf_tree_next);
+   validate_assert(state, actual_cf_tree_prev == expected_cf_tree_prev);
 }
 
 static void
@@ -2406,6 +2416,8 @@ validate_function_impl(nir_function_impl *impl, validate_state *state)
    state->impl = impl;
    state->parent_node = &impl->cf_node;
 
+   exec_list_validate(&impl->cf_tree_order);
+
    exec_list_validate(&impl->locals);
    nir_foreach_function_temp_variable(var, impl) {
       validate_var_decl(var, nir_var_function_temp, state);
@@ -2536,10 +2548,31 @@ dump_errors(validate_state *state, const char *when)
 #endif
 
    simple_mtx_unlock(&fail_dump_mutex);
-
-   abort();
 }
 
+bool
+nir_validate_function(nir_function *func, const char *when)
+{
+   validate_state state;
+   bool ret = true;
+
+   init_validate_state(&state);
+
+   state.shader = func->shader;
+
+   validate_function(func, &state);
+
+   if (_mesa_hash_table_num_entries(state.errors) > 0) {
+      dump_errors(&state, when);
+      ret = false;
+   }
+
+   destroy_validate_state(&state);
+
+   return ret;
+}
+
+#ifndef NDEBUG
 void
 nir_validate_shader(nir_shader *shader, const char *when)
 {
@@ -2623,8 +2656,10 @@ nir_validate_shader(nir_shader *shader, const char *when)
    validate_assert(&state,
                    shader->info.min_subgroup_size <= shader->info.max_subgroup_size);
 
-   if (_mesa_hash_table_num_entries(state.errors) > 0)
+   if (_mesa_hash_table_num_entries(state.errors) > 0) {
       dump_errors(&state, when);
+      abort();
+   }
 
    destroy_validate_state(&state);
 }
@@ -2650,8 +2685,10 @@ nir_validate_ssa_dominance(nir_shader *shader, const char *when)
       validate_ssa_dominance(impl, &state);
    }
 
-   if (_mesa_hash_table_num_entries(state.errors) > 0)
+   if (_mesa_hash_table_num_entries(state.errors) > 0) {
       dump_errors(&state, when);
+      abort();
+   }
 
    destroy_validate_state(&state);
 }

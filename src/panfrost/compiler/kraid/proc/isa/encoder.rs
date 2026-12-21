@@ -1398,28 +1398,14 @@ impl ToTokens for InstrEnc {
     }
 }
 
-pub fn gen_encoder(
-    xml_file: &str,
-    arch: std::ops::Range<u8>,
-) -> Result<TokenStream2> {
-    let mut isa = ISA::from_xml_file(std::fs::File::open(xml_file)?, arch)?;
-
+pub fn gen_add_types(isa: &mut ISA) -> Result<TokenStream2> {
     let mut ts = quote! {
-        use crate::isa::*;
+        use crate::isa_common::*;
         use crate::data_type::DataType;
         use mesa_util::bitset::ConstBitSet;
         use mesa_util::bitview::*;
         use mesa_util::enum_as_u8::EnumAsU8;
         use mesa_util_proc::EnumAsU8;
-        use super::{SrRead, SrWrite};
-
-        pub type InstructionInfo = super::InstructionInfo<SrcSwizzle, DstLanes>;
-        pub type InstructionSrcInfo = super::InstructionSrcInfo<SrcSwizzle>;
-        pub type InstructionDstInfo = super::InstructionDstInfo<DstLanes>;
-        pub type EncodedSrc = super::EncodedSrc<SrcSwizzle>;
-        pub type EncodedDst = super::EncodedDst<DstLanes>;
-        pub type SrReadSwizzle = super::SrReadSwizzle<SrcSwizzle>;
-        pub type SrWriteLanes = super::SrWriteLanes<DstLanes>;
     };
     declare_expr_helpers(&mut ts);
 
@@ -1481,13 +1467,34 @@ pub fn gen_encoder(
 
     isa.enums.declare(&mut ts, true);
 
+    Ok(ts)
+}
+
+pub fn gen_types(
+    xml_file: &str,
+    arch: std::ops::Range<u8>,
+) -> Result<TokenStream2> {
+    let mut isa = ISA::from_xml_file(std::fs::File::open(xml_file)?, arch)?;
+    gen_add_types(&mut isa)
+}
+
+pub fn gen_encoder(
+    xml_file: &str,
+    arch: std::ops::Range<u8>,
+) -> Result<TokenStream2> {
+    let mut isa = ISA::from_xml_file(std::fs::File::open(xml_file)?, arch)?;
+
+    let mut ts = gen_add_types(&mut isa)?;
+
     ts.extend(quote! {
-        struct FauSpecialIndexPage { }
-        impl FauSpecialPageResolver for FauSpecialIndexPage {
-            type P0 = FauSpecialIndexPage0T;
-            type P1 = FauSpecialIndexPage1T;
-            type P3 = FauSpecialIndexPage3T;
-        }
+        use crate::isa::*;
+        pub type InstructionInfo = super::InstructionInfo<SrcSwizzle, DstLanes>;
+        pub type InstructionSrcInfo = super::InstructionSrcInfo<SrcSwizzle>;
+        pub type InstructionDstInfo = super::InstructionDstInfo<DstLanes>;
+        pub type EncodedSrc = super::EncodedSrc<SrcSwizzle>;
+        pub type EncodedDst = super::EncodedDst<DstLanes>;
+        pub type SrReadSwizzle = super::SrReadSwizzle<SrcSwizzle>;
+        pub type SrWriteLanes = super::SrWriteLanes<DstLanes>;
     });
 
     let mut instrs: BTreeMap<_, InstrEnc> = Default::default();

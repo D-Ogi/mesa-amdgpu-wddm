@@ -43,42 +43,13 @@
 #include "hw/state_blt.xml.h"
 #include "util/u_math.h"
 
-/* Queue a STALL command (queues 2 words) */
-static inline void
-CMD_STALL(struct etna_cmd_stream *stream, uint32_t from, uint32_t to)
-{
-   etna_cmd_stream_emit(stream, VIV_FE_STALL_HEADER_OP_STALL);
-   etna_cmd_stream_emit(stream, VIV_FE_STALL_TOKEN_FROM(from) | VIV_FE_STALL_TOKEN_TO(to));
-}
-
 void
 etna_stall(struct etna_cmd_stream *stream, uint32_t from, uint32_t to)
 {
    bool blt = (from == SYNC_RECIPIENT_BLT) || (to == SYNC_RECIPIENT_BLT);
    etna_cmd_stream_reserve(stream, blt ? 8 : 4);
 
-   if (blt) {
-      etna_emit_load_state(stream, VIVS_BLT_ENABLE >> 2, 1, 0);
-      etna_cmd_stream_emit(stream, 1);
-   }
-
-   /* TODO: set bit 28/29 of token after BLT COPY_BUFFER */
-   etna_emit_load_state(stream, VIVS_GL_SEMAPHORE_TOKEN >> 2, 1, 0);
-   etna_cmd_stream_emit(stream, VIVS_GL_SEMAPHORE_TOKEN_FROM(from) | VIVS_GL_SEMAPHORE_TOKEN_TO(to));
-
-   if (from == SYNC_RECIPIENT_FE) {
-      /* if the frontend is to be stalled, queue a STALL frontend command */
-      CMD_STALL(stream, from, to);
-   } else {
-      /* otherwise, load the STALL token state */
-      etna_emit_load_state(stream, VIVS_GL_STALL_TOKEN >> 2, 1, 0);
-      etna_cmd_stream_emit(stream, VIVS_GL_STALL_TOKEN_FROM(from) | VIVS_GL_STALL_TOKEN_TO(to));
-   }
-
-   if (blt) {
-      etna_emit_load_state(stream, VIVS_BLT_ENABLE >> 2, 1, 0);
-      etna_cmd_stream_emit(stream, 0);
-   }
+   etna_cs_stall(&stream->cs, from, to);
 }
 
 #define EMIT_STATE(state_name, src_value) \
@@ -132,7 +103,7 @@ emit_halti5_only_state(struct etna_context *ctx, int vs_output_count)
 {
    struct etna_cmd_stream *stream = ctx->stream;
    uint32_t dirty = ctx->dirty;
-   struct etna_coalesce coalesce;
+   struct etna_cs_coalesce coalesce;
 
    etna_coalesce_start(stream, &coalesce);
    if (unlikely(dirty & (ETNA_DIRTY_SHADER))) {
@@ -191,7 +162,7 @@ emit_pre_halti5_state(struct etna_context *ctx)
    struct etna_cmd_stream *stream = ctx->stream;
    struct etna_screen *screen = ctx->screen;
    uint32_t dirty = ctx->dirty;
-   struct etna_coalesce coalesce;
+   struct etna_cs_coalesce coalesce;
 
    etna_coalesce_start(stream, &coalesce);
    if (unlikely(!screen->specs.has_unified_instmem && (dirty & (ETNA_DIRTY_SHADER)))) {
@@ -346,7 +317,7 @@ etna_emit_state(struct etna_context *ctx)
     * - move update of GL_MULTI_SAMPLE_CONFIG first
     * - add unlikely()/likely()
     */
-   struct etna_coalesce coalesce;
+   struct etna_cs_coalesce coalesce;
 
    etna_coalesce_start(stream, &coalesce);
 

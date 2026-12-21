@@ -10,6 +10,7 @@
  */
 
 #include "radv_image.h"
+#include "meta/radv_meta.h"
 #include "tools/radv_debug.h"
 #include "tools/radv_rmv.h"
 #include "util/u_atomic.h"
@@ -51,10 +52,10 @@ radv_choose_tiling(struct radv_device *device, const struct radv_image *image, V
     * (radv_shared_shape_is_linear); VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT is absent
     * because this winsys does not export memory and our D3D backends tag shared resources with it.
     */
-   if (device->ws->shared_surfaces_are_linear &&
-       (image->vk.external_handle_types & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT |
+   if ((image->vk.external_handle_types & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT |
                                            VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT |
-                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT))) {
+                                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT)) &&
+       device->ws && device->ws->shared_surfaces_are_linear) {
       const struct radv_shared_shape shape = {
          .is_2d = image->vk.image_type == VK_IMAGE_TYPE_2D,
          .is_depth_or_stencil = vk_format_is_depth_or_stencil(format),
@@ -793,6 +794,27 @@ radv_get_surface_flags(struct radv_device *device, struct radv_image *image, uns
    return flags;
 }
 
+static enum radeon_tiling_opt_mode
+radv_get_tiling_opt_mode(const struct radv_image *image)
+{
+   enum radeon_tiling_opt_mode mode;
+
+   switch (image->vk.tiling_control) {
+   case VK_IMAGE_TILING_CONTROL_MIN_SIZE_EXT:
+      mode = RADEON_TILING_OPT_MODE_MIN_SPACE;
+      break;
+   case VK_IMAGE_TILING_CONTROL_MAX_PERFORMANCE_EXT:
+      mode = RADEON_TILING_OPT_MODE_MAX_PERF;
+      break;
+   case VK_IMAGE_TILING_CONTROL_DEFAULT_EXT:
+   default:
+      mode = RADEON_TILING_OPT_MODE_DEFAULT;
+      break;
+   }
+
+   return mode;
+}
+
 void
 radv_compose_swizzle(const struct util_format_description *desc, const VkComponentMapping *mapping,
                      enum pipe_swizzle swizzle[4])
@@ -822,70 +844,66 @@ radv_compose_swizzle(const struct util_format_description *desc, const VkCompone
    }
 }
 
-void
-radv_image_get_metadata(struct radv_device *device, struct radv_image *image,
-                        enum radeon_bo_metadata_type type, struct radeon_bo_metadata *md)
+bool
+radv_image_bo_set_metadata(struct radv_device *device, struct radv_image *image, struct radeon_winsys_bo *bo)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
    const uint32_t plane_id = 0; /* Always plane 0 to follow RadeonSI. */
    const struct radeon_surf *surface = &image->planes[plane_id].surface;
-
-   memset(md, 0, sizeof(md));
+   struct radeon_bo_metadata md = {0};
 
    if (pdev->info.gfx_level >= GFX12) {
-      md->u.gfx12.swizzle_mode = surface->u.gfx9.swizzle_mode;
-      md->u.gfx12.dcc_max_compressed_block = surface->u.gfx9.color.dcc.max_compressed_block_size;
-      md->u.gfx12.dcc_number_type = surface->u.gfx9.dcc_number_type;
-      md->u.gfx12.dcc_data_format = surface->u.gfx9.dcc_data_format;
-      md->u.gfx12.dcc_write_compress_disable = surface->u.gfx9.dcc_write_compress_disable;
-      md->u.gfx12.scanout = (surface->flags & RADEON_SURF_SCANOUT) != 0;
+      md.u.gfx12.swizzle_mode = surface->u.gfx9.swizzle_mode;
+      md.u.gfx12.dcc_max_compressed_block = surface->u.gfx9.color.dcc.max_compressed_block_size;
+      md.u.gfx12.dcc_number_type = surface->u.gfx9.dcc_number_type;
+      md.u.gfx12.dcc_data_format = surface->u.gfx9.dcc_data_format;
+      md.u.gfx12.dcc_write_compress_disable = surface->u.gfx9.dcc_write_compress_disable;
+      md.u.gfx12.scanout = (surface->flags & RADEON_SURF_SCANOUT) != 0;
    } else if (pdev->info.gfx_level >= GFX9) {
       const uint64_t dcc_offset = surface->display_dcc_offset ? surface->display_dcc_offset : surface->meta_offset;
-      md->u.gfx9.swizzle_mode = surface->u.gfx9.swizzle_mode;
-      md->u.gfx9.dcc_offset_256b = dcc_offset >> 8;
-      md->u.gfx9.dcc_pitch_max = surface->u.gfx9.color.display_dcc_pitch_max;
-      md->u.gfx9.dcc_independent_64b_blocks = surface->u.gfx9.color.dcc.independent_64B_blocks;
-      md->u.gfx9.dcc_independent_128b_blocks = surface->u.gfx9.color.dcc.independent_128B_blocks;
-      md->u.gfx9.dcc_max_compressed_block_size = surface->u.gfx9.color.dcc.max_compressed_block_size;
-      md->u.gfx9.scanout = (surface->flags & RADEON_SURF_SCANOUT) != 0;
+      md.u.gfx9.swizzle_mode = surface->u.gfx9.swizzle_mode;
+      md.u.gfx9.dcc_offset_256b = dcc_offset >> 8;
+      md.u.gfx9.dcc_pitch_max = surface->u.gfx9.color.display_dcc_pitch_max;
+      md.u.gfx9.dcc_independent_64b_blocks = surface->u.gfx9.color.dcc.independent_64B_blocks;
+      md.u.gfx9.dcc_independent_128b_blocks = surface->u.gfx9.color.dcc.independent_128B_blocks;
+      md.u.gfx9.dcc_max_compressed_block_size = surface->u.gfx9.color.dcc.max_compressed_block_size;
+      md.u.gfx9.scanout = (surface->flags & RADEON_SURF_SCANOUT) != 0;
    } else {
-      md->u.legacy.microtile =
+      md.u.legacy.microtile =
          surface->u.legacy.level[0].mode >= RADEON_SURF_MODE_1D ? RADEON_LAYOUT_TILED : RADEON_LAYOUT_LINEAR;
-      md->u.legacy.macrotile =
+      md.u.legacy.macrotile =
          surface->u.legacy.level[0].mode >= RADEON_SURF_MODE_2D ? RADEON_LAYOUT_TILED : RADEON_LAYOUT_LINEAR;
-      md->u.legacy.pipe_config = surface->u.legacy.pipe_config;
-      md->u.legacy.bankw = surface->u.legacy.bankw;
-      md->u.legacy.bankh = surface->u.legacy.bankh;
-      md->u.legacy.tile_split = surface->u.legacy.tile_split;
-      md->u.legacy.mtilea = surface->u.legacy.mtilea;
-      md->u.legacy.num_banks = surface->u.legacy.num_banks;
-      md->u.legacy.stride = surface->u.legacy.level[0].nblk_x * surface->bpe;
-      md->u.legacy.scanout = (surface->flags & RADEON_SURF_SCANOUT) != 0;
+      md.u.legacy.pipe_config = surface->u.legacy.pipe_config;
+      md.u.legacy.bankw = surface->u.legacy.bankw;
+      md.u.legacy.bankh = surface->u.legacy.bankh;
+      md.u.legacy.tile_split = surface->u.legacy.tile_split;
+      md.u.legacy.mtilea = surface->u.legacy.mtilea;
+      md.u.legacy.num_banks = surface->u.legacy.num_banks;
+      md.u.legacy.stride = surface->u.legacy.level[0].nblk_x * surface->bpe;
+      md.u.legacy.scanout = (surface->flags & RADEON_SURF_SCANOUT) != 0;
    }
 
-   md->metadata_type = type;
-   if (type == RADEON_METADATA_TYPE_UMD) {
-      const VkFormat plane_format = radv_image_get_plane_format(pdev, image, plane_id);
-      const unsigned plane_width = vk_format_get_plane_width(image->vk.format, plane_id, image->vk.extent.width);
-      const unsigned plane_height = vk_format_get_plane_height(image->vk.format, plane_id, image->vk.extent.height);
-      const struct legacy_surf_level *base_level_info = pdev->info.gfx_level <= GFX8 ? &surface->u.legacy.level[0] : NULL;
-      static const VkComponentMapping fixedmapping;
-      uint32_t desc[8];
+   md.metadata_type = RADEON_METADATA_TYPE_UMD;
+   const VkFormat plane_format = radv_image_get_plane_format(pdev, image, plane_id);
+   const unsigned plane_width = vk_format_get_plane_width(image->vk.format, plane_id, image->vk.extent.width);
+   const unsigned plane_height = vk_format_get_plane_height(image->vk.format, plane_id, image->vk.extent.height);
+   const struct legacy_surf_level *base_level_info = pdev->info.gfx_level <= GFX8 ? &surface->u.legacy.level[0] : NULL;
+   static const VkComponentMapping fixedmapping;
+   uint32_t desc[8];
 
-      radv_make_texture_descriptor(device, image, false, (VkImageViewType)image->vk.image_type, plane_format,
-                                   &fixedmapping, plane_id, 0, image->vk.mip_levels - 1, 0, image->vk.array_layers - 1,
-                                   plane_width, plane_height, image->vk.extent.depth, 0.0f, desc, NULL, NULL, NULL,
-                                   false, false, false, false, false);
+   radv_make_texture_descriptor(device, image, false, (VkImageViewType)image->vk.image_type, plane_format,
+                                &fixedmapping, plane_id, 0, image->vk.mip_levels - 1, 0, image->vk.array_layers - 1,
+                                plane_width, plane_height, image->vk.extent.depth, 0.0f, desc, NULL, NULL, NULL,
+                                false, false, false, false, false, false);
 
-      radv_set_mutable_tex_desc_fields(device, image, base_level_info, plane_id, 0, 0, surface->blk_w, false, false, false,
-                                       false, desc, NULL, 0);
+   radv_set_mutable_tex_desc_fields(device, image, base_level_info, plane_id, 0, 0, surface->blk_w, false, false, false,
+                                    false, desc, NULL, 0);
 
-   ac_surface_compute_umd_metadata(&pdev->info, surface, image->vk.mip_levels, desc, &md->umd.size_metadata, md->umd.metadata,
+   ac_surface_compute_umd_metadata(&pdev->info, surface, image->vk.mip_levels, desc, &md.umd.size_metadata, md.umd.metadata,
                                    RADV_DEBUG(instance, EXTRA_MD));
-   } else if (type == RADEON_METADATA_TYPE_KMW) {
 
-   }
+   return device->ws->buffer_set_metadata(device->ws, bo, &md);
 }
 
 static void
@@ -1003,14 +1021,30 @@ radv_image_is_l2_coherent(const struct radv_device *device, const struct radv_im
 /**
  * Determine if the given image can be fast cleared.
  */
-bool
-radv_image_can_fast_clear(const struct radv_device *device, const struct radv_image *image)
+static bool
+radv_image_can_fast_clear(const struct radv_device *device, const struct radv_image *image, bool is_attachment)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
-   if (RADV_DEBUG(instance, NO_FAST_CLEARS))
+   if (RADV_DEBUG(instance, NO_FAST_CLEARS) ||
+       pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_FRAGMENT ||
+       pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_COMPUTE)
       return false;
+
+   /* Don't use radeon_surf::surf_size because it can include a large alignment.
+    * This ignores other planes, but the outcome with those would be similar.
+    */
+   const uint64_t num_samples = (uint64_t)image->vk.extent.width * image->vk.extent.height * image->vk.extent.depth *
+                                image->vk.array_layers * image->vk.samples;
+   const uint64_t size = num_samples * image->planes[0].surface.bpe;
+
+   /* If the image is small, draw-based clears are faster. Tested on Navi23.
+    * TODO: Navi33 is CP-bound and its slow clears would need to be merged into 1 draw to make this worth it.
+    */
+   const bool disallow_small_fast_clears =
+      pdev->info.gfx_level <= GFX10_3 &&
+      pdev->drirc.performance.image_meta_path < RADV_IMAGE_META_PATH_FAST_CLEAR_ELSE_AUTO;
 
    if (vk_format_is_color(image->vk.format)) {
       if (!radv_image_has_cmask(image) && !radv_image_has_dcc(image))
@@ -1023,8 +1057,24 @@ radv_image_can_fast_clear(const struct radv_device *device, const struct radv_im
       /* Fast-clears with CMASK aren't supported for 128-bit formats. */
       if (radv_image_has_cmask(image) && vk_format_get_blocksizebits(image->vk.format) > 64)
          return false;
+
+      const unsigned per_rb_threshold = image->planes[0].surface.bpe <= 2   ? 32 * 1024
+                                        : image->planes[0].surface.bpe <= 8 ? 64 * 1024
+                                                                            : 0;
+
+      if (disallow_small_fast_clears && size < pdev->info.num_rb * per_rb_threshold)
+         return false;
    } else {
       if (!radv_image_has_htile(image))
+         return false;
+
+      const uint64_t zs_size = (image->planes[0].surface.flags & RADEON_SURF_ZBUFFER ? size : 0) +
+                               (image->planes[0].surface.has_stencil ? num_samples : 0);
+      const unsigned per_rb_threshold =
+         128 * 1024 * (!image->planes[0].surface.has_stencil && image->vk.samples >= 4 ? 2 : 1);
+
+      /* If the image is small, HTILE fills are slower than draw-based clears if both are followed by draws. */
+      if (disallow_small_fast_clears && is_attachment && zs_size < pdev->info.num_rb * per_rb_threshold)
          return false;
    }
 
@@ -1047,7 +1097,7 @@ radv_image_use_comp_to_single(const struct radv_device *device, const struct rad
       return false;
 
    /* If the image can't be fast cleared, comp-to-single can't be used. */
-   if (!radv_image_can_fast_clear(device, image))
+   if (!image->support_image_fast_clear && !image->support_attachment_fast_clear)
       return false;
 
    /* If the image doesn't have DCC, it can't be fast cleared using comp-to-single */
@@ -1123,7 +1173,8 @@ radv_get_ac_surf_info(struct radv_device *device, const struct radv_image *image
 }
 
 static void
-radv_surface_init(struct radv_physical_device *pdev, const struct ac_surf_info *surf_info, struct radeon_surf *surf)
+radv_surface_init(struct radv_physical_device *pdev, const struct ac_surf_info *surf_info,
+                  enum radeon_tiling_opt_mode tiling_opt_mode, struct radeon_surf *surf)
 {
    uint32_t type = RADEON_SURF_GET(surf->flags, TYPE);
    uint32_t mode = RADEON_SURF_GET(surf->flags, MODE);
@@ -1140,6 +1191,7 @@ radv_surface_init(struct radv_physical_device *pdev, const struct ac_surf_info *
    config.bpe = surf->bpe;
    config.surf_flags = surf->flags;
    config.modifier = surf->modifier;
+   config.tiling_opt_mode = tiling_opt_mode;
 
    if (pdev->info.gfx_level >= GFX9) {
       config.gfx9.swizzle_mode = surf->u.gfx9.swizzle_mode;
@@ -1172,11 +1224,11 @@ radv_image_get_first_mip_pipe_misaligned(const struct radv_device *device, const
    const struct radv_physical_device *pdev = radv_device_physical(device);
    uint32_t first_mip = UINT32_MAX;
 
-   /* Add a special case for mips in the metadata mip-tail for GFX11. */
-   if (pdev->info.gfx_level >= GFX11) {
-      if (image->vk.mip_levels > 1 && (radv_image_has_dcc(image) || radv_image_has_htile(image))) {
-         first_mip = image->planes[plane_id].surface.num_meta_levels;
-      }
+   assert(pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level < GFX12);
+
+   /* Add a special case for mips in the metadata mip-tail. */
+   if (image->vk.mip_levels > 1 && (radv_image_has_dcc(image) || radv_image_has_htile(image))) {
+      first_mip = image->planes[plane_id].surface.num_meta_levels;
    }
 
    VkFormat fmt = radv_image_get_plane_format(pdev, image, plane_id);
@@ -1300,7 +1352,7 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
          image->planes[plane].surface.u.gfx9.swizzle_mode = image->planes[0].surface.u.gfx9.swizzle_mode;
       }
 
-      radv_surface_init(pdev, &info, &image->planes[plane].surface);
+      radv_surface_init(pdev, &info, radv_get_tiling_opt_mode(image), &image->planes[plane].surface);
 
       if (plane == 0) {
          if (!radv_use_dcc_for_image_late(device, image))
@@ -1413,6 +1465,8 @@ radv_image_create_layout(struct radv_device *device, struct radv_image_create_in
    if (pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level < GFX12)
       radv_image_init_first_mip_pipe_misaligned(device, image);
 
+   image->support_image_fast_clear = radv_image_can_fast_clear(device, image, false);
+   image->support_attachment_fast_clear = radv_image_can_fast_clear(device, image, true);
    image->support_comp_to_single = radv_image_use_comp_to_single(device, image);
 
    radv_image_alloc_values(device, image);
@@ -1908,6 +1962,9 @@ radv_layout_can_fast_clear(const struct radv_device *device, const struct radv_i
    if (!(image->vk.usage & RADV_IMAGE_USAGE_WRITE_BITS))
       return false;
 
+   if (!image->support_image_fast_clear && !image->support_attachment_fast_clear)
+      return false;
+
    /* All images that support comp-to-single can be fast cleared on graphics/compute queues as long
     * as DCC is compressed because this doesn't require to set fast-clear registers or to perform
     * fast-clear eliminate.
@@ -2008,20 +2065,12 @@ radv_image_queue_family_mask(const struct radv_image *image, enum radv_queue_fam
 }
 
 bool
-radv_image_is_renderable(const struct radv_physical_device *pdev, const struct radv_image *image)
+radv_image_is_renderable(const struct radv_image *image)
 {
    if (vk_format_is_96bit(image->vk.format))
       return false;
 
    if (image->planes[0].surface.flags & RADEON_SURF_NO_RENDER_TARGET)
-      return false;
-
-   /* TODO: investigate Fiji.
-    * GFX copy/clear on sparse images sometimes causes page faults on Fiji.
-    * Note that this issue is not documented or acknowledged by AMD.
-    * Prefer the compute shader code path until this is better investigated.
-    */
-   if (pdev->info.family == CHIP_FIJI && (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
       return false;
 
    return true;
@@ -2030,6 +2079,7 @@ radv_image_is_renderable(const struct radv_physical_device *pdev, const struct r
 static VkResult
 radv_image_create_sparse_bo(struct radv_device *device, const VkImageCreateInfo *pCreateInfo, struct radv_image *image)
 {
+   const struct radv_physical_device *pdev = radv_device_physical(device);
    enum radeon_bo_flag flags = RADEON_FLAG_VIRTUAL;
    uint64_t replay_address = 0;
    VkResult result;
@@ -2051,6 +2101,10 @@ radv_image_create_sparse_bo(struct radv_device *device, const VkImageCreateInfo 
       if (opaque_info && opaque_info->pData)
          replay_address = *((const uint64_t *)opaque_info->pData->address);
    }
+
+   if ((image->vk.create_flags & VK_IMAGE_CREATE_2_SPARSE_RESIDENCY_BIT_KHR) &&
+       pdev->info.has_sparse_render_vmfault_bug)
+      flags |= RADEON_FLAG_EMULATE_SPARSE_RESIDENCY_WRITE;
 
    result = radv_bo_create(device, &image->vk.base, image->size, image->alignment, 0, flags, RADV_BO_PRIORITY_VIRTUAL,
                            replay_address, true, &image->bindings[0].bo);
@@ -2389,4 +2443,116 @@ radv_image_get_cmask_clear_copy_buffer_range(const struct radv_image *image, uns
     * if the layer count is not aligned to cmask_slices_per_group.
     */
    *size = return_remainder ? cmask_size - slice_offset : slice_size * layer_count;
+}
+
+void
+radv_image_get_fmask_clear_range(const struct radv_image *image, unsigned z, unsigned layer_count, uint64_t *offset,
+                                 uint64_t *size)
+{
+   const uint64_t fmask_offset_layer0 = image->planes[0].surface.fmask_offset;
+   const unsigned slice_size = image->planes[0].surface.fmask_slice_size;
+
+   *offset = fmask_offset_layer0 + slice_size * z;
+   *size = slice_size * layer_count;
+}
+
+void
+radv_image_get_htile_clear_range(ASSERTED const struct radv_device *device, const struct radv_image *image,
+                                 bool all_levels, uint32_t level, uint32_t base_layer, uint32_t layer_count,
+                                 uint64_t *offset, uint64_t *size)
+{
+   ASSERTED const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radeon_surf *surf = &image->planes[0].surface;
+
+   *offset = surf->meta_offset + surf->meta_slice_size * base_layer;
+
+   if (all_levels) {
+      assert(pdev->info.gfx_level >= GFX10 || image->vk.mip_levels == 1);
+      /* Each layer is a separate mip tree, so all levels of consecutive layers are contiguous. */
+      *size = surf->meta_slice_size * layer_count;
+   } else {
+      /* A single level of multiple layers isn't contiguous. */
+      assert(pdev->info.gfx_level >= GFX10 && layer_count == 1);
+
+      *offset += surf->u.gfx9.meta_levels[level].offset;
+      *size = surf->u.gfx9.meta_levels[level].size;
+   }
+}
+
+void
+radv_image_get_dcc_clear_range(const struct radv_device *device, const struct radv_image *image, uint32_t level,
+                               uint32_t base_layer, uint32_t layer_count, uint64_t *offset, uint64_t *size)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radeon_surf *surf = &image->planes[0].surface;
+
+   *offset = surf->meta_offset;
+
+   if (pdev->info.gfx_level >= GFX10) {
+      *offset += surf->meta_slice_size * base_layer + surf->u.gfx9.meta_levels[level].offset;
+      *size = surf->u.gfx9.meta_levels[level].size * layer_count;
+   } else if (pdev->info.gfx_level == GFX9) {
+      assert(level == 0 && base_layer == 0 && layer_count == image->vk.array_layers);
+      *size = surf->meta_size;
+   } else {
+      const struct legacy_surf_dcc_level *dcc_level = &surf->u.legacy.color.dcc_level[level];
+
+      *offset += dcc_level->dcc_offset + dcc_level->dcc_slice_fast_clear_size * base_layer;
+      *size = dcc_level->dcc_slice_fast_clear_size * layer_count;
+   }
+}
+
+bool
+radv_image_need_dcc_fixup(const struct radv_device *device, const struct radv_image *image, uint32_t *dcc_fixup_offset)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   if (pdev->info.gfx_level != GFX8)
+      return false;
+
+   /* Compute the size of all fast clearable DCC levels. */
+   for (unsigned i = 0; i < image->planes[0].surface.num_meta_levels; i++) {
+      const struct legacy_surf_dcc_level *dcc_level = &image->planes[0].surface.u.legacy.color.dcc_level[i];
+      unsigned dcc_fast_clear_size = dcc_level->dcc_slice_fast_clear_size * image->vk.array_layers;
+
+      if (!dcc_fast_clear_size)
+         break;
+
+      *dcc_fixup_offset = dcc_level->dcc_offset + dcc_fast_clear_size;
+   }
+
+   /* Initialize the mipmap levels without DCC. */
+   return *dcc_fixup_offset != image->planes[0].surface.meta_size;
+}
+
+struct radv_color_metadata_init
+radv_image_get_color_metadata_init(const struct radv_device *device, const struct radv_image *image,
+                                   VkImageLayout src_layout, VkImageLayout dst_layout, unsigned dst_queue_mask,
+                                   const VkImageSubresourceRange *range)
+{
+   const bool dcc_enabled = radv_dcc_enabled(image, range->baseMipLevel);
+   struct radv_color_metadata_init init = {0};
+
+   if (dcc_enabled) {
+      init.dcc = true;
+      init.dcc_value = DCC_UNCOMPRESSED; /* Fully expanded mode. */
+
+      if (radv_layout_dcc_compressed(device, image, range->baseMipLevel, dst_layout, dst_queue_mask))
+         init.dcc_value = DCC_CLEAR_0000;
+   }
+
+   init.clear_metadata = radv_image_has_cmask(image) || dcc_enabled;
+   init.dcc_metadata = dcc_enabled && radv_image_use_dcc_predication(device, image);
+
+   /* Skip redundant operations when the image is already zero-initialized. */
+   if (src_layout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
+      uint32_t dcc_fixup_offset = 0;
+
+      init.dcc = init.dcc_value != DCC_CLEAR_0000 || radv_image_need_dcc_fixup(device, image, &dcc_fixup_offset);
+      if (init.dcc_value == DCC_UNCOMPRESSED)
+         init.dcc_metadata = false;
+      init.clear_metadata = false;
+   }
+
+   return init;
 }

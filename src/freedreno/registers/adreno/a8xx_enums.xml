@@ -296,4 +296,19 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 	<value name="A8XX_SWIZ_W" value="6"/>
 </enum>
 
+<enum name="a8xx_wave_pair_mode">
+	<doc>
+		How FS wave pairs are dispatched. With A8XX_WAVE_PAIR_ENABLE
+		two wave pairs are dispatched and get registers together.
+	</doc>
+	<value name="A8XX_WAVE_PAIR_ENABLE" value="0"/>
+	<value name="A8XX_WAVE_PAIR_DISABLE" value="1"/>
+</enum>
+
+<enum name="a8xx_mesh_prim_type">
+	<value name="MESH_PT_TRILIST" value="0"/>
+	<value name="MESH_PT_LINELIST" value="1"/>
+	<value name="MESH_PT_POINTLIST" value="2"/>
+</enum>
+
 </database>

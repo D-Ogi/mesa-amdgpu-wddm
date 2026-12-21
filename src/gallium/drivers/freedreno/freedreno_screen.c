@@ -265,13 +265,9 @@ fd_init_shader_caps(struct fd_screen *screen)
 
       caps->max_const_buffers = is_ir3(screen) ? 16 : 1;
 
-      caps->cont_supported = true;
-
       /* a2xx compiler doesn't handle indirect: */
       caps->indirect_temp_addr =
       caps->indirect_const_addr = is_ir3(screen);
-
-      caps->tgsi_sqrt_supported = true;
 
       caps->integers = is_ir3(screen);
 
@@ -398,7 +394,7 @@ fd_init_compute_caps(struct fd_screen *screen)
    if (screen->info->props.supports_double_threadsize)
       caps->subgroup_sizes |= 2 * screen->info->threadsize_base;
 
-   caps->max_subgroups = screen->info->max_waves;
+   caps->max_subgroups = screen->info->max_wg_waves;
 
    caps->max_variable_threads_per_block = compiler->max_variable_workgroup_size;
 }

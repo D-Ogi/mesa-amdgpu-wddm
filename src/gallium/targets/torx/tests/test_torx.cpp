@@ -22,8 +22,6 @@
 #include <gtest/gtest.h>
 
 #include "test_torx_helpers.h"
-#include "torx_device.h"
-#include "torx_sources_hash.h"
 
 /* ------------------------------------------------------------------ */
 /* Tensor dump helpers                                                 */
@@ -242,6 +240,49 @@ compare_detections(const std::vector<float> &actual,
    }
 }
 
+static size_t
+best_class(const std::vector<float> &scores, size_t frame, size_t classes)
+{
+   auto first = scores.begin() + frame * classes;
+   return std::max_element(first, first + classes) - first;
+}
+
+static void
+compare_best_classes(const std::vector<float> &actual,
+                     const std::vector<float> &expected,
+                     size_t classes,
+                     const std::string &test_name)
+{
+   ASSERT_EQ(actual.size(), expected.size())
+      << test_name << ": output size mismatch";
+   ASSERT_GT(classes, 0u) << test_name << ": output has no class axis";
+   ASSERT_EQ(actual.size() % classes, 0u)
+      << test_name << ": output is not a whole number of frames";
+
+   size_t frames = actual.size() / classes;
+   size_t mismatches = 0;
+
+   for (size_t frame = 0; frame < frames; frame++) {
+      size_t got = best_class(actual, frame, classes);
+      size_t want = best_class(expected, frame, classes);
+      if (got != want) {
+         if (mismatches < 24) {
+            ADD_FAILURE()
+               << test_name << " frame " << frame << ": "
+               << "expected class " << want << " got " << got;
+         }
+         mismatches++;
+      }
+   }
+
+   printf("%s: best class differs on %zu of %zu frames\n",
+          test_name.c_str(), mismatches, frames);
+
+   EXPECT_EQ(mismatches, 0u)
+      << test_name << ": best class differs on " << mismatches << "/"
+      << frames << " frames";
+}
+
 typedef void (*output_check)(const std::vector<float> &actual,
                              const std::vector<float> &expected,
                              size_t last_dim,
@@ -254,6 +295,8 @@ convention_check(const std::string &convention)
       return compare_best_class;
    if (convention == "yolox")
       return compare_detections;
+   if (convention == "ctc")
+      return compare_best_classes;
    return nullptr;
 }
 
@@ -286,15 +329,6 @@ class TorxTest : public testing::Test {
       ASSERT_TRUE(meta.ok)
          << "Failed to load metadata for " << test_name_
          << ": " << meta.error;
-
-      ASSERT_STRNE(torx_build_id(), "")
-         << "libtorx has no build ID to tell its programs by";
-      ASSERT_EQ(meta.libtorx_build_id, torx_build_id())
-         << test_name_ << ": the program was compiled with another build "
-         << "of libtorx; build torx-test-data again";
-      ASSERT_EQ(meta.torx_sources_hash, TORX_SOURCES_HASH)
-         << test_name_ << ": the program was compiled from other Torx "
-         << "Python sources; build torx-test-data again";
 
       output_check check = convention_check(meta.output_convention);
       ASSERT_TRUE(check || meta.output_convention.empty())

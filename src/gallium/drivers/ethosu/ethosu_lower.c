@@ -458,6 +458,7 @@ ethosu_consumer_is_lut(const struct pipe_ml_operation *poperation)
    case PIPE_ML_OPERATION_TYPE_LOGISTIC:
    case PIPE_ML_OPERATION_TYPE_TANH:
    case PIPE_ML_OPERATION_TYPE_RSQRT:
+   case PIPE_ML_OPERATION_TYPE_EXP:
    case PIPE_ML_OPERATION_TYPE_HSWISH:
    case PIPE_ML_OPERATION_TYPE_LEAKY_RELU:
       return true;
@@ -1690,6 +1691,62 @@ ethosu_lower_mean(struct ethosu_subgraph *subgraph,
    free(weights);
 }
 
+static void
+ethosu_lower_sum(struct ethosu_subgraph *subgraph,
+                 const struct pipe_ml_operation *poperation)
+{
+   struct pipe_tensor *input = poperation->input_tensors[0];
+   struct pipe_tensor *output = poperation->output_tensors[0];
+   struct ethosu_feature_map input_fm = {0};
+   struct ethosu_feature_map output_fm = {0};
+   struct ethosu_feature_map sum_fm = {0};
+   struct ethosu_feature_map zero_point_fm = {0};
+   struct ethosu_tensor *sum_tensor;
+   unsigned depth = input->dims[3];
+   int32_t scale_shift;
+   int32_t scale = ethosu_quantize_scale((double)input->scale / output->scale,
+                                         &scale_shift, false);
+
+   set_feature_map(subgraph, input, &input_fm);
+   set_feature_map(subgraph, output, &output_fm);
+
+   sum_tensor = ethosu_add_internal_tensor(subgraph, output_fm.shape, 4);
+   set_internal_feature_map(sum_tensor, output_fm.shape, input->scale, 0,
+                            true, &sum_fm);
+   input_fm.zero_point = 0;
+   ethosu_append_pool(subgraph, ETHOSU_POOLING_TYPE_REDUCE_SUM, &input_fm,
+                      &sum_fm, 1, ETHOSU_ROUNDING_NATURAL);
+
+   set_constant_feature_map(subgraph, (int32_t)depth * input->zero_point,
+                            &zero_point_fm);
+   ethosu_append_eltwise(subgraph, ETHOSU_ELTWISE_TYPE_SUB, &sum_fm,
+                         &zero_point_fm, &output_fm, ETHOSU_ROUNDING_NATURAL,
+                         false, scale, scale_shift);
+}
+
+static void
+ethosu_lower_reduce_max(struct ethosu_subgraph *subgraph,
+                        const struct pipe_ml_operation *poperation)
+{
+   struct pipe_tensor *input = poperation->input_tensors[0];
+   struct pipe_tensor *output = poperation->output_tensors[0];
+   unsigned depth = input->dims[3];
+   unsigned elements = input->dims[1] * input->dims[2];
+   struct ethosu_feature_map input_fm = {0};
+   struct ethosu_feature_map output_fm = {0};
+
+   set_feature_map(subgraph, input, &input_fm);
+   set_feature_map(subgraph, output, &output_fm);
+
+   input_fm.shape = (struct ethosu_block){depth, elements, 1};
+   set_feature_map_strides(&input_fm, input_fm.shape);
+   output_fm.shape = (struct ethosu_block){1, elements, 1};
+   set_feature_map_strides(&output_fm, output_fm.shape);
+
+   ethosu_append_pool(subgraph, ETHOSU_POOLING_TYPE_MAX, &input_fm,
+                      &output_fm, depth, ETHOSU_ROUNDING_NATURAL);
+}
+
 static double
 clamp_sigmoid8(double x)
 {
@@ -1699,6 +1756,13 @@ clamp_sigmoid8(double x)
       return 1.0;
    else
       return (1.0 / (1.0 + exp(-x)));
+}
+
+/* Use single-precision to match Regor */
+static double
+exp_f32(double x)
+{
+   return expf(x);
 }
 
 static void
@@ -1933,6 +1997,53 @@ ethos_create_rsqrt_lut(struct ethosu_operation *operation, uint8_t *lut)
    }
 }
 
+static void
+ethos_create_div_lut(struct ethosu_operation *operation, uint8_t *lut,
+                     double dividend)
+{
+   double ifm_scale = operation->ifm.scale;
+   double ofm_scale = operation->ofm.scale;
+   int ifm_zero_point = operation->ifm.zero_point;
+   int ofm_zero_point = operation->ofm.zero_point;
+   int qmin = operation->ifm.is_signed ? -128 : 0;
+   int qmax = operation->ifm.is_signed ? 127 : 255;
+
+   for (int x = qmin; x <= qmax; x++, lut++) {
+      double divisor = ifm_scale * (x - ifm_zero_point);
+      double value;
+
+      if (divisor == 0.0)
+         value = dividend < 0.0 ? qmin : qmax;
+      else
+         value = round(ofm_zero_point + dividend / divisor / ofm_scale);
+
+      *lut = (int)CLAMP(value, qmin, qmax);
+   }
+}
+
+static void
+ethos_create_log_lut(struct ethosu_operation *operation, uint8_t *lut)
+{
+   double ifm_scale = operation->ifm.scale;
+   double ofm_scale = operation->ofm.scale;
+   int ifm_zero_point = operation->ifm.zero_point;
+   int ofm_zero_point = operation->ofm.zero_point;
+   const int qmin = -128;
+   const int qmax = 127;
+
+   for (int x = qmin; x <= qmax; x++, lut++) {
+      double input = ifm_scale * (x - ifm_zero_point);
+      double value;
+
+      if (input <= 0.0)
+         value = qmin;
+      else
+         value = round(ofm_zero_point + logf(input) / ofm_scale);
+
+      *lut = (int)CLAMP(value, qmin, qmax);
+   }
+}
+
 static int32_t
 clamp_i64_to_i32(int64_t value)
 {
@@ -2133,6 +2244,9 @@ ethosu_create_simple_lut(const struct pipe_ml_operation *poperation,
    case PIPE_ML_OPERATION_TYPE_RSQRT:
       ethos_create_rsqrt_lut(operation, lut);
       break;
+   case PIPE_ML_OPERATION_TYPE_EXP:
+      ethos_create_lut(operation, lut, exp_f32);
+      break;
    case PIPE_ML_OPERATION_TYPE_HSWISH:
       ethos_create_hswish_lut(operation, lut);
       break;
@@ -2230,6 +2344,59 @@ ethosu_lower_rsqrt(struct ethosu_subgraph *subgraph,
                             LUT8_SIZE, false);
 
    ethos_create_rsqrt_lut(operation, lut);
+   fill_lut(subgraph, operation, lut, LUT8_SIZE);
+
+   /* The LUT handles 0 point and scale, so make them equal. */
+   operation->ofm.zero_point = operation->ifm.zero_point;
+   operation->ofm.scale = operation->ifm.scale;
+}
+
+static void
+ethosu_lower_div(struct ethosu_subgraph *subgraph,
+                 const struct pipe_ml_operation *poperation,
+                 struct ethosu_operation *operation)
+{
+   const struct pipe_tensor *dividend = poperation->input_tensors[0];
+   uint8_t lut[LUT8_SIZE];
+
+   operation->type = ETHOSU_OPERATION_TYPE_POOLING;
+   operation->round_mode = ETHOSU_ROUNDING_NATURAL;
+   operation->pooling.type = ETHOSU_POOLING_TYPE_AVG;
+
+   set_feature_maps(subgraph, poperation->input_tensors[1],
+                    poperation->output_tensors[0], operation);
+   operation->activation =
+      ethosu_lut_activation(subgraph, &operation->ifm, &operation->ofm,
+                            LUT8_SIZE, false);
+
+   ethos_create_div_lut(operation, lut,
+                        (ethosu_read_scalar(dividend) -
+                         dividend->zero_point) * dividend->scale);
+   fill_lut(subgraph, operation, lut, LUT8_SIZE);
+
+   /* The LUT handles 0 point and scale, so make them equal. */
+   operation->ofm.zero_point = operation->ifm.zero_point;
+   operation->ofm.scale = operation->ifm.scale;
+}
+
+static void
+ethosu_lower_log(struct ethosu_subgraph *subgraph,
+                 const struct pipe_ml_operation *poperation,
+                 struct ethosu_operation *operation)
+{
+   uint8_t lut[LUT8_SIZE];
+
+   operation->type = ETHOSU_OPERATION_TYPE_POOLING;
+   operation->round_mode = ETHOSU_ROUNDING_NATURAL;
+   operation->pooling.type = ETHOSU_POOLING_TYPE_AVG;
+
+   set_feature_maps(subgraph, poperation->input_tensors[0],
+                    poperation->output_tensors[0], operation);
+   operation->activation =
+      ethosu_lut_activation(subgraph, &operation->ifm, &operation->ofm,
+                            LUT8_SIZE, false);
+
+   ethos_create_log_lut(operation, lut);
    fill_lut(subgraph, operation, lut, LUT8_SIZE);
 
    /* The LUT handles 0 point and scale, so make them equal. */
@@ -3045,6 +3212,51 @@ ethosu_lower_transpose(struct ethosu_subgraph *subgraph,
 }
 
 static void
+ethosu_feature_map_select_row(struct ethosu_feature_map *fm, unsigned row)
+{
+   fm->tiles.addresses[0] += row * fm->stride.y;
+   fm->shape.height = 1;
+   fm->tiles.height_0 = 1;
+   fm->tiles.height_1 = 1;
+}
+
+static void
+ethosu_lower_batch_matmul_u85(struct ethosu_subgraph *subgraph,
+                              const struct pipe_ml_operation *poperation,
+                              const struct ethosu_feature_map *input_fm,
+                              const struct ethosu_feature_map *input2_fm)
+{
+   struct pipe_tensor *output = poperation->output_tensors[0];
+   unsigned batches = output->dims[1];
+   float input_scale = clamp(input_fm->scale);
+   float input2_scale = clamp(input2_fm->scale);
+   double rescale = (double)(input_scale * input2_scale) /
+                    (double)clamp(output->scale);
+   int32_t shift;
+   int32_t scale = ethosu_quantize_scale(rescale, &shift, false);
+
+   for (unsigned batch = 0; batch < batches; batch++) {
+      struct ethosu_operation operation;
+
+      operation_set_defaults(&operation);
+      operation.type = ETHOSU_OPERATION_TYPE_CONVOLUTION;
+      operation.ifm = *input_fm;
+      operation.ifm2 = *input2_fm;
+      set_feature_map(subgraph, output, &operation.ofm);
+
+      ethosu_feature_map_select_row(&operation.ifm, batch);
+      ethosu_feature_map_select_row(&operation.ifm2, batch);
+      ethosu_feature_map_select_row(&operation.ofm, batch);
+
+      operation.conv.scale = scale;
+      operation.conv.shift = shift;
+      set_full_activation_range(&operation);
+
+      ethosu_append_operation(subgraph, &operation);
+   }
+}
+
+static void
 ethosu_lower_batch_matmul(struct ethosu_subgraph *subgraph,
                           const struct pipe_ml_operation *poperation)
 {
@@ -3065,8 +3277,6 @@ ethosu_lower_batch_matmul(struct ethosu_subgraph *subgraph,
    struct ethosu_feature_map product_fm = {0};
    struct ethosu_feature_map output_fm = {0};
    float product_scale = input->scale * input2->scale;
-
-   product_tensor = ethosu_add_internal_tensor(subgraph, product_shape, 4);
 
    set_feature_map(subgraph, input, &input_fm);
    if (input2->data)
@@ -3094,6 +3304,14 @@ ethosu_lower_batch_matmul(struct ethosu_subgraph *subgraph,
 
       input2_fm = input2_transposed_fm;
    }
+
+   if (!ethosu_ml_device(subgraph->base.device)->is_u65) {
+      ethosu_lower_batch_matmul_u85(subgraph, poperation, &input_fm,
+                                    &input2_fm);
+      return;
+   }
+
+   product_tensor = ethosu_add_internal_tensor(subgraph, product_shape, 4);
 
    /* Select one right-hand matrix column with a strided feature map. */
    input2_fm.shape.height = batches;
@@ -3353,6 +3571,7 @@ ethosu_reader_requires_nhwc(const struct pipe_ml_operation *poperations,
    case PIPE_ML_OPERATION_TYPE_TRANSPOSE:
    case PIPE_ML_OPERATION_TYPE_RESIZE_BILINEAR:
    case PIPE_ML_OPERATION_TYPE_ARGMAX:
+   case PIPE_ML_OPERATION_TYPE_REDUCE_MAX:
       return true;
    default:
       break;
@@ -3624,15 +3843,6 @@ ethosu_prepare_feature_maps(struct ethosu_subgraph *subgraph)
    return required_sizes;
 }
 
-static enum ethosu_transpose_type
-ethosu_operation_transpose(const struct ethosu_operation *operation)
-{
-   if (operation->type != ETHOSU_OPERATION_TYPE_POOLING)
-      return ETHOSU_TRANSPOSE_NONE;
-
-   return operation->pooling.transpose;
-}
-
 static unsigned
 ethosu_transpose_split_count(const struct ethosu_operation *transpose)
 {
@@ -3762,7 +3972,8 @@ ethosu_encode_weights(struct ethosu_subgraph *subgraph)
 
    util_dynarray_foreach (&subgraph->operations, struct ethosu_operation,
                           operation) {
-      if (operation->type != ETHOSU_OPERATION_TYPE_CONVOLUTION)
+      if (operation->type != ETHOSU_OPERATION_TYPE_CONVOLUTION ||
+          ethosu_operation_is_matmul(operation))
          continue;
 
       if (operation->reuses_coefs) {
@@ -4129,6 +4340,16 @@ ethosu_lower_from_gallium(struct ethosu_subgraph *subgraph,
          break;
       }
 
+      case PIPE_ML_OPERATION_TYPE_SUM: {
+         ethosu_lower_sum(subgraph, &poperations[i]);
+         break;
+      }
+
+      case PIPE_ML_OPERATION_TYPE_REDUCE_MAX: {
+         ethosu_lower_reduce_max(subgraph, &poperations[i]);
+         break;
+      }
+
       case PIPE_ML_OPERATION_TYPE_LOGISTIC: {
          if (ethosu_lut_is_fused(poperations, count, &poperations[i])) {
             ethosu_lower_reshape(subgraph, &poperations[i], &operation);
@@ -4161,6 +4382,30 @@ ethosu_lower_from_gallium(struct ethosu_subgraph *subgraph,
          }
 
          ethosu_lower_rsqrt(subgraph, &poperations[i], &operation);
+         ethosu_append_operation(subgraph, &operation);
+         break;
+      }
+
+      case PIPE_ML_OPERATION_TYPE_EXP: {
+         if (ethosu_lut_is_fused(poperations, count, &poperations[i])) {
+            ethosu_lower_reshape(subgraph, &poperations[i], &operation);
+            util_dynarray_append(&subgraph->operations, operation);
+            break;
+         }
+
+         ethosu_lower_lut(subgraph, &poperations[i], &operation, exp_f32);
+         ethosu_append_operation(subgraph, &operation);
+         break;
+      }
+
+      case PIPE_ML_OPERATION_TYPE_DIV: {
+         ethosu_lower_div(subgraph, &poperations[i], &operation);
+         ethosu_append_operation(subgraph, &operation);
+         break;
+      }
+
+      case PIPE_ML_OPERATION_TYPE_LOG: {
+         ethosu_lower_log(subgraph, &poperations[i], &operation);
          ethosu_append_operation(subgraph, &operation);
          break;
       }
@@ -4303,10 +4548,12 @@ ethosu_lower_graph(struct ethosu_subgraph *subgraph,
    if (DBG_ENABLED(ETHOSU_DBG_DUMP_LOWERING))
       ethosu_dump_operations(subgraph, "ethosu_prepare_feature_maps");
 
-   ethosu_split_transposes(subgraph);
+   if (ethosu_ml_device(subgraph->base.device)->is_u65) {
+      ethosu_split_transposes(subgraph);
 
-   if (DBG_ENABLED(ETHOSU_DBG_DUMP_LOWERING))
-      ethosu_dump_operations(subgraph, "ethosu_split_transposes");
+      if (DBG_ENABLED(ETHOSU_DBG_DUMP_LOWERING))
+         ethosu_dump_operations(subgraph, "ethosu_split_transposes");
+   }
 
    ethosu_search_block_configs(subgraph);
 

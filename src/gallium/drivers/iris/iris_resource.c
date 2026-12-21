@@ -882,6 +882,8 @@ iris_resource_configure_main(const struct iris_screen *screen,
       tiling_flags = ISL_TILING_LINEAR_BIT;
    } else if (templ->bind & PIPE_BIND_SCANOUT) {
       tiling_flags = ISL_TILING_X_BIT;
+   } else if (templ->bind & PIPE_BIND_SHARED) {
+      tiling_flags = ~ISL_TILING_STD_64KB_MASK;
    } else {
       tiling_flags = ISL_TILING_ANY_MASK;
 
@@ -1900,6 +1902,8 @@ iris_resource_get_param(struct pipe_screen *pscreen,
          switch (res->surf.tiling) {
          case ISL_TILING_4:      *value = I915_FORMAT_MOD_4_TILED; break;
          case ISL_TILING_Y0:     *value = I915_FORMAT_MOD_Y_TILED; break;
+         case ISL_TILING_SKL_Yf: FALLTHROUGH;
+         case ISL_TILING_ICL_Yf: *value = I915_FORMAT_MOD_Yf_TILED; break;
          case ISL_TILING_X:      *value = I915_FORMAT_MOD_X_TILED; break;
          case ISL_TILING_LINEAR: *value =  DRM_FORMAT_MOD_LINEAR;  break;
          default:

@@ -133,6 +133,19 @@ agx_resource_debug(struct agx_resource *res, const char *msg)
 }
 
 static void
+agx_resource_set_stencil(struct pipe_resource *prsrc,
+                         struct pipe_resource *stencil)
+{
+   agx_resource(prsrc)->separate_stencil = agx_resource(stencil);
+}
+
+static struct pipe_resource *
+agx_resource_get_stencil(struct pipe_resource *prsrc)
+{
+   return (struct pipe_resource *)agx_resource(prsrc)->separate_stencil;
+}
+
+static void
 agx_resource_setup(struct agx_device *dev, struct agx_resource *nresource)
 {
    struct pipe_resource *templ = &nresource->base;
@@ -481,9 +494,11 @@ agx_select_best_modifier(const struct agx_resource *pres)
 }
 
 static struct pipe_resource *
-agx_resource_create_with_modifiers(struct pipe_screen *screen,
-                                   const struct pipe_resource *templ,
-                                   const uint64_t *modifiers, int count)
+agx_resource_create_with_modifiers_opt_bo(struct pipe_screen *screen,
+                                          const struct pipe_resource *templ,
+                                          const uint64_t *modifiers, int count,
+                                          struct agx_bo *bo_attach,
+                                          uint64_t offset)
 {
    struct agx_device *dev = agx_device(screen);
    struct agx_resource *nresource;
@@ -527,6 +542,10 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    agx_resource_setup(dev, nresource);
 
    pipe_reference_init(&nresource->base.reference, 1);
+
+   /* If importing a bo, allow binding at an offset into it. */
+   if (bo_attach)
+      nresource->layout.offset = offset;
 
    ail_make_miptree(&nresource->layout);
 
@@ -579,8 +598,15 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
    if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED))
       create_flags |= AGX_BO_SHAREABLE;
 
-   nresource->bo =
-      agx_bo_create(dev, nresource->layout.size_B, 0, create_flags, label);
+   if (!bo_attach) {
+      nresource->bo = agx_bo_create(dev, nresource->layout.size_B, 0, create_flags, label);
+
+     /* bo to attach provided. Validate minimum size and subset of flags, if ok attach. */
+   } else if ((bo_attach->size >= nresource->layout.size_B + nresource->layout.offset) &&
+              ((bo_attach->flags & create_flags) == create_flags)) {
+      nresource->bo = bo_attach;
+      agx_bo_reference(nresource->bo);
+   }
 
    if (!nresource->bo) {
       FREE(nresource);
@@ -589,6 +615,14 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
 
    agx_resource_debug(nresource, "New: ");
    return &nresource->base;
+}
+
+static struct pipe_resource *
+agx_resource_create_with_modifiers(struct pipe_screen *screen,
+                                   const struct pipe_resource *templ,
+                                   const uint64_t *modifiers, int count)
+{
+   return agx_resource_create_with_modifiers_opt_bo(screen, templ, modifiers, count, NULL, 0);
 }
 
 static struct pipe_resource *
@@ -614,6 +648,167 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
 
    agx_bo_unreference(&agx_screen->dev, rsrc->bo);
    FREE(rsrc);
+}
+
+static struct pipe_resource *
+agx_resource_from_memobj(struct pipe_screen *pscreen,
+                         const struct pipe_resource *tmpl,
+                         struct pipe_memory_object *pmemobj,
+                         uint64_t offset, bool allow_compressed)
+{
+   struct agx_memory_object *memobj = agx_memory_object(pmemobj);
+   struct pipe_resource *prsc = NULL;
+
+   assert(memobj->bo);
+
+   /* We shouldn't get a scanout buffer here. */
+   assert(!(tmpl->bind & PIPE_BIND_SCANOUT));
+
+   /* Can't handle combined depth and stencil, our wrapper handles it. */
+   if (util_format_is_depth_and_stencil(tmpl->format))
+      return NULL;
+
+   uint64_t modifiers[] = {
+      DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+      DRM_FORMAT_MOD_APPLE_GPU_TILED,
+      DRM_FORMAT_MOD_LINEAR
+   };
+   int mod_cnt = ARRAY_SIZE(modifiers);
+
+   /* Allocate (maybe compressed) new pipe resource and attach the memobj's bo. */
+   if (allow_compressed) {
+      prsc = agx_resource_create_with_modifiers_opt_bo(pscreen, tmpl, modifiers,
+                                                       mod_cnt, memobj->bo, offset);
+   }
+
+   /* Retry without DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED modifier
+    * if we don't get a prsc first. There are a few scenarios where
+    * Vulkan hk will bail out of compression, that we can't know of,
+    * e.g., images created with flag VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT.
+    *
+    * This results in resource creation failure, because the memobj->bo
+    * from hk is too small to contain the expected compression surface.
+    * Retrying without expecting a "compressed" bo may heal this.
+    *
+    * If !allow_compressed this is the only path. Needed as another fallback
+    * called by and agx_resource_from_memobj_wrapper if combined depth+stencil
+    * creation fails, to give it another try.
+    */
+   if (!prsc) {
+      prsc = agx_resource_create_with_modifiers_opt_bo(pscreen, tmpl,
+                                                       &modifiers[1],
+                                                       mod_cnt - 1,
+                                                       memobj->bo, offset);
+   }
+
+   return prsc;
+}
+
+/* Handle combined depth/stencil with memory objects.
+ *
+ * This function is mostly adapted from the Intel iris implementation,
+ * which is modeled after u_transfer_helper_resource_create.
+ */
+static struct pipe_resource *
+agx_resource_from_memobj_wrapper(struct pipe_screen *pscreen,
+                                 const struct pipe_resource *templ,
+                                 struct pipe_memory_object *pmemobj,
+                                 uint64_t offset)
+{
+   enum pipe_format format = templ->format;
+
+   /* Normal case, no special handling. Create possibly compressed resource. */
+   if (!(util_format_is_depth_and_stencil(format)))
+      return agx_resource_from_memobj(pscreen, templ, pmemobj, offset, true);
+
+   /* Combined depth+stencil. Need to split up into separate depth and stencil. */
+   bool allow_compressed = true;
+   struct pipe_resource *prsc = NULL;
+
+   while (!prsc) {
+      /* First create the depth buffer resource. */
+      struct pipe_resource t = *templ;
+      t.format = util_format_get_depth_only(format);
+      prsc = agx_resource_from_memobj(pscreen, &t, pmemobj, offset, allow_compressed);
+      if (!prsc)
+         return NULL;
+
+      /* Reset main resources format back to the "external" combined format */
+      prsc->format = format;
+
+      /* Then create the separate stencil buffer resource, at an offset directly
+       * behind the depth resource inside the imported memobj's backing bo.
+       */
+      struct agx_resource *rsc = agx_resource(prsc);
+
+      /* Compute stencil offset into the buffer.
+       * Only supported depth+stencil by hk is VK_FORMAT_D32_SFLOAT_S8_UINT, which is
+       * same as PIPE_FORMAT_Z32_FLOAT_S8X24_UINT, broken up into a PIPE_FORMAT_Z32_FLOAT
+       * depth buffer, followed by a PIPE_FORMAT_S8_UINT buffer inside the imported
+       * memory object's backing bo, with the start of the stencil plane aligned to
+       * plane_align_B = HK_PLANE_ALIGN_B = 128 bytes, as sparse images are not
+       * supported by GL_EXT_memory_object.
+       */
+      const unsigned plane_align_B = 128;
+      uint64_t s_offset = offset + align64(rsc->layout.size_B, plane_align_B);
+
+      t.format = PIPE_FORMAT_S8_UINT;
+      struct pipe_resource *stencil = agx_resource_from_memobj(pscreen, &t, pmemobj,
+                                                               s_offset, allow_compressed);
+      if (stencil) {
+         /* Assign stencil resource as a sidekick to "parent" resource prsc. */
+         agx_resource_set_stencil(prsc, stencil);
+      } else {
+         agx_resource_destroy(pscreen, prsc);
+         prsc = NULL;
+
+         /* If this was already the 2nd try without compression, give up. */
+         if (!allow_compressed)
+            return NULL;
+
+         /* Retry the whole process, trying without compressed formats. */
+         allow_compressed = false;
+      }
+   }
+
+   return prsc;
+}
+
+static struct pipe_memory_object *
+agx_memobj_create_from_handle(struct pipe_screen *pscreen,
+                              struct winsys_handle *whandle, bool dedicated)
+{
+   struct agx_device *dev = agx_device(pscreen);
+   struct agx_memory_object *memobj = CALLOC_STRUCT(agx_memory_object);
+   if (!memobj)
+      return NULL;
+
+   assert(whandle->type == WINSYS_HANDLE_TYPE_FD);
+   assert(whandle->modifier == DRM_FORMAT_MOD_INVALID);
+
+   struct agx_bo *bo = agx_bo_import(dev, whandle->handle);
+   if (!bo) {
+      free(memobj);
+      return NULL;
+   }
+
+   memobj->b.dedicated = dedicated;
+   memobj->bo = bo;
+
+   return &memobj->b;
+}
+
+static void
+agx_memobj_destroy(struct pipe_screen *pscreen,
+                   struct pipe_memory_object *pmemobj)
+{
+   struct agx_device *dev = agx_device(pscreen);
+   struct agx_memory_object *memobj = agx_memory_object(pmemobj);
+
+   assert(memobj->bo);
+   agx_bo_unreference(dev, memobj->bo);
+
+   free(pmemobj);
 }
 
 void
@@ -1934,8 +2129,6 @@ agx_init_shader_caps(struct pipe_screen *pscreen)
 
       caps->max_const_buffers = 16;
 
-      caps->cont_supported = true;
-
       caps->indirect_temp_addr = true;
       caps->indirect_const_addr = true;
       caps->integers = true;
@@ -2059,6 +2252,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->indep_blend_enable = true;
    caps->indep_blend_func = true;
    caps->uma = true;
+   caps->memobj = true;
    caps->texture_float_linear = true;
    caps->texture_half_float_linear = true;
    caps->texture_mirror_clamp_to_edge = true;
@@ -2352,19 +2546,6 @@ agx_destroy_screen(struct pipe_screen *pscreen)
    ralloc_free(screen);
 }
 
-static void
-agx_resource_set_stencil(struct pipe_resource *prsrc,
-                         struct pipe_resource *stencil)
-{
-   agx_resource(prsrc)->separate_stencil = agx_resource(stencil);
-}
-
-static struct pipe_resource *
-agx_resource_get_stencil(struct pipe_resource *prsrc)
-{
-   return (struct pipe_resource *)agx_resource(prsrc)->separate_stencil;
-}
-
 static enum pipe_format
 agx_resource_get_internal_format(struct pipe_resource *prsrc)
 {
@@ -2503,6 +2684,11 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->get_disk_shader_cache = agx_get_disk_shader_cache;
    screen->get_cl_cts_version = agx_get_cl_cts_version;
    screen->resource_get_address = agx_resource_get_address;
+
+   /* GL_EXT_memory_object */
+   screen->memobj_create_from_handle = agx_memobj_create_from_handle;
+   screen->memobj_destroy = agx_memobj_destroy;
+   screen->resource_from_memobj = agx_resource_from_memobj_wrapper;
 
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
       screen->nir_options[i] = &agx_nir_options;

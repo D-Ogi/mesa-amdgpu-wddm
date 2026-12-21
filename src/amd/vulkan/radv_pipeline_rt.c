@@ -759,8 +759,7 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
       /* Keep the original debug information, which cache serialization strips. */
       if (!stage->key.keep_executable_info && !stage->nir->has_debug_info &&
           !radv_can_dump_shader(&device->compiler_info, stage->nir)) {
-         ralloc_free(stage->nir);
-         stage->nir = NULL;
+         radv_shader_stage_finish(stage);
       }
 
       stage->feedback.duration = os_time_get_nano() - stage_start;
@@ -885,8 +884,7 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
       }
 
       /* Later stages use the serialized NIR in rt_stages, if needed. */
-      radv_pipeline_stage_finish(stage);
-      stage->nir = NULL;
+      radv_shader_stage_finish(stage);
    }
 
    if (!inline_any_hit_shaders) {
@@ -935,7 +933,7 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
          result = radv_rt_compile_nir(device, cache, pipeline, RADV_RT_LOWERING_MODE_FUNCTION_CALLS, &combined_stage,
                                       &payload_size, &hit_attrib_size, &stack_size, NULL, NULL, replay_block,
                                       skip_shaders_cache, has_position_fetch, &pipeline->groups[idx].ahit_isec_shader);
-         ralloc_free(final_shader);
+         radv_shader_stage_finish(&combined_stage);
          if (isec && ahit)
             ralloc_free(ahit);
 
@@ -1004,11 +1002,11 @@ radv_rt_compile_shaders(struct radv_device *device, struct vk_pipeline_cache *ca
                                 &hit_attrib_size, &pipeline->traversal_stack_size, NULL, &traversal_info, NULL,
                                 skip_shaders_cache, has_position_fetch,
                                 &pipeline->base.base.shaders[MESA_SHADER_INTERSECTION]);
-   ralloc_free(traversal_nir);
+   radv_shader_stage_finish(&traversal_stage);
 
 cleanup:
    for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
-      radv_pipeline_stage_finish(&stages[i].stage);
+      radv_shader_stage_finish(&stages[i].stage);
       if (stages[i].nir_handle)
          vk_pipeline_cache_object_unref(&device->vk, stages[i].nir_handle);
    }
@@ -1092,8 +1090,12 @@ combine_config(struct ac_shader_config *config, const struct ac_shader_config *o
 static void
 postprocess_rt_config(struct ac_shader_config *config, const struct radeon_info *info, unsigned wave_size)
 {
-   config->rsrc1 =
-      (config->rsrc1 & C_00B848_VGPRS) | S_00B848_VGPRS((config->num_vgprs - 1) / (wave_size == 32 ? 8 : 4));
+   const unsigned vgprs = radv_shader_encode_vgprs(&info->compiler_info, config->num_vgprs, wave_size);
+   if (info->gfx_level >= GFX13)
+      config->rsrc1 = (config->rsrc1 & C_00B848_VGPRS_GFX13) | S_00B848_VGPRS_GFX13(vgprs);
+   else
+      config->rsrc1 = (config->rsrc1 & C_00B848_VGPRS_GFX6) | S_00B848_VGPRS_GFX6(vgprs);
+
    if (info->gfx_level < GFX10)
       config->rsrc1 = (config->rsrc1 & C_00B848_SGPRS) | S_00B848_SGPRS((config->num_sgprs - 1) / 8);
 
@@ -1102,7 +1104,10 @@ postprocess_rt_config(struct ac_shader_config *config, const struct radeon_info 
 
    unsigned lds_alloc = ac_shader_encode_lds_size(config->lds_size, info->gfx_level, MESA_SHADER_COMPUTE);
    config->rsrc2 = (config->rsrc2 & C_00B84C_LDS_SIZE) | S_00B84C_LDS_SIZE(lds_alloc);
-   config->rsrc3 = (config->rsrc3 & C_00B8A0_SHARED_VGPR_CNT) | S_00B8A0_SHARED_VGPR_CNT(config->num_shared_vgprs / 8);
+
+   if (info->gfx_level < GFX13)
+      config->rsrc3 =
+         (config->rsrc3 & C_00B8A0_SHARED_VGPR_CNT) | S_00B8A0_SHARED_VGPR_CNT(config->num_shared_vgprs / 8);
 }
 
 static void
@@ -1126,7 +1131,7 @@ compile_rt_prolog(struct radv_device *device, struct radv_ray_tracing_pipeline *
    NIR_PASS(_, prolog_stage.nir, nir_opt_remove_phis);
 
    pipeline->prolog = radv_compile_rt_prolog(device, &prolog_stage, &debug);
-   ralloc_free(prolog_stage.nir);
+   radv_shader_stage_finish(&prolog_stage);
 
    bool has_traversal = !!pipeline->base.base.shaders[MESA_SHADER_INTERSECTION];
 

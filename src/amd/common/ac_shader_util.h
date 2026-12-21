@@ -372,8 +372,36 @@ ac_shader_encode_lds_size(unsigned lds_size, enum amd_gfx_level gfx_level, mesa_
    unsigned lds_increment = ac_shader_get_lds_alloc_granularity(gfx_level);
    lds_size = align(lds_size, lds_increment);
 
-   unsigned lds_encode_granularity = gfx_level >= GFX11 && stage == MESA_SHADER_FRAGMENT ? 1024 : gfx_level >= GFX7 ? 512 : 256;
+   unsigned lds_encode_granularity = gfx_level >= GFX13 ? 1024 :
+                                     gfx_level >= GFX11 && stage == MESA_SHADER_FRAGMENT ? 1024 :
+                                     gfx_level >= GFX7 ? 512 : 256;
    return lds_size / lds_encode_granularity;
+}
+
+static inline unsigned
+ac_get_max_lds_size_per_wg(enum amd_gfx_level gfx_level, mesa_shader_stage stage, bool wgp_mode)
+{
+   if (gfx_level >= GFX13) {
+      if (mesa_shader_stage_is_compute(stage) ||
+          mesa_shader_stage_is_rt(stage) ||
+          stage == MESA_SHADER_TASK)
+         return wgp_mode ? 192 * 1024 : 96 * 1024; /* only half the size is available in CU mode */
+      else
+         return wgp_mode ? 128 * 1024 : 64 * 1024;
+   } else if (gfx_level >= GFX7) {
+      return 64 * 1024;
+   } else {
+      return 32 * 1024;
+   }
+}
+
+static inline unsigned
+ac_get_max_user_sgprs(enum amd_gfx_level gfx_level, bool is_compute)
+{
+   if (is_compute)
+      return gfx_level >= GFX13 ? 32 : 16;
+   else
+      return gfx_level >= GFX9 ? 32 : 16;
 }
 
 #ifdef __cplusplus

@@ -446,11 +446,13 @@ radv_decompress_depth_stencil(struct radv_cmd_buffer *cmd_buffer, struct radv_im
 {
    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
-   const bool use_gang = cmd_buffer->qf == RADV_QUEUE_TRANSFER;
    struct radv_barrier_data barrier = {0};
 
-   if (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE && !use_gang)
+   if (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE &&
+       cmd_buffer->qf != RADV_QUEUE_TRANSFER)
       return;
+
+   assert(cmd_buffer->qf != RADV_QUEUE_TRANSFER || cmd_buffer->gang.compute_active);
 
    /* Decompression is pixel-preserving and resets HTILE metadata; never predicate it off. */
    radv_suspend_conditional_rendering(cmd_buffer);
@@ -467,42 +469,21 @@ radv_decompress_depth_stencil(struct radv_cmd_buffer *cmd_buffer, struct radv_im
       cmd_buffer->state.flush_bits |=
          AC_BARRIER_SYNC_AND_INV_DB | (pdev->info.gfx_level < GFX10 ? AC_BARRIER_SYNC_AND_INV_DB_META : 0);
    } else {
-      /* Fallback to compute because HTILE decompression on SDMA isn't possible. */
-      if (use_gang && !radv_meta_gang_compute_begin(cmd_buffer)) {
-         radv_resume_conditional_rendering(cmd_buffer);
-         return;
-      }
-
       u_foreach_bit (i, subresourceRange->aspectMask) {
          VkImageSubresourceRange range = *subresourceRange;
          range.aspectMask = 1 << i;
 
          radv_expand_depth_stencil_compute(cmd_buffer, image, &range);
-
-         cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS | AC_BARRIER_INV_VMEM |
-                                         radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                                                               VK_ACCESS_2_SHADER_WRITE_BIT, 0, image, &range);
       }
 
-      if (use_gang)
-         radv_meta_gang_compute_end(cmd_buffer);
+      cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS | AC_BARRIER_INV_VMEM |
+                                      radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                                            VK_ACCESS_2_SHADER_WRITE_BIT, 0, image, subresourceRange);
    }
 
-   enum radv_meta_htile_preserve_flags preserve = RADV_HTILE_PRESERVE_VRS | RADV_HTILE_DYNAMIC_ZRANGE_PRECISION;
-
-   if (use_draw_based_decompression) {
-      /* Z/S decompression via DB always sets the compression bits. */
-      preserve |= RADV_HTILE_PRESERVE_Z_COMPRESSION | RADV_HTILE_PRESERVE_STENCIL_COMPRESSION;
-   } else if (radv_image_decompress_htile_on_image_stores(device, image)) {
-      /* Clear the Z/S compression bits only if image stores don't decompress Z/S. */
-      preserve |= RADV_HTILE_PRESERVE_Z_COMPRESSION | RADV_HTILE_PRESERVE_STENCIL_COMPRESSION;
-
-      /* If image stores update HTILE, we must invalidate L2 metadata before clearing. Unfortunately,
-       * only VK_ACCESS_2_SHADER_STORAGE_READ_BIT sets that, while WRITE_BIT doesn't.
-       */
-      cmd_buffer->state.flush_bits |= radv_dst_access_flush(
-         cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-         VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0, image, subresourceRange);
+   if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+      radv_resume_conditional_rendering(cmd_buffer);
+      return;
    }
 
    /* Reset the HiZ range in HTILE to [0, 1] because the decompress pass doesn't do it.
@@ -510,7 +491,18 @@ radv_decompress_depth_stencil(struct radv_cmd_buffer *cmd_buffer, struct radv_im
     * For compute-based decompression without image stores updating HTILE, we also need to clear the compression
     * bits to uncompressed.
     */
-   cmd_buffer->state.flush_bits |= radv_clear_htile_rmw_to_uncompressed(cmd_buffer, image, subresourceRange, preserve);
+   if (radv_meta_decompress_needs_htile_clear(device, image, subresourceRange->aspectMask,
+                                              use_draw_based_decompression)) {
+      if (!use_draw_based_decompression && radv_image_decompress_htile_on_image_stores(device, image)) {
+         /* If image stores update HTILE, we must invalidate L2 metadata before clearing. */
+         cmd_buffer->state.flush_bits |=
+            radv_dst_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0, image, subresourceRange);
+      }
+
+      cmd_buffer->state.flush_bits |=
+         radv_clear_htile_rmw_to_uncompressed(cmd_buffer, image, subresourceRange, RADV_HTILE_DYNAMIC_ZRANGE_PRECISION);
+   }
 
    radv_resume_conditional_rendering(cmd_buffer);
 }

@@ -1102,6 +1102,8 @@ static void emit_store_mesh_chan(struct lp_build_nir_soa_context *bld,
                                          false, swizzle_index_val2,
                                          split_vals[1], exec_mask);
    } else {
+      if (bit_size == 1)
+         chan_val = LLVMBuildSExt(builder, chan_val, bld->int_bld.vec_type, "");
       chan_val = LLVMBuildBitCast(builder, chan_val, bld->base.vec_type, "");
       bld->mesh_iface->emit_store_output(bld->mesh_iface, &bld->base, 0,
                                          indir_vertex_index ? true : false,
@@ -3405,7 +3407,7 @@ do_alu_action(struct lp_build_nir_soa_context *bld,
    case nir_op_find_lsb: {
       result = lp_build_cttz(int_bld, src[0]);
       if (src_bit_size[0] < 32)
-         result = LLVMBuildZExt(builder, result, dst_uint_bld->vec_type, "");
+         result = LLVMBuildSExt(builder, result, dst_uint_bld->vec_type, "");
       else if (src_bit_size[0] > 32)
          result = LLVMBuildTrunc(builder, result, dst_uint_bld->vec_type, "");
       break;

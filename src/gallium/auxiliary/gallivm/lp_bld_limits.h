@@ -102,7 +102,6 @@ gallivm_init_shader_caps(struct pipe_shader_caps *caps)
    caps->max_const_buffer0_size = LP_MAX_TGSI_CONST_BUFFER_SIZE;
    caps->max_const_buffers = LP_MAX_TGSI_CONST_BUFFERS;
    caps->max_temps = LP_MAX_TGSI_TEMPS;
-   caps->cont_supported = true;
    caps->indirect_temp_addr = true;
    caps->indirect_const_addr = true;
    caps->subroutines = true;
@@ -117,7 +116,6 @@ gallivm_init_shader_caps(struct pipe_shader_caps *caps)
    caps->max_texture_samplers = PIPE_MAX_SAMPLERS;
    caps->max_sampler_views = PIPE_MAX_SHADER_SAMPLER_VIEWS;
    caps->supported_irs = (1 << PIPE_SHADER_IR_TGSI) | (1 << PIPE_SHADER_IR_NIR);
-   caps->tgsi_sqrt_supported = true;
    caps->tgsi_any_inout_decl_range = true;
    caps->max_shader_buffers = LP_MAX_TGSI_SHADER_BUFFERS;
    caps->max_shader_images = LP_MAX_TGSI_SHADER_IMAGES;

@@ -24,12 +24,19 @@ from torchao.quantization.pt2e.quantizer import (
     get_module_name_filter,
 )
 
-from .dim_order_pass import merges_spatial_dims
+from .dim_order_pass import merges_spatial_dims, repeats_once
 from .exir_to_gallium import (
     FUSABLE_ACTIVATION_OPS_ATEN,
     activation_is_absorbable,
+    averages_without_padding,
+    broadcasts_in_storage_order,
+    fits_four_dims,
     is_2x_resize,
     keeps_last_axis_innermost,
+    multiplies_rank_4_batches,
+    reduces_one_axis_keeping_it,
+    slices_with_unit_step,
+    sums_one_axis_keeping_it,
 )
 
 Q_ANNOTATION_KEY = "quantization_annotation"
@@ -46,11 +53,20 @@ def _shares_input_quantization(node: fx.Node) -> bool:
         return is_2x_resize(node)
     if target == torch.ops.aten.max_pool2d.default:
         return output.dim() == 4
+    if target == torch.ops.aten.amax.default:
+        return reduces_one_axis_keeping_it(node)
+    if target == torch.ops.aten.avg_pool2d.default:
+        return output.dim() == 4 and averages_without_padding(node)
+    if target == torch.ops.aten.slice.Tensor:
+        return slices_with_unit_step(node)
     if target in (torch.ops.aten.view.default,
                   torch.ops.aten.flatten.using_ints):
         return merges_spatial_dims(node)
-    if target == torch.ops.aten.permute.default:
-        return output.dim() == 3
+    if target in (torch.ops.aten.permute.default,
+                  torch.ops.aten.transpose.int):
+        return output.dim() in (3, 4)
+    if target == torch.ops.aten.repeat.default:
+        return output.dim() == 3 and repeats_once(node)
     return False
 
 
@@ -157,7 +173,8 @@ class TorxQuantizer(Quantizer):
         if (len(users) == 1 and users[0].target in FUSABLE_ACTIVATION_OPS_ATEN and
                 not self._is_unquantized(users[0]) and
                 activation_is_absorbable(
-                    users[0], node.target == torch.ops.aten.conv2d.default)):
+                    users[0], node.target in (torch.ops.aten.conv1d.default,
+                                              torch.ops.aten.conv2d.default))):
             act_node = users[0]
 
         if act_node is not None:
@@ -187,6 +204,19 @@ class TorxQuantizer(Quantizer):
             output_qspec=shared,
             _annotated=True,
         )
+
+    def _annotate_split(self, node: fx.Node) -> None:
+        input_node = node.args[0]
+        node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+            input_qspec_map={input_node: self.io_spec},
+            _annotated=True,
+        )
+        shared = SharedQuantizationSpec((input_node, node))
+        for piece in node.users:
+            piece.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                output_qspec=shared,
+                _annotated=True,
+            )
 
     def _weighted_input_qspec_map(self, node: fx.Node) -> dict:
         input_qspec_map = {}
@@ -224,7 +254,8 @@ class TorxQuantizer(Quantizer):
             if is_annotated(node) or self._is_unquantized(node):
                 continue
             if node.op == "call_function":
-                if node.target == torch.ops.aten.conv2d.default:
+                if node.target in (torch.ops.aten.conv1d.default,
+                                   torch.ops.aten.conv2d.default):
                     input_qspec_map = self._weighted_input_qspec_map(node)
 
                     # Fused conv+activation: output Q/DQ goes after the
@@ -241,11 +272,29 @@ class TorxQuantizer(Quantizer):
 
                 elif node.target in (torch.ops.aten.add.Tensor,
                                      torch.ops.aten.add_.Tensor):
-                    input_qspec_map = {}
-                    input_qspec_map[node.args[0]] = self.io_spec
-                    input_qspec_map[node.args[1]] = self.io_spec
+                    if broadcasts_in_storage_order(node):
+                        input_qspec_map = {node.args[0]: self.io_spec,
+                                           node.args[1]: self.io_spec}
+                        self._annotate_with_optional_fused_act(node, input_qspec_map)
 
-                    self._annotate_with_optional_fused_act(node, input_qspec_map)
+                elif node.target in (torch.ops.aten.mul.Tensor,
+                                     torch.ops.aten.sub.Tensor):
+                    if broadcasts_in_storage_order(node):
+                        node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                            input_qspec_map={node.args[0]: self.io_spec,
+                                             node.args[1]: self.io_spec},
+                            output_qspec=self.io_spec,
+                            _annotated=True,
+                        )
+
+                elif node.target == torch.ops.aten.matmul.default:
+                    if multiplies_rank_4_batches(node):
+                        node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                            input_qspec_map={node.args[0]: self.io_spec,
+                                             node.args[1]: self.io_spec},
+                            output_qspec=self.io_spec,
+                            _annotated=True,
+                        )
 
                 elif node.target == torch.ops.aten.cat.default:
                     if _shares_input_quantization(node):
@@ -257,23 +306,53 @@ class TorxQuantizer(Quantizer):
 
                 elif node.target in (torch.ops.aten.sigmoid.default,
                                      torch.ops.aten.sigmoid_.default):
-                    output = node.meta.get("val")
-                    if isinstance(output, torch.Tensor) and output.dim() == 4:
+                    if fits_four_dims(node):
                         node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
                             input_qspec_map={node.args[0]: self.io_spec},
                             output_qspec=self._sigmoid_output_spec(node),
                             _annotated=True,
                         )
 
-                elif node.target == torch.ops.aten.max_pool2d.default:
+                elif node.target in (torch.ops.aten.rsqrt.default,
+                                     torch.ops.aten.exp.default,
+                                     torch.ops.aten.reciprocal.default,
+                                     torch.ops.aten.log.default):
+                    if fits_four_dims(node):
+                        node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                            input_qspec_map={node.args[0]: self.io_spec},
+                            output_qspec=self.io_spec,
+                            _annotated=True,
+                        )
+
+                elif node.target == torch.ops.aten.sum.dim_IntList:
+                    if sums_one_axis_keeping_it(node):
+                        node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                            input_qspec_map={node.args[0]: self.io_spec},
+                            output_qspec=self.io_spec,
+                            _annotated=True,
+                        )
+
+                elif node.target in (torch.ops.aten.max_pool2d.default,
+                                     torch.ops.aten.avg_pool2d.default,
+                                     torch.ops.aten.amax.default):
                     if _shares_input_quantization(node):
                         self._annotate_shared_io(node, [node.args[0]])
 
                 elif node.target in (torch.ops.aten.view.default,
                                      torch.ops.aten.flatten.using_ints,
-                                     torch.ops.aten.permute.default):
+                                     torch.ops.aten.permute.default,
+                                     torch.ops.aten.transpose.int,
+                                     torch.ops.aten.repeat.default):
                     if _shares_input_quantization(node):
                         self._annotate_shared_io(node, [node.args[0]])
+
+                elif node.target == torch.ops.aten.slice.Tensor:
+                    if _shares_input_quantization(node):
+                        self._annotate_shared_io(node, [node.args[0]])
+
+                elif node.target == torch.ops.aten.chunk.default:
+                    if fits_four_dims(node.args[0]):
+                        self._annotate_split(node)
 
     def annotate(self, model):
         for module_name, module_filter in (

@@ -19,6 +19,7 @@
 #include "util/libsync.h"
 #include "util/log.h"
 #include "util/os_time.h"
+#include "util/os_mman.h"
 #include "util/perf/cpu_trace.h"
 #include "util/u_dynarray.h"
 #include "util/u_idalloc.h"
@@ -299,6 +300,10 @@ vpipe_submit_cmd(struct vpipe_device *vtdev,
 
    // TODO if fencep!=NULL then we need a way to get a fence that
    // can be later waited on..
+   // For now, pass UINTPTR_MAX as a workaround. vpipe_wait_fence will use
+   // this value as a sentinel to skip the sync_wait
+   if (fencep)
+      *fencep = UINTPTR_MAX;
 }
 
 static int
@@ -365,7 +370,13 @@ static void
 vpipe_wait_fence(struct vdrm_device *vdev, uintptr_t fence)
 {
    MESA_TRACE_FUNC();
-   // TODO
+   if (fence == UINTPTR_MAX)
+      return;
+
+   int fence_fd = fence;
+
+   sync_wait(fence_fd, -1);
+   close(fence_fd);
 }
 
 /**
@@ -466,10 +477,17 @@ vpipe_bo_map(struct vdrm_device *vdev, uint32_t handle, size_t size, void *place
    MESA_TRACE_FUNC();
 
    int fd = vpipe_bo_export_dmabuf(vdev, handle);
-   void *ret = mmap(placed_addr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   void *ret = mmap(placed_addr, size, PROT_READ | PROT_WRITE, MAP_SHARED |
+                    (placed_addr ? MAP_FIXED : 0), fd, 0);
    close(fd);
 
    return ret == MAP_FAILED ? NULL : ret;
+}
+
+static int
+vpipe_bo_unmap(struct vdrm_device *vdev, uint32_t handle, void *addr, size_t size)
+{
+   return os_munmap(addr, size);
 }
 
 static int
@@ -554,6 +572,7 @@ static const struct vdrm_device_funcs funcs = {
    .bo_create = vpipe_bo_create,
    .bo_wait = vpipe_bo_wait,
    .bo_map = vpipe_bo_map,
+   .bo_unmap = vpipe_bo_unmap,
    .bo_export_dmabuf = vpipe_bo_export_dmabuf,
    .bo_close = vpipe_bo_close,
    .close = vpipe_close,

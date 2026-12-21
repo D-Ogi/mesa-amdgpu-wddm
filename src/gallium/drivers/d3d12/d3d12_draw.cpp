@@ -33,6 +33,7 @@
 #include "d3d12_surface.h"
 
 #include "indices/u_primconvert.h"
+#include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_draw.h"
 #include "util/u_helpers.h"
@@ -104,9 +105,11 @@ fill_srv_descriptors(struct d3d12_context *ctx,
 
          struct d3d12_resource *res = d3d12_resource(view->base.texture);
          /* If this is a buffer that's been replaced, re-create the descriptor */
-         if (view->texture_generation_id != res->generation_id) {
+         unsigned gen_id = p_atomic_read(&res->generation_id);
+         if (view->texture_generation_id != gen_id) {
             d3d12_init_sampler_view_descriptor(view);
-            view->texture_generation_id = res->generation_id;
+            view->texture_generation_id = gen_id;
+            d3d12_batch_reference_resource(batch, res, false);
          }
 
          D3D12_RESOURCE_STATES state = (stage == MESA_SHADER_FRAGMENT) ?
@@ -908,6 +911,18 @@ update_draw_auto(struct d3d12_context *ctx,
    return D3D12_INDIRECT_TRANSFORM_APPLIED;
 }
 
+static void
+d3d12_check_dirty_buffers(struct d3d12_context *ctx)
+{
+   struct d3d12_screen *screen = d3d12_screen(ctx->base.screen);
+   unsigned dirty_buf_counter = p_atomic_read(&screen->dirty_buf_counter);
+
+   if (unlikely(dirty_buf_counter != ctx->last_dirty_buf_counter)) {
+      ctx->last_dirty_buf_counter = dirty_buf_counter;
+      d3d12_rebind_buffer(ctx, NULL);
+   }
+}
+
 void
 d3d12_draw_vbo(struct pipe_context *pctx,
                const struct pipe_draw_info *dinfo,
@@ -932,10 +947,29 @@ d3d12_draw_vbo(struct pipe_context *pctx,
    enum d3d12_surface_conversion_mode conversion_modes[PIPE_MAX_COLOR_BUFS] = {};
    struct pipe_draw_indirect_info patched_indirect = {};
 
+   struct d3d12_shader_selector *fs = ctx->gfx_stages[MESA_SHADER_FRAGMENT];
+   bool has_user_gs = ctx->gfx_stages[MESA_SHADER_GEOMETRY] != NULL &&
+                      !ctx->gfx_stages[MESA_SHADER_GEOMETRY]->is_variant;
+   bool flatshade_first = ctx->gfx_pipeline_state.rast &&
+                          ctx->gfx_pipeline_state.rast->base.flatshade_first;
+   /* D3D12 resets triangle-strip parity on strip cuts without resetting
+    * SV_PrimitiveID, breaking SV_PrimitiveID % 2 parity tracking in
+    * d3d12_emit_triangles(), and delivers odd strip triangles to GS in
+    * (v1, v3, v2) order instead of OpenGL (v2, v1, v3). Expand restart
+    * strips to triangles via primconvert when vertex ordering/parity matters.
+    */
+   bool needs_tri_strip_primconvert =
+      dinfo->index_size > 0 && dinfo->primitive_restart &&
+      dinfo->mode == MESA_PRIM_TRIANGLE_STRIP &&
+      (has_user_gs ||
+       ctx->gfx_pipeline_state.num_so_targets > 0 ||
+       (fs && fs->has_flat_inputs && ctx->gfx_pipeline_state.rast && !flatshade_first));
+
    if (!prim_supported((enum mesa_prim)dinfo->mode) ||
        dinfo->index_size == 1 ||
        (dinfo->primitive_restart && dinfo->restart_index != 0xffff &&
-        dinfo->restart_index != 0xffffffff)) {
+        dinfo->restart_index != 0xffffffff) ||
+       needs_tri_strip_primconvert) {
 
       if (!dinfo->primitive_restart &&
           !indirect &&
@@ -944,7 +978,11 @@ d3d12_draw_vbo(struct pipe_context *pctx,
 
       enum mesa_prim saved_initial_api_prim = ctx->initial_api_prim;
       ctx->initial_api_prim = (enum mesa_prim)dinfo->mode;
-      util_primconvert_save_rasterizer_state(ctx->primconvert, &ctx->gfx_pipeline_state.rast->base);
+      /* OpenGL GS input ordering for strips/fans is fixed to PV_LAST
+       * regardless of glProvokingVertex().
+       */
+      util_primconvert_save_flatshade_first(ctx->primconvert,
+                                            has_user_gs ? false : flatshade_first);
       util_primconvert_draw_vbo(ctx->primconvert, dinfo, drawid_offset, indirect, draws, num_draws);
       ctx->initial_api_prim = saved_initial_api_prim;
       return;
@@ -1073,6 +1111,7 @@ d3d12_draw_vbo(struct pipe_context *pctx,
       assert(ctx->current_gfx_pso);
    }
 
+   d3d12_check_dirty_buffers(ctx);
    ctx->cmdlist_dirty |= ctx->state_dirty;
 
    if (!check_descriptors_left(ctx, false))
@@ -1154,8 +1193,10 @@ d3d12_draw_vbo(struct pipe_context *pctx,
       if (ctx->vbs[i].buffer.resource) {
          struct d3d12_resource *res = d3d12_resource(ctx->vbs[i].buffer.resource);
          d3d12_transition_resource_state(ctx, res, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_TRANSITION_FLAG_ACCUMULATE_STATE);
-         if (ctx->cmdlist_dirty & D3D12_DIRTY_VERTEX_BUFFERS)
+         if (ctx->cmdlist_dirty & D3D12_DIRTY_VERTEX_BUFFERS) {
+            ctx->vbvs[i].BufferLocation = d3d12_resource_gpu_virtual_address(res) + ctx->vbs[i].buffer_offset;
             d3d12_batch_reference_resource(batch, res, false);
+         }
       }
    }
    if (ctx->cmdlist_dirty & (D3D12_DIRTY_VERTEX_BUFFERS | D3D12_DIRTY_VERTEX_ELEMENTS)) {
@@ -1222,6 +1263,8 @@ d3d12_draw_vbo(struct pipe_context *pctx,
       struct d3d12_resource *fill_buffer = d3d12_resource(target->fill_buffer);
 
       if (ctx->cmdlist_dirty & D3D12_DIRTY_STREAM_OUTPUT) {
+         if (!ctx->fake_so_buffer_factor)
+            so_buffer_views[i].BufferLocation = d3d12_resource_gpu_virtual_address(so_buffer) + target->base.buffer_offset;
          d3d12_batch_reference_resource(batch, so_buffer, true);
          d3d12_batch_reference_resource(batch, fill_buffer, true);
          /* Workaround for a D3D12 driver bug (observed on NVIDIA) where
@@ -1451,6 +1494,7 @@ d3d12_launch_grid_internal(struct d3d12_context *ctx, const struct pipe_grid_inf
    }
    struct d3d12_shader *shader = ctx->compute_pipeline_state.stage;
 
+   d3d12_check_dirty_buffers(ctx);
    ctx->cmdlist_dirty |= ctx->state_dirty;
 
    if (!check_descriptors_left(ctx, true))

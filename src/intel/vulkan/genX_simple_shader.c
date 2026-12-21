@@ -328,6 +328,10 @@ genX(emit_simpler_shader_init_fragment)(struct anv_simple_shader *state)
       device,
       device->null_surface_state).offset + bt_offset;
 
+   anv_batch_emit(batch, GENX(3DSTATE_BINDING_TABLE_POINTERS_PS), btp) {
+      btp.PointertoPSBindingTable = state->bt_state.offset;
+   }
+
    anv_cmd_buffer_dirty_descriptors(state->cmd_buffer,
                                     VK_SHADER_STAGE_FRAGMENT_BIT,
                                     "simple shader");
@@ -384,11 +388,16 @@ genX(emit_simpler_shader_init_fragment)(struct anv_simple_shader *state)
    memcpy(&state->cmd_buffer->state.gfx.urb_cfg, &urb_cfg,
           sizeof(urb_cfg));
 
-   state->cmd_buffer->state.gfx.vb_dirty = BITFIELD_BIT(0);
-   state->cmd_buffer->state.gfx.dirty |= ~(ANV_CMD_DIRTY_INDEX_BUFFER |
-                                           ANV_CMD_DIRTY_XFB_ENABLE |
-                                           ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE |
-                                           ANV_CMD_DIRTY_INDEX_TYPE);
+   const uint32_t vb_dirty = BITFIELD_BIT(0);
+   const anv_cmd_dirty_mask_t dirty = ~(ANV_CMD_DIRTY_INDEX_BUFFER |
+                                        ANV_CMD_DIRTY_XFB_ENABLE |
+                                        ANV_CMD_DIRTY_OCCLUSION_QUERY_ACTIVE |
+                                        ANV_CMD_DIRTY_INDEX_TYPE |
+                                        ANV_CMD_DIRTY_INDIRECT_DATA_STRIDE);
+   state->cmd_buffer->state.gfx.vb_dirty |= vb_dirty;
+   state->cmd_buffer->state.gfx.vb_emitted |= vb_dirty;
+   anv_cmd_buffer_dirty_gfx(state->cmd_buffer, dirty, "simple shader");
+   state->cmd_buffer->state.gfx.emitted |= dirty;
    /* We're reprogramming push constants and also
     * Wa_22011440098/Wa_18022330953 force us to reprogram */
    state->cmd_buffer->state.push_constants_dirty |= VK_SHADER_STAGE_ALL_GRAPHICS;
@@ -436,37 +445,6 @@ genX(emit_simple_shader_init)(struct anv_simple_shader *state)
       genX(emit_simpler_shader_init_compute)(state);
 }
 
-/** Allocate push constant data for a simple shader */
-struct anv_state
-genX(simple_shader_alloc_push)(struct anv_simple_shader *state, uint32_t size)
-{
-   struct anv_state s;
-
-   if (state->kernel->stage == MESA_SHADER_FRAGMENT) {
-      s = anv_state_stream_alloc(state->dynamic_state_stream,
-                                 size, ANV_UBO_ALIGNMENT);
-   } else {
-      s = anv_state_stream_alloc(state->dynamic_state_stream,
-                                 align(size, 64), 64);
-   }
-
-   if (s.map == NULL)
-      anv_batch_set_error(state->batch, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-
-   return s;
-}
-
-/** Get the address of allocated push constant data by
- *  genX(simple_shader_alloc_push)
- */
-struct anv_address
-genX(simple_shader_push_state_address)(struct anv_simple_shader *state,
-                                       struct anv_state push_state)
-{
-   return anv_state_pool_state_address(
-      anv_device_get_dynamic_state_pool(state->device), push_state);
-}
-
 /** Emit a simple shader dispatch */
 void
 genX(emit_simple_shader_dispatch)(struct anv_simple_shader *state,
@@ -488,8 +466,10 @@ genX(emit_simple_shader_dispatch)(struct anv_simple_shader *state,
       struct anv_state vs_data_state =
          anv_state_stream_alloc(state->dynamic_state_stream,
                                 9 * sizeof(uint32_t), 32);
-      if (vs_data_state.map == NULL)
+      if (vs_data_state.map == NULL) {
+         anv_batch_set_error(state->batch, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
+      }
 
       float x0 = 0.0f, x1 = MIN2(num_threads, 8192);
       float y0 = 0.0f, y1 = DIV_ROUND_UP(num_threads, 8192);
@@ -549,15 +529,6 @@ genX(emit_simple_shader_dispatch)(struct anv_simple_shader *state,
          c.MOCS = anv_mocs(device, NULL, 0);
          c.ConstantBody.ReadLength[3] = DIV_ROUND_UP(push_state.alloc_size, 32);
          c.ConstantBody.Buffer[3] = push_addr;
-      }
-#endif
-
-#if GFX_VER == 9
-      /* Why are the push constants not flushed without a binding table
-       * update??
-       */
-      anv_batch_emit(batch, GENX(3DSTATE_BINDING_TABLE_POINTERS_PS), btp) {
-         btp.PointertoPSBindingTable = state->bt_state.offset;
       }
 #endif
 
@@ -835,17 +806,18 @@ genX(emit_simple_shader_dispatch)(struct anv_simple_shader *state,
          anv_batch_emit(batch, GENX(MEDIA_STATE_FLUSH), msf);
 #endif
       }
-   }
 
-   if (state->cmd_buffer) {
-      genX(cmd_buffer_post_dispatch_wa)(state->cmd_buffer);
-   } else {
-      /* TODO: switch to use INTEL_NEEDS_WA_14025112257 */
-      if (device->info->ver >= 20 &&
-          batch->engine_class == INTEL_ENGINE_CLASS_COMPUTE) {
-         genX(batch_emit_pipe_control)(batch, devinfo, GPGPU,
-                                       ANV_PIPE_STATE_CACHE_INVALIDATE_BIT,
-                                       "Wa_14025112257");
+      if (state->cmd_buffer) {
+         genX(cmd_buffer_post_dispatch_wa)(state->cmd_buffer);
+      } else {
+#if INTEL_NEEDS_WA_14025112257
+         if (device->info->ver >= 20 &&
+             batch->engine_class == INTEL_ENGINE_CLASS_COMPUTE) {
+            genX(batch_emit_pipe_control)(batch, devinfo, GPGPU,
+                                          ANV_PIPE_STATE_CACHE_INVALIDATE_BIT,
+                                          "Wa_14025112257");
+         }
+#endif
       }
    }
 }

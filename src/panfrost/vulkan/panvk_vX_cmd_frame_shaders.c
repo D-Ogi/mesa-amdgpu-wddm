@@ -250,10 +250,15 @@ get_frame_shader(struct panvk_device *dev,
    panvk_priv_mem_write_desc(shader->spd, 0, SHADER_PROGRAM, cfg) {
       cfg.stage = MALI_SHADER_STAGE_FRAGMENT;
       cfg.fragment_coverage_bitmask_type = MALI_COVERAGE_BITMASK_TYPE_GL;
+#if PAN_ARCH >= 15
+      cfg.register_count = pan_register_count(shader->info.work_reg_count);
+      cfg.preload.r0_r15 = shader->info.preload;
+#else
       cfg.register_allocation =
          pan_register_allocation(shader->info.work_reg_count);
-      cfg.binary = panvk_priv_mem_dev_addr(shader->code_mem);
       cfg.preload.r48_r63 = shader->info.preload >> 48;
+#endif
+      cfg.binary = panvk_priv_mem_dev_addr(shader->code_mem);
    }
 #endif
 
@@ -838,8 +843,8 @@ cmd_preload_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_physical_device *pdev =
       to_panvk_physical_device(dev->vk.physical);
-   unsigned arch_major = PAN_ARCH_MAJOR(pdev->kmod.dev->props.gpu_id);
-   unsigned arch_minor = PAN_ARCH_MINOR(pdev->kmod.dev->props.gpu_id);
+   unsigned arch_major = PAN_ID32_ARCH_MAJOR(pdev->kmod.dev->props.gpu_id);
+   unsigned arch_minor = PAN_ID32_ARCH_MINOR(pdev->kmod.dev->props.gpu_id);
 
    if (arch_major > 7 || (arch_major == 7 && arch_minor >= 2))
       fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS;

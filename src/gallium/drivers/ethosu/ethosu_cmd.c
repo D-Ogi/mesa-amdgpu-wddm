@@ -37,6 +37,15 @@ enum ethosu_microblock {
 static bool
 eltwise_has_ifm2(struct ethosu_operation *operation);
 
+static void
+emit_ifm2_precision(struct ethosu_subgraph *subgraph,
+                    struct ethosu_operation *operation,
+                    bool has_scalar);
+
+static void
+emit_ifm2(struct ethosu_subgraph *subgraph,
+          struct ethosu_operation *operation, bool has_scalar);
+
 static bool
 ethosu_ensure_cmdstream(struct ethosu_subgraph *subgraph)
 {
@@ -309,11 +318,16 @@ emit_padding(struct ethosu_subgraph *subgraph, struct ethosu_operation *operatio
 }
 
 static void
-emit_ofm(struct ethosu_subgraph *subgraph, struct ethosu_feature_map *feature_map)
+emit_ofm(struct ethosu_subgraph *subgraph, struct ethosu_operation *operation)
 {
+   struct ethosu_feature_map *feature_map = &operation->ofm;
+   struct ethosu_block shape = ethosu_untransposed_ofm_shape(operation);
+
    check_feature_map(subgraph, feature_map);
 
    if (u85_fm_chained(subgraph, feature_map)) {
+      assert(ethosu_operation_transpose(operation) == ETHOSU_TRANSPOSE_NONE);
+
       EMIT0(NPU_SET_OFM_REGION, feature_map->chain_id);
       EMIT0(NPU_SET_OFM_HEIGHT_M1, feature_map->shape.height - 1);
       EMIT0(NPU_SET_OFM_WIDTH_M1, feature_map->shape.width - 1);
@@ -331,20 +345,37 @@ emit_ofm(struct ethosu_subgraph *subgraph, struct ethosu_feature_map *feature_ma
       NPU_SET_OFM_BASE2,
       NPU_SET_OFM_BASE3);
 
-   EMIT0(NPU_SET_OFM_HEIGHT_M1, feature_map->shape.height - 1);
-   EMIT0(NPU_SET_OFM_WIDTH_M1, feature_map->shape.width - 1);
+   EMIT0(NPU_SET_OFM_HEIGHT_M1, shape.height - 1);
+   EMIT0(NPU_SET_OFM_WIDTH_M1, shape.width - 1);
 
    if (!ethosu_ml_device(subgraph->base.device)->is_u65)
-      EMIT0(NPU_SET_OFM_DEPTH_M1, feature_map->shape.depth - 1);
+      EMIT0(NPU_SET_OFM_DEPTH_M1, shape.depth - 1);
 
    emit_tiles(
       subgraph, feature_map, NPU_SET_OFM_HEIGHT0_M1, NPU_SET_OFM_HEIGHT1_M1, NPU_SET_OFM_WIDTH0_M1);
 
    if (ethosu_ml_device(subgraph->base.device)->is_u65)
-      EMIT0(NPU_SET_OFM_DEPTH_M1, feature_map->shape.depth - 1);
+      EMIT0(NPU_SET_OFM_DEPTH_M1, shape.depth - 1);
 
    emit_strides(subgraph, feature_map, NPU_SET_OFM_STRIDE_C, NPU_SET_OFM_STRIDE_Y, NPU_SET_OFM_STRIDE_X);
    EMIT0(NPU_SET_OFM_ZERO_POINT, feature_map->zero_point);
+}
+
+static enum ethosu_activation_transpose
+to_activation_transpose(enum ethosu_transpose_type transpose)
+{
+   switch (transpose) {
+   case ETHOSU_TRANSPOSE_NONE:
+      return ETHOSU_ACTIVATION_TRANSPOSE_HWC;
+   case ETHOSU_TRANSPOSE_HEIGHT_WIDTH:
+      return ETHOSU_ACTIVATION_TRANSPOSE_WHC;
+   case ETHOSU_TRANSPOSE_WIDTH_DEPTH:
+      return ETHOSU_ACTIVATION_TRANSPOSE_HCW;
+   case ETHOSU_TRANSPOSE_HEIGHT_DEPTH:
+      return ETHOSU_ACTIVATION_TRANSPOSE_CWH;
+   }
+
+   UNREACHABLE("invalid transpose type");
 }
 
 static void
@@ -364,12 +395,17 @@ emit_ofm_precision(struct ethosu_subgraph *subgraph, struct ethosu_operation *op
        operation->type == ETHOSU_OPERATION_TYPE_ELTWISE) {
       if (!operation->ofm_scale_per_channel)
          prec |= NPU_SET_OFM_PRECISION_SCALE_MODE(1);
+   } else if (ethosu_operation_is_matmul(operation)) {
+      prec |= NPU_SET_OFM_PRECISION_SCALE_MODE(1);
    }
 
-   if (ethosu_ml_device(subgraph->base.device)->is_u65)
+   if (ethosu_ml_device(subgraph->base.device)->is_u65) {
       prec |= NPU_SET_OFM_PRECISION_ROUND_MODE(operation->round_mode);
-   else
+   } else {
+      prec |= NPU_SET_OFM_PRECISION_TRANSPOSE(to_activation_transpose(
+         ethosu_operation_transpose(operation)));
       prec |= operation->ofm.activation_storage << 14;
+   }
 
    EMIT0(NPU_SET_OFM_PRECISION, prec);
 }
@@ -565,7 +601,7 @@ emit_common(struct ethosu_subgraph *subgraph, struct ethosu_operation *operation
    if (!ethosu_ml_device(subgraph->base.device)->is_u65)
       emit_ofm_precision(subgraph, operation);
 
-   emit_ofm(subgraph, &operation->ofm);
+   emit_ofm(subgraph, operation);
 
    if (ethosu_ml_device(subgraph->base.device)->is_u65)
       emit_ofm_precision(subgraph, operation);
@@ -573,7 +609,9 @@ emit_common(struct ethosu_subgraph *subgraph, struct ethosu_operation *operation
    if (operation->type != ETHOSU_OPERATION_TYPE_ELTWISE)
       emit_kernel(subgraph, operation);
 
-   if (operation->type == ETHOSU_OPERATION_TYPE_CONVOLUTION) {
+   if (ethosu_operation_is_matmul(operation)) {
+      EMIT0(NPU_SET_WEIGHT_FORMAT, 0);
+   } else if (operation->type == ETHOSU_OPERATION_TYPE_CONVOLUTION) {
       emit_weights(subgraph, operation);
       emit_biases(subgraph, operation);
    }
@@ -599,6 +637,11 @@ emit_convolution(struct ethosu_subgraph *subgraph, struct ethosu_operation *oper
       EMIT1(NPU_SET_OFM_SCALE, NPU_SET_OFM_SCALE_SHIFT(operation->conv.shift), operation->conv.scale);
 
    emit_common(subgraph, operation, false);
+
+   if (ethosu_operation_is_matmul(operation)) {
+      emit_ifm2_precision(subgraph, operation, false);
+      emit_ifm2(subgraph, operation, false);
+   }
 
    emit_block_config(subgraph, operation);
    if (ethosu_ml_device(subgraph->base.device)->is_u65)
@@ -1221,6 +1264,8 @@ emit_operation_code(struct ethosu_subgraph *subgraph, struct ethosu_operation *o
 
       if (operation->conv.depthwise)
          EMIT0(NPU_OP_DEPTHWISE, 0x0);
+      else if (ethosu_operation_is_matmul(operation))
+         EMIT0(NPU_OP_CONV, NPU_OP_CONV_WEIGHTS_IFM2(1));
       else
          EMIT0(NPU_OP_CONV, 0x0);
 
@@ -1641,6 +1686,9 @@ calc_blockdep(struct ethosu_subgraph *subgraph, struct ethosu_operation *prev_op
     * the operation that produced the aliased storage.
     */
    if (prev_op->type == ETHOSU_OPERATION_TYPE_NONE)
+      return 0;
+
+   if (ethosu_operation_transpose(prev_op) != ETHOSU_TRANSPOSE_NONE)
       return 0;
 
    /* Chained U85 operations get no block dependency: the chain buffers

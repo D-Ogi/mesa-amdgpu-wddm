@@ -314,14 +314,25 @@ lvp_is_compressed_format_emulated(VkFormat format) {
    const struct util_format_description *desc =
       vk_format_description(format);
 
+   /* FIXME: for non-mutable images it should be always possible to use
+    * emulation. However, this fails vk cts (I believe just because the
+    * cpu decode and jit sampling decode do not give bit-identical results
+    * due to rounding differences).
+    */
    switch (desc->layout) {
    case UTIL_FORMAT_LAYOUT_ASTC:
       return vk_texcompress_astc_emulation_format(format) != VK_FORMAT_UNDEFINED;
    case UTIL_FORMAT_LAYOUT_ETC:
-   case UTIL_FORMAT_LAYOUT_S3TC:
-   case UTIL_FORMAT_LAYOUT_RGTC:
-   case UTIL_FORMAT_LAYOUT_BPTC:
+      /* for some can't actually do mutable properly (groups with unorm/snorm) */
       return true;
+   case UTIL_FORMAT_LAYOUT_S3TC:
+      return true;
+   case UTIL_FORMAT_LAYOUT_RGTC:
+      /* these can't work with mutable (due to different snorm/unorm decode) */
+      return false;
+   case UTIL_FORMAT_LAYOUT_BPTC:
+      return !((desc->format == PIPE_FORMAT_BPTC_RGB_FLOAT) ||
+              (desc->format == PIPE_FORMAT_BPTC_RGB_UFLOAT));
    default:
       return false;
    }
@@ -813,6 +824,14 @@ lvp_texcompress_bc_emulation_format(VkFormat format)
    if (format == VK_FORMAT_BC6H_UFLOAT_BLOCK ||
        format == VK_FORMAT_BC6H_SFLOAT_BLOCK)
       return VK_FORMAT_R16G16B16A16_SFLOAT;
+   else if (format == VK_FORMAT_BC4_UNORM_BLOCK)
+      return VK_FORMAT_R8_UNORM;
+   else if (format == VK_FORMAT_BC4_SNORM_BLOCK)
+      return VK_FORMAT_R8_SNORM;
+   else if (format == VK_FORMAT_BC5_UNORM_BLOCK)
+      return VK_FORMAT_R8G8_UNORM;
+   else if (format == VK_FORMAT_BC5_SNORM_BLOCK)
+      return VK_FORMAT_R8G8_SNORM;
 
    if (desc->is_snorm)
       return VK_FORMAT_R8G8B8A8_SNORM;
@@ -852,9 +871,11 @@ static inline uint8_t
 lvp_image_aspects_to_plane(ASSERTED const struct lvp_image *image,
                            VkImageAspectFlags aspectMask)
 {
-   /* If we are requesting the first plane of image with only one plane, return that */
-   if (image->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT && aspectMask == VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT)
-      return 0;
+   /* Memory planes are only allowed for memory operations */
+   assert(!(aspectMask & (VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT |
+                          VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT |
+                          VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT |
+                          VK_IMAGE_ASPECT_MEMORY_PLANE_3_BIT_EXT)));
 
    /* Verify that the aspects are actually in the image */
    assert(!(aspectMask & ~image->vk.aspects));
@@ -868,6 +889,32 @@ lvp_image_aspects_to_plane(ASSERTED const struct lvp_image *image,
    case VK_IMAGE_ASPECT_PLANE_1_BIT: return 1;
    case VK_IMAGE_ASPECT_PLANE_2_BIT: return 2;
    default: return 0;
+   }
+}
+
+static inline uint8_t
+lvp_image_memory_aspects_to_plane(ASSERTED const struct lvp_image *image,
+                                  VkImageAspectFlags aspectMask)
+{
+   if (aspectMask & (VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT |
+                     VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT |
+                     VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT |
+                     VK_IMAGE_ASPECT_MEMORY_PLANE_3_BIT_EXT)) {
+      /* lavapipe only supports DRM_FORMAT_MOD_LINEAR, which has exactly one
+       * memory plane per image plane, so memory plane N is image plane N.
+       */
+      uint8_t plane;
+      switch (aspectMask) {
+      case VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT: plane = 0; break;
+      case VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT: plane = 1; break;
+      case VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT: plane = 2; break;
+      case VK_IMAGE_ASPECT_MEMORY_PLANE_3_BIT_EXT: plane = 3; break;
+      default: UNREACHABLE("invalid memory plane aspect mask");
+      }
+      assert(plane < image->plane_count);
+      return plane;
+   } else {
+      return lvp_image_aspects_to_plane(image, aspectMask);
    }
 }
 

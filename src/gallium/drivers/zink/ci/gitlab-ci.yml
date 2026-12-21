@@ -127,6 +127,12 @@ zink-anv-tgl:
     # Xorg: ../src/gallium/drivers/zink/zink_batch.c:599: zink_end_batch: Assertion `!ctx->batch_states' failed.
     PIGLIT_PLATFORM: gbm
     FDO_CI_CONCURRENT: 6 # higher is too much, and leads to OOM
+    # deqp-runner 0.24.0 counts expected fails of prefixed suites towards
+    # --max-fails, and shard 2/4 has 40 expected wayland- fails, so a single
+    # flake aborts it. Drop this once the fix from
+    # https://gitlab.freedesktop.org/mesa/deqp-runner/-/merge_requests/117
+    # is in the deqp-runner release Mesa uses.
+    DEQP_RUNNER_MAX_FAILS: null
   parallel: 4
 
 # Manual full run when you want to double-check the full status.
@@ -224,10 +230,10 @@ zink-tu-a750:
     ZINK_DEBUG: validation
 
 ############### Combined testing (GL, GLES, Piglit) on NVK / RADV
-zink-nvk-ga106-valve:
+zink-nvk-ga106-valve-full:
   timeout: 35m
   extends:
-    - .zink-nvk-test-valve
+    - .zink-nvk-test-valve-full
     - .zink-nvk-manual-rules
     - .nvk-ga106-valve
   variables:
@@ -235,16 +241,28 @@ zink-nvk-ga106-valve:
     GPU_VERSION: zink-nvk-ga106
     CI_TRON_TIMEOUT__OVERALL__MINUTES: 33  # usual run time: 25 min
 
-zink-nvk-ad106-valve:
-  timeout: 35m
+zink-nvk-ad107-valve:
+  timeout: 15m
   extends:
     - .zink-nvk-test-valve
-    - .zink-nvk-manual-rules
-    - .nvk-ad106-valve
+    - .zink-nvk-rules
+    - .nvk-ad107-valve
   variables:
     HWCI_START_WESTON: 1
-    GPU_VERSION: zink-nvk-ad106
-    CI_TRON_TIMEOUT__OVERALL__MINUTES: 33  # usual run time: 25min
+    GPU_VERSION: zink-nvk-ad107
+    CI_TRON_TIMEOUT__OVERALL__MINUTES: 13
+
+zink-nvk-ad107-valve-full:
+  timeout: 20m
+  extends:
+    - .zink-nvk-test-valve-full
+    - .zink-nvk-manual-rules
+    - .nvk-ad107-valve
+  variables:
+    HWCI_START_WESTON: 1
+    GPU_VERSION: zink-nvk-ad107
+    CI_TRON_TIMEOUT__OVERALL__MINUTES: 18  # usual run time: 16min
+  parallel: 2
 
 zink-radv-polaris10-valve:
   extends:
@@ -352,3 +370,21 @@ zink-radv-raven-va:
     DEQP_SUITE: zink-vaapi
     GPU_VERSION: zink-radv-raven
     RADV_EXPERIMENTAL: video_decode,video_encode
+
+zink-pvr-bxs-4-64-full:
+  extends:
+    - .ci-tron-arm64-test-gl
+    - .imagination-ti-am68-sk:arm64
+    - .zink-imagination-manual-rules
+  parallel: 3
+  timeout: 125m
+  variables:
+    HWCI_START_WESTON: 1
+    CI_TRON_TIMEOUT__OVERALL__MINUTES: 120 # Allow full GLES/EGL runs and flake retries to finish
+    ZINK_DEBUG: validation
+    DEQP_SUITE: zink-pvr
+    GPU_VERSION: zink-pvr-bxs-4-64
+    MESA_LOADER_DRIVER_OVERRIDE: zink
+    VK_DRIVER: powervr_mesa
+    MESA_VK_IGNORE_CONFORMANCE_WARNING: 1
+    PVR_I_WANT_A_BROKEN_VULKAN_DRIVER: 1

@@ -8,28 +8,8 @@
 #include <string.h>
 
 #include "pipe/p_state.h"
-#include "util/build_id.h"
-#include "util/hex.h"
 
 #include "torx_device.h"
-
-const char *
-torx_build_id(void)
-{
-#if HAVE_BUILD_ID
-   static char build_id[BUILD_ID_EXPECTED_HASH_LENGTH * 2 + 1];
-   const struct build_id_note *note =
-      build_id_find_nhdr_for_addr(torx_build_id);
-
-   if (note && build_id_length(note) == BUILD_ID_EXPECTED_HASH_LENGTH)
-      mesa_bytes_to_hex(build_id, build_id_data(note),
-                        BUILD_ID_EXPECTED_HASH_LENGTH);
-
-   return build_id;
-#else
-   return "";
-#endif
-}
 
 /* Layout of the structs the Python ctypes mirror in gallium.py depends
  * on. The entries must stay in the same order as the mirror's expected
@@ -114,6 +94,8 @@ torx_abi_layout(unsigned *count)
       offsetof(struct pipe_ml_operation, leakyrelu.alpha),
       offsetof(struct pipe_ml_operation, softmax.beta),
       offsetof(struct pipe_ml_operation, mean.axes),
+      offsetof(struct pipe_ml_operation, sum.axes),
+      offsetof(struct pipe_ml_operation, reduce_max.axes),
       sizeof(struct pipe_ml_subgraph),
       offsetof(struct pipe_ml_subgraph, device),
       sizeof(struct pipe_ml_device),
@@ -156,6 +138,11 @@ torx_abi_layout(unsigned *count)
       PIPE_ML_OPERATION_TYPE_MINIMUM,
       PIPE_ML_OPERATION_TYPE_SOFTMAX,
       PIPE_ML_OPERATION_TYPE_MEAN,
+      PIPE_ML_OPERATION_TYPE_EXP,
+      PIPE_ML_OPERATION_TYPE_SUM,
+      PIPE_ML_OPERATION_TYPE_REDUCE_MAX,
+      PIPE_ML_OPERATION_TYPE_DIV,
+      PIPE_ML_OPERATION_TYPE_LOG,
       PIPE_ML_POOLING_TYPE_AVG,
       PIPE_ML_POOLING_TYPE_MAX,
    };

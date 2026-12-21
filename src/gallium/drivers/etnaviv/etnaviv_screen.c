@@ -182,10 +182,8 @@ etna_init_single_shader_caps(struct etna_screen *screen, mesa_shader_stage shade
    caps->max_outputs = screen->specs.max_vs_outputs;
    caps->max_temps = 64; /* Max native temporaries. */
    caps->max_const_buffers = ubo_enable ? ETNA_MAX_CONST_BUF : 1;
-   caps->cont_supported = true;
    caps->indirect_temp_addr = true;
    caps->indirect_const_addr = true;
-   caps->tgsi_sqrt_supported = VIV_FEATURE(screen, ETNA_FEATURE_HAS_SQRT_TRIG);
    caps->integers = screen->info->halti >= 2;
 
    caps->max_texture_samplers =
@@ -306,7 +304,8 @@ etna_init_screen_caps(struct etna_screen *screen)
    caps->max_stream_output_interleaved_components = 64;
 
    caps->max_vertex_attrib_stride = screen->info->halti >= 2 ? 2048 : 128;
-   caps->max_vertex_element_src_offset = 255;
+   caps->max_vertex_element_src_offset =
+      VIV_FEATURE(screen, ETNA_FEATURE_NEW_GPIPE) ? 2047 : 255;
    caps->max_vertex_buffers = screen->info->gpu.stream_count;
    caps->vs_instanceid =
    caps->vertex_element_instance_divisor = VIV_FEATURE(screen, ETNA_FEATURE_HALTI2);
@@ -325,8 +324,7 @@ etna_init_screen_caps(struct etna_screen *screen)
 
    caps->min_texel_offset = -8;
    caps->max_texel_offset = 7;
-   caps->max_texture_gather_components =
-      (VIV_FEATURE(screen, ETNA_FEATURE_HALTI5) && DBG_ENABLED(ETNA_DBG_DEQP)) ? 4 : 0;
+   caps->max_texture_gather_components = VIV_FEATURE(screen, ETNA_FEATURE_HALTI5) ? 4 : 0;
    caps->seamless_cube_map_per_texture =
    caps->seamless_cube_map = VIV_FEATURE(screen, ETNA_FEATURE_SEAMLESS_CUBE_MAP);
    caps->texture_multisample = gpu_supports_msaa(screen, ETNA_MAX_SAMPLES) &&

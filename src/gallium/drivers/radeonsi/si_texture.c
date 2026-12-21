@@ -253,6 +253,10 @@ static int si_init_surface(struct si_screen *sscreen, struct radeon_surf *surfac
             flags |= RADEON_SURF_NO_HTILE;
          } else if (tc_compatible_htile &&
                     (sscreen->info.gfx_level >= GFX9 || array_mode == RADEON_SURF_MODE_2D) &&
+                     /* TC-compat HTILE for MSAA depth/stencil images is broken
+                     * on GFX8 because the tiling doesn't match.
+                     */
+                    (sscreen->info.gfx_level >= GFX9 || ptex->nr_samples <= 1 || !is_stencil) &&
                     !(sscreen->info.has_htile_stencil_mipmap_bug &&
                       sscreen->info.has_htile_tc_z_clear_bug_without_stencil &&
                       ptex->last_level > 0)) {
@@ -299,6 +303,10 @@ static int si_init_surface(struct si_screen *sscreen, struct radeon_surf *surfac
             flags |= RADEON_SURF_DISABLE_DCC;
 
          if (ptex->bind & PIPE_BIND_USE_FRONT_RENDERING)
+            flags |= RADEON_SURF_DISABLE_DCC;
+
+         /* DCC MSAA can't work on GFX10.3 and earlier without FMASK. */
+         if (ptex->nr_samples >= 2 && sscreen->info.gfx_level < GFX10_3 && sscreen->debug_flags & DBG(NO_FMASK))
             flags |= RADEON_SURF_DISABLE_DCC;
 
          switch (sscreen->info.gfx_level) {
@@ -1154,8 +1162,9 @@ static struct si_texture *si_texture_create_object(struct pipe_screen *screen,
    if (sscreen->info.gfx_level >= GFX12) {
       print_debug_tex(sscreen, tex);
       if (tex->is_depth) {
-         /* Z24 is no longer supported. We should use Z32_FLOAT instead. */
-         if (base->format == PIPE_FORMAT_Z16_UNORM) {
+         /* Z24 is not supported in GFX12 only.
+            We should use Z32_FLOAT when Z24 is not supported. */
+         if (sscreen->info.gfx_level >= GFX13 || base->format == PIPE_FORMAT_Z16_UNORM) {
             tex->db_render_format = base->format;
          } else {
             tex->db_render_format = PIPE_FORMAT_Z32_FLOAT;

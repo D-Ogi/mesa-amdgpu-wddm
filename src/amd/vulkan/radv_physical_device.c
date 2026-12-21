@@ -237,10 +237,6 @@ radv_bc250_compute_queue_count(const struct radv_physical_device *pdev)
 bool
 radv_compute_queue_enabled(const struct radv_physical_device *pdev)
 {
-   /* Compute queues may hang on GFX6, need further investigation before enabling them. */
-   if (pdev->info.gfx_level == GFX6)
-      return false;
-
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
    /* A bound instance gets the context of every queue from its embedder:
@@ -258,6 +254,12 @@ radv_graphics_queue_enabled(const struct radv_physical_device *pdev)
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
    return pdev->info.ip[AMD_IP_GFX].num_queues > 0 && !(instance->queue_disable_flags & RADV_QUEUE_DISABLE_GENERAL);
+}
+
+bool
+radv_emulated_graphics_queue_enabled(const struct radv_physical_device *pdev)
+{
+   return radv_graphics_queue_enabled(pdev) && pdev->drirc.misc.emulate_second_gfx_queue;
 }
 
 static bool
@@ -996,6 +998,9 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = pdev->info.is_amdgpu,
       .EXT_external_memory_host = pdev->info.has_userptr,
+#ifndef _WIN32
+      .EXT_external_semaphore_drm_syncobj = pdev->info.is_amdgpu,
+#endif
       .EXT_fragment_shader_interlock = radv_has_pops(pdev),
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
@@ -1012,6 +1017,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .EXT_image_drm_format_modifier = true,
       .EXT_image_robustness = true,
       .EXT_image_sliced_view_of_3d = pdev->info.gfx_level >= GFX10,
+      .EXT_image_tiling_control = true,
       .EXT_image_view_min_lod = true,
       .EXT_index_type_uint8 = pdev->info.gfx_level >= GFX8,
       .EXT_inline_uniform_block = true,
@@ -1867,6 +1873,14 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
 
       /* VK_EXT_shader_early_and_late_fragment_tests */
       .shaderEarlyAndLateFragmentTests = true,
+
+      /* VK_EXT_external_semaphore_drm_syncobj */
+#ifndef _WIN32
+      .externalSemaphoreDrmSyncobj = pdev->info.is_amdgpu,
+#endif
+
+      /* VK_EXT_image_tiling_control */
+      .imageTilingControl = true,
    };
 }
 
@@ -2003,7 +2017,7 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
       copy_memory_indirect_queues |= VK_QUEUE_COMPUTE_BIT;
 
    pdev->vk.properties = (struct vk_properties){
-#ifdef ANDROID_STRICT
+#ifdef MESA_ANDROID_STRICT
       .apiVersion = RADV_API_VERSION,
 #else
       .apiVersion = pdev->info.gfx_level >= GFX8 ? RADV_API_VERSION : RADV_API_VERSION_1_3,
@@ -2064,7 +2078,8 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
       .maxFragmentOutputAttachments = 8,
       .maxFragmentDualSrcAttachments = 1,
       .maxFragmentCombinedOutputResources = max_descriptor_set_size,
-      .maxComputeSharedMemorySize = pdev->info.compiler_info.lds_size_per_workgroup,
+      /* This assumes that we always execute compute shaders in CU mode. */
+      .maxComputeSharedMemorySize = ac_get_max_lds_size_per_wg(pdev->info.gfx_level, MESA_SHADER_COMPUTE, false),
       .maxComputeWorkGroupCount = {4294967295, 65535, 65535},
       .maxComputeWorkGroupInvocations = 1024,
       .maxComputeWorkGroupSize = {1024, 1024, 1024},

@@ -26,6 +26,7 @@
  **************************************************************************/
 
 
+#include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "util/u_helpers.h"
 #include "util/u_memory.h"
@@ -86,7 +87,6 @@ static const nir_shader_compiler_options sp_compiler_options = {
    .lower_extract_word = true,
    .lower_insert_byte = true,
    .lower_insert_word = true,
-   .lower_fdph = true,
    .lower_flrp64 = true,
    .lower_fmod = true,
    .lower_uniforms_to_ubo = true,
@@ -399,6 +399,7 @@ softpipe_init_screen_caps(struct softpipe_screen *sp_screen)
 static void
 softpipe_destroy_screen( struct pipe_screen *screen )
 {
+   glsl_type_singleton_decref();
    FREE(screen);
 }
 
@@ -445,6 +446,8 @@ softpipe_create_screen(struct sw_winsys *winsys)
 
    if (!screen)
       return NULL;
+
+   glsl_type_singleton_init_or_ref();
 
    sp_debug = debug_get_option_sp_debug();
 

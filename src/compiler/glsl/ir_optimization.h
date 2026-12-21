@@ -39,7 +39,7 @@ bool do_algebraic(ir_exec_list *instructions);
 bool do_dead_code(ir_exec_list *instructions);
 bool do_dead_code_local(ir_exec_list *instructions);
 bool do_dead_code_unlinked(ir_exec_list *instructions);
-bool do_lower_jumps(ir_exec_list *instructions, bool pull_out_jumps = true, bool lower_continue = false);
+bool do_lower_jumps(ir_exec_list *instructions, bool pull_out_jumps = true);
 bool do_if_simplification(ir_exec_list *instructions);
 bool opt_flatten_nested_if_blocks(ir_exec_list *instructions);
 bool do_mat_op_to_vec(ir_exec_list *instructions);
@@ -47,7 +47,7 @@ bool do_minmax_prune(ir_exec_list *instructions);
 bool do_tree_grafting(ir_exec_list *instructions);
 bool do_vec_index_to_cond_assign(ir_exec_list *instructions);
 bool lower_instructions(ir_exec_list *instructions,
-                        bool force_abs_sqrt, bool have_gpu_shader5);
+                        bool force_abs_sqrt);
 bool lower_packing_builtins(ir_exec_list *instructions,
                             bool has_half_float_packing);
 bool lower_vector_derefs(gl_shader *shader, linear_ctx *linalloc);

@@ -739,7 +739,7 @@ static void *virgl_shader_encoder(struct pipe_context *ctx,
       if (s->info.stage != MESA_SHADER_FRAGMENT)
          keep_separable_flags &= !(s->info.outputs_written & drop_slots_for_separable_io);
 
-      /* Propagare the separable shader property to the host, unless
+      /* Propagate the separable shader property to the host, unless
        * it is an internal shader - these are marked separable even though they are not. */
       is_separable = s->info.separate_shader && !s->info.internal && keep_separable_flags;
       ntt_tokens = tokens = nir_to_tgsi_options(s, vctx->base.screen, &options); /* takes ownership */
@@ -748,22 +748,21 @@ static void *virgl_shader_encoder(struct pipe_context *ctx,
    }
 
    new_tokens = virgl_tgsi_transform(rs, tokens, is_separable);
-   if (!new_tokens)
+   if (!new_tokens) {
+      FREE((void *)ntt_tokens);
       return NULL;
+   }
 
    handle = virgl_object_assign_handle();
    /* encode VS state */
    ret = virgl_encode_shader_state(vctx, handle, type,
                                    &shader->stream_output, 0,
                                    new_tokens);
-   if (ret) {
-      FREE((void *)ntt_tokens);
-      return NULL;
-   }
 
    FREE((void *)ntt_tokens);
    FREE(new_tokens);
-   return (void *)(uintptr_t)handle;
+
+   return ret ? NULL : (void *)(uintptr_t)handle;
 
 }
 static void *virgl_create_vs_state(struct pipe_context *ctx,
@@ -1510,23 +1509,21 @@ static void *virgl_create_compute_state(struct pipe_context *ctx,
    }
 
    void *new_tokens = virgl_tgsi_transform((struct virgl_screen *)vctx->base.screen, tokens, false);
-   if (!new_tokens)
+   if (!new_tokens) {
+      FREE((void *)ntt_tokens);
       return NULL;
+   }
 
    handle = virgl_object_assign_handle();
    ret = virgl_encode_shader_state(vctx, handle, MESA_SHADER_COMPUTE,
                                    &so_info,
                                    state->static_shared_mem,
                                    new_tokens);
-   if (ret) {
-      FREE((void *)ntt_tokens);
-      return NULL;
-   }
 
    FREE((void *)ntt_tokens);
    FREE(new_tokens);
 
-   return (void *)(uintptr_t)handle;
+   return ret ? NULL : (void *)(uintptr_t)handle;
 }
 
 static void virgl_bind_compute_state(struct pipe_context *ctx, void *state)

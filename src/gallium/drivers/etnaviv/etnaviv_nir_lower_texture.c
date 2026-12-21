@@ -554,6 +554,141 @@ lower_offset_filter(const nir_instr *instr, const void *data)
    return false;
 }
 
+/* The D24 storage of the emulated depth32f clamps the border depth to
+ * [0, 1]. Substitute the float border depth for the gathered texels that
+ * are outside of the texture.
+ */
+static bool
+lower_tg4_border_depth(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct etna_shader_key *key = data;
+
+   if (tex->op != nir_texop_tg4)
+      return false;
+
+   const unsigned sampler = tex->sampler_index;
+   const bool border_s = key->tex_border_s & BITFIELD_BIT(sampler);
+   const bool border_t = key->tex_border_t & BITFIELD_BIT(sampler);
+
+   if (!border_s && !border_t)
+      return false;
+
+   b->cursor = nir_after_instr(&tex->instr);
+
+   nir_def *coord = nir_trim_vector(b, nir_get_tex_src(tex, nir_tex_src_coord), 2);
+   nir_def *size = nir_i2f32(b, nir_trim_vector(b,
+      nir_load_texture_size_etna(b, 32, nir_imm_int(b, tex->texture_index)), 2));
+   nir_def *base = nir_fadd_imm(b, nir_fmul(b, coord, size), -0.5);
+
+   /* pos = (s0, s1, t0, t1) */
+   static const unsigned axes[4] = { 0, 0, 1, 1 };
+   nir_def *pos = nir_fadd(b, nir_swizzle(b, base, axes, 4),
+                           nir_imm_vec4(b, 0, 1, 0, 1));
+   nir_def *outside = nir_ior(b, nir_flt_imm(b, pos, 0.0),
+                              nir_fge(b, pos, nir_swizzle(b, size, axes, 4)));
+
+   /* Gather order: x=(0,1), y=(1,1), z=(1,0), w=(0,0) */
+   static const unsigned texel_s[4] = { 0, 1, 1, 0 };
+   static const unsigned texel_t[4] = { 3, 3, 2, 2 };
+   nir_def *oob_s = nir_swizzle(b, outside, texel_s, 4);
+   nir_def *oob_t = nir_swizzle(b, outside, texel_t, 4);
+   nir_def *oob = border_s && border_t ? nir_ior(b, oob_s, oob_t) :
+                  border_s ? oob_s : oob_t;
+
+   nir_def *border_depth =
+      nir_load_sampler_border_depth_etna(b, 32, nir_imm_int(b, sampler));
+   nir_def *depth = nir_bcsel(b, oob, border_depth, &tex->def);
+
+   nir_def_rewrite_uses_after(&tex->def, depth);
+
+   return true;
+}
+
+/* The HW returns a 32-bit channel as two 16-bit halves. Component 2*c
+ * contains the low half of channel c and component 2*c + 1 the high half.
+ * Gather both and combine them, like the blob. This works for both
+ * float and integer formats.
+ */
+static bool
+lower_tg4_halves(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct etna_shader_key *key = data;
+
+   if (tex->op != nir_texop_tg4)
+      return false;
+
+   const unsigned sampler = tex->sampler_index;
+
+   if (!(key->tex_gather_halves & BITFIELD_BIT(sampler)))
+      return false;
+
+   b->cursor = nir_after_instr(&tex->instr);
+
+   unsigned component = tex->component;
+
+   /* The HW does not apply the view swizzle to these gathers. For the
+    * 128-bit formats nir_lower_tex(..) applied it already.
+    */
+   if (!(key->tex_is_128bit & BITFIELD_BIT(sampler))) {
+      const nir_lower_tex_shadow_swizzle *swizzle = &key->tex_swizzle[sampler];
+      const unsigned channels[4] = {
+         swizzle->swizzle_r, swizzle->swizzle_g,
+         swizzle->swizzle_b, swizzle->swizzle_a,
+      };
+
+      component = channels[component];
+
+      if (component == PIPE_SWIZZLE_0 || component == PIPE_SWIZZLE_1) {
+         const unsigned bit_size = tex->def.bit_size;
+         nir_def *value;
+
+         if (component == PIPE_SWIZZLE_0)
+            value = nir_imm_intN_t(b, 0, bit_size);
+         else if (nir_alu_type_get_base_type(tex->dest_type) == nir_type_float)
+            value = nir_imm_floatN_t(b, 1.0, bit_size);
+         else
+            value = nir_imm_intN_t(b, 1, bit_size);
+
+         nir_def_replace(&tex->def, nir_replicate(b, value, 4));
+         return true;
+      }
+   }
+
+   /* The first plane holds R and G, the companion of a 128-bit format B
+    * and A.
+    */
+   unsigned plane = sampler;
+   if (component >= 2) {
+      assert(key->tex_is_128bit & BITFIELD_BIT(sampler));
+
+      const unsigned companion = key->sampler_companion[sampler];
+
+      if (companion == ~0U)
+         return false;
+
+      plane = companion;
+   }
+
+   const unsigned channel = component % 2;
+   nir_def *halves[2];
+
+   for (unsigned i = 0; i < 2; i++) {
+      nir_tex_instr *half =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      half->dest_type = nir_type_uint32;
+      half->texture_index = plane;
+      half->sampler_index = plane;
+      half->component = channel * 2 + i;
+      nir_builder_instr_insert(b, &half->instr);
+      halves[i] = &half->def;
+   }
+
+   nir_def_replace(&tex->def,
+                   nir_ior(b, halves[0], nir_ishl_imm(b, halves[1], 16)));
+
+   return true;
+}
+
 bool
 etna_nir_lower_texture(nir_shader *s, struct etna_shader_key *key, const struct etna_core_info *info)
 {
@@ -578,11 +713,18 @@ etna_nir_lower_texture(nir_shader *s, struct etna_shader_key *key, const struct 
 
    NIR_PASS(progress, s, nir_lower_tex, &lower_tex_options);
 
-   if (key->has_sample_tex_compare)
-      NIR_PASS(progress, s, nir_lower_tex_shadow, key->num_texture_states,
-                                                  key->tex_compare_func,
-                                                  key->tex_swizzle,
-                                                  !key->shadow_compare_no_clamp);
+   if (key->tex_lower_compare) {
+      const nir_lower_tex_shadow_options shadow_options = {
+         .n_states = ARRAY_SIZE(key->tex_compare_func),
+         .compare_func = key->tex_compare_func,
+         .tex_swizzles = key->tex_swizzle,
+         .fixed_point_samplers = ~key->tex_compare_no_clamp,
+         .skip_samplers = ~key->tex_lower_compare,
+         .lower_tg4 = true,
+      };
+
+      NIR_PASS(progress, s, nir_lower_tex_shadow, &shadow_options);
+   }
 
    NIR_PASS(progress, s, nir_shader_tex_pass, lower_txs,
          nir_metadata_control_flow, NULL);
@@ -598,6 +740,11 @@ etna_nir_lower_texture(nir_shader *s, struct etna_shader_key *key, const struct 
 
    NIR_PASS(progress, s, nir_shader_tex_pass, lower_tg4_offset,
       nir_metadata_control_flow, NULL);
+
+   /* After lower_tg4_offset(..), to see the coordinate the HW gets. */
+   if (key->tex_border_s || key->tex_border_t)
+      NIR_PASS(progress, s, nir_shader_tex_pass, lower_tg4_border_depth,
+               nir_metadata_control_flow, key);
 
    if (etna_core_has_feature(info, ETNA_FEATURE_TX_INTEGER_COORDINATE_V2)) {
       NIR_PASS(progress, s, nir_shader_tex_pass, clamp_txf_coords,
@@ -623,6 +770,10 @@ etna_nir_lower_texture(nir_shader *s, struct etna_shader_key *key, const struct 
       NIR_PASS(progress, s, nir_shader_tex_pass, legalize_src,
          nir_metadata_control_flow, NULL);
    }
+
+   if (key->tex_gather_halves)
+      NIR_PASS(progress, s, nir_shader_tex_pass, lower_tg4_halves,
+         nir_metadata_control_flow, key);
 
    return progress;
 }

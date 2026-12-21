@@ -266,10 +266,12 @@ vk_async_event_create(HANDLE *event)
 }
 
 static VkResult
-vk_async_event_wait(HANDLE event, uint64_t rel_timeout_ns)
+vk_async_event_wait(HANDLE event, uint64_t abs_timeout_ns)
 {
    (void)event;
-   const uint64_t end = os_time_get_nano() + MIN2(rel_timeout_ns, 10000000000ull);
+   const uint64_t now = os_time_get_nano();
+   const uint64_t rel = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
+   const uint64_t end = now + MIN2(rel, 10000000000ull);
    do {
       if (kwait_satisfied())
          return VK_SUCCESS;

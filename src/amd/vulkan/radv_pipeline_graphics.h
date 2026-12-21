@@ -34,14 +34,7 @@ typedef struct VkGraphicsPipelineCreateInfoRADV {
    uint32_t custom_blend_mode;
 } VkGraphicsPipelineCreateInfoRADV;
 
-struct radv_sqtt_shaders_reloc {
-   struct radeon_winsys_bo *bo;
-   union radv_shader_arena_block *alloc;
-   uint64_t va[MESA_VULKAN_SHADER_STAGES];
-};
-
 struct radv_bc250_sw_vrs_lazy;
-
 struct radv_graphics_pipeline {
    struct radv_pipeline base;
 
@@ -117,9 +110,6 @@ struct radv_graphics_pipeline {
 
    /* Whether depth/stencil states must be ignored because the pipeline has no depth/stencil attachments. */
    bool ignore_ds_state;
-
-   /* For relocation of shaders with RGP. */
-   struct radv_sqtt_shaders_reloc *sqtt_shaders_reloc;
 
    /* Whether the pipeline imported binaries. */
    bool has_pipeline_binaries;

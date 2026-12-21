@@ -25,6 +25,7 @@
 namespace aco {
 namespace {
 
+#if !defined(_WIN32) || AMD_LLVM_AVAILABLE
 struct referenced_block {
    uint32_t index;
    uint32_t offset;
@@ -96,6 +97,7 @@ print_constant_data(FILE* output, Program* program)
       fputc('\n', output);
    }
 }
+#endif
 
 #ifndef _WIN32
 /**
@@ -304,6 +306,51 @@ disasm_instr(amd_gfx_level gfx_level, LLVMDisasmContextRef disasm, uint32_t* bin
    } else if (gfx_level >= GFX10 && l == 4 && ((binary[pos] & 0xfe0001ff) == 0x020000f9)) {
       strcpy(outline, "\tv_cndmask_b32 + sdwa");
       size = 2;
+   } else if (!l && gfx_level >= GFX8 && gfx_level < GFX11 && pos + 1 < exec_size &&
+              ((binary[pos] & 0xfe0001ff) == 0x7c0000fa ||
+               (gfx_level >= GFX10 && ((binary[pos] & 0xfe0001ff) == 0x7c0000e9 ||
+                                       (binary[pos] & 0xfe0001ff) == 0x7c0000ea)))) {
+      uint32_t dpp_dword = binary[pos + 1];
+      uint32_t base_vopc = binary[pos] & ~0x1ff;
+      /* Get src0 VGPR from DPP control dword. */
+      base_vopc |= 0x100;
+      base_vopc |= dpp_dword & 0xff;
+
+      char out_base[512];
+      std::pair<bool, size_t> vopc_res =
+         disasm_instr(gfx_level, disasm, &base_vopc, 1, 0, out_base, sizeof(out_base));
+      if (vopc_res.first) {
+         strcpy(outline, out_base);
+         invalid = true;
+      } else {
+         assert(vopc_res.second == 1);
+         if ((binary[pos] & 0x1ff) == 0x0fa) {
+            /* DPP16 */
+            unsigned row_mask = (dpp_dword >> 28) & 0xf;
+            unsigned bank_mask = (dpp_dword >> 24) & 0xf;
+            unsigned abs = ((dpp_dword >> 21) & 0x1) | ((dpp_dword >> 22) & 0x2);
+            unsigned neg = ((dpp_dword >> 20) & 0x1) | ((dpp_dword >> 21) & 0x2);
+            unsigned bound_ctrl = ((dpp_dword >> 19) & 0x1);
+            unsigned fi = ((dpp_dword >> 18) & 0x1);
+            unsigned dpp_ctrl = ((dpp_dword >> 8) & 0x1ff);
+
+            snprintf(outline, outline_size,
+                     "%s dpp16_ctrl:0x%.3x neg:0x%x abs:0x%x row_mask:0x%x bank_mask:0x%x "
+                     "bound_ctrl:%d fi:%d",
+                     out_base, dpp_ctrl, neg, abs, row_mask, bank_mask, bound_ctrl, fi);
+         } else {
+            /* DPP8 */
+            unsigned fi = (binary[pos] & 0x1ff) == 0x0ea;
+            unsigned perm[8];
+            for (unsigned i = 0; i < 8; i++) {
+               perm[i] = (dpp_dword >> (8 + 3 * i)) & 0x7;
+            }
+
+            snprintf(outline, outline_size, "%s dpp8:[%d,%d,%d,%d,%d,%d,%d,%d] fi:%d", out_base,
+                     perm[0], perm[1], perm[2], perm[3], perm[4], perm[5], perm[6], perm[7], fi);
+         }
+      }
+      size = 2;
    } else if (!l) {
       strcpy(outline, "(invalid instruction)");
       size = 1;
@@ -413,16 +460,16 @@ bool
 check_print_asm_support(Program* program, enum radeon_family family)
 {
 #if AMD_LLVM_AVAILABLE
+#if LLVM_VERSION_MAJOR >= 24
+   /* An unrecognized subarch is fatal in LLVMCreateTargetMachine, so check
+    * it first and fall back to CLRX otherwise.
+    */
+   const char* subarch = ac_get_llvm_subarch_name(family);
+   if (ac_is_llvm_subarch_supported(subarch))
+      return true;
+#else
    if (program->gfx_level >= GFX8) {
       /* LLVM disassembler only supports GFX8+ */
-#if LLVM_VERSION_MAJOR >= 24
-      /* An unrecognized subarch is fatal in LLVMCreateTargetMachine, so check
-       * it first and fall back to CLRX otherwise.
-       */
-      const char* subarch = ac_get_llvm_subarch_name(family);
-      if (ac_is_llvm_subarch_supported(subarch))
-         return true;
-#else
       const char* name = ac_get_llvm_processor_name(family);
       const char* triple = "amdgcn--";
       LLVMTargetRef target = ac_get_llvm_target(triple);
@@ -435,8 +482,8 @@ check_print_asm_support(Program* program, enum radeon_family family)
 
       if (supported)
          return true;
-#endif
    }
+#endif
 #endif
 
 #ifndef _WIN32
@@ -454,9 +501,8 @@ print_asm(Program* program, enum radeon_family family, std::vector<uint32_t>& bi
           unsigned exec_size, FILE* output)
 {
 #if AMD_LLVM_AVAILABLE
-   if (program->gfx_level >= GFX8) {
+   if (program->gfx_level >= GFX8 || LLVM_VERSION_MAJOR >= 24)
       return print_asm_llvm(program, family, binary, exec_size, output);
-   }
 #endif
 
    return print_asm_clrx(program, family, binary, exec_size, output);

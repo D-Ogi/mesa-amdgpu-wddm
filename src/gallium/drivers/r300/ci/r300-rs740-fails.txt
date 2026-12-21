@@ -605,6 +605,7 @@ spec@nv_primitive_restart@primitive-restart-draw-mode-quads,Fail
 # uprev Piglit in Mesa
 spec@!opengl 1.0@gl-1.0-front-back-interleave,Fail
 spec@!opengl 1.0@gl-1.0-read-front-after-swap,Fail
+spec@!opengl 1.0@rasterpos,Fail
 spec@arb_texture_cube_map@copyteximage cube samples=2,Fail
 spec@arb_texture_cube_map@copyteximage cube samples=4,Fail
 spec@arb_texture_cube_map@copyteximage cube samples=6,Fail
@@ -619,4 +620,3 @@ glx@glx-make-current,Fail
 glx@glx-multi-window-single-context,Fail
 glx@glx-swap-pixmap-bad,Fail
 glx@glx_arb_sync_control@waitformsc,Fail
-spec@egl 1.4@largest possible eglcreatepbuffersurface and then glclear,Fail

@@ -6,6 +6,7 @@
  */
 
 #include "git_sha1.h" /* For MESA_GIT_SHA1 */
+#include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "util/format/u_format.h"
 #include "util/u_memory.h"
@@ -139,7 +140,6 @@ get_bool_cap(struct svga_winsys_screen *sws, SVGA3dDevCapIndex cap,
    .lower_insert_word = true,                                                 \
    .float_mul_add32 = nir_float_muladd_support_keep_weak_ffma,                \
    .lower_int64_options = nir_lower_imul_2x32_64 | nir_lower_divmod64,        \
-   .lower_fdph = true,                                                        \
    .lower_flrp64 = true,                                                      \
    .lower_uniforms_to_ubo = true,                                             \
    .lower_cs_local_index_to_id = true,                                        \
@@ -166,6 +166,7 @@ get_bool_cap(struct svga_winsys_screen *sws, SVGA3dDevCapIndex cap,
 static const nir_shader_compiler_options svga_vgpu9_fragment_compiler_options = {
    COMMON_OPTIONS,
    .lower_bitops = true,
+   .lower_fsqrt = true,
    .force_indirect_unrolling = nir_var_all,
    .force_indirect_unrolling_sampler = true,
    .no_integers = true,
@@ -174,6 +175,7 @@ static const nir_shader_compiler_options svga_vgpu9_fragment_compiler_options = 
 static const nir_shader_compiler_options svga_vgpu9_vertex_compiler_options = {
    COMMON_OPTIONS,
    .lower_bitops = true,
+   .lower_fsqrt = true,
    .force_indirect_unrolling = nir_var_function_temp,
    .force_indirect_unrolling_sampler = true,
    .no_integers = true,
@@ -185,6 +187,9 @@ static const nir_shader_compiler_options svga_vgpu10_compiler_options = {
    COMMON_OPTIONS,
    VGPU10_OPTIONS,
    .force_indirect_unrolling_sampler = true,
+   .lower_ifind_msb = true,
+   .lower_ufind_msb = true,
+   .lower_find_lsb = true,
 };
 
 static const nir_shader_compiler_options svga_gl4_compiler_options = {
@@ -328,8 +333,6 @@ vgpu10_init_shader_caps(struct svga_screen *svgascreen)
        /* XXX verify */
        caps->indirect_temp_addr = true;
        caps->indirect_const_addr = true;
-       caps->cont_supported = true;
-       caps->tgsi_sqrt_supported = true;
        caps->subroutines = true;
        caps->integers = true;
        caps->max_texture_samplers =
@@ -757,6 +760,8 @@ svga_destroy_screen( struct pipe_screen *screen )
    mtx_destroy(&svgascreen->swc_mutex);
    mtx_destroy(&svgascreen->tex_mutex);
 
+   glsl_type_singleton_decref();
+
    svgascreen->sws->destroy(svgascreen->sws);
 
    FREE(svgascreen);
@@ -1009,6 +1014,8 @@ svga_screen_create(struct svga_winsys_screen *sws)
       svgascreen->max_vs_outputs = 10;
       svgascreen->max_gs_inputs  = 0;
    }
+
+   glsl_type_singleton_init_or_ref();
 
    /* common VGPU9 / VGPU10 caps */
    svgascreen->haveLineStipple =

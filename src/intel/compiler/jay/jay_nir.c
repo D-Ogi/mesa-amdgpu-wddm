@@ -215,6 +215,21 @@ jay_nir_lower_simd(nir_builder *b, nir_intrinsic_instr *intr, void *simd_)
       nir_def_replace(&intr->def, nir_imm_int(b, simd_width));
       return true;
 
+   case nir_intrinsic_ddy_fine: {
+      nir_def *data = intr->src[0].ssa;
+      nir_def *difference =
+         nir_fadd(b, nir_quad_swap_vertical(b, data), nir_fneg(b, data));
+
+      /* The sign is wrong in half the lanes, fix it up */
+      if (!nir_def_all_uses_ignore_sign_bit(&intr->def)) {
+         nir_def *odd = nir_inverse_ballot_imm(b, 0xcccccccc, flag_width);
+         difference = nir_bcsel(b, odd, nir_fneg(b, difference), difference);
+      }
+
+      nir_def_replace(&intr->def, difference);
+      break;
+   }
+
    case nir_intrinsic_load_subgroup_id:
       /* If the whole workgroup fits in one thread, load_subgroup_id is 0. */
       if (!b->shader->info.workgroup_size_variable &&
@@ -796,7 +811,7 @@ jay_process_nir(const struct intel_device_info *devinfo,
       brw_nir_opt_vectorize_urb(pt);
       nir_lower_gs_intrinsics(nir, 0);
 
-      jay_populate_shader_info(devinfo, nir, info, key, NULL);
+      jay_populate_shader_info(devinfo, info, params, NULL);
 
       /* Get constant offsets out of the way for proper clip/cull handling */
       JAY_NIR_PASS(nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
@@ -999,7 +1014,7 @@ jay_process_nir(const struct intel_device_info *devinfo,
       /* Do this before lower_fs_config_intel so that the pass has the right
        * information.
        */
-      jay_populate_shader_info(devinfo, nir, info, key, fs_perprim);
+      jay_populate_shader_info(devinfo, info, params, fs_perprim);
 
       /* Although its not required by the spec, other vendors mask out helper
        * lanes entirely unless the shader uses derivatives. Some applications
@@ -1053,6 +1068,20 @@ jay_process_nir(const struct intel_device_info *devinfo,
       BRW_NIR_PASS(nir_opt_offsets, &offset_options);
    }
 
+   /* Jay cannot model reconvergence from HALT instructions without introducing
+    * lots of hidden, UGPR-only basic blocks to join the critical edges, and
+    * fixing things up in NIR cancels most of the benefits that HALT provided
+    * in the first place, so for now we'll just lower HALT away to more IF/ELSE
+    *
+    * This can make loops divergent, so it must come before uniform loads are
+    * blockified based on the divergence of their offsets.
+    */
+   if (JAY_NIR_PASS(nir_lower_halt_to_return)) {
+      JAY_NIR_PASS(nir_lower_returns);
+      JAY_NIR_PASS(nir_lower_vars_to_ssa);
+      JAY_NIR_PASS(nir_opt_if, nir_opt_if_optimize_phi_true_false);
+   }
+
    brw_postprocess_nir_opts(pt);
 }
 
@@ -1060,11 +1089,13 @@ jay_process_nir(const struct intel_device_info *devinfo,
  * Returns a bitmask of 8 | 16 | 32 containing selected SIMD modes.
  */
 unsigned
-jay_select_simd(const struct intel_device_info *devinfo, nir_shader *nir)
+jay_select_simd(const struct intel_device_info *devinfo, nir_shader *nir,
+                uint8_t simd_override)
 {
    /* TODO: multipolygon */
    unsigned simd_debug_modes =
-      intel_simd_debug_allowed_modes(nir->info.stage) << 3;
+      intel_simd_debug_allowed_modes_for_shader(nir->info.stage,
+                                                simd_override) << 3;
    unsigned undesirable_modes = ~simd_debug_modes;
    unsigned unsupported_modes = ~(32 | 16 | (devinfo->ver < 20 ? 8 : 0));
    unsigned smallest_mode = devinfo->ver >= 20 ? 16 : 8;
@@ -1151,7 +1182,7 @@ jay_select_simd(const struct intel_device_info *devinfo, nir_shader *nir)
    /* Step 3: Handle SIMD overrides.  Undesirable modes become allowed,
     * any modes not in our override becomes undesirable.
     */
-   if (intel_simd_debug_forced(nir->info.stage)) {
+   if (intel_simd_debug_forced_for_shader(nir->info.stage, simd_override)) {
       undesirable_modes &= ~simd_debug_modes;
    }
 
@@ -1302,7 +1333,7 @@ jay_process_nir_for_simd(const struct intel_device_info *devinfo,
          }
       }
    } else {
-      jay_populate_shader_info(devinfo, nir, info, params->key, NULL);
+      jay_populate_shader_info(devinfo, info, params, NULL);
    }
 
    /* This must be the very last pass since nir_print itself will reindex! */

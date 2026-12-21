@@ -21,9 +21,13 @@ from executorch.backends.transforms.remove_clone_ops import RemoveCloneOpsTransf
 _libc = ctypes.CDLL(None)
 
 from . import gallium
+from .conv1d_unsqueeze_pass import Conv1dUnsqueezePass
 from .debug import dump_compiled_graph
+from .dim_order_pass import record_delegate_input_dim_orders
 from .exir_to_gallium import exir_to_gallium, get_ml_device
 from .fold_qdq_with_annotated_qparams_pass import FoldAndAnnotateQParamsPass
+from .fuse_constant_ops_pass import ComputeConstantOpsAOTPass, FuseConstantArgsPass
+from .insert_dim_order_copies_pass import InsertDimOrderCopiesPass
 
 
 def _build_inputs_name_map(edge_program: ExportedProgram) -> dict[str, str]:
@@ -35,7 +39,8 @@ def _attach_torx_data(graph_module: torch.fx.GraphModule, inputs_name_map: dict[
         op_name = node.target
         state_name = inputs_name_map.get(op_name)
         if state_name in state_dict:
-            node.meta['torx_data'] = state_dict[state_name]
+            node.meta['torx_data'] = state_dict[state_name].reshape(
+                node.meta['val'].shape)
 
 
 def _resolve_io_idx(gallium_graph, node, role):
@@ -123,10 +128,15 @@ class TorxBackend(BackendDetails):
         inputs_name_map = _build_inputs_name_map(edge_program)
         data_sources = {**edge_program.state_dict, **edge_program.constants}
         _attach_torx_data(edge_program.graph_module, inputs_name_map, data_sources)
+        record_delegate_input_dim_orders(edge_program.graph_module)
 
         result = PassManager(passes=[
             RemoveCloneOpsTransform(preserve_input_output_copies=True),
+            Conv1dUnsqueezePass(),
+            InsertDimOrderCopiesPass(),
             FoldAndAnnotateQParamsPass(edge_program),
+            ComputeConstantOpsAOTPass(edge_program),
+            FuseConstantArgsPass(edge_program),
         ])(edge_program.graph_module)
         graph_module = result.graph_module
 
@@ -134,6 +144,10 @@ class TorxBackend(BackendDetails):
         assert not any(n.op == "call_function" and n.target == exir_ops.edge.dim_order_ops._clone_dim_order.default
                        for n in graph_module.graph.nodes)
 
+        # FuseConstantArgsPass adds and removes constants in the program, so
+        # their names and data are read from it again.
+        inputs_name_map = _build_inputs_name_map(edge_program)
+        data_sources = {**edge_program.state_dict, **edge_program.constants}
         # Re-attach torx_data to the new graph_module's placeholders, because
         # ExportPass creates a fresh graph module that only migrates meta["val"].
         _attach_torx_data(graph_module, inputs_name_map, data_sources)
@@ -155,7 +169,7 @@ class TorxBackend(BackendDetails):
         # its own I/O mapping (NamedDataStore keys must be unique
         # across all partitions in a .pte).
         # struct torx_blob_header in torx_backend.h
-        io_map_header = struct.pack('<II', len(buffer), len(io_data))
+        io_map_header = struct.pack('<4sIII', b'TX00', len(buffer), len(io_data), 0)
         processed_bytes = io_map_header + buffer + io_data
 
         return PreprocessResult(

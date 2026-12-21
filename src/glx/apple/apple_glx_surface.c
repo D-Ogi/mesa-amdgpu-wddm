@@ -33,6 +33,7 @@
 #include "apple_glx.h"
 #include "appledri.h"
 #include "apple_glx_drawable.h"
+#include "apple_glx_surface_mask.h"
 #include "apple_cgl.h"
 
 static bool surface_make_current(struct apple_glx_context *ac,
@@ -64,8 +65,8 @@ update_viewport_and_scissor(Display * dpy, GLXDrawable drawable)
  * SkyLight on macOS 26 and later places the layer of an OpenGL surface at the bottom of the window each time
  * CGLUpdateContext() binds the surface.  It skips a set of the same bounds after that.  A move of one pixel and
  * back makes SkyLight place the layer from the real bounds.  The moves change nothing when SkyLight already places
- * the layer correctly.  Call this after xp_update_gl_context().  A call after xp_attach_gl_context() blanks the layer.
- * The move also blanks the layer until the next flush, so the function flushes the drawable.
+ * the layer correctly.  Call this after xp_update_gl_context() and after xp_attach_gl_context().  The move blanks
+ * the layer until the next flush, so the function flushes the drawable.
  */
 /* These CoreGraphics functions are not public API, so no header declares them.  The workaround for the macOS 26 bug
  * needs them.
@@ -78,9 +79,13 @@ void
 apple_glx_surface_fix_position(const struct apple_glx_surface *s, CGLContextObj context_obj)
 {
    if (__builtin_available(macOS 26.0, *)) {
-      xp_client_id cid = apple_glx_get_client_id();
+      xp_client_id cid;
       CGRect bounds, window_bounds;
 
+      if (!apple_glx_os_workarounds_enabled())
+         return;
+
+      cid = apple_glx_get_client_id();
       if (cid == 0)
          return;
 
@@ -100,24 +105,42 @@ apple_glx_surface_fix_position(const struct apple_glx_surface *s, CGLContextObj 
    }
 }
 
+void
+apple_glx_surface_update_context(const struct apple_glx_surface *s, CGLContextObj context_obj, bool in_handler)
+{
+   void *token = apple_glx_surface_mask_begin();
+
+   xp_update_gl_context(context_obj);
+   apple_glx_surface_mask_end(s->uid, token, in_handler);
+
+   /* Mask the layer before the flush in apple_glx_surface_fix_position() shows the frame. */
+   apple_glx_surface_fix_position(s, context_obj);
+}
+
 static bool
 surface_make_current(struct apple_glx_context *ac,
                      struct apple_glx_drawable *d)
 {
    struct apple_glx_surface *s = &d->types.surface;
    xp_error error;
+   void *token;
 
    assert(APPLE_GLX_DRAWABLE_SURFACE == d->type);
 
    apple_glx_log_debug("%s: ac->context_obj %p s->surface_id %u",
                        __func__, (void *) ac->context_obj, s->surface_id);
 
+   token = apple_glx_surface_mask_begin();
    error = xp_attach_gl_context(ac->context_obj, s->surface_id);
+   apple_glx_surface_mask_end(s->uid, token, false);
 
    if (error) {
       fprintf(stderr, "error: xp_attach_gl_context returned: %d\n", error);
       return true;
    }
+
+   /* Each bind places the layer at the window bottom, and a child window can get no change notification after it. */
+   apple_glx_surface_fix_position(s, ac->context_obj);
 
 
    if (!ac->made_current) {
@@ -141,6 +164,8 @@ surface_destroy(Display * dpy, struct apple_glx_drawable *d)
    struct apple_glx_surface *s = &d->types.surface;
 
    apple_glx_log_debug("%s: s->surface_id %u", __func__, s->surface_id);
+
+   apple_glx_surface_mask_forget(s->uid);
 
    xp_error error = xp_destroy_surface(s->surface_id);
 
@@ -185,6 +210,8 @@ create_surface(Display * dpy, int screen, struct apple_glx_drawable *d)
 
    if (XAppleDRICreateSurface(dpy, screen, d->drawable, id, key, &s->uid)) {
       xp_error error;
+
+      apple_glx_surface_mask_register(s->uid);
 
       error = xp_import_surface(key, &s->surface_id);
 

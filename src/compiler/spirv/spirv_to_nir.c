@@ -35,6 +35,7 @@
 static const struct spirv_capabilities implemented_capabilities = {
    .AbortKHR = true,
    .Addresses = true,
+   .AsmINTEL = true,
    .AtomicFloat16AddEXT = true,
    .AtomicFloat32AddEXT = true,
    .AtomicFloat64AddEXT = true,
@@ -45,6 +46,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .AtomicStorage = true,
    .BFloat16CooperativeMatrixKHR = true,
    .BFloat16DotProductKHR = true,
+   .BFloat16MulAddQCOM = true,
    .BFloat16TypeKHR = true,
    .BitInstructions = true,
    .ClipDistance = true,
@@ -85,6 +87,7 @@ static const struct spirv_capabilities implemented_capabilities = {
    .Float64 = true,
    .FloatControls2 = true,
    .FMAKHR = true,
+   .FPFastMathModeINTEL = true,
    .FragmentBarycentricKHR = true,
    .FragmentDensityEXT = true,
    .FragmentFullyCoveredEXT = true,
@@ -3806,6 +3809,7 @@ vtn_handle_texture(struct vtn_builder *b, SpvOp opcode,
    case nir_texop_sparse_residency_intel:
    case nir_texop_sparse_residency_txf_intel:
    case nir_texop_txs_lod0_intel:
+   case nir_texop_count:
       vtn_fail("unexpected internal tex op");
       break;
    }
@@ -6353,8 +6357,8 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
       break;
 
    case SpvExecutionModeQuadDerivativesKHR:
-      vtn_assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
-      b->shader->info.fs.quad_derivatives = true;
+      if (b->shader->info.stage == MESA_SHADER_FRAGMENT)
+         b->shader->info.fs.quad_derivatives = true;
       break;
 
    case SpvExecutionModeCoalescingAMDX:
@@ -6591,6 +6595,11 @@ vtn_handle_variable_or_type_instruction(struct vtn_builder *b, SpvOp opcode,
        */
       return val->ext_handler == vtn_handle_non_semantic_instruction;
    }
+
+   case SpvOpAsmTargetINTEL:
+   case SpvOpAsmINTEL:
+      vtn_asm_handle_prepass_instruction(b, opcode, w, count);
+      break;
 
    default:
       return false; /* End of preamble */
@@ -7514,6 +7523,7 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
       break;
 
    case SpvOpFunctionCall:
+   case SpvOpAsmCallINTEL:
       vtn_handle_function_call(b, opcode, w, count);
       break;
 
@@ -7715,6 +7725,7 @@ vtn_handle_body_instruction(struct vtn_builder *b, SpvOp opcode,
    case SpvOpUSubSatINTEL:
    case SpvOpIMul32x16INTEL:
    case SpvOpUMul32x16INTEL:
+   case SpvOpBFloat16MulAddQCOM:
       vtn_handle_alu(b, opcode, w, count);
       break;
 

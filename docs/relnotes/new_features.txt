@@ -4,6 +4,8 @@ VK_KHR_internally_synchronized_queues on pvr
 VK_KHR_maintenance6 on v3dv
 VK_EXT_host_image_copy on v3dv
 VK_KHR_extended_flags on panvk
+GL_EXT_memory_object on asahi
+GL_EXT_memory_object_fd on asahi
 GL_EXT_semaphore on asahi
 GL_EXT_semaphore_fd on asahi
 cl_khr_semaphore on asahi
@@ -53,3 +55,20 @@ cl_khr_external_memory_opaque_fd on freedreno
 GL_EXT_YUV_target on panfrost/v9+
 cl_ext_buffer_device_address on asahi
 VK_EXT_shader_early_and_late_fragment_tests on RADV
+VK_EXT_memory_budget on pvr
+Advertise Mali G710 GPU support on Panfrost
+VK_EXT_external_semaphore_drm_syncobj on RADV
+VK_EXT_external_semaphore_drm_syncobj on NVK
+VK_EXT_external_semaphore_drm_syncobj on ANV
+VK_EXT_external_semaphore_drm_syncobj on hasvk
+VK_EXT_external_semaphore_drm_syncobj on panvk
+VK_EXT_device_address_binding_report on pvr
+GL_ARB_texture_gather on etnaviv/HALTI5
+VK_EXT_image_tiling_control on RADV
+GL_ARB_vertex_array_bgra on etnaviv/HALTI0
+GL_EXT_vertex_array_bgra on etnaviv/HALTI0
+VK_KHR_depth_clamp_zero_one on pvr
+depthClamp on pvr
+VK_EXT_depth_clamp_control on pvr
+SPV_KHR_float_controls2 on rusticl
+SPV_INTEL_fp_fast_math_mode on rusticl

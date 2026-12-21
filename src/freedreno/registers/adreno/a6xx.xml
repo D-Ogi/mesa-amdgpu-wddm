@@ -765,6 +765,9 @@ by a particular renderpass/blit.
 	<reg64 offset="0x0550" name="RBBM_PIPESTAT_CPRIMITIVES" variants="A6XX-A7XX"/>
 	<reg64 offset="0x0552" name="RBBM_PIPESTAT_PSINVOCATIONS" variants="A6XX-A7XX"/>
 	<reg64 offset="0x0554" name="RBBM_PIPESTAT_CSINVOCATIONS" variants="A6XX-A7XX"/>
+	<reg64 offset="0x0556" name="RBBM_PIPESTAT_ASINVOCATIONS" variants="A7XX"/>
+	<reg64 offset="0x0558" name="RBBM_PIPESTAT_MSINVOCATIONS" variants="A7XX"/>
+	<reg64 offset="0x055a" name="RBBM_PIPESTAT_MSPRIMITIVES" variants="A7XX"/>
 
 	<reg64 offset="0x0380" name="RBBM_PIPESTAT_IAVERTICES" variants="A8XX-"/>
 	<reg64 offset="0x0382" name="RBBM_PIPESTAT_IAPRIMITIVES" variants="A8XX-"/>
@@ -3159,6 +3162,18 @@ by a particular renderpass/blit.
 	<reg32 offset="0x9236" name="VPC_REPLACE_MODE_CNTL" type="a6xx_vpc_replace_mode_cntl" variants="A6XX-A7XX" usage="cmd"/>
 	<reg32 offset="0x9310" name="VPC_REPLACE_MODE_CNTL" type="a6xx_vpc_replace_mode_cntl" variants="A8XX-" usage="cmd"/>
 
+	<bitset name="a7xx_vpc_pa_cntl" inline="yes">
+		<bitfield name="NUMTOTALPAVAR" low="0" high="7" type="uint"/>
+		<bitfield name="STARTVARYID4PA" low="8" high="15" type="uint"/>
+		<bitfield name="VPCPAFETCHEN" pos="16" type="boolean"/>
+	</bitset>
+
+	<reg32 offset="0x9237" name="VPC_PA_CNTL" type="a7xx_vpc_pa_cntl" variants="A7XX" usage="cmd"/>
+	<reg32 offset="0x9311" name="VPC_PA_CNTL" type="a7xx_vpc_pa_cntl" variants="A8XX-" usage="cmd"/>
+
+	<reg32 offset="0x923b" name="VPC_PA_BUFFER_STRIDE" type="uint" variants="A7XX" usage="cmd"/>
+	<reg32 offset="0x927b" name="VPC_PA_BUFFER_STRIDE" type="uint" variants="A8XX-" usage="cmd"/>
+
 	<reg32 offset="0x9300" name="VPC_ROTATION_CNTL" low="0" high="2" variants="A6XX-A7XX" usage="cmd"/>
 	<reg32 offset="0x9312" name="VPC_ROTATION_CNTL" low="0" high="2" variants="A8XX-" usage="cmd"/>
 
@@ -3252,11 +3267,17 @@ by a particular renderpass/blit.
 	<reg32 offset="0x9b09" name="PC_ATTR_BUF_GMEM_SIZE" variants="A7XX" type="uint" usage="cmd"/>
 	<reg32 offset="0x9b16" name="PC_ATTR_BUF_GMEM_SIZE" variants="A8XX-" type="uint" usage="cmd"/>
 
+	<bitset name="a7xx_pc_pa_cntl" inline="yes">
+		<bitfield name="MESH_PRIMIDEN" pos="0" type="boolean"/>
+	</bitset>
+	<reg32 offset="0x9b0a" name="PC_PA_CNTL" variants="A7XX" type="a7xx_pc_pa_cntl" usage="cmd"/>
+	<reg32 offset="0x9b07" name="PC_PA_CNTL" variants="A8XX-" type="a7xx_pc_pa_cntl" usage="cmd"/>
+
 	<reg32 offset="0x9b17" name="PC_POS_BUF_GMEM_SIZE" variants="A8XX-" type="uint" usage="cmd"/>
 	<reg32 offset="0x9b18" name="PC_BV_POS_BUF_GMEM_SIZE" variants="A8XX-" type="uint" usage="cmd"/>
 
-	<reg32 offset="0x930a" name="VPC_UNKNOWN_CNTL" variants="A7XX" usage="draw"/>
-	<reg32 offset="0x9313" name="VPC_UNKNOWN_CNTL" variants="A8XX-" usage="draw"/>
+	<reg32 offset="0x930a" name="VPC_MESH_CNTL" type="a7xx_pc_mesh_cntl" variants="A7XX" usage="draw"/>
+	<reg32 offset="0x9313" name="VPC_MESH_CNTL" type="a7xx_pc_mesh_cntl" variants="A8XX-" usage="draw"/>
 
 	<reg32 offset="0x9e17" name="PC_UNKNOWN_9E17" variants="A8XX-" usage="draw"/>
 
@@ -4663,12 +4684,16 @@ by a particular renderpass/blit.
 		<bitfield name="PRIMITIVE_FSR_ENABLE" pos="3" type="boolean"/>
 	</reg32>
 
-	<reg32 offset="0xa9ae" name="SP_PS_CNTL_1" variants="A7XX-" usage="draw">
+	<bitset name="a7xx_sp_ps_cntl_1" inline="yes">
 		<bitfield name="SYSVAL_REGS_COUNT" low="0" high="7" type="uint"/>
 		<bitfield name="DEFER_WAVE_ALLOC_DIS" pos="8" type="boolean"/>
 		<bitfield name="EVICT_BUF_MODE" low="9" high="10"/>
-		<bitfield name="WAVE_PAIR_MODE" low="11" high="12"/>
 		<bitfield name="NUM_TOTAL_VAR" low="13" high="20"/>
+	</bitset>
+
+	<reg32 offset="0xa9ae" name="SP_PS_CNTL_1" variants="A7XX" type="a7xx_sp_ps_cntl_1" usage="draw"/>
+	<reg32 offset="0xa9ae" name="SP_PS_CNTL_1" variants="A8XX-" type="a7xx_sp_ps_cntl_1" usage="draw">
+		<bitfield name="WAVE_PAIR_MODE" low="11" high="12" type="a8xx_wave_pair_mode"/>
 	</reg32>
 
 	<reg32 offset="0xb820" name="HLSQ_LOAD_STATE_GEOM_CMD"/>
@@ -4739,13 +4764,7 @@ by a particular renderpass/blit.
 	<reg32 offset="0xa9cd" name="SP_CS_CONST_CONFIG" type="a6xx_xs_const_config" variants="A7XX-" usage="compute"/>
 
 	<!-- TODO: what does KERNELDIM do exactly (blob sets it differently from turnip) -->
-	<reg32 offset="0xb990" name="SP_CS_NDRANGE_0" variants="A6XX" usage="compute">
-		<bitfield name="KERNELDIM" low="0" high="1" type="uint"/>
-		<!-- localsize is value minus one: -->
-		<bitfield name="LOCALSIZEX" low="2" high="11" type="uint"/>
-		<bitfield name="LOCALSIZEY" low="12" high="21" type="uint"/>
-		<bitfield name="LOCALSIZEZ" low="22" high="31" type="uint"/>
-	</reg32>
+	<reg32 offset="0xb990" name="SP_CS_NDRANGE_0" variants="A6XX" type="a6xx_sp_cs_ndrange_0" usage="compute"/>
 	<reg32 offset="0xb991" name="SP_CS_NDRANGE_1" variants="A6XX" usage="compute">
 		<bitfield name="GLOBALSIZE_X" low="0" high="31" type="uint"/>
 	</reg32>
@@ -4791,13 +4810,7 @@ by a particular renderpass/blit.
 	<reg32 offset="0xb99b" name="SP_CS_KERNEL_GROUP_Z" variants="A6XX" usage="compute"/>
 
 	<!-- TODO: what does KERNELDIM do exactly (blob sets it differently from turnip) -->
-	<reg32 offset="0xa9d4" name="SP_CS_NDRANGE_0" variants="A7XX-" usage="compute">
-		<bitfield name="KERNELDIM" low="0" high="1" type="uint"/>
-		<!-- localsize is value minus one: -->
-		<bitfield name="LOCALSIZEX" low="2" high="11" type="uint"/>
-		<bitfield name="LOCALSIZEY" low="12" high="21" type="uint"/>
-		<bitfield name="LOCALSIZEZ" low="22" high="31" type="uint"/>
-	</reg32>
+	<reg32 offset="0xa9d4" name="SP_CS_NDRANGE_0" variants="A7XX-" type="a6xx_sp_cs_ndrange_0" usage="compute"/>
 	<reg32 offset="0xa9d5" name="SP_CS_NDRANGE_1" variants="A7XX-" usage="compute">
 		<bitfield name="GLOBALSIZE_X" low="0" high="31" type="uint"/>
 	</reg32>

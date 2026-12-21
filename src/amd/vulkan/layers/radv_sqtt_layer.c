@@ -13,6 +13,7 @@
 #include "radv_pipeline_rt.h"
 #include "radv_queue.h"
 #include "radv_shader.h"
+#include "radv_shader_object.h"
 #include "vk_semaphore.h"
 
 #include "util/u_memory.h"
@@ -21,149 +22,6 @@
 #ifdef RADV_SUPPORT_RDP
 #include "ac_devdriver.h"
 #endif
-
-void
-radv_sqtt_emit_relocated_shaders(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeline *pipeline)
-{
-   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-   const struct radv_physical_device *pdev = radv_device_physical(device);
-   struct radv_sqtt_shaders_reloc *reloc = pipeline->sqtt_shaders_reloc;
-   struct radv_cmd_stream *cs = cmd_buffer->cs;
-
-   radv_foreach_stage (s, RADV_GRAPHICS_STAGE_BITS & ~VK_SHADER_STAGE_TASK_BIT_EXT) {
-      const struct radv_shader *shader = pipeline->base.shaders[s];
-
-      if (!shader)
-         continue;
-
-      /* Shaders are allocated in the 32-bit addr space and high bits are already configured. */
-      radeon_begin(cs);
-      if (pdev->info.gfx_level >= GFX12) {
-         gfx12_push_sh_reg(shader->regs.pgm_lo, reloc->va[s] >> 8);
-      } else {
-         radeon_set_sh_reg(shader->regs.pgm_lo, reloc->va[s] >> 8);
-      }
-      radeon_end();
-   }
-
-   struct radv_shader *task_shader = cmd_buffer->state.shaders[MESA_SHADER_TASK];
-   if (task_shader) {
-      struct radv_cmd_stream *ace_cs = cmd_buffer->gang.cs;
-      const uint64_t va = reloc->va[MESA_SHADER_TASK];
-
-      radeon_begin(ace_cs);
-      if (pdev->info.gfx_level >= GFX12) {
-         gfx12_push_sh_reg(task_shader->regs.pgm_lo, va >> 8);
-      } else {
-         radeon_set_sh_reg(task_shader->regs.pgm_lo, va >> 8);
-      }
-      radeon_end();
-   }
-}
-
-static uint64_t
-radv_sqtt_shader_get_va_reloc(struct radv_pipeline *pipeline, mesa_shader_stage stage)
-{
-   if (pipeline->type == RADV_PIPELINE_GRAPHICS) {
-      struct radv_graphics_pipeline *graphics_pipeline = radv_pipeline_to_graphics(pipeline);
-      struct radv_sqtt_shaders_reloc *reloc = graphics_pipeline->sqtt_shaders_reloc;
-      return reloc->va[stage];
-   }
-
-   return radv_shader_get_va(pipeline->shaders[stage]);
-}
-
-static VkResult
-radv_sqtt_reloc_graphics_shaders(struct radv_device *device, struct radv_graphics_pipeline *pipeline)
-{
-   struct radv_shader_dma_submission *submission = NULL;
-   struct radv_sqtt_shaders_reloc *reloc;
-   uint32_t code_size = 0;
-   VkResult result;
-
-   reloc = calloc(1, sizeof(*reloc));
-   if (!reloc)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-   /* Compute the total code size. */
-   for (int i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
-      const struct radv_shader *shader = pipeline->base.shaders[i];
-      if (!shader)
-         continue;
-
-      code_size += align(shader->code_size, RADV_SHADER_ALLOC_ALIGNMENT);
-   }
-
-   /* Allocate memory for all shader binaries. */
-   reloc->alloc = radv_alloc_shader_memory(device, code_size, false, pipeline);
-   if (!reloc->alloc) {
-      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      goto fail;
-   }
-
-   reloc->bo = reloc->alloc->arena->bo;
-
-   /* Relocate shader binaries to be contiguous in memory as requested by RGP. */
-   uint64_t slab_va = radv_buffer_get_va(reloc->bo) + reloc->alloc->offset;
-   char *slab_ptr = reloc->alloc->arena->ptr + reloc->alloc->offset;
-   uint64_t offset = 0;
-
-   if (device->shader_use_invisible_vram) {
-      submission = radv_shader_dma_get_submission(device, reloc->bo, slab_va, code_size);
-      if (!submission) {
-         result = VK_ERROR_UNKNOWN;
-         goto fail;
-      }
-   }
-
-   for (int i = 0; i < MESA_VULKAN_SHADER_STAGES; ++i) {
-      const struct radv_shader *shader = pipeline->base.shaders[i];
-      void *dest_ptr;
-      if (!shader)
-         continue;
-
-      reloc->va[i] = slab_va + offset;
-
-      if (device->shader_use_invisible_vram)
-         dest_ptr = submission->ptr + offset;
-      else
-         dest_ptr = slab_ptr + offset;
-
-      radv_shader_get_code(device, shader, dest_ptr);
-
-      offset += align(shader->code_size, RADV_SHADER_ALLOC_ALIGNMENT);
-   }
-
-   if (device->shader_use_invisible_vram) {
-      uint64_t upload_seq = 0;
-
-      if (!radv_shader_dma_submit(device, submission, &upload_seq)) {
-         result = VK_ERROR_UNKNOWN;
-         goto fail;
-      }
-
-      for (int i = 0; i < MESA_VULKAN_SHADER_STAGES; ++i) {
-         struct radv_shader *shader = pipeline->base.shaders[i];
-
-         if (!shader)
-            continue;
-
-         shader->upload_seq = upload_seq;
-      }
-
-      if (pipeline->base.gs_copy_shader)
-         pipeline->base.gs_copy_shader->upload_seq = upload_seq;
-   }
-
-   pipeline->sqtt_shaders_reloc = reloc;
-
-   return VK_SUCCESS;
-
-fail:
-   radv_free_shader_memory(device, reloc->alloc);
-   free(reloc);
-   return result;
-}
 
 static void
 radv_write_begin_general_api_marker(struct radv_cmd_buffer *cmd_buffer, enum rgp_sqtt_marker_general_api_type api_type)
@@ -278,6 +136,8 @@ radv_describe_begin_cmd_buffer(struct radv_cmd_buffer *cmd_buffer)
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    uint64_t device_id = (uintptr_t)device;
    struct rgp_sqtt_marker_cb_start marker = {0};
+
+   cmd_buffer->sqtt_gfx_api_hash = 0;
 
    if (likely(!device->sqtt.bo))
       return;
@@ -508,8 +368,8 @@ radv_describe_end_accel_struct_build(struct radv_cmd_buffer *cmd_buffer)
 }
 
 static void
-radv_describe_pipeline_bind(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint pipelineBindPoint,
-                            struct radv_pipeline *pipeline)
+radv_write_bind_pipeline_marker(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint bind_point,
+                                uint64_t api_pso_hash, enum radv_sqtt_userdata_flags flags)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct rgp_sqtt_marker_pipeline_bind marker = {0};
@@ -519,19 +379,25 @@ radv_describe_pipeline_bind(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPo
 
    marker.identifier = RGP_SQTT_MARKER_IDENTIFIER_BIND_PIPELINE;
    marker.cb_id = cmd_buffer->sqtt_cb_id;
-   marker.bind_point = pipelineBindPoint;
-   marker.api_pso_hash[0] = pipeline->pipeline_hash;
-   marker.api_pso_hash[1] = pipeline->pipeline_hash >> 32;
+   marker.bind_point = bind_point;
+   marker.api_pso_hash[0] = api_pso_hash;
+   marker.api_pso_hash[1] = api_pso_hash >> 32;
 
-   radv_emit_sqtt_userdata(cmd_buffer, &marker, sizeof(marker) / 4, RADV_SQTT_USERDATA_MAIN_CS);
+   radv_emit_sqtt_userdata(cmd_buffer, &marker, sizeof(marker) / 4, flags);
+}
+
+static void
+radv_describe_pipeline_bind(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint pipelineBindPoint,
+                            struct radv_pipeline *pipeline)
+{
+   radv_write_bind_pipeline_marker(cmd_buffer, pipelineBindPoint, pipeline->pipeline_hash, RADV_SQTT_USERDATA_MAIN_CS);
 
    if (pipeline->type == RADV_PIPELINE_GRAPHICS) {
       const struct radv_graphics_pipeline *graphics_pipeline = radv_pipeline_to_graphics(pipeline);
 
       if (radv_pipeline_has_stage(graphics_pipeline, MESA_SHADER_TASK)) {
-         marker.bind_point = VK_PIPELINE_BIND_POINT_COMPUTE;
-
-         radv_emit_sqtt_userdata(cmd_buffer, &marker, sizeof(marker) / 4, RADV_SQTT_USERDATA_GANG_CS);
+         radv_write_bind_pipeline_marker(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline_hash,
+                                         RADV_SQTT_USERDATA_GANG_CS);
       }
    }
 }
@@ -835,9 +701,14 @@ sqtt_QueueSubmit2(VkQueue _queue, uint32_t submitCount, const VkSubmitInfo2 *pSu
          sqtt_submit.commandBufferInfoCount > 0 ? sqtt_submit.commandBufferInfoCount * 2 + 1 : 0;
       uint32_t cmdbuf_idx = 0;
 
-      new_cmdbufs = malloc(new_cmdbuf_count * sizeof(*new_cmdbufs));
-      if (!new_cmdbufs)
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      new_cmdbufs = NULL;
+      if (new_cmdbuf_count) {
+         new_cmdbufs = malloc(new_cmdbuf_count * sizeof(*new_cmdbufs));
+         if (!new_cmdbufs) {
+            result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            goto fail;
+         }
+      }
 
       /* Allocate timed cmdbuf. */
       const uint32_t num_timed_cmdbufs =
@@ -935,7 +806,8 @@ sqtt_QueueSubmit2(VkQueue _queue, uint32_t submitCount, const VkSubmitInfo2 *pSu
       sqtt_submit.commandBufferInfoCount = new_cmdbuf_count;
       sqtt_submit.pCommandBufferInfos = new_cmdbufs;
 
-      result = device->layer_dispatch.rgp.QueueSubmit2(_queue, 1, &sqtt_submit, _fence);
+      result = device->layer_dispatch.rgp.QueueSubmit2(_queue, 1, &sqtt_submit,
+                                                       i + 1 == submitCount ? _fence : VK_NULL_HANDLE);
       if (result != VK_SUCCESS)
          goto fail;
 
@@ -1013,6 +885,12 @@ sqtt_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSiz
 }
 
 VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdDrawIndirect2KHR(VkCommandBuffer commandBuffer, const VkDrawIndirect2InfoKHR *pInfo)
+{
+   EVENT_MARKER_ALIAS(DrawIndirect2KHR, DrawIndirect, commandBuffer, pInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 sqtt_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, uint32_t drawCount,
                             uint32_t stride)
 {
@@ -1020,10 +898,22 @@ sqtt_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDe
 }
 
 VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdDrawIndexedIndirect2KHR(VkCommandBuffer commandBuffer, const VkDrawIndirect2InfoKHR *pInfo)
+{
+   EVENT_MARKER_ALIAS(DrawIndexedIndirect2KHR, DrawIndexedIndirect, commandBuffer, pInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 sqtt_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkBuffer countBuffer,
                           VkDeviceSize countBufferOffset, uint32_t maxDrawCount, uint32_t stride)
 {
    EVENT_MARKER(DrawIndirectCount, commandBuffer, buffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdDrawIndirectCount2KHR(VkCommandBuffer commandBuffer, const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   EVENT_MARKER_ALIAS(DrawIndirectCount2KHR, DrawIndirectCount, commandBuffer, pInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1036,9 +926,34 @@ sqtt_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer,
 }
 
 VKAPI_ATTR void VKAPI_CALL
-sqtt_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y, uint32_t z)
+sqtt_CmdDrawIndexedIndirectCount2KHR(VkCommandBuffer commandBuffer, const VkDrawIndirectCount2InfoKHR *pInfo)
 {
-   EVENT_MARKER_ALIAS(DispatchBase, Dispatch, commandBuffer, 0, 0, 0, x, y, z);
+   EVENT_MARKER_ALIAS(DrawIndexedIndirectCount2KHR, DrawIndexedIndirectCount, commandBuffer, pInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t instanceCount, uint32_t firstInstance,
+                                 VkBuffer counterBuffer, VkDeviceSize counterBufferOffset, uint32_t counterOffset,
+                                 uint32_t vertexStride)
+{
+   EVENT_MARKER_ALIAS(DrawIndirectByteCountEXT, DrawIndirect, commandBuffer, instanceCount, firstInstance,
+                      counterBuffer, counterBufferOffset, counterOffset, vertexStride);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdDrawIndirectByteCount2EXT(VkCommandBuffer commandBuffer, uint32_t instanceCount, uint32_t firstInstance,
+                                  const VkBindTransformFeedbackBuffer2InfoEXT *pCounterInfo, uint32_t counterOffset,
+                                  uint32_t vertexStride)
+{
+   EVENT_MARKER_ALIAS(DrawIndirectByteCount2EXT, DrawIndirect, commandBuffer, instanceCount, firstInstance,
+                      pCounterInfo, counterOffset, vertexStride);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t base_x, uint32_t base_y, uint32_t base_z, uint32_t x,
+                     uint32_t y, uint32_t z)
+{
+   EVENT_MARKER_ALIAS(DispatchBase, Dispatch, commandBuffer, base_x, base_y, base_z, x, y, z);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1048,9 +963,21 @@ sqtt_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDevic
 }
 
 VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndirect2InfoKHR *pInfo)
+{
+   EVENT_MARKER_ALIAS(DispatchIndirect2KHR, DispatchIndirect, commandBuffer, pInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 sqtt_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *pCopyBufferInfo)
 {
    EVENT_MARKER_ALIAS(CopyBuffer2, CopyBuffer, commandBuffer, pCopyBufferInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMemoryInfoKHR *pCopyMemoryInfo)
+{
+   EVENT_MARKER_ALIAS(CopyMemoryKHR, CopyBuffer, commandBuffer, pCopyMemoryInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1061,10 +988,24 @@ sqtt_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSi
 }
 
 VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdFillMemoryKHR(VkCommandBuffer commandBuffer, const VkDeviceAddressRangeKHR *pDstRange,
+                      VkAddressCommandFlagsKHR dstFlags, uint32_t data)
+{
+   EVENT_MARKER_ALIAS(FillMemoryKHR, FillBuffer, commandBuffer, pDstRange, dstFlags, data);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 sqtt_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset, VkDeviceSize dataSize,
                      const void *pData)
 {
    EVENT_MARKER(UpdateBuffer, commandBuffer, dstBuffer, dstOffset, dataSize, pData);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer, const VkDeviceAddressRangeKHR *pDstRange,
+                        VkAddressCommandFlagsKHR dstFlags, VkDeviceSize dataSize, const void *pData)
+{
+   EVENT_MARKER_ALIAS(UpdateMemoryKHR, UpdateBuffer, commandBuffer, pDstRange, dstFlags, dataSize, pData);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1080,9 +1021,21 @@ sqtt_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIm
 }
 
 VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+{
+   EVENT_MARKER_ALIAS(CopyMemoryToImageKHR, CopyBufferToImage, commandBuffer, pCopyMemoryInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 sqtt_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
 {
    EVENT_MARKER_ALIAS(CopyImageToBuffer2, CopyImageToBuffer, commandBuffer, pCopyImageToBufferInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+{
+   EVENT_MARKER_ALIAS(CopyImageToMemoryKHR, CopyImageToBuffer, commandBuffer, pCopyMemoryInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1145,6 +1098,15 @@ sqtt_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPoo
 {
    EVENT_MARKER(CopyQueryPoolResults, commandBuffer, queryPool, firstQuery, queryCount, dstBuffer, dstOffset, stride,
                 flags);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdCopyQueryPoolResultsToMemoryKHR(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery,
+                                        uint32_t queryCount, const VkStridedDeviceAddressRangeKHR *pDstRange,
+                                        VkAddressCommandFlagsKHR dstFlags, VkQueryResultFlags queryResultFlags)
+{
+   EVENT_MARKER_ALIAS(CopyQueryPoolResultsToMemoryKHR, CopyQueryPoolResults, commandBuffer, queryPool, firstQuery,
+                      queryCount, pDstRange, dstFlags, queryResultFlags);
 }
 
 #define EVENT_RT_MARKER(cmd_name, flags, ...) EVENT_MARKER_BASE(cmd_name, Dispatch, cmd_name | flags, __VA_ARGS__);
@@ -1216,12 +1178,24 @@ sqtt_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffer buffer,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer, const VkDrawIndirect2InfoKHR *pInfo)
+{
+   EVENT_MARKER_ALIAS(DrawMeshTasksIndirect2EXT, DrawMeshTasksIndirectEXT, commandBuffer, pInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 sqtt_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
                                       VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
                                       uint32_t stride)
 {
    EVENT_MARKER(DrawMeshTasksIndirectCountEXT, commandBuffer, buffer, offset, countBuffer, countBufferOffset,
                 maxDrawCount, stride);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdDrawMeshTasksIndirectCount2EXT(VkCommandBuffer commandBuffer, const VkDrawIndirectCount2InfoKHR *pInfo)
+{
+   EVENT_MARKER_ALIAS(DrawMeshTasksIndirectCount2EXT, DrawMeshTasksIndirectCountEXT, commandBuffer, pInfo);
 }
 
 #undef EVENT_RT_MARKER_ALIAS
@@ -1247,6 +1221,9 @@ sqtt_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipeline
 
    API_MARKER(BindPipeline, commandBuffer, pipelineBindPoint, _pipeline);
 
+   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      cmd_buffer->sqtt_gfx_api_hash = 0;
+
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
       /* RGP seems to expect a compute bind point to detect and report RT pipelines, which makes
        * sense somehow given that RT shaders are compiled to an unified compute shader.
@@ -1258,19 +1235,22 @@ sqtt_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipeline
 }
 
 VKAPI_ATTR void VKAPI_CALL
-sqtt_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
-                           VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
-                           const VkDescriptorSet *pDescriptorSets, uint32_t dynamicOffsetCount,
-                           const uint32_t *pDynamicOffsets)
+sqtt_CmdBindDescriptorSets2(VkCommandBuffer commandBuffer, const VkBindDescriptorSetsInfo *pBindDescriptorSetsInfo)
 {
-   API_MARKER(BindDescriptorSets, commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount,
-              pDescriptorSets, dynamicOffsetCount, pDynamicOffsets);
+   API_MARKER_ALIAS(BindDescriptorSets2, BindDescriptorSets, commandBuffer, pBindDescriptorSetsInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-sqtt_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType)
+sqtt_CmdBindIndexBuffer2(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
+                         VkIndexType indexType)
 {
-   API_MARKER(BindIndexBuffer, commandBuffer, buffer, offset, indexType);
+   API_MARKER_ALIAS(BindIndexBuffer2, BindIndexBuffer, commandBuffer, buffer, offset, size, indexType);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer, const VkBindIndexBuffer3InfoKHR *pInfo)
+{
+   API_MARKER_ALIAS(BindIndexBuffer3KHR, BindIndexBuffer, commandBuffer, pInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1283,15 +1263,23 @@ sqtt_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
 }
 
 VKAPI_ATTR void VKAPI_CALL
-sqtt_CmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, VkQueryControlFlags flags)
+sqtt_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+                              const VkBindVertexBuffer3InfoKHR *pBindingInfos)
 {
-   API_MARKER(BeginQuery, commandBuffer, queryPool, query, flags);
+   API_MARKER_ALIAS(BindVertexBuffers3KHR, BindVertexBuffers, commandBuffer, firstBinding, bindingCount, pBindingInfos);
 }
 
 VKAPI_ATTR void VKAPI_CALL
-sqtt_CmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query)
+sqtt_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query,
+                             VkQueryControlFlags flags, uint32_t index)
 {
-   API_MARKER(EndQuery, commandBuffer, queryPool, query);
+   API_MARKER_ALIAS(BeginQueryIndexedEXT, BeginQuery, commandBuffer, queryPool, query, flags, index);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, uint32_t index)
+{
+   API_MARKER_ALIAS(EndQueryIndexedEXT, EndQuery, commandBuffer, queryPool, query, index);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1302,10 +1290,9 @@ sqtt_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 sta
 }
 
 VKAPI_ATTR void VKAPI_CALL
-sqtt_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags,
-                      uint32_t offset, uint32_t size, const void *pValues)
+sqtt_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *pPushConstantsInfo)
 {
-   API_MARKER(PushConstants, commandBuffer, layout, stageFlags, offset, size, pValues);
+   API_MARKER_ALIAS(PushConstants2, PushConstants, commandBuffer, pPushConstantsInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1315,9 +1302,9 @@ sqtt_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRe
 }
 
 VKAPI_ATTR void VKAPI_CALL
-sqtt_CmdEndRendering(VkCommandBuffer commandBuffer)
+sqtt_CmdEndRendering2KHR(VkCommandBuffer commandBuffer, const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
-   API_MARKER_ALIAS(EndRendering, EndRenderPass, commandBuffer);
+   API_MARKER_ALIAS(EndRendering2KHR, EndRenderPass, commandBuffer, pRenderingEndInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1356,10 +1343,9 @@ sqtt_CmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth)
 }
 
 VKAPI_ATTR void VKAPI_CALL
-sqtt_CmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor, float depthBiasClamp,
-                     float depthBiasSlopeFactor)
+sqtt_CmdSetDepthBias2EXT(VkCommandBuffer commandBuffer, const VkDepthBiasInfoEXT *pDepthBiasInfo)
 {
-   API_MARKER(SetDepthBias, commandBuffer, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
+   API_MARKER_ALIAS(SetDepthBias2EXT, SetDepthBias, commandBuffer, pDepthBiasInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1496,7 +1482,7 @@ radv_get_rgp_shader_stage(struct radv_shader *shader)
    }
 }
 
-static void
+static VkResult
 radv_fill_code_object_record(struct radv_device *device, struct rgp_shader_data *shader_data,
                              struct radv_shader *shader, uint64_t va)
 {
@@ -1508,7 +1494,11 @@ radv_fill_code_object_record(struct radv_device *device, struct rgp_shader_data 
    shader_data->hash[1] = (uint64_t)(uintptr_t)shader >> 32;
    shader_data->code_size =
       shader->exec_size; /* Only include executable size so RGP doesn't try to disassemble constant data. */
+
    shader_data->code = malloc(shader->code_size);
+   if (!shader_data->code)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
    radv_shader_get_code(device, shader, shader_data->code);
    shader_data->vgpr_count = shader->config.num_vgprs;
    shader_data->sgpr_count = shader->config.num_sgprs;
@@ -1519,43 +1509,87 @@ radv_fill_code_object_record(struct radv_device *device, struct rgp_shader_data 
    shader_data->elf_symbol_offset = 0;
    shader_data->hw_stage = radv_get_rgp_shader_stage(shader);
    shader_data->is_combined = false;
+
+   return VK_SUCCESS;
 }
 
 static VkResult
-radv_add_code_object(struct radv_device *device, struct radv_pipeline *pipeline)
+radv_register_shader(struct radv_device *device, struct radv_shader *shader)
 {
-   struct ac_sqtt *sqtt = &device->sqtt;
-   struct rgp_code_object *code_object = &sqtt->rgp_code_object;
+   struct rgp_code_object *code_object = &device->sqtt.rgp_code_object;
+   const uint64_t hash = (uint64_t)(uintptr_t)shader;
    struct rgp_code_object_record *record;
+   VkResult result;
 
-   record = malloc(sizeof(struct rgp_code_object_record));
+   record = calloc(1, sizeof(struct rgp_code_object_record));
    if (!record)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   record->shader_stages_mask = 0;
-   record->num_shaders_combined = 0;
-   record->pipeline_hash[0] = pipeline->pipeline_hash;
-   record->pipeline_hash[1] = pipeline->pipeline_hash;
-   record->is_rt = false;
-
-   for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
-      struct radv_shader *shader = pipeline->shaders[i];
-
-      if (!shader)
-         continue;
-
-      radv_fill_code_object_record(device, &record->shader_data[i], shader, radv_sqtt_shader_get_va_reloc(pipeline, i));
-
-      record->shader_stages_mask |= (1 << i);
-      record->num_shaders_combined++;
+   result = radv_fill_code_object_record(device, &record->shader_data[shader->info.stage], shader, shader->va);
+   if (result != VK_SUCCESS) {
+      free(record);
+      return result;
    }
+
+   record->shader_stages_mask = 1 << shader->info.stage;
+   record->num_shaders_combined = 1;
+   record->pipeline_hash[0] = hash;
+   record->pipeline_hash[1] = hash;
 
    simple_mtx_lock(&code_object->lock);
    list_addtail(&record->list, &code_object->record);
    code_object->record_count++;
    simple_mtx_unlock(&code_object->lock);
 
+   if (!ac_sqtt_add_code_object_loader_event(&device->sqtt, hash, shader->va))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
    return VK_SUCCESS;
+}
+
+/* Correlate a code object with an API PSO hash, only once. */
+static void
+radv_add_correlation(struct radv_device *device, uint64_t api_hash, const void *code_object)
+{
+   struct set *code_objects;
+   bool found = true;
+
+   simple_mtx_lock(&device->sqtt_correlations_mtx);
+   code_objects = _mesa_hash_table_u64_search(device->sqtt_correlations, api_hash);
+   if (!code_objects) {
+      code_objects = _mesa_pointer_set_create(device->sqtt_correlations);
+      _mesa_hash_table_u64_insert(device->sqtt_correlations, api_hash, code_objects);
+   }
+   _mesa_set_search_or_add(code_objects, code_object, &found);
+   simple_mtx_unlock(&device->sqtt_correlations_mtx);
+
+   if (!found)
+      ac_sqtt_add_pso_correlation(&device->sqtt, (uintptr_t)code_object, api_hash);
+}
+
+static void
+radv_remove_correlations_locked(struct radv_device *device, uint64_t api_hash)
+{
+   struct rgp_pso_correlation *pso_correlation = &device->sqtt.rgp_pso_correlation;
+   struct set *code_objects;
+
+   simple_mtx_assert_locked(&device->sqtt_correlations_mtx);
+
+   code_objects = _mesa_hash_table_u64_search(device->sqtt_correlations, api_hash);
+   if (code_objects) {
+      _mesa_hash_table_u64_remove(device->sqtt_correlations, api_hash);
+      _mesa_set_destroy(code_objects, NULL);
+   }
+
+   simple_mtx_lock(&pso_correlation->lock);
+   list_for_each_entry_safe (struct rgp_pso_correlation_record, record, &pso_correlation->record, list) {
+      if (record->api_pso_hash == api_hash) {
+         pso_correlation->record_count--;
+         list_del(&record->list);
+         free(record);
+      }
+   }
+   simple_mtx_unlock(&pso_correlation->lock);
 }
 
 static VkResult
@@ -1563,6 +1597,8 @@ radv_add_rt_record(struct radv_device *device, struct rgp_code_object *code_obje
                    struct radv_ray_tracing_pipeline *pipeline, struct radv_shader *shader, uint32_t stack_size,
                    uint32_t index, uint64_t hash)
 {
+   VkResult result;
+
    struct rgp_code_object_record *record = malloc(sizeof(struct rgp_code_object_record));
    if (!record)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1574,7 +1610,12 @@ radv_add_rt_record(struct radv_device *device, struct rgp_code_object *code_obje
    record->pipeline_hash[0] = hash;
    record->pipeline_hash[1] = hash;
 
-   radv_fill_code_object_record(device, shader_data, shader, shader->va);
+   result = radv_fill_code_object_record(device, shader_data, shader, shader->va);
+   if (result != VK_SUCCESS) {
+      free(record);
+      return result;
+   }
+
    shader_data->rt_stack_size = stack_size;
    shader_data->is_rt_traversal = false;
 
@@ -1692,32 +1733,28 @@ radv_register_rt_pipeline(struct radv_device *device, struct radv_ray_tracing_pi
 static VkResult
 radv_register_pipeline(struct radv_device *device, struct radv_pipeline *pipeline)
 {
-   bool result;
-   uint64_t base_va = ~0;
+   VkResult result;
 
-   result = ac_sqtt_add_pso_correlation(&device->sqtt, pipeline->pipeline_hash, pipeline->pipeline_hash);
-   if (!result)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-   /* Find the lowest shader BO VA. */
    for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
       struct radv_shader *shader = pipeline->shaders[i];
-      uint64_t va;
 
       if (!shader)
          continue;
 
-      va = radv_sqtt_shader_get_va_reloc(pipeline, i);
-      base_va = MIN2(base_va, va);
+      result = radv_register_shader(device, shader);
+      if (result != VK_SUCCESS)
+         return result;
+
+      radv_add_correlation(device, pipeline->pipeline_hash, shader);
    }
 
-   result = ac_sqtt_add_code_object_loader_event(&device->sqtt, pipeline->pipeline_hash, base_va);
-   if (!result)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (pipeline->gs_copy_shader) {
+      result = radv_register_shader(device, pipeline->gs_copy_shader);
+      if (result != VK_SUCCESS)
+         return result;
 
-   result = radv_add_code_object(device, pipeline);
-   if (result != VK_SUCCESS)
-      return result;
+      radv_add_correlation(device, pipeline->pipeline_hash, pipeline->gs_copy_shader);
+   }
 
    return VK_SUCCESS;
 }
@@ -1726,21 +1763,8 @@ static void
 radv_unregister_records(struct radv_device *device, uint64_t hash)
 {
    struct ac_sqtt *sqtt = &device->sqtt;
-   struct rgp_pso_correlation *pso_correlation = &sqtt->rgp_pso_correlation;
    struct rgp_loader_events *loader_events = &sqtt->rgp_loader_events;
    struct rgp_code_object *code_object = &sqtt->rgp_code_object;
-
-   /* Destroy the PSO correlation record. */
-   simple_mtx_lock(&pso_correlation->lock);
-   list_for_each_entry_safe (struct rgp_pso_correlation_record, record, &pso_correlation->record, list) {
-      if (record->pipeline_hash[0] == hash) {
-         pso_correlation->record_count--;
-         list_del(&record->list);
-         free(record);
-         break;
-      }
-   }
-   simple_mtx_unlock(&pso_correlation->lock);
 
    /* Destroy the code object loader record. */
    simple_mtx_lock(&loader_events->lock);
@@ -1791,10 +1815,6 @@ sqtt_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache, ui
       const VkPipelineCreateFlagBits2 create_flags = vk_graphics_pipeline_create_flags(&pCreateInfos[i]);
       if (create_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)
          continue;
-
-      result = radv_sqtt_reloc_graphics_shaders(device, radv_pipeline_to_graphics(pipeline));
-      if (result != VK_SUCCESS)
-         goto fail;
 
       result = radv_register_pipeline(device, pipeline);
       if (result != VK_SUCCESS)
@@ -1884,6 +1904,14 @@ fail:
    return result;
 }
 
+static void
+radv_remove_correlations(struct radv_device *device, uint64_t api_hash)
+{
+   simple_mtx_lock(&device->sqtt_correlations_mtx);
+   radv_remove_correlations_locked(device, api_hash);
+   simple_mtx_unlock(&device->sqtt_correlations_mtx);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 sqtt_DestroyPipeline(VkDevice _device, VkPipeline _pipeline, const VkAllocationCallbacks *pAllocator)
 {
@@ -1902,18 +1930,294 @@ sqtt_DestroyPipeline(VkDevice _device, VkPipeline _pipeline, const VkAllocationC
          compute_unique_rt_sha(pipeline->pipeline_hash, i, blake3);
          radv_unregister_records(device, *(uint64_t *)blake3);
       }
-   } else
-      radv_unregister_records(device, pipeline->pipeline_hash);
 
-   if (pipeline->type == RADV_PIPELINE_GRAPHICS) {
-      struct radv_graphics_pipeline *graphics_pipeline = radv_pipeline_to_graphics(pipeline);
-      struct radv_sqtt_shaders_reloc *reloc = graphics_pipeline->sqtt_shaders_reloc;
+      radv_remove_correlations(device, pipeline->pipeline_hash);
+   } else if (pipeline->type != RADV_PIPELINE_GRAPHICS_LIB) {
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         if (pipeline->shaders[i])
+            radv_unregister_records(device, (uintptr_t)pipeline->shaders[i]);
+      }
 
-      radv_free_shader_memory(device, reloc->alloc);
-      free(reloc);
+      if (pipeline->gs_copy_shader)
+         radv_unregister_records(device, (uintptr_t)pipeline->gs_copy_shader);
+
+      radv_remove_correlations(device, pipeline->pipeline_hash);
    }
 
    device->layer_dispatch.rgp.DestroyPipeline(_device, _pipeline, pAllocator);
+}
+
+static enum rgp_hardware_stages
+radv_get_rgp_shader_part_stage(const struct radv_shader_part *shader_part, mesa_shader_stage stage)
+{
+   if (stage == MESA_SHADER_FRAGMENT)
+      return RGP_HW_STAGE_PS;
+
+   assert(stage == MESA_SHADER_VERTEX);
+   if (shader_part->key.vs.as_ls)
+      return RGP_HW_STAGE_LS;
+   if (shader_part->key.vs.is_ngg)
+      return RGP_HW_STAGE_GS;
+   if (shader_part->key.vs.next_stage == MESA_SHADER_GEOMETRY)
+      return RGP_HW_STAGE_ES;
+   return RGP_HW_STAGE_VS;
+}
+
+VkResult
+radv_sqtt_register_shader_part(struct radv_device *device, struct radv_shader_part *shader_part,
+                               const struct radv_shader_part_binary *binary, unsigned wave_size,
+                               mesa_shader_stage stage)
+{
+   struct ac_sqtt *sqtt = &device->sqtt;
+   struct rgp_code_object *code_object = &sqtt->rgp_code_object;
+   const uint64_t hash = (uintptr_t)shader_part;
+
+   struct rgp_code_object_record *record = calloc(1, sizeof(*record));
+   if (!record)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   struct rgp_shader_data *shader_data = &record->shader_data[stage];
+   shader_data->code = mem_dup(binary->data, binary->code_size);
+   if (!shader_data->code) {
+      free(record);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   shader_data->hash[0] = hash;
+   shader_data->hash[1] = hash >> 32;
+   shader_data->code_size = binary->exec_size;
+   shader_data->vgpr_count = binary->num_vgprs;
+   shader_data->sgpr_count = binary->num_sgprs;
+   shader_data->wavefront_size = wave_size;
+   shader_data->base_address = shader_part->va & 0xffffffffffff;
+   shader_data->hw_stage = radv_get_rgp_shader_part_stage(shader_part, stage);
+
+   record->shader_stages_mask = 1 << stage;
+   record->num_shaders_combined = 1;
+   record->pipeline_hash[0] = hash;
+   record->pipeline_hash[1] = hash;
+
+   simple_mtx_lock(&code_object->lock);
+   list_addtail(&record->list, &code_object->record);
+   code_object->record_count++;
+   simple_mtx_unlock(&code_object->lock);
+
+   if (!ac_sqtt_add_code_object_loader_event(sqtt, hash, shader_part->va))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   return VK_SUCCESS;
+}
+
+void
+radv_sqtt_unregister_shader_part(struct radv_device *device, struct radv_shader_part *shader_part)
+{
+   radv_unregister_records(device, (uintptr_t)shader_part);
+}
+
+void
+radv_describe_bind_shader_part(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader_part *shader_part)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_graphics_pipeline *pipeline = cmd_buffer->state.graphics_pipeline;
+   const uint64_t api_hash = pipeline ? pipeline->base.pipeline_hash : cmd_buffer->sqtt_gfx_api_hash;
+
+   if (!api_hash)
+      return;
+
+   /* Correlate with the bound graphics pipeline or with the hash of bound graphics shader objects. */
+   radv_add_correlation(device, api_hash, shader_part);
+}
+
+static VkResult
+radv_register_shader_object(struct radv_device *device, struct radv_shader_object *shader_obj)
+{
+   VkResult result;
+
+   /* Main shader. */
+   if (shader_obj->shader) {
+      result = radv_register_shader(device, shader_obj->shader);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   /* Shader variants. */
+   if (shader_obj->as_ls.shader) {
+      result = radv_register_shader(device, shader_obj->as_ls.shader);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   if (shader_obj->as_es.shader) {
+      result = radv_register_shader(device, shader_obj->as_es.shader);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   if (shader_obj->gs.copy_shader) {
+      result = radv_register_shader(device, shader_obj->gs.copy_shader);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return VK_SUCCESS;
+}
+
+static void
+radv_unregister_shader(struct radv_device *device, const struct radv_shader *shader)
+{
+   if (!shader)
+      return;
+
+   /* API PSO hashes of bound shader objects are computed from the shader objects themselves, so
+    * all API PSO hashes this shader is correlated with can't be bound anymore.
+    */
+   simple_mtx_lock(&device->sqtt_correlations_mtx);
+   hash_table_u64_foreach (device->sqtt_correlations, entry) {
+      if (_mesa_set_search(entry.data, shader))
+         radv_remove_correlations_locked(device, entry.key);
+   }
+   simple_mtx_unlock(&device->sqtt_correlations_mtx);
+
+   radv_unregister_records(device, (uintptr_t)shader);
+}
+
+static void
+radv_unregister_shader_object(struct radv_device *device, struct radv_shader_object *shader_obj)
+{
+   radv_unregister_shader(device, shader_obj->shader);
+   radv_unregister_shader(device, shader_obj->as_ls.shader);
+   radv_unregister_shader(device, shader_obj->as_es.shader);
+   radv_unregister_shader(device, shader_obj->gs.copy_shader);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+sqtt_CreateShadersEXT(VkDevice _device, uint32_t createInfoCount, const VkShaderCreateInfoEXT *pCreateInfos,
+                      const VkAllocationCallbacks *pAllocator, VkShaderEXT *pShaders)
+{
+   VK_FROM_HANDLE(radv_device, device, _device);
+   VkResult result;
+
+   result = device->layer_dispatch.rgp.CreateShadersEXT(_device, createInfoCount, pCreateInfos, pAllocator, pShaders);
+   if (result != VK_SUCCESS)
+      return result;
+
+   for (uint32_t i = 0; i < createInfoCount; i++) {
+      VK_FROM_HANDLE(radv_shader_object, shader_obj, pShaders[i]);
+
+      if (!shader_obj)
+         continue;
+
+      result = radv_register_shader_object(device, shader_obj);
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
+
+   return VK_SUCCESS;
+
+fail:
+   for (uint32_t i = 0; i < createInfoCount; i++) {
+      sqtt_DestroyShaderEXT(_device, pShaders[i], pAllocator);
+      pShaders[i] = VK_NULL_HANDLE;
+   }
+   return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_DestroyShaderEXT(VkDevice _device, VkShaderEXT shader, const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(radv_device, device, _device);
+   VK_FROM_HANDLE(radv_shader_object, shader_obj, shader);
+
+   if (!shader)
+      return;
+
+   radv_unregister_shader_object(device, shader_obj);
+
+   device->layer_dispatch.rgp.DestroyShaderEXT(_device, shader, pAllocator);
+}
+
+static void
+radv_add_shader_obj_correlations(struct radv_device *device, uint64_t api_hash,
+                                 const struct radv_shader_object *shader_obj)
+{
+   if (shader_obj->shader)
+      radv_add_correlation(device, api_hash, shader_obj->shader);
+   if (shader_obj->as_ls.shader)
+      radv_add_correlation(device, api_hash, shader_obj->as_ls.shader);
+   if (shader_obj->as_es.shader)
+      radv_add_correlation(device, api_hash, shader_obj->as_es.shader);
+   if (shader_obj->gs.copy_shader)
+      radv_add_correlation(device, api_hash, shader_obj->gs.copy_shader);
+}
+
+static void
+radv_describe_shaders_bind(struct radv_cmd_buffer *cmd_buffer, uint32_t stageCount,
+                           const VkShaderStageFlagBits *pStages)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   VkShaderStageFlags stages = 0;
+   blake3_hash blake3;
+   blake3_hasher ctx;
+
+   for (uint32_t i = 0; i < stageCount; i++) {
+      stages |= pStages[i];
+   }
+
+   /* Compute a separate API PSO hash for compute and graphics that will be used to correlate with
+    * the registered shaders.
+    */
+   if (stages & VK_SHADER_STAGE_COMPUTE_BIT) {
+      struct radv_shader_object *shader_obj = cmd_buffer->state.shader_objs[MESA_SHADER_COMPUTE];
+
+      _mesa_blake3_init(&ctx);
+      if (shader_obj) {
+         const uint64_t shader_obj_hash = (uint64_t)(uintptr_t)shader_obj;
+         _mesa_blake3_update(&ctx, &shader_obj_hash, sizeof(shader_obj_hash));
+      }
+      _mesa_blake3_final(&ctx, blake3);
+
+      radv_write_bind_pipeline_marker(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, *(uint64_t *)blake3,
+                                      RADV_SQTT_USERDATA_MAIN_CS);
+
+      if (shader_obj)
+         radv_add_shader_obj_correlations(device, *(uint64_t *)blake3, shader_obj);
+   }
+
+   if (stages & RADV_GRAPHICS_STAGE_BITS) {
+      _mesa_blake3_init(&ctx);
+      radv_foreach_stage (s, RADV_GRAPHICS_STAGE_BITS) {
+         if (cmd_buffer->state.shader_objs[s]) {
+            const uint64_t shader_obj_hash = (uint64_t)(uintptr_t)cmd_buffer->state.shader_objs[s];
+            _mesa_blake3_update(&ctx, &shader_obj_hash, sizeof(shader_obj_hash));
+         }
+      }
+      _mesa_blake3_final(&ctx, blake3);
+
+      /* Store the hash of the bound graphics shader objects. */
+      cmd_buffer->sqtt_gfx_api_hash = *(uint64_t *)blake3;
+
+      radv_write_bind_pipeline_marker(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, *(uint64_t *)blake3,
+                                      RADV_SQTT_USERDATA_MAIN_CS);
+
+      /* VS prologs and PS epilogs are correlated when they are emitted. */
+      radv_foreach_stage (s, RADV_GRAPHICS_STAGE_BITS) {
+         if (cmd_buffer->state.shader_objs[s])
+            radv_add_shader_obj_correlations(device, *(uint64_t *)blake3, cmd_buffer->state.shader_objs[s]);
+      }
+
+      if (cmd_buffer->state.shader_objs[MESA_SHADER_TASK]) {
+         radv_write_bind_pipeline_marker(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, *(uint64_t *)blake3,
+                                         RADV_SQTT_USERDATA_GANG_CS);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+sqtt_CmdBindShadersEXT(VkCommandBuffer commandBuffer, uint32_t stageCount, const VkShaderStageFlagBits *pStages,
+                       const VkShaderEXT *pShaders)
+{
+   API_MARKER_ALIAS(BindShadersEXT, BindPipeline, commandBuffer, stageCount, pStages, pShaders);
+
+   radv_describe_shaders_bind(cmd_buffer, stageCount, pStages);
 }
 
 #undef API_MARKER

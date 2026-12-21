@@ -9,10 +9,7 @@
 #include <string.h>
 #include <errno.h>
 #include <assert.h>
-#include <xf86drm.h>
-#include <libsync.h>
 
-#include <dlfcn.h>
 #include "amdgpu.h"
 
 #include "amdgpu_virtio_private.h"
@@ -20,6 +17,14 @@
 
 #include "util/log.h"
 #include "util/u_math.h"
+#include "util/detect_os.h"
+
+#if !DETECT_OS_WINDOWS
+#include <xf86drm.h>
+#include <libsync.h>
+
+#include <dlfcn.h>
+#endif
 
 int
 amdvgpu_query_info(amdvgpu_device_handle dev, struct drm_amdgpu_info *info)
@@ -118,7 +123,7 @@ int amdvgpu_cs_ctx_create2(amdvgpu_device_handle dev, int32_t priority,
    simple_mtx_lock(&dev->contexts_mutex);
    if (!dev->allow_multiple_amdgpu_ctx && _mesa_hash_table_num_entries(&dev->contexts)) {
       assert(_mesa_hash_table_num_entries(&dev->contexts) == 1);
-      struct hash_entry *he = _mesa_hash_table_random_entry(&dev->contexts, NULL);
+      struct hash_entry *he = _mesa_hash_table_next_entry(&dev->contexts, NULL);
       struct amdvgpu_context *ctx = he->data;
       p_atomic_inc(&ctx->refcount);
       *ctx_virtio = (uint32_t)(uintptr_t)he->key;
@@ -167,16 +172,22 @@ unlock:
 
 int amdvgpu_cs_ctx_free(amdvgpu_device_handle dev, uint32_t ctx_id)
 {
+   simple_mtx_lock(&dev->contexts_mutex);
+
    struct hash_entry *he = _mesa_hash_table_search(&dev->contexts,
                                                    (void*)(uintptr_t)ctx_id);
 
-   if (!he)
+   if (!he) {
+      simple_mtx_unlock(&dev->contexts_mutex);
       return -1;
+   }
 
    if (!dev->allow_multiple_amdgpu_ctx) {
       struct amdvgpu_context *ctx = he->data;
-      if (p_atomic_dec_return(&ctx->refcount))
+      if (p_atomic_dec_return(&ctx->refcount)) {
+         simple_mtx_unlock(&dev->contexts_mutex);
          return 0;
+      }
    }
 
    struct amdgpu_ccmd_create_ctx_req req = {
@@ -192,8 +203,13 @@ int amdvgpu_cs_ctx_free(amdvgpu_device_handle dev, uint32_t ctx_id)
    struct amdgpu_ccmd_create_ctx_rsp *rsp;
    rsp = vdrm_alloc_rsp(dev->vdev, &req.hdr, sizeof(struct amdgpu_ccmd_create_ctx_rsp));
 
-   return vdrm_send_req_wrapper(dev, &req.hdr, &rsp->hdr, false);
+   int r = vdrm_send_req_wrapper(dev, &req.hdr, &rsp->hdr, false);
+
+   simple_mtx_unlock(&dev->contexts_mutex);
+
+   return r;
 }
+
 
 int
 amdvgpu_device_get_fd(amdvgpu_device_handle dev) {
@@ -311,11 +327,12 @@ amdvgpu_cs_submit_raw2(amdvgpu_device_handle dev, uint32_t ctx_id,
          }
 
 
-         *syncobjs = realloc(*syncobjs, (*count + new_syncobj_count) * sizeof(struct drm_virtgpu_execbuffer_syncobj));
-         if (*syncobjs == NULL) {
+         void *new_objs = realloc(*syncobjs, (*count + new_syncobj_count) * sizeof(struct drm_virtgpu_execbuffer_syncobj));
+         if (!new_objs) {
             ret = -ENOMEM;
             goto error;
          }
+         *syncobjs = new_objs;
 
          int start = *count;
          for (int j = 0; j < new_syncobj_count; j++) {
@@ -344,6 +361,13 @@ amdvgpu_cs_submit_raw2(amdvgpu_device_handle dev, uint32_t ctx_id,
          mesa_loge("Unhandled chunk_id: %d\n", cid);
          continue;
       }
+
+      /* Do not truncate the BO list if the maximum is reached. */
+      if (extra[extra_idx].size / 4 > UINT16_MAX) {
+         ret = -E2BIG;
+         goto error;
+      }
+
       descriptors[chunk_count].chunk_id = cid;
       descriptors[chunk_count].offset = offset;
       descriptors[chunk_count].length_dw = extra[extra_idx].size / 4;
@@ -413,8 +437,7 @@ amdvgpu_cs_submit_raw2(amdvgpu_device_handle dev, uint32_t ctx_id,
 
    if (ret == 0 && fence_fd_ptr) {
       /* Sync execution */
-      sync_wait(*fence_fd_ptr, -1);
-      close(*fence_fd_ptr);
+      vdrm_wait_fence(dev->vdev, *fence_fd_ptr);
       vdrm_host_sync(dev->vdev, &req->hdr);
    }
 
@@ -476,10 +499,11 @@ int amdvgpu_vm_reserve_vmid(amdvgpu_device_handle dev, int reserve) {
 
    uint8_t buf[req_len];
    struct amdgpu_ccmd_reserve_vmid_req *req = (void *)buf;
-   struct amdgpu_ccmd_rsp *rsp = vdrm_alloc_rsp(dev->vdev, &req->hdr, sizeof(struct amdgpu_ccmd_rsp));
 
    req->hdr = AMDGPU_CCMD(RESERVE_VMID, req_len);
    req->flags = reserve ? 0 : AMDGPU_CCMD_RESERVE_VMID_UNRESERVE;
+
+   struct amdgpu_ccmd_rsp *rsp = vdrm_alloc_rsp(dev->vdev, &req->hdr, sizeof(struct amdgpu_ccmd_rsp));
 
    return vdrm_send_req_wrapper(dev, &req->hdr, rsp, true);
 }
@@ -526,6 +550,19 @@ amdvgpu_va_range_alloc(amdvgpu_device_handle dev,
                                  va_base_alignment, va_base_required,
                                  va_base_allocated, va_range_handle,
                                  flags);
+}
+
+int
+amdvgpu_va_range_query(amdvgpu_device_handle dev,
+                       enum amdgpu_gpu_va_range va_range_type,
+                       uint64_t *start, uint64_t *end)
+{
+   if (va_range_type != amdgpu_gpu_va_range_general)
+      return -EINVAL;
+
+   *start = dev->dev_info.virtual_address_offset;
+   *end = dev->dev_info.virtual_address_max;
+   return 0;
 }
 
 bool amdvgpu_has_vm_always_valid(amdvgpu_device_handle dev)

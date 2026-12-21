@@ -4,35 +4,43 @@ PowerVR
 PowerVR is an open source Vulkan driver for Imagination Technologies PowerVR
 GPUs, starting with those based on the Rogue architecture.
 
-The driver is conformant to Vulkan 1.2 on `BXM-4-64
-<https://www.khronos.org/conformance/adopters/conformant-products/vulkan#submission_990>`__
-(36.52.104.182) and `BXS-4-64
-<https://www.khronos.org/conformance/adopters/conformant-products#submission_981>`__,
-but **not yet on other GPUs and Vulkan versions**, so it requires exporting
-``PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1`` to the environment for GPUs that aren't
-conformant to any Vulkan version before running any Vulkan content.
+Support for OpenGL ES is provided via Zink.
 
-The following hardware is currently in active development:
+Which GPUs are conformant to which APIs can be seen from the footnotes in the
+table below.
 
-========= =========== ============ ============== =======
-Product   Series      Architecture B.V.N.C        Vulkan
-========= =========== ============ ============== =======
-AXE-1-16M A-Series    Rogue        33.15.11.3     1.2
-AXM-8-256 A-Series    Volcanic     30.3.408.101   N/A
-BXM-4-64  B-Series    Rogue        36.52.104.182  1.2
-BXM-4-64  B-Series    Rogue        36.56.104.183  1.2
-BXM-8-256 B-Series    Volcanic     35.3.408.101   N/A
-BXS-4-64  B-Series    Rogue        36.53.104.796  1.2
-========= =========== ============ ============== =======
+.. note::
+   Support is considered experimental for GPUs that aren't conformant to any
+   Vulkan version and the driver refuses to load by default. Setting
+   ``PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1`` enables it. Experimental support
+   comes with no guarantees: it may be broken, may require a newer kernel
+   driver and/or firmware versions, and may be removed.
+
+The following hardware is supported and currently in active development:
+
+========= =========== ============ ============== ========= =========
+Product   Series      Architecture B.V.N.C        Vulkan    OpenGL ES
+========= =========== ============ ============== ========= =========
+AXE-1-16M A-Series    Rogue        33.15.11.3     1.2 [1]_  3.1
+AXM-8-256 A-Series    Volcanic     30.3.408.101   N/A       N/A
+BXM-4-64  B-Series    Rogue        36.52.104.182  1.2 [3]_  3.1
+BXM-4-64  B-Series    Rogue        36.56.104.183  1.2       3.1
+BXM-8-256 B-Series    Volcanic     35.3.408.101   N/A       N/A
+BXS-4-64  B-Series    Rogue        36.53.104.796  1.2 [2]_  3.1
+========= =========== ============ ============== ========= =========
+
+.. [1] `AXE-1-16M Vulkan 1.0 submission <https://www.khronos.org/conformance/adopters/conformant-products/vulkan#submission_767>`__
+.. [2] `BXS-4-64 Vulkan 1.2 submission <https://www.khronos.org/conformance/adopters/conformant-products/vulkan#submission_981>`__
+.. [3] `BXM-4-64 Vulkan 1.2 submission <https://www.khronos.org/conformance/adopters/conformant-products/vulkan#submission_990>`__
 
 The following hardware is partially supported and not currently
 under active development:
 
-========= =========== ============ ============== =======
-Product   Series      Architecture B.V.N.C        Vulkan
-========= =========== ============ ============== =======
-GX6250    Series 6XT  Rogue        4.40.2.51      1.2
-========= =========== ============ ============== =======
+========= =========== ============ ============== ======= =========
+Product   Series      Architecture B.V.N.C        Vulkan  OpenGL ES
+========= =========== ============ ============== ======= =========
+GX6250    Series 6XT  Rogue        4.40.2.51      1.2     3.1
+========= =========== ============ ============== ======= =========
 
 Various core-specific features and workarounds are likely to be unimplemented
 for this hardware. Some very simple Vulkan applications may run unhindered, but
@@ -67,8 +75,9 @@ necessary even for devices sharing the same product name.
 
 Hardware documentation can be found at: https://docs.imgtec.com/
 
-Note: GPUs prior to Series6 do not have the hardware capabilities required to
-support Vulkan and therefore cannot be supported by this driver.
+.. note::
+   GPUs prior to Series6 do not have the hardware capabilities required to
+   support Vulkan and therefore cannot be supported by this driver.
 
 Multi-Architecture support
 --------------------------

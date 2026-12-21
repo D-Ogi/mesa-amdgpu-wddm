@@ -24,7 +24,11 @@ ir3_parse_asm(struct ir3_compiler *c, struct ir3_kernel_info *info, FILE *in)
    v->compiler = c;
    v->const_state = rzalloc_size(v, sizeof(*v->const_state));
 
-   v->shader_options.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+   /* a3xx compute only works in four-quad mode, see
+    * ir3_nir_set_threadsize().
+    */
+   v->shader_options.real_wavesize =
+      c->gen == 3 ? IR3_DOUBLE_ONLY : IR3_SINGLE_OR_DOUBLE;
 
    if (c->gen >= 6)
       v->mergedregs = true;
@@ -33,6 +37,7 @@ ir3_parse_asm(struct ir3_compiler *c, struct ir3_kernel_info *info, FILE *in)
    shader->variant_count = 1;
 
    info->numwg = INVALID_REG;
+   info->wgid = INVALID_REG;
 
    for (int i = 0; i < MAX_BUFS; i++) {
       info->buf_addr_regs[i] = INVALID_REG;

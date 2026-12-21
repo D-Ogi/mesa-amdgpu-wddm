@@ -386,6 +386,10 @@ radv_register_queues(struct radv_device *device, struct ac_sqtt *sqtt)
    for (uint32_t i = 0; i < device->queue_count; i++) {
       struct radv_queue *queue = &device->queues[i];
 
+      /* An emulated queue shares the hardware queue of the real one. */
+      if (vk_queue_is_emulated(&queue->vk))
+         continue;
+
       if (queue->state.qf == RADV_QUEUE_GENERAL || queue->state.qf == RADV_QUEUE_COMPUTE)
          radv_register_queue(device, queue);
    }
@@ -425,6 +429,9 @@ radv_sqtt_init(struct radv_device *device)
 
    ac_sqtt_init(sqtt);
 
+   simple_mtx_init(&device->sqtt_correlations_mtx, mtx_plain);
+   device->sqtt_correlations = _mesa_hash_table_u64_create(NULL);
+
    radv_register_queues(device, sqtt);
 
    return true;
@@ -447,6 +454,9 @@ radv_sqtt_finish(struct radv_device *device)
    radv_sqtt_finish_queue_event(device);
 
    radv_unregister_queues(device, sqtt);
+
+   _mesa_hash_table_u64_destroy(device->sqtt_correlations);
+   simple_mtx_destroy(&device->sqtt_correlations_mtx);
 
    ac_sqtt_finish(sqtt);
 }

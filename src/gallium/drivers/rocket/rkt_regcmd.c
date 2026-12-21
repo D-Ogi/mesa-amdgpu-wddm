@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
+
+#include "util/macros.h"
+
 #include "rkt_regcmd.h"
 #include "rkt_ml.h"
 #include "rkt_registers.h"
@@ -29,9 +33,112 @@ emit(struct util_dynarray *regs, uint32_t reg, uint32_t value)
 #define EMIT(offset, value) emit(regs, offset, value);
 
 static void
-fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
-                  const struct rkt_operation *operation,
-                  struct util_dynarray *regs, unsigned task_num)
+emit_dpu_cube(struct util_dynarray *regs, uint32_t dst_addr,
+              unsigned surf_stride, unsigned width, unsigned height,
+              unsigned orig_channels, unsigned channels)
+{
+   EMIT(REG_DPU_DST_BASE_ADDR, dst_addr);
+   EMIT(REG_DPU_DST_SURF_STRIDE,
+        DPU_DST_SURF_STRIDE_DST_SURF_STRIDE(surf_stride));
+   EMIT(REG_DPU_DATA_CUBE_WIDTH, DPU_DATA_CUBE_WIDTH_WIDTH(width - 1));
+   EMIT(REG_DPU_DATA_CUBE_HEIGHT, DPU_DATA_CUBE_HEIGHT_HEIGHT(height - 1));
+   EMIT(REG_DPU_DATA_CUBE_NOTCH_ADDR, 0);
+   EMIT(REG_DPU_DATA_CUBE_CHANNEL,
+        DPU_DATA_CUBE_CHANNEL_ORIG_CHANNEL(orig_channels - 1) |
+           DPU_DATA_CUBE_CHANNEL_CHANNEL(channels - 1));
+}
+
+static void
+emit_wdma_size(struct util_dynarray *regs, unsigned width, unsigned height,
+               unsigned channels)
+{
+   EMIT(REG_DPU_WDMA_SIZE_0, DPU_WDMA_SIZE_0_CHANNEL_WDMA(channels - 1));
+   EMIT(REG_DPU_WDMA_SIZE_1, DPU_WDMA_SIZE_1_HEIGHT_WDMA(height - 1) |
+                                DPU_WDMA_SIZE_1_WIDTH_WDMA(width - 1));
+}
+
+static void
+emit_bn_bypass(struct util_dynarray *regs)
+{
+   EMIT(REG_DPU_BN_CFG,
+        DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_BYPASS(1) |
+           DPU_BN_CFG_BN_ALU_BYPASS(1) | DPU_BN_CFG_BN_BYPASS(1));
+   EMIT(REG_DPU_BN_ALU_CFG, 0);
+   EMIT(REG_DPU_BN_MUL_CFG, 0);
+   EMIT(REG_DPU_BN_RELUX_CMP_VALUE, 0);
+}
+
+static void
+emit_out_cvt(struct util_dynarray *regs, uint32_t offset, unsigned scale,
+             unsigned shift)
+{
+   EMIT(REG_DPU_OUT_CVT_OFFSET, offset);
+   EMIT(REG_DPU_OUT_CVT_SCALE, DPU_OUT_CVT_SCALE_OUT_CVT_SCALE(scale));
+   EMIT(REG_DPU_OUT_CVT_SHIFT, DPU_OUT_CVT_SHIFT_OUT_CVT_SHIFT(shift));
+}
+
+static void
+emit_surface_add_and_lut(struct util_dynarray *regs, unsigned surf_add)
+{
+   EMIT(REG_DPU_EW_OP_VALUE_0, 0);
+   EMIT(REG_DPU_EW_OP_VALUE_1, 0);
+   EMIT(REG_DPU_EW_OP_VALUE_2, 0);
+   EMIT(REG_DPU_EW_OP_VALUE_3, 0);
+   EMIT(REG_DPU_EW_OP_VALUE_4, 0);
+   EMIT(REG_DPU_EW_OP_VALUE_5, 0);
+   EMIT(REG_DPU_EW_OP_VALUE_6, 0);
+   EMIT(REG_DPU_EW_OP_VALUE_7, 0);
+   EMIT(REG_DPU_SURFACE_ADD, DPU_SURFACE_ADD_SURF_ADD(surf_add));
+   emit_raw(regs, DPU | 0x1, 0x40c4, 0);
+   EMIT(REG_DPU_LUT_ACCESS_CFG, 0);
+   EMIT(REG_DPU_LUT_ACCESS_DATA, 0);
+   EMIT(REG_DPU_LUT_CFG, 0);
+   EMIT(REG_DPU_LUT_INFO, 0);
+   EMIT(REG_DPU_LUT_LE_START, 0);
+   EMIT(REG_DPU_LUT_LE_END, 0);
+   EMIT(REG_DPU_LUT_LO_START, 0);
+   EMIT(REG_DPU_LUT_LO_END, 0);
+   EMIT(REG_DPU_LUT_LE_SLOPE_SCALE, 0);
+   EMIT(REG_DPU_LUT_LE_SLOPE_SHIFT, 0);
+   EMIT(REG_DPU_LUT_LO_SLOPE_SCALE, 0);
+   EMIT(REG_DPU_LUT_LO_SLOPE_SHIFT, 0);
+}
+
+static void
+emit_rdma_cube(struct util_dynarray *regs, unsigned width, unsigned height,
+               unsigned channels)
+{
+   EMIT(REG_DPU_RDMA_RDMA_DATA_CUBE_WIDTH,
+        DPU_RDMA_RDMA_DATA_CUBE_WIDTH_WIDTH(width - 1));
+   EMIT(REG_DPU_RDMA_RDMA_DATA_CUBE_HEIGHT,
+        DPU_RDMA_RDMA_DATA_CUBE_HEIGHT_HEIGHT(height - 1));
+   EMIT(REG_DPU_RDMA_RDMA_DATA_CUBE_CHANNEL,
+        DPU_RDMA_RDMA_DATA_CUBE_CHANNEL_CHANNEL(channels - 1));
+}
+
+static void
+emit_pc_tail(struct util_dynarray *regs, unsigned num_tasks,
+             uint32_t operation_enable)
+{
+   if (num_tasks == 1)
+      util_dynarray_append_typed(regs, uint64_t, 0x0);
+   else
+      EMIT(REG_PC_BASE_ADDRESS, 0);
+
+   EMIT(REG_PC_REGISTER_AMOUNTS, 0);
+
+   /* TRM: before op_en, 64'h0041_xxxx_xxxx_xxxx must be set. */
+   util_dynarray_append_typed(regs, uint64_t, 0x0041000000000000);
+
+   /* TRM: 64'h0081_0000_007f_0008 will set each block's op_en(CNA, CORE, ...,
+    * PPU_RDMA). */
+   emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE, operation_enable);
+}
+
+static void
+emit_convolution(struct rkt_ml_subgraph *subgraph,
+                 const struct rkt_operation *operation,
+                 struct util_dynarray *regs, unsigned task_num)
 {
    struct split_task *task =
       util_dynarray_element(&operation->tasks, struct split_task, task_num);
@@ -57,7 +164,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
               CNA_CONV_CON1_ARGB_IN(8);
    }
 
-   if (operation->depthwise)
+   if (operation->conv.depthwise)
       con1 |= CNA_CONV_CON1_CONV_MODE(3);
 
    EMIT(REG_CNA_CONV_CON1, con1);
@@ -103,7 +210,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
       unsigned scale = 16384;
       unsigned offset = 65408;
 
-      if (operation->addition_input || operation->add_tensor != -1) {
+      if (operation->conv.addition_input || operation->input2.index != -1) {
          truncate = 15;
          scale = 32388;
       }
@@ -135,7 +242,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    EMIT(REG_CNA_PAD_CON0, CNA_PAD_CON0_PAD_LEFT(task->pad_left) |
                              CNA_PAD_CON0_PAD_TOP(task->pad_top));
    EMIT(REG_CNA_FEATURE_DATA_ADDR,
-        rkt_get_tensor(subgraph, operation->input_index)->phys_addr +
+        rkt_get_tensor(subgraph, operation->input.index)->phys_addr +
            task->input_offset);
    EMIT(REG_CNA_FC_CON2, 0);
    EMIT(REG_CNA_DMA_CON0,
@@ -144,14 +251,14 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    EMIT(REG_CNA_DMA_CON2, CNA_DMA_CON2_SURF_STRIDE(task->input_surface_stride));
 
    EMIT(REG_CNA_FC_DATA_SIZE0,
-        CNA_FC_DATA_SIZE0_DMA_WIDTH(operation->input_width) |
+        CNA_FC_DATA_SIZE0_DMA_WIDTH(operation->input.width) |
            CNA_FC_DATA_SIZE0_DMA_HEIGHT(task->input_height));
 
    EMIT(REG_CNA_FC_DATA_SIZE1,
         CNA_FC_DATA_SIZE1_DMA_CHANNEL(task->input_channels));
    EMIT(REG_CNA_DCOMP_CTRL, 0);
    EMIT(REG_CNA_DCOMP_REGNUM, 0);
-   EMIT(REG_CNA_DCOMP_ADDR0, rkt_resource(operation->weights)->phys_addr);
+   EMIT(REG_CNA_DCOMP_ADDR0, rkt_resource(operation->conv.weights)->phys_addr);
    EMIT(REG_CNA_DCOMP_AMOUNT0, 0);
    EMIT(REG_CNA_DCOMP_AMOUNT1, 0);
    EMIT(REG_CNA_DCOMP_AMOUNT2, 0);
@@ -181,16 +288,16 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    else
       pad_con1 = task->input_zero_point - 0x80;
 
-   if (operation->addition_input || operation->add_tensor != -1)
+   if (operation->conv.addition_input || operation->input2.index != -1)
       pad_con1 = 0xffffff80;
 
-   if (operation->depthwise && task->input_zero_point == 0x8b)
+   if (operation->conv.depthwise && task->input_zero_point == 0x8b)
       pad_con1 = 0x0b0b;
 
    EMIT(REG_CNA_PAD_CON1, pad_con1);
 
    uint32_t misc_cfg = CORE_MISC_CFG_QD_EN(1);
-   if (operation->depthwise)
+   if (operation->conv.depthwise)
       misc_cfg |= CORE_MISC_CFG_DW_EN(1);
 
    EMIT(REG_CORE_MISC_CFG, misc_cfg);
@@ -200,30 +307,23 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    EMIT(REG_CORE_DATAOUT_SIZE_1,
         CORE_DATAOUT_SIZE_1_DATAOUT_CHANNEL(task->output_channels - 1));
    EMIT(REG_CORE_CLIP_TRUNCATE,
-        CORE_CLIP_TRUNCATE_CLIP_TRUNCATE(operation->truncate_bits));
+        CORE_CLIP_TRUNCATE_CLIP_TRUNCATE(operation->conv.truncate_bits));
    emit_raw(regs, CORE | 0x1, 0x3030, 0);
 
    uint32_t feat_mode_cfg =
       DPU_FEATURE_MODE_CFG_BURST_LEN(15) | DPU_FEATURE_MODE_CFG_OUTPUT_MODE(2);
-   if (operation->depthwise)
+   if (operation->conv.depthwise)
       feat_mode_cfg |= DPU_FEATURE_MODE_CFG_CONV_MODE(3);
 
    EMIT(REG_DPU_FEATURE_MODE_CFG, feat_mode_cfg);
    EMIT(REG_DPU_DATA_FORMAT, 0);
    EMIT(REG_DPU_OFFSET_PEND, 0);
-   EMIT(REG_DPU_DST_BASE_ADDR,
-        rkt_get_tensor(subgraph, operation->output_index)->phys_addr +
-           task->output_offset);
-   EMIT(REG_DPU_DST_SURF_STRIDE,
-        DPU_DST_SURF_STRIDE_DST_SURF_STRIDE(task->output_surface_stride));
-   EMIT(REG_DPU_DATA_CUBE_WIDTH,
-        DPU_DATA_CUBE_WIDTH_WIDTH(task->output_width - 1));
-   EMIT(REG_DPU_DATA_CUBE_HEIGHT,
-        DPU_DATA_CUBE_HEIGHT_HEIGHT(task->output_height - 1));
-   EMIT(REG_DPU_DATA_CUBE_NOTCH_ADDR, 0);
-   EMIT(REG_DPU_DATA_CUBE_CHANNEL,
-        DPU_DATA_CUBE_CHANNEL_ORIG_CHANNEL(task->output_channels_real - 1) |
-           DPU_DATA_CUBE_CHANNEL_CHANNEL(task->output_channels - 1));
+   uint32_t output_addr =
+      rkt_get_tensor(subgraph, operation->output.index)->phys_addr;
+   emit_dpu_cube(regs, output_addr + task->output_offset,
+                 task->output_surface_stride, task->output_width,
+                 task->output_height, task->output_channels_real,
+                 task->output_channels);
    EMIT(REG_DPU_BS_CFG, DPU_BS_CFG_BS_ALU_ALGO(2) | DPU_BS_CFG_BS_ALU_SRC(1) |
                            DPU_BS_CFG_BS_RELU_BYPASS(1) |
                            DPU_BS_CFG_BS_MUL_BYPASS(1));
@@ -231,7 +331,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
    EMIT(REG_DPU_BS_MUL_CFG, 0);
    EMIT(REG_DPU_BS_RELUX_CMP_VALUE, 0);
 
-   if (operation->depthwise) {
+   if (operation->conv.depthwise) {
       EMIT(REG_DPU_BS_OW_CFG, DPU_BS_OW_CFG_SIZE_E_2(3) |
                                  DPU_BS_OW_CFG_SIZE_E_1(3) |
                                  DPU_BS_OW_CFG_SIZE_E_0(3));
@@ -243,19 +343,11 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    EMIT(REG_DPU_BS_OW_OP, DPU_BS_OW_OP_OW_OP(0x80 - weights_zero_point));
 
-   EMIT(REG_DPU_WDMA_SIZE_0,
-        DPU_WDMA_SIZE_0_CHANNEL_WDMA(task->output_channels - 1));
-   EMIT(REG_DPU_WDMA_SIZE_1,
-        DPU_WDMA_SIZE_1_HEIGHT_WDMA(task->output_height - 1) |
-           DPU_WDMA_SIZE_1_WIDTH_WDMA(task->output_width - 1));
-   EMIT(REG_DPU_BN_CFG,
-        DPU_BN_CFG_BN_RELU_BYPASS(1) | DPU_BN_CFG_BN_MUL_BYPASS(1) |
-           DPU_BN_CFG_BN_ALU_BYPASS(1) | DPU_BN_CFG_BN_BYPASS(1));
-   EMIT(REG_DPU_BN_ALU_CFG, 0);
-   EMIT(REG_DPU_BN_MUL_CFG, 0);
-   EMIT(REG_DPU_BN_RELUX_CMP_VALUE, 0);
+   emit_wdma_size(regs, task->output_width, task->output_height,
+                  task->output_channels);
+   emit_bn_bypass(regs);
 
-   if (operation->add_tensor != -1) {
+   if (operation->input2.index != -1) {
       EMIT(REG_DPU_EW_CFG,
            DPU_EW_CFG_EW_CVT_TYPE(1) | DPU_EW_CFG_EW_DATA_MODE(1) |
               DPU_EW_CFG_EDATA_SIZE(1) | DPU_EW_CFG_EW_ALU_ALGO(2) |
@@ -263,10 +355,10 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
               DPU_EW_CFG_EW_OP_SRC(1));
 
       /* See http://nvdla.org/hw/v1/ias/precision.html#element-wise */
-      EMIT(REG_DPU_EW_CVT_OFFSET_VALUE, operation->addition_offset);
+      EMIT(REG_DPU_EW_CVT_OFFSET_VALUE, 0x80 - operation->input2.zero_point);
 
       float add_scale =
-         operation->addition_scale / (task->input_scale * task->weights_scale);
+         operation->input2.scale / (task->input_scale * task->weights_scale);
 
       uint32_t add_scale_bits = fui(add_scale);
       /* Taken from
@@ -288,15 +380,13 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
          (task->input_scale * task->weights_scale) / task->output_scale;
       uint32_t out_scale_bits = fui(out_conv_scale);
       unsigned out_shift = 127 + 31 - 32 - (out_scale_bits >> 23) + 16;
-      if (operation->truncate_bits > 0)
+      if (operation->conv.truncate_bits > 0)
          out_shift--;
       unsigned out_scale = ((out_scale_bits >> 9) & 0x7fff) + 1;
       if (out_scale < 1 << 14)
          out_scale |= 1 << 14;
 
-      EMIT(REG_DPU_OUT_CVT_OFFSET, offset);
-      EMIT(REG_DPU_OUT_CVT_SCALE, DPU_OUT_CVT_SCALE_OUT_CVT_SCALE(out_scale));
-      EMIT(REG_DPU_OUT_CVT_SHIFT, DPU_OUT_CVT_SHIFT_OUT_CVT_SHIFT(out_shift - 1));
+      emit_out_cvt(regs, offset, out_scale, out_shift - 1);
    } else {
       EMIT(REG_DPU_EW_CFG,
            DPU_EW_CFG_EW_RELU_BYPASS(1) | DPU_EW_CFG_EW_OP_CVT_BYPASS(1) |
@@ -305,7 +395,6 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
       EMIT(REG_DPU_EW_CVT_OFFSET_VALUE, 0);
       EMIT(REG_DPU_EW_CVT_SCALE_VALUE, DPU_EW_CVT_SCALE_VALUE_EW_OP_CVT_SCALE(1));
       EMIT(REG_DPU_EW_RELUX_CMP_VALUE, 0);
-      EMIT(REG_DPU_OUT_CVT_OFFSET, offset);
 
       float conv_scale =
          (task->input_scale * task->weights_scale) / task->output_scale;
@@ -316,49 +405,23 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
        */
       unsigned shift = 127 + 31 - 32 - (scale_bits >> 23) + 16;
 
-      if (operation->truncate_bits > 0)
+      if (operation->conv.truncate_bits > 0)
          shift--;
 
       unsigned scale = ((scale_bits >> 9) & 0x7fff) + 1;
       if (scale < 1 << 14)
          scale |= 1 << 14;
 
-      EMIT(REG_DPU_OUT_CVT_SCALE, DPU_OUT_CVT_SCALE_OUT_CVT_SCALE(scale));
-      EMIT(REG_DPU_OUT_CVT_SHIFT, DPU_OUT_CVT_SHIFT_OUT_CVT_SHIFT(shift - 1));
+      emit_out_cvt(regs, offset, scale, shift - 1);
    }
 
-   EMIT(REG_DPU_EW_OP_VALUE_0, 0);
-   EMIT(REG_DPU_EW_OP_VALUE_1, 0);
-   EMIT(REG_DPU_EW_OP_VALUE_2, 0);
-   EMIT(REG_DPU_EW_OP_VALUE_3, 0);
-   EMIT(REG_DPU_EW_OP_VALUE_4, 0);
-   EMIT(REG_DPU_EW_OP_VALUE_5, 0);
-   EMIT(REG_DPU_EW_OP_VALUE_6, 0);
-   EMIT(REG_DPU_EW_OP_VALUE_7, 0);
-   EMIT(REG_DPU_SURFACE_ADD, DPU_SURFACE_ADD_SURF_ADD(task->surfaces_per_row));
-   emit_raw(regs, DPU | 0x1, 0x40c4, 0);
-   EMIT(REG_DPU_LUT_ACCESS_CFG, 0);
-   EMIT(REG_DPU_LUT_ACCESS_DATA, 0);
-   EMIT(REG_DPU_LUT_CFG, 0);
-   EMIT(REG_DPU_LUT_INFO, 0);
-   EMIT(REG_DPU_LUT_LE_START, 0);
-   EMIT(REG_DPU_LUT_LE_END, 0);
-   EMIT(REG_DPU_LUT_LO_START, 0);
-   EMIT(REG_DPU_LUT_LO_END, 0);
-   EMIT(REG_DPU_LUT_LE_SLOPE_SCALE, 0);
-   EMIT(REG_DPU_LUT_LE_SLOPE_SHIFT, 0);
-   EMIT(REG_DPU_LUT_LO_SLOPE_SCALE, 0);
-   EMIT(REG_DPU_LUT_LO_SLOPE_SHIFT, 0);
-   EMIT(REG_DPU_RDMA_RDMA_DATA_CUBE_WIDTH,
-        DPU_RDMA_RDMA_DATA_CUBE_WIDTH_WIDTH(task->output_width - 1));
-   EMIT(REG_DPU_RDMA_RDMA_DATA_CUBE_HEIGHT,
-        DPU_RDMA_RDMA_DATA_CUBE_HEIGHT_HEIGHT(task->output_height - 1));
-   EMIT(REG_DPU_RDMA_RDMA_DATA_CUBE_CHANNEL,
-        DPU_RDMA_RDMA_DATA_CUBE_CHANNEL_CHANNEL(task->output_channels - 1));
+   emit_surface_add_and_lut(regs, task->surfaces_per_row);
+   emit_rdma_cube(regs, task->output_width, task->output_height,
+                  task->output_channels);
 
-   if (operation->add_tensor != -1) {
+   if (operation->input2.index != -1) {
       EMIT(REG_DPU_RDMA_RDMA_SRC_BASE_ADDR,
-           rkt_get_tensor(subgraph, operation->add_tensor)->phys_addr +
+           rkt_get_tensor(subgraph, operation->input2.index)->phys_addr +
               task->output_offset);
    } else {
       EMIT(REG_DPU_RDMA_RDMA_SRC_BASE_ADDR, 0);
@@ -366,21 +429,21 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    EMIT(REG_DPU_RDMA_RDMA_BRDMA_CFG, DPU_RDMA_RDMA_BRDMA_CFG_BRDMA_DATA_USE(1));
    EMIT(REG_DPU_RDMA_RDMA_BS_BASE_ADDR,
-        rkt_resource(operation->biases)->phys_addr);
+        rkt_resource(operation->conv.biases)->phys_addr);
    EMIT(REG_DPU_RDMA_RDMA_NRDMA_CFG, 0);
    EMIT(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, 0);
 
    unsigned ew_stride =
-      MAX2(operation->output_width * operation->output_height, 12);
+      MAX2(operation->output.width * operation->output.height, 12);
 
-   if (operation->add_tensor != -1) {
+   if (operation->input2.index != -1) {
       EMIT(REG_DPU_RDMA_RDMA_ERDMA_CFG,
            DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_MODE(1) |
               DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_SIZE(1));
       unsigned ew_base_offset =
-         operation->output_width * operation->output_height * ATOMIC_K_SIZE;
+         operation->output.width * operation->output.height * ATOMIC_K_SIZE;
       EMIT(REG_DPU_RDMA_RDMA_EW_BASE_ADDR,
-           rkt_get_tensor(subgraph, operation->add_tensor)->phys_addr +
+           rkt_get_tensor(subgraph, operation->input2.index)->phys_addr +
               task->output_offset + ew_base_offset);
       EMIT(REG_DPU_RDMA_RDMA_EW_SURF_STRIDE,
            DPU_RDMA_RDMA_EW_SURF_STRIDE_EW_SURF_STRIDE(ew_stride));
@@ -392,7 +455,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    uint32_t rdma_feat_mode_cfg = 0x0;
 
-   if (operation->add_tensor != -1) {
+   if (operation->input2.index != -1) {
       rdma_feat_mode_cfg |= DPU_RDMA_RDMA_FEATURE_MODE_CFG_BURST_LEN(15) |
                             DPU_RDMA_RDMA_FEATURE_MODE_CFG_COMB_USE(5);
    } else {
@@ -400,7 +463,7 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
                             DPU_RDMA_RDMA_FEATURE_MODE_CFG_MRDMA_DISABLE(1);
    }
 
-   if (operation->depthwise)
+   if (operation->conv.depthwise)
       rdma_feat_mode_cfg |= DPU_RDMA_RDMA_FEATURE_MODE_CFG_CONV_MODE(3);
 
    EMIT(REG_DPU_RDMA_RDMA_FEATURE_MODE_CFG, rdma_feat_mode_cfg);
@@ -408,13 +471,13 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
 
    unsigned surf_notch =
       ew_stride +
-      task->output_width * (operation->output_height - task->output_height);
+      task->output_width * (operation->output.height - task->output_height);
 
-   if (operation->input_width == 3) {
+   if (operation->input.width == 3) {
       surf_notch = 15;
    }
 
-   if (operation->add_tensor != -1) {
+   if (operation->input2.index != -1) {
       EMIT(REG_DPU_RDMA_RDMA_SURF_NOTCH,
            DPU_RDMA_RDMA_SURF_NOTCH_SURF_NOTCH_ADDR(surf_notch));
    } else {
@@ -426,27 +489,136 @@ fill_first_regcmd(struct rkt_ml_subgraph *subgraph,
         DPU_RDMA_RDMA_WEIGHT_E_WEIGHT(1) | DPU_RDMA_RDMA_WEIGHT_N_WEIGHT(1) |
            DPU_RDMA_RDMA_WEIGHT_B_WEIGHT(1) | DPU_RDMA_RDMA_WEIGHT_M_WEIGHT(1));
 
-   if (operation->add_tensor != -1) {
+   if (operation->input2.index != -1) {
       EMIT(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH,
            DPU_RDMA_RDMA_EW_SURF_NOTCH_EW_SURF_NOTCH(surf_notch));
    } else {
       EMIT(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH, 0x0);
    }
 
-   if (num_tasks == 1)
-      util_dynarray_append_typed(regs, uint64_t, 0x0);
-   else
-      EMIT(REG_PC_BASE_ADDRESS, 0);
+   emit_pc_tail(regs, num_tasks,
+                PC_OPERATION_ENABLE_RESERVED_0(14) |
+                   PC_OPERATION_ENABLE_OP_EN(1));
+}
 
-   EMIT(REG_PC_REGISTER_AMOUNTS, 0);
+static void
+scale_to_fixed_point(double ratio, unsigned *scale, unsigned *shift)
+{
+   int exponent;
 
-   /* TRM: before op_en, 64'h0041_xxxx_xxxx_xxxx must be set. */
-   util_dynarray_append_typed(regs, uint64_t, 0x0041000000000000);
+   *scale = round(frexp(ratio, &exponent) * (1 << 15));
+   *shift = 15 - exponent;
 
-   /* TRM: 64'h0081_0000_007f_0008 will set each block's op_en(CNA, CORE, ...,
-    * PPU_RDMA). */
-   emit_raw(regs, 0x81, REG_PC_OPERATION_ENABLE,
-            PC_OPERATION_ENABLE_RESERVED_0(14) | PC_OPERATION_ENABLE_OP_EN(1));
+   /* The multipliers are signed 16-bit, so 0x8000 would be read as -32768. */
+   if (*scale == (1 << 15)) {
+      *scale >>= 1;
+      (*shift)--;
+   }
+}
+
+static void
+emit_eltwise(struct rkt_ml_subgraph *subgraph,
+             const struct rkt_operation *operation,
+             struct util_dynarray *regs, unsigned task_num)
+{
+   struct split_task *task =
+      util_dynarray_element(&operation->tasks, struct split_task, task_num);
+   unsigned num_tasks =
+      util_dynarray_num_elements(&operation->tasks, struct split_task);
+   const struct rkt_feature_map *input = &operation->input;
+   const struct rkt_feature_map *input2 = &operation->input2;
+   const struct rkt_feature_map *output = &operation->output;
+   double max_scale = MAX2(input->scale, input2->scale);
+   unsigned bs_mul_scale, bs_mul_shift;
+   unsigned ew_cvt_scale, ew_cvt_shift;
+   unsigned out_cvt_scale, out_cvt_shift;
+
+   /* Each input is brought to the larger of the two input scales and enters
+    * the adder multiplied by 2^14, and the output conversion takes the sum to the
+    * output scale.
+    */
+   scale_to_fixed_point(input->scale / max_scale, &bs_mul_scale,
+                        &bs_mul_shift);
+   scale_to_fixed_point(input2->scale / max_scale, &ew_cvt_scale,
+                        &ew_cvt_shift);
+   scale_to_fixed_point(max_scale / output->scale, &out_cvt_scale,
+                        &out_cvt_shift);
+   bs_mul_shift -= 14;
+   ew_cvt_shift -= 14;
+   out_cvt_shift += 14;
+
+   EMIT(REG_DPU_S_POINTER, DPU_S_POINTER_POINTER_PP_MODE(1) |
+                              DPU_S_POINTER_EXECUTER_PP_EN(1) |
+                              DPU_S_POINTER_POINTER_PP_EN(1));
+   EMIT(REG_DPU_RDMA_RDMA_S_POINTER,
+        DPU_RDMA_RDMA_S_POINTER_POINTER_PP_MODE(1) |
+           DPU_RDMA_RDMA_S_POINTER_EXECUTER_PP_EN(1) |
+           DPU_RDMA_RDMA_S_POINTER_POINTER_PP_EN(1));
+   EMIT(REG_DPU_FEATURE_MODE_CFG, DPU_FEATURE_MODE_CFG_BURST_LEN(15) |
+                                     DPU_FEATURE_MODE_CFG_OUTPUT_MODE(2) |
+                                     DPU_FEATURE_MODE_CFG_FLYING_MODE(1));
+   EMIT(REG_DPU_DATA_FORMAT,
+        DPU_DATA_FORMAT_BS_MUL_SHIFT_VALUE_NEG(bs_mul_shift));
+   EMIT(REG_DPU_OFFSET_PEND, 0);
+   emit_dpu_cube(regs,
+                 rkt_get_tensor(subgraph, output->index)->phys_addr +
+                    task->output_offset,
+                 task->output_surface_stride, task->output_width,
+                 task->output_height, task->output_channels,
+                 task->output_channels);
+   EMIT(REG_DPU_BS_CFG,
+        DPU_BS_CFG_BS_ALU_ALGO(2) | DPU_BS_CFG_BS_RELU_BYPASS(1));
+   EMIT(REG_DPU_BS_ALU_CFG, 0x80 - input->zero_point);
+   EMIT(REG_DPU_BS_MUL_CFG,
+        DPU_BS_MUL_CFG_BS_MUL_OPERAND(bs_mul_scale) |
+           DPU_BS_MUL_CFG_BS_MUL_SHIFT_VALUE(bs_mul_shift));
+   EMIT(REG_DPU_BS_RELUX_CMP_VALUE, 0);
+   EMIT(REG_DPU_BS_OW_CFG, DPU_BS_OW_CFG_OD_BYPASS(1));
+   EMIT(REG_DPU_BS_OW_OP, 0);
+   emit_wdma_size(regs, task->output_width, task->output_height,
+                  task->output_channels);
+   emit_bn_bypass(regs);
+   EMIT(REG_DPU_EW_CFG,
+        DPU_EW_CFG_EW_CVT_TYPE(1) | DPU_EW_CFG_EW_DATA_MODE(1) |
+           DPU_EW_CFG_EDATA_SIZE(1) | DPU_EW_CFG_EW_ALU_ALGO(2) |
+           DPU_EW_CFG_EW_RELU_BYPASS(1) | DPU_EW_CFG_EW_LUT_BYPASS(1) |
+           DPU_EW_CFG_EW_OP_SRC(1));
+   EMIT(REG_DPU_EW_CVT_OFFSET_VALUE, 0x80 - input2->zero_point);
+   EMIT(REG_DPU_EW_CVT_SCALE_VALUE,
+        DPU_EW_CVT_SCALE_VALUE_EW_OP_CVT_SHIFT(ew_cvt_shift) |
+           DPU_EW_CVT_SCALE_VALUE_EW_OP_CVT_SCALE(ew_cvt_scale));
+   EMIT(REG_DPU_EW_RELUX_CMP_VALUE, 0);
+   emit_out_cvt(regs, output->zero_point - 0x80, out_cvt_scale,
+                out_cvt_shift);
+   emit_surface_add_and_lut(regs, task->output_surface_stride);
+   emit_rdma_cube(regs, task->output_width, task->output_height,
+                  task->output_channels);
+   EMIT(REG_DPU_RDMA_RDMA_SRC_BASE_ADDR,
+        rkt_get_tensor(subgraph, input->index)->phys_addr);
+   EMIT(REG_DPU_RDMA_RDMA_BRDMA_CFG, 0);
+   EMIT(REG_DPU_RDMA_RDMA_BS_BASE_ADDR, 0);
+   EMIT(REG_DPU_RDMA_RDMA_NRDMA_CFG, 0);
+   EMIT(REG_DPU_RDMA_RDMA_BN_BASE_ADDR, 0);
+   EMIT(REG_DPU_RDMA_RDMA_ERDMA_CFG,
+        DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_MODE(1) |
+           DPU_RDMA_RDMA_ERDMA_CFG_ERDMA_DATA_SIZE(1));
+   EMIT(REG_DPU_RDMA_RDMA_EW_BASE_ADDR,
+        rkt_get_tensor(subgraph, input2->index)->phys_addr);
+   EMIT(REG_DPU_RDMA_RDMA_EW_SURF_STRIDE,
+        DPU_RDMA_RDMA_EW_SURF_STRIDE_EW_SURF_STRIDE(
+           task->output_surface_stride));
+   EMIT(REG_DPU_RDMA_RDMA_FEATURE_MODE_CFG,
+        DPU_RDMA_RDMA_FEATURE_MODE_CFG_BURST_LEN(15) |
+           DPU_RDMA_RDMA_FEATURE_MODE_CFG_FLYING_MODE(1));
+   EMIT(REG_DPU_RDMA_RDMA_SRC_DMA_CFG, 0);
+   EMIT(REG_DPU_RDMA_RDMA_SURF_NOTCH, 0);
+   EMIT(REG_DPU_RDMA_RDMA_PAD_CFG, 0);
+   EMIT(REG_DPU_RDMA_RDMA_WEIGHT,
+        DPU_RDMA_RDMA_WEIGHT_E_WEIGHT(1) | DPU_RDMA_RDMA_WEIGHT_N_WEIGHT(1) |
+           DPU_RDMA_RDMA_WEIGHT_B_WEIGHT(1) |
+           DPU_RDMA_RDMA_WEIGHT_M_WEIGHT(1));
+   EMIT(REG_DPU_RDMA_RDMA_EW_SURF_NOTCH, 0);
+   emit_pc_tail(regs, num_tasks, PC_OPERATION_ENABLE_RESERVED_0(12));
 }
 
 void
@@ -458,5 +630,14 @@ rkt_fill_regcmd(struct rkt_ml_subgraph *subgraph,
     * TODO: We should only need to set all the registers on the regcmd for the first
     * task in an operation, but for now set them all to be sure.
     */
-   fill_first_regcmd(subgraph, operation, regs, task_num);
+   switch (operation->type) {
+   case RKT_OPERATION_TYPE_CONVOLUTION:
+      emit_convolution(subgraph, operation, regs, task_num);
+      break;
+   case RKT_OPERATION_TYPE_ELTWISE:
+      emit_eltwise(subgraph, operation, regs, task_num);
+      break;
+   default:
+      UNREACHABLE("Unsupported operation type");
+   }
 }

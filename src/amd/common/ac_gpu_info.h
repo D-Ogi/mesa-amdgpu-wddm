@@ -118,8 +118,6 @@ struct ac_compiler_info {
    uint32_t wave64_vgpr_alloc_granularity;
    uint32_t wave64_vgpr_encode_granularity;
 
-   uint32_t lds_size_per_workgroup;
-
    uint32_t hs_offchip_workgroup_dw_size;
 
    /* Flags */
@@ -342,6 +340,8 @@ struct radeon_info {
    bool use_display_dcc_with_retile_blit;
    bool gfx12_supports_dcc_write_compress_disable;
 
+   bool has_vm_timeline_syncobj_out;
+
    /* Memory info. */
    uint32_t pte_fragment_size;
    uint32_t gart_page_size;
@@ -425,6 +425,7 @@ struct radeon_info {
    bool has_tmz_support;
    bool has_trap_handler_support;
    bool kernel_has_modifiers;
+   bool has_sparse_render_vmfault_bug;
    uint32_t userq_ip_mask; /* AMD_IP_* bits */
    /* The BC-250 WDDM kernel driver runs COMPUTE work on a node of its own (WDDM node 2, one MEC queue): bit 2 of
     * the caps blob's submittable_node_mask. Only the WDDM winsys sets it. */
@@ -452,6 +453,7 @@ struct radeon_info {
    uint32_t attribute_ring_size_per_se;   /* GFX11+ */
    uint32_t pos_ring_size_per_se;         /* GFX12+ */
    uint32_t prim_ring_size_per_se;        /* GFX12+ */
+   uint32_t pos_prim_ring_unit_size;      /* GFX12+ */
    uint32_t pos_ring_offset;              /* GFX12+ */
    uint32_t prim_ring_offset;             /* GFX12+ */
    uint32_t total_attribute_pos_prim_ring_size; /* GFX11+ */
@@ -549,9 +551,9 @@ unsigned ac_get_compute_resource_limits(const struct radeon_info *info,
  * firmware can cooperate on task->mesh dispatches and is also used to
  * store the task payload which is passed to mesh shaders.
  *
- * The driver only needs to create this BO once,
- * and it will always be able to accommodate the maximum needed
- * task payload size.
+ * The default layout returned by ac_get_task_info() accommodates the
+ * maximum task payload size. Drivers can use ac_get_task_info_layout()
+ * when the task ring configuration is selected dynamically.
  *
  * The following memory layout is used:
  * 1. Control buffer: 9 DWORDs, 256 byte aligned
@@ -560,7 +562,7 @@ unsigned ac_get_compute_resource_limits(const struct radeon_info *info,
  * 2. Draw ring: 4 DWORDs per entry, 256 byte aligned
  *    Task shaders store the mesh dispatch size here.
  * (padding)
- * 3. Payload ring: 16K bytes per entry, 256 byte aligned.
+ * 3. Payload ring: payload_entry_size bytes per entry, 256 byte aligned.
  *    This is where task payload is stored by task shaders and
  *    read by mesh shaders.
  *
@@ -581,6 +583,9 @@ struct ac_task_info {
 /* Size of the task control buffer. 9 DWORDs. */
 #define AC_TASK_CTRLBUF_BYTES 36
 
+/* num_entries must be a power of two. */
+void ac_get_task_info_layout(uint16_t num_entries, uint32_t payload_entry_size,
+                             struct ac_task_info *task_info);
 void ac_get_task_info(const struct radeon_info *info,
                       struct ac_task_info *task_info);
 
@@ -602,6 +607,8 @@ ac_info_has_32b_vram(const struct radeon_info *info)
 }
 
 uint32_t ac_gfx103_get_cu_mask_ps(const struct radeon_info *info);
+
+bool ac_se_is_disabled(const struct radeon_info *info, unsigned se);
 
 /* Number of entries in the mesh shader scratch ring.
  * This depends on VGT_GS_MAX_WAVE_ID which is set by the kernel

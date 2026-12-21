@@ -7,11 +7,14 @@
 #include "drm-uapi/amdgpu_drm.h"
 
 #include "amdgpu_virtio_private.h"
+#include "util/detect_os.h"
 #include "util/log.h"
-#include "util/os_mman.h"
 #include "sid.h"
 
+#if !DETECT_OS_WINDOWS
 #include <xf86drm.h>
+#include "util/os_mman.h"
+#endif
 #include <string.h>
 #include <fcntl.h>
 
@@ -63,7 +66,8 @@ struct amdvgpu_host_blob *create_host_blob(uint32_t kms_handle,
 static
 void destroy_host_blob(amdvgpu_device_handle dev, struct amdvgpu_host_blob *hb) {
    if (hb->cpu_addr) {
-      int r = os_munmap(hb->cpu_addr, hb->alloc_size);
+      int r =
+         vdrm_bo_unmap(dev->vdev, hb->handle, hb->cpu_addr, hb->alloc_size);
       assert(r == 0);
    }
    simple_mtx_destroy(&hb->cpu_access_mutex);
@@ -270,12 +274,14 @@ int amdvgpu_bo_import(amdvgpu_device_handle dev, enum amdgpu_bo_handle_type type
    }
    uint32_t res_id = vdrm_handle_to_res_id(dev->vdev, kms_handle);
    if (res_id == 0) {
+      vdrm_bo_close(dev->vdev, kms_handle);
       simple_mtx_unlock(&dev->handle_to_vbo_mutex);
       return -1;
    }
 
    off_t size = lseek(handle, 0, SEEK_END);
    if (size == (off_t) -1) {
+      vdrm_bo_close(dev->vdev, kms_handle);
       simple_mtx_unlock(&dev->handle_to_vbo_mutex);
       mesa_loge("lseek failed (%s)\n", strerror(errno));
       return -1;
@@ -283,12 +289,18 @@ int amdvgpu_bo_import(amdvgpu_device_handle dev, enum amdgpu_bo_handle_type type
    lseek(handle, 0, SEEK_CUR);
 
    bo = calloc(1, sizeof(struct amdvgpu_bo));
+   if (!bo) {
+      vdrm_bo_close(dev->vdev, kms_handle);
+      simple_mtx_unlock(&dev->handle_to_vbo_mutex);
+      return -ENOMEM;
+   }
    bo->dev = dev;
    bo->size = size;
    bo->host_blob = create_host_blob(kms_handle, res_id, size, NULL);
    if (!bo->host_blob) {
       vdrm_bo_close(dev->vdev, kms_handle);
       free(bo);
+      simple_mtx_unlock(&dev->handle_to_vbo_mutex);
       return -1;
    }
    p_atomic_set(&bo->refcount, 1);
@@ -318,6 +330,12 @@ int amdvgpu_bo_cpu_map(amdvgpu_device_handle dev, amdvgpu_bo_handle bo_handle,
       }
    }
 
+   /* Check the mapped address matches the fixed address from the caller. */
+   if (*cpu && bo_handle->host_blob->cpu_addr != *cpu) {
+      simple_mtx_unlock(&bo_handle->host_blob->cpu_access_mutex);
+      return -EBUSY;
+   }
+
    *cpu = bo_handle->host_blob->cpu_addr;
    p_atomic_inc(&bo_handle->host_blob->map_count);
 
@@ -336,7 +354,8 @@ int amdvgpu_bo_cpu_unmap(amdvgpu_device_handle dev, amdvgpu_bo_handle bo) {
    }
    assert(bo->host_blob->cpu_addr);
    if (p_atomic_dec_zero(&bo->host_blob->map_count)) {
-      r = os_munmap(bo->host_blob->cpu_addr, bo->host_blob->alloc_size);
+      r = vdrm_bo_unmap(dev->vdev, bo->host_blob->handle,
+                        bo->host_blob->cpu_addr, bo->host_blob->alloc_size);
       bo->host_blob->cpu_addr = NULL;
    }
    simple_mtx_unlock(&bo->host_blob->cpu_access_mutex);

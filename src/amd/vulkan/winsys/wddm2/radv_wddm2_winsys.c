@@ -938,7 +938,7 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
       ws->bc250_policy = *policy;
    ws->adapter_query = adapter_query;
    ws->adapter_luid = adapter_info->adapter_luid;
-   ws->chain_ib = !(BITSET_TEST(debug_flags, RADV_DEBUG_NO_IB_CHAINING));
+   ws->chain_ib = true;
    ws->debug_all_bos = !!(BITSET_TEST(debug_flags, RADV_DEBUG_ALL_BOS));
    ws->debug_log_bos = BITSET_TEST(debug_flags, RADV_DEBUG_HANG);
    ws->dump_ibs = !!(BITSET_TEST(debug_flags, RADV_DEBUG_DUMP_IBS));

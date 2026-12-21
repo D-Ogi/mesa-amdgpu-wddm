@@ -50,8 +50,8 @@ void radv_bo_destroy(struct radv_device *device, struct vk_object_base *object, 
 
 void radv_bo_destroy_queued(struct radv_device *device, struct vk_object_base *object, struct radeon_winsys_bo *bo);
 
-VkResult radv_bo_from_fd(struct radv_device *device, int fd, unsigned priority, struct radv_device_memory *mem,
-                         uint64_t *alloc_size);
+VkResult radv_bo_from_fd(struct radv_device *device, int fd, enum radeon_bo_flag flags, unsigned priority,
+                         struct radv_device_memory *mem, uint64_t *alloc_size);
 
 VkResult radv_bo_from_handle(struct radv_device *device, void *handle, unsigned priority, struct radv_device_memory *mem,
                              uint64_t *alloc_size);

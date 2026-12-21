@@ -103,7 +103,7 @@ genX(cmd_buffer_emit_depth_stencil)(struct anv_cmd_buffer *cmd_buffer,
 void genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(struct anv_cmd_buffer *cmd_buffer,
                                                     int vb_index,
                                                     struct anv_address vb_address,
-                                                    uint32_t vb_size);
+                                                    uint64_t vb_size);
 void genX(cmd_buffer_update_dirty_vbs_for_gfx8_vb_flush)(struct anv_cmd_buffer *cmd_buffer,
                                                          uint32_t access_type,
                                                          uint64_t vb_used);
@@ -282,6 +282,11 @@ void genX(blorp_init_dynamic_states)(struct blorp_context *context);
 void genX(blorp_exec)(struct blorp_batch *batch,
                       const struct blorp_params *params);
 
+void genX(utrace_blorp_exec)(struct blorp_batch *batch,
+                             const struct blorp_params *params);
+
+void genX(utrace_blorp_end)(struct blorp_batch *batch);
+
 void genX(batch_emit_secondary_call)(struct anv_batch *batch,
                                      struct anv_device *device,
                                      struct anv_address secondary_addr,
@@ -457,13 +462,6 @@ void
 genX(emit_simple_shader_dispatch)(struct anv_simple_shader *state,
                                   uint32_t num_threads,
                                   struct anv_state push_state);
-
-struct anv_state
-genX(simple_shader_alloc_push)(struct anv_simple_shader *state, uint32_t size);
-
-struct anv_address
-genX(simple_shader_push_state_address)(struct anv_simple_shader *state,
-                                       struct anv_state push_state);
 
 void
 genX(emit_simple_shader_end)(struct anv_simple_shader *state);
@@ -641,6 +639,7 @@ uint32_t genX(compute_walker2_get_stack_id_control_value)(const struct anv_devic
 
 #if GFX_VERx10 >= 200
 
+#ifndef NDEBUG
 #define anv_dump_rsc_stage(stream, stage) do {                          \
       u_foreach_bit(bit, stage) {                                       \
          switch(1 << bit) {                                             \
@@ -679,6 +678,7 @@ uint32_t genX(compute_walker2_get_stack_id_control_value)(const struct anv_devic
          }                                                              \
       }                                                                 \
    } while (0)
+
 
 #define anv_dump_rsc_barrier_body(body, reason) do {                    \
       if (!INTEL_DEBUG(DEBUG_PIPE_CONTROL))                             \
@@ -726,5 +726,12 @@ uint32_t genX(compute_walker2_get_stack_id_control_value)(const struct anv_devic
                                                                         \
       mesa_log_stream_destroy(stream);                                  \
    } while (0)
+
+#else
+
+#define anv_dump_rsc_stage(stream, stage)
+#define anv_dump_rsc_barrier_body(body, reason)
+
+#endif /* NDEBUG */
 
 #endif /* GFX_VERx10 >= 200 */

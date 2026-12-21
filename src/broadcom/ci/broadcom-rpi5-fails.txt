@@ -141,14 +141,6 @@ spec@arb_texture_view@rendering-formats,Crash
 spec@!opengl 3.0@sampler-cube-shadow,Fail
 spec@arb_texture_cube_map_array@arb_texture_cube_map_array-sampler-cube-array-shadow,Fail
 
-# These fail because the shaders use indirect indexing on samplers which we
-# don't support (the GLSL linker fails to link the shaders because of this).
-# If loop unrolling kicks-in for these tests it removes the indirect indexing
-# and the tests pass, but this would just be working around an issue in the
-# tests.
-spec@!opengl 2.0@max-samplers border,Fail
-spec@!opengl 2.0@max-samplers,Fail
-
 # Precision differences between expected and obtained; works if
 # exporting V3D_DEBUG=tmu32.
 spec@oes_texture_view@rendering-formats,Fail
@@ -341,11 +333,7 @@ TransferPixelsTest,Fail
 
 # OpenCL CTS tests
 API,Fail
-API@get_command_queue_info,Fail
-API@get_command_queue_info_compatibility,Fail
 API@negative_set_immutable_memory_to_writeable_kernel_arg,Fail
-API@queue_properties,Fail
-API@queue_properties_queries,Fail
 Basic,Fail
 Basic@bufferreadwriterect,Fail
 Basic@enqueued_local_size,Fail
@@ -358,12 +346,9 @@ Contractions@contractions_float_4,Fail
 Contractions@contractions_float_5,Fail
 Contractions@contractions_float_6,Fail
 Contractions@contractions_float_7,Fail
-Device timer,Fail
-Device timer@device_and_host_timers,Fail
 Math,Fail
 Math@atan2,Fail
 Math@atan2pi,Fail
-Profiling,Fail
 
 # https://gitlab.khronos.org/Tracker/vk-gl-cts/-/work_items/7122
 KHR-GLES31.core.geometry_shader.layered_fbo.fb_texture_invalid_level_number,Fail

@@ -94,7 +94,7 @@ brw_live_variables::setup_def_use()
                setup_one_read(bd, ip, var + j);
          }
 
-         bd->flag_use[0] |= inst->flags_read(devinfo) & ~bd->flag_def[0];
+         bd->flag_use |= inst->flags_read(devinfo) & ~bd->flag_def;
 
          /* Set def[] for this instruction */
          if (inst->dst.file == VGRF) {
@@ -105,7 +105,7 @@ brw_live_variables::setup_def_use()
          }
 
          if (!inst->predicate && inst->exec_size >= 8)
-            bd->flag_def[0] |= inst->flags_written(devinfo) & ~bd->flag_use[0];
+            bd->flag_def |= inst->flags_written(devinfo) & ~bd->flag_use;
 
          ip++;
       }
@@ -121,6 +121,7 @@ brw_live_variables::setup_def_use()
 void
 brw_live_variables::compute_live_variables()
 {
+   const unsigned words = bitset_words;
    bool cont = true;
 
    /* Propagate defin and defout down the CFG to calculate the union of live
@@ -135,11 +136,11 @@ brw_live_variables::compute_live_variables()
          brw_foreach_list_typed(bblock_link, child_link, link, &block->children) {
             struct block_data *child_bd = &block_data[child_link->block->num];
 
-            for (int i = 0; i < bitset_words; i++) {
+            for (unsigned i = 0; i < words; i++) {
                const BITSET_WORD new_def = bd->defout[i] & ~child_bd->defin[i];
                child_bd->defin[i] |= new_def;
                child_bd->defout[i] |= new_def;
-               cont |= new_def;
+               cont |= new_def != 0;
             }
          }
       }
@@ -155,35 +156,31 @@ brw_live_variables::compute_live_variables()
          brw_foreach_list_typed(bblock_link, child_link, link, &block->children) {
             struct block_data *child_bd = &block_data[child_link->block->num];
 
-            for (int i = 0; i < bitset_words; i++) {
-               BITSET_WORD new_liveout = (child_bd->livein[i] &
-                                          ~bd->liveout[i]);
-               new_liveout &= bd->defout[i]; /* Screen off uses with no reaching def */
-               if (new_liveout)
-                  bd->liveout[i] |= new_liveout;
+            for (unsigned i = 0; i < words; i++) {
+               /* Screen off uses with no reaching def */
+               bd->liveout[i] |= child_bd->livein[i] & bd->defout[i];
             }
-            BITSET_WORD new_liveout = (child_bd->flag_livein[0] &
-                                       ~bd->flag_liveout[0]);
+            uint32_t new_liveout = (child_bd->flag_livein &
+                                    ~bd->flag_liveout);
             if (new_liveout)
-               bd->flag_liveout[0] |= new_liveout;
+               bd->flag_liveout |= new_liveout;
          }
 
          /* Update livein */
-         for (int i = 0; i < bitset_words; i++) {
+         for (unsigned i = 0; i < words; i++) {
             BITSET_WORD new_livein = (bd->use[i] |
                                       (bd->liveout[i] &
                                        ~bd->def[i]));
             new_livein &= bd->defin[i]; /* Screen off uses with no reaching def */
-            if (new_livein & ~bd->livein[i]) {
-               bd->livein[i] |= new_livein;
-               cont = true;
-            }
+            const BITSET_WORD diff = new_livein & ~bd->livein[i];
+            bd->livein[i] |= diff;
+            cont |= diff != 0;
          }
-         BITSET_WORD new_livein = (bd->flag_use[0] |
-                                   (bd->flag_liveout[0] &
-                                    ~bd->flag_def[0]));
-         if (new_livein & ~bd->flag_livein[0]) {
-            bd->flag_livein[0] |= new_livein;
+         uint32_t new_livein = (bd->flag_use |
+                                (bd->flag_liveout &
+                                 ~bd->flag_def));
+         if (new_livein & ~bd->flag_livein) {
+            bd->flag_livein |= new_livein;
             cont = true;
          }
       }
@@ -238,18 +235,21 @@ brw_live_variables::brw_live_variables(const brw_shader *s)
    block_data = linear_alloc_array(lin_ctx, struct block_data, cfg->num_blocks);
 
    bitset_words = BITSET_WORDS(num_vars);
+   BITSET_WORD *bitsets =
+      linear_zalloc_array(lin_ctx, BITSET_WORD,
+                          (size_t)cfg->num_blocks * bitset_words * 6);
    for (int i = 0; i < cfg->num_blocks; i++) {
-      block_data[i].def = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
-      block_data[i].use = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
-      block_data[i].livein = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
-      block_data[i].liveout = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
-      block_data[i].defin = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
-      block_data[i].defout = linear_zalloc_array(lin_ctx, BITSET_WORD, bitset_words);
+      block_data[i].def = bitsets;      bitsets += bitset_words;
+      block_data[i].use = bitsets;      bitsets += bitset_words;
+      block_data[i].livein = bitsets;   bitsets += bitset_words;
+      block_data[i].liveout = bitsets;  bitsets += bitset_words;
+      block_data[i].defin = bitsets;    bitsets += bitset_words;
+      block_data[i].defout = bitsets;   bitsets += bitset_words;
 
-      block_data[i].flag_def[0] = 0;
-      block_data[i].flag_use[0] = 0;
-      block_data[i].flag_livein[0] = 0;
-      block_data[i].flag_liveout[0] = 0;
+      block_data[i].flag_def = 0;
+      block_data[i].flag_use = 0;
+      block_data[i].flag_livein = 0;
+      block_data[i].flag_liveout = 0;
    }
 
    const brw_ip_ranges &ips = s->ip_ranges_analysis.require();

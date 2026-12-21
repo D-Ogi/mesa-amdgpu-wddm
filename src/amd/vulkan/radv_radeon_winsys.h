@@ -58,13 +58,14 @@ enum radeon_bo_flag { /* bitfield */
                       RADEON_FLAG_VM_PAD_1PAGE = (1 << 14),
                       RADEON_FLAG_ENCRYPTED = (1 << 15),
                       RADEON_FLAG_EMULATE_SPARSE_RESIDENCY = (1 << 16),
+                      RADEON_FLAG_EMULATE_SPARSE_RESIDENCY_WRITE = (1 << 17),
                       /* An allocation the driver makes for itself, not one the application asked for.
                        * radv_bo_create sets it from its is_internal argument. The WDDM2 winsys keeps
                        * such an allocation resident with MustSucceed (radv_wddm2_mem_overflow.h). */
-                      RADEON_FLAG_INTERNAL = (1 << 17),
+                      RADEON_FLAG_INTERNAL = (1 << 18),
                       /* WDDM2 HistoryBuffer allocation (BD-506): cache-coherent GTT backing tagged with
                        * BC250_UMD_A_HISTORY_BUFFER (BC2A v4) for SubmitCommand.HistoryBufferArray. */
-                      RADEON_FLAG_WDDM2_HISTORY_BUFFER = (1 << 18),
+                      RADEON_FLAG_WDDM2_HISTORY_BUFFER = (1 << 19),
 };
 
 enum radeon_ctx_priority {
@@ -455,8 +456,8 @@ struct radeon_winsys {
    VkResult (*buffer_from_ptr)(struct radeon_winsys *ws, void *pointer, uint64_t size, unsigned priority,
                                struct radeon_winsys_bo **out_bo);
 
-   VkResult (*buffer_from_fd)(struct radeon_winsys *ws, int fd, unsigned priority, struct radeon_winsys_bo **out_bo,
-                              uint64_t *alloc_size);
+   VkResult (*buffer_from_fd)(struct radeon_winsys *ws, int fd, enum radeon_bo_flag flags, unsigned priority,
+                              struct radeon_winsys_bo **out_bo, uint64_t *alloc_size);
 
    VkResult (*buffer_from_handle)(struct radeon_winsys *ws, void *handle, unsigned priority,
                                   struct radeon_winsys_bo **out_bo, uint64_t *alloc_size);
@@ -471,7 +472,7 @@ struct radeon_winsys {
    bool (*buffer_get_flags_from_handle)(struct radeon_winsys *ws, void *handle, enum radeon_bo_domain *domains,
                                         enum radeon_bo_flag *flags);
 
-   void (*buffer_unmap)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, bool replace);
+   bool (*buffer_unmap)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, bool replace);
 
    /* Optional, WDDM only (BD-309): true when bo is one kernel allocation that this winsys created
     * itself, with its handle in *allocation and whether it is CPU-locked now in *cpu_mapped. False
@@ -480,8 +481,8 @@ struct radeon_winsys {
    bool (*buffer_get_kmt_allocation)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, uint32_t *allocation,
                                      bool *cpu_mapped);
 
-   void (*buffer_set_metadata)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, struct radeon_bo_metadata *md);
-   void (*buffer_get_metadata)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, struct radeon_bo_metadata *md);
+   bool (*buffer_set_metadata)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, struct radeon_bo_metadata *md);
+   bool (*buffer_get_metadata)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, struct radeon_bo_metadata *md);
 
    /* Optional queued mapping transaction. When present, end(commit=true)
     * consumes the input waits on the GPU and orders later queue work after

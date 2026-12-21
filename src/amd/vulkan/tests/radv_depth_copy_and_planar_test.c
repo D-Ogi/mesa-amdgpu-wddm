@@ -69,14 +69,6 @@ radv_is_format_emulated(const struct radv_physical_device *pdev, VkFormat format
    return false;
 }
 
-bool
-radv_image_can_fast_clear(const struct radv_device *device, const struct radv_image *image)
-{
-   (void)device;
-   (void)image;
-   return false;
-}
-
 unsigned
 radv_plane_from_aspect(VkImageAspectFlags mask)
 {
@@ -206,10 +198,10 @@ test_planar_texture_descriptor_plane_id(void)
 
       radv_make_texture_descriptor(device, image, false, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8_UNORM,
                                    &identity, 0, 0, 0, 0, 0, 64, 64, 1, 0.0f, desc_p0, NULL, NULL,
-                                   NULL, false, false, false, false, false);
+                                   NULL, false, false, false, false, false, false);
       radv_make_texture_descriptor(device, image, false, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8_UNORM,
                                    &identity, 1, 0, 0, 0, 0, 32, 32, 1, 0.0f, desc_p1, NULL, NULL,
-                                   NULL, false, false, false, false, false);
+                                   NULL, false, false, false, false, false, false);
 
       const uint32_t mcb_p0 = G_00A018_MAX_COMPRESSED_BLOCK_SIZE(desc_p0[6]);
       const uint32_t mcb_p1 = G_00A018_MAX_COMPRESSED_BLOCK_SIZE(desc_p1[6]);

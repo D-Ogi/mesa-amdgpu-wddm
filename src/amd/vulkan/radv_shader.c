@@ -22,6 +22,7 @@
 #include "spirv/nir_spirv.h"
 #include "tools/radv_debug_hang.h"
 #include "tools/radv_debug_nir.h"
+#include "tools/radv_sqtt.h"
 #include "util/amdgpu_wddm_stdio.h"
 #include "util/memstream.h"
 #include "util/mesa-blake3.h"
@@ -858,12 +859,14 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
 
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+   bool lowered_shared_vars = false;
    if (nir->info.ray_queries > 0) {
       /* Lower shared variables early to prevent the over allocation of shared memory in
        * radv_nir_lower_ray_queries.  */
       if (nir->info.stage == MESA_SHADER_COMPUTE) {
          NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_var_info);
          NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
+         lowered_shared_vars = true;
       }
 
       NIR_PASS(_, nir, nir_opt_ray_queries);
@@ -1040,7 +1043,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
    /* Lower deref operations for compute shared memory. */
    if (nir->info.stage == MESA_SHADER_COMPUTE || nir->info.stage == MESA_SHADER_TASK ||
        nir->info.stage == MESA_SHADER_MESH) {
-      nir_variable_mode var_modes = nir_var_mem_shared;
+      nir_variable_mode var_modes = lowered_shared_vars ? 0 : nir_var_mem_shared;
 
       if (nir->info.stage == MESA_SHADER_TASK || nir->info.stage == MESA_SHADER_MESH)
          var_modes |= nir_var_mem_task_payload;
@@ -1171,9 +1174,9 @@ add_hole(struct radv_shader_free_list *free_list, union radv_shader_arena_block 
 static union radv_shader_arena_block *
 alloc_block_obj(struct radv_device *device)
 {
-   if (!list_is_empty(&device->shader_block_obj_pool)) {
+   if (!list_is_empty(&device->shader_arenas.block_obj_pool)) {
       union radv_shader_arena_block *block =
-         list_first_entry(&device->shader_block_obj_pool, union radv_shader_arena_block, pool);
+         list_first_entry(&device->shader_arenas.block_obj_pool, union radv_shader_arena_block, pool);
       list_del(&block->pool);
       return block;
    }
@@ -1185,7 +1188,7 @@ static void
 free_block_obj(struct radv_device *device, union radv_shader_arena_block *block)
 {
    list_del(&block->pool);
-   list_add(&block->pool, &device->shader_block_obj_pool);
+   list_add(&block->pool, &device->shader_arenas.block_obj_pool);
 }
 
 VkResult
@@ -1196,7 +1199,7 @@ radv_shader_wait_for_upload(struct radv_device *device, uint64_t seq)
 
    const VkSemaphoreWaitInfo wait_info = {
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-      .pSemaphores = &device->shader_upload_sem,
+      .pSemaphores = &device->shader_upload.sem,
       .semaphoreCount = 1,
       .pValues = &seq,
    };
@@ -1215,7 +1218,7 @@ radv_create_shader_arena(struct radv_device *device, struct radv_shader_free_lis
 
    if (!arena_size)
       arena_size = MAX2(
-         RADV_SHADER_ALLOC_MIN_ARENA_SIZE << MIN2(RADV_SHADER_ALLOC_MAX_ARENA_SIZE_SHIFT, device->shader_arena_shift),
+         RADV_SHADER_ALLOC_MIN_ARENA_SIZE << MIN2(RADV_SHADER_ALLOC_MAX_ARENA_SIZE_SHIFT, device->shader_arenas.shift),
          min_size);
    arena->size = arena_size;
 
@@ -1362,9 +1365,9 @@ radv_alloc_shader_memory(struct radv_device *device, uint32_t size, bool replaya
    size = ac_align_shader_binary_for_prefetch(pdev->info.gfx_level, pdev->info.instr_prefetch_distance, size);
    size = align(size, RADV_SHADER_ALLOC_ALIGNMENT);
 
-   mtx_lock(&device->shader_arena_mutex);
+   mtx_lock(&device->shader_arenas.mutex);
 
-   struct radv_shader_free_list *free_list = replayable ? &device->capture_replay_free_list : &device->shader_free_list;
+   struct radv_shader_free_list *free_list = replayable ? &device->shader_arenas.capture_replay_free_list : &device->shader_arenas.free_list;
 
    /* Try to use an existing hole. Unless the shader is very large, this should only have to look
     * at the first one available.
@@ -1383,13 +1386,13 @@ radv_alloc_shader_memory(struct radv_device *device, uint32_t size, bool replaya
          if (size == hole->size) {
             remove_hole(free_list, hole);
             hole->freelist.next = ptr;
-            mtx_unlock(&device->shader_arena_mutex);
+            mtx_unlock(&device->shader_arenas.mutex);
             bc250_trace_allocation(device, hole, ptr);
             return hole;
          } else {
             union radv_shader_arena_block *alloc = alloc_block_obj(device);
             if (!alloc) {
-               mtx_unlock(&device->shader_arena_mutex);
+               mtx_unlock(&device->shader_arenas.mutex);
                return NULL;
             }
             list_addtail(&alloc->list, &hole->list);
@@ -1404,7 +1407,7 @@ radv_alloc_shader_memory(struct radv_device *device, uint32_t size, bool replaya
             hole->size -= size;
             add_hole(free_list, hole);
 
-            mtx_unlock(&device->shader_arena_mutex);
+            mtx_unlock(&device->shader_arenas.mutex);
             bc250_trace_allocation(device, alloc, ptr);
             return alloc;
          }
@@ -1421,15 +1424,15 @@ radv_alloc_shader_memory(struct radv_device *device, uint32_t size, bool replaya
    alloc->freelist.prev = NULL;
    alloc->freelist.next = ptr;
 
-   ++device->shader_arena_shift;
-   list_addtail(&arena->list, &device->shader_arenas);
+   ++device->shader_arenas.shift;
+   list_addtail(&arena->list, &device->shader_arenas.arenas);
 
    bc250_trace_allocation(device, alloc, ptr);
-   mtx_unlock(&device->shader_arena_mutex);
+   mtx_unlock(&device->shader_arenas.mutex);
    return alloc;
 
 fail:
-   mtx_unlock(&device->shader_arena_mutex);
+   mtx_unlock(&device->shader_arenas.mutex);
    free(alloc);
    if (arena) {
       free(arena->list.next);
@@ -1455,7 +1458,7 @@ radv_free_shader_memory(struct radv_device *device, union radv_shader_arena_bloc
    if (!alloc)
       return;
 
-   mtx_lock(&device->shader_arena_mutex);
+   mtx_lock(&device->shader_arenas.mutex);
 
    radv_bc250_chain_event(device, "SHADER_FREE_CPU",
       "allocation=%llu alloc=%p va=%llx bytes=%u gpu_completion=UNOBSERVED",
@@ -1470,10 +1473,10 @@ radv_free_shader_memory(struct radv_device *device, union radv_shader_arena_bloc
 
    switch (alloc->arena->type) {
    case RADV_SHADER_ARENA_DEFAULT:
-      free_list = &device->shader_free_list;
+      free_list = &device->shader_arenas.free_list;
       break;
    case RADV_SHADER_ARENA_REPLAYABLE:
-      free_list = &device->capture_replay_free_list;
+      free_list = &device->shader_arenas.capture_replay_free_list;
       break;
    case RADV_SHADER_ARENA_REPLAYED:
       free_list = NULL;
@@ -1512,15 +1515,15 @@ radv_free_shader_memory(struct radv_device *device, union radv_shader_arena_bloc
       radv_bo_destroy(device, NULL, arena->bo);
       list_del(&arena->list);
 
-      if (device->capture_replay_arena_vas) {
+      if (device->shader_arenas.capture_replay_vas) {
          struct hash_entry *arena_entry = NULL;
-         hash_table_foreach (&device->capture_replay_arena_vas->table, entry) {
+         hash_table_foreach (&device->shader_arenas.capture_replay_vas->table, entry) {
             if (entry->data == arena) {
                arena_entry = entry;
                break;
             }
          }
-         _mesa_hash_table_remove(&device->capture_replay_arena_vas->table, arena_entry);
+         _mesa_hash_table_remove(&device->shader_arenas.capture_replay_vas->table, arena_entry);
       }
 
       free(arena);
@@ -1531,27 +1534,27 @@ radv_free_shader_memory(struct radv_device *device, union radv_shader_arena_bloc
       list_inithead(&hole->freelist);
    }
 
-   mtx_unlock(&device->shader_arena_mutex);
+   mtx_unlock(&device->shader_arenas.mutex);
 }
 
 union radv_shader_arena_block *
 radv_replay_shader_arena_block(struct radv_device *device, const struct radv_serialized_shader_arena_block *src,
                                void *ptr)
 {
-   mtx_lock(&device->shader_arena_mutex);
+   mtx_lock(&device->shader_arenas.mutex);
 
    union radv_shader_arena_block *ret_block = NULL;
 
    uint64_t va = src->arena_va;
-   void *data = _mesa_hash_table_u64_search(device->capture_replay_arena_vas, va);
+   void *data = _mesa_hash_table_u64_search(device->shader_arenas.capture_replay_vas, va);
 
    if (!data) {
       struct radv_shader_arena *arena = radv_create_shader_arena(device, NULL, 0, src->arena_size, true, src->arena_va);
       if (!arena)
          goto out;
 
-      _mesa_hash_table_u64_insert(device->capture_replay_arena_vas, src->arena_va, arena);
-      list_addtail(&arena->list, &device->shader_arenas);
+      _mesa_hash_table_u64_insert(device->shader_arenas.capture_replay_vas, src->arena_va, arena);
+      list_addtail(&arena->list, &device->shader_arenas.arenas);
       data = arena;
    }
 
@@ -1586,7 +1589,7 @@ radv_replay_shader_arena_block(struct radv_device *device, const struct radv_ser
    }
 
 out:
-   mtx_unlock(&device->shader_arena_mutex);
+   mtx_unlock(&device->shader_arenas.mutex);
    if (ret_block)
       bc250_trace_allocation(device, ret_block, ptr);
    return ret_block;
@@ -1595,30 +1598,30 @@ out:
 void
 radv_init_shader_arenas(struct radv_device *device)
 {
-   mtx_init(&device->shader_arena_mutex, mtx_plain);
+   mtx_init(&device->shader_arenas.mutex, mtx_plain);
 
-   device->shader_free_list.size_mask = 0;
-   device->capture_replay_free_list.size_mask = 0;
+   device->shader_arenas.free_list.size_mask = 0;
+   device->shader_arenas.capture_replay_free_list.size_mask = 0;
 
-   list_inithead(&device->shader_arenas);
-   list_inithead(&device->shader_block_obj_pool);
+   list_inithead(&device->shader_arenas.arenas);
+   list_inithead(&device->shader_arenas.block_obj_pool);
    for (unsigned i = 0; i < RADV_SHADER_ALLOC_NUM_FREE_LISTS; i++) {
-      list_inithead(&device->shader_free_list.free_lists[i]);
-      list_inithead(&device->capture_replay_free_list.free_lists[i]);
+      list_inithead(&device->shader_arenas.free_list.free_lists[i]);
+      list_inithead(&device->shader_arenas.capture_replay_free_list.free_lists[i]);
    }
 }
 
 void
 radv_destroy_shader_arenas(struct radv_device *device)
 {
-   list_for_each_entry_safe (union radv_shader_arena_block, block, &device->shader_block_obj_pool, pool)
+   list_for_each_entry_safe (union radv_shader_arena_block, block, &device->shader_arenas.block_obj_pool, pool)
       free(block);
 
-   list_for_each_entry_safe (struct radv_shader_arena, arena, &device->shader_arenas, list) {
+   list_for_each_entry_safe (struct radv_shader_arena, arena, &device->shader_arenas.arenas, list) {
       radv_bo_destroy(device, NULL, arena->bo);
       free(arena);
    }
-   mtx_destroy(&device->shader_arena_mutex);
+   mtx_destroy(&device->shader_arenas.mutex);
 }
 
 VkResult
@@ -1633,14 +1636,14 @@ radv_init_shader_upload_queue(struct radv_device *device)
    const struct vk_device_dispatch_table *disp = &device->vk.dispatch_table;
    VkResult result = VK_SUCCESS;
 
-   result = ws->ctx_create(ws, RADEON_CTX_PRIORITY_MEDIUM, &device->shader_upload_hw_ctx);
+   result = ws->ctx_create(ws, RADEON_CTX_PRIORITY_MEDIUM, &device->shader_upload.hw_ctx);
    if (result != VK_SUCCESS)
       return result;
-   mtx_init(&device->shader_upload_hw_ctx_mutex, mtx_plain);
+   mtx_init(&device->shader_upload.hw_ctx_mutex, mtx_plain);
 
-   mtx_init(&device->shader_dma_submission_list_mutex, mtx_plain);
-   cnd_init(&device->shader_dma_submission_list_cond);
-   list_inithead(&device->shader_dma_submissions);
+   mtx_init(&device->shader_upload.dma_submission_list_mutex, mtx_plain);
+   cnd_init(&device->shader_upload.dma_submission_list_cond);
+   list_inithead(&device->shader_upload.dma_submissions);
 
    for (unsigned i = 0; i < RADV_SHADER_UPLOAD_CS_COUNT; i++) {
       struct radv_shader_dma_submission *submission = calloc(1, sizeof(struct radv_shader_dma_submission));
@@ -1651,7 +1654,7 @@ radv_init_shader_upload_queue(struct radv_device *device)
          return result;
       }
 
-      list_addtail(&submission->list, &device->shader_dma_submissions);
+      list_addtail(&submission->list, &device->shader_upload.dma_submissions);
    }
 
    const VkSemaphoreTypeCreateInfo sem_type = {
@@ -1663,7 +1666,7 @@ radv_init_shader_upload_queue(struct radv_device *device)
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
       .pNext = &sem_type,
    };
-   result = disp->CreateSemaphore(vk_device, &sem_create, NULL, &device->shader_upload_sem);
+   result = disp->CreateSemaphore(vk_device, &sem_create, NULL, &device->shader_upload.sem);
    if (result != VK_SUCCESS)
       return result;
 
@@ -1680,10 +1683,10 @@ radv_destroy_shader_upload_queue(struct radv_device *device)
    struct radeon_winsys *ws = device->ws;
 
    /* Upload queue should be idle assuming that shaders are not leaked */
-   if (device->shader_upload_sem)
-      disp->DestroySemaphore(radv_device_to_handle(device), device->shader_upload_sem, NULL);
+   if (device->shader_upload.sem)
+      disp->DestroySemaphore(radv_device_to_handle(device), device->shader_upload.sem, NULL);
 
-   list_for_each_entry_safe (struct radv_shader_dma_submission, submission, &device->shader_dma_submissions, list) {
+   list_for_each_entry_safe (struct radv_shader_dma_submission, submission, &device->shader_upload.dma_submissions, list) {
       if (submission->cs)
          radv_destroy_cmd_stream(device, submission->cs);
       if (submission->bo)
@@ -1692,12 +1695,12 @@ radv_destroy_shader_upload_queue(struct radv_device *device)
       free(submission);
    }
 
-   cnd_destroy(&device->shader_dma_submission_list_cond);
-   mtx_destroy(&device->shader_dma_submission_list_mutex);
+   cnd_destroy(&device->shader_upload.dma_submission_list_cond);
+   mtx_destroy(&device->shader_upload.dma_submission_list_mutex);
 
-   if (device->shader_upload_hw_ctx) {
-      mtx_destroy(&device->shader_upload_hw_ctx_mutex);
-      ws->ctx_destroy(device->shader_upload_hw_ctx);
+   if (device->shader_upload.hw_ctx) {
+      mtx_destroy(&device->shader_upload.hw_ctx_mutex);
+      ws->ctx_destroy(device->shader_upload.hw_ctx);
    }
 }
 
@@ -1852,7 +1855,10 @@ radv_precompute_registers_pgm(const struct radv_device *device, struct radv_shad
       regs->pgm_lo = R_00B830_COMPUTE_PGM_LO;
       regs->pgm_rsrc1 = R_00B848_COMPUTE_PGM_RSRC1;
       regs->pgm_rsrc2 = R_00B84C_COMPUTE_PGM_RSRC2;
-      regs->pgm_rsrc3 = R_00B8A0_COMPUTE_PGM_RSRC3;
+      if (gfx_level >= GFX13)
+         regs->pgm_rsrc3 = R_00B88C_COMPUTE_PGM_RSRC3;
+      else
+         regs->pgm_rsrc3 = R_00B8A0_COMPUTE_PGM_RSRC3;
       break;
    default:
       UNREACHABLE("invalid hw stage");
@@ -2007,12 +2013,18 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
    config->num_sgprs = num_sgprs;
    config->num_shared_vgprs = num_shared_vgprs;
 
-   config->rsrc2 = S_00B12C_USER_SGPR(args->num_user_sgprs) | S_00B12C_SCRATCH_EN(scratch_enabled) |
-                   S_00B12C_TRAP_PRESENT(trap_present);
+   const bool is_compute_stage =
+      stage == MESA_SHADER_COMPUTE || stage == MESA_SHADER_TASK || mesa_shader_stage_is_rt(stage);
+   config->rsrc2 = S_00B12C_SCRATCH_EN(scratch_enabled) | S_00B12C_TRAP_PRESENT(trap_present);
+   if (gfx_level >= GFX13 && is_compute_stage)
+      config->rsrc2 |= S_00B84C_USER_SGPR_GFX13(args->num_user_sgprs);
+   else
+      config->rsrc2 |= S_00B12C_USER_SGPR(args->num_user_sgprs);
 
    if (trap_enabled) {
       /* Configure the shader exceptions like memory violation, etc. */
-      if (compiler_info->debug.trap_excp_flags & RADV_TRAP_EXCP_MEM_VIOL) {
+      /* On GFX13, the bit changed the meaning to "sNaN or qNaN is consumed". */
+      if (gfx_level < GFX13 && compiler_info->debug.trap_excp_flags & RADV_TRAP_EXCP_MEM_VIOL) {
          excp_en |= 1 << 8;     /* for the graphics stages */
          excp_en_msb |= 1 << 1; /* for the compute stage */
       }
@@ -2037,11 +2049,17 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
                        S_00B12C_SO_EN(!!info->so.enabled_stream_buffers_mask);
    }
 
-   config->rsrc1 = S_00B848_VGPRS((num_vgprs - 1) / (info->wave_size == 32 ? 8 : 4)) | S_00B848_DX10_CLAMP(dx10_clamp) |
-                   S_00B848_FLOAT_MODE(config->float_mode);
+   const unsigned vgprs = radv_shader_encode_vgprs(compiler_info->ac, num_vgprs, info->wave_size);
+   config->rsrc1 = S_00B848_DX10_CLAMP(dx10_clamp) | S_00B848_FLOAT_MODE(config->float_mode);
+   if (gfx_level >= GFX13)
+      config->rsrc1 |= S_00B848_VGPRS_GFX13(vgprs);
+   else
+      config->rsrc1 |= S_00B848_VGPRS_GFX6(vgprs);
 
    if (gfx_level >= GFX10) {
-      config->rsrc2 |= S_00B22C_USER_SGPR_MSB_GFX10(args->num_user_sgprs >> 5);
+      /* Compute doesn't have this field. */
+      if (!is_compute_stage)
+         config->rsrc2 |= S_00B22C_USER_SGPR_MSB_GFX10(args->num_user_sgprs >> 5);
    } else {
       config->rsrc1 |= S_00B228_SGPRS((num_sgprs - 1) / 8);
       config->rsrc2 |= S_00B22C_USER_SGPR_MSB_GFX9(args->num_user_sgprs >> 5);
@@ -2065,7 +2083,8 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
       }
    }
 
-   assert(config->lds_size <= compiler_info->ac->lds_size_per_workgroup);
+   bool wgp_mode = radv_should_use_wgp_mode(gfx_level, stage, info);
+   assert(config->lds_size <= ac_get_max_lds_size_per_wg(gfx_level, stage, wgp_mode));
    unsigned lds_alloc = ac_shader_encode_lds_size(config->lds_size, gfx_level, stage);
 
    switch (stage) {
@@ -2087,7 +2106,8 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
             config->rsrc1 |= S_00B128_MEM_ORDERED(config->mem_ordered);
          config->rsrc2 |= S_00B12C_OC_LDS_EN(1) | S_00B12C_EXCP_EN(excp_en);
       }
-      config->rsrc2 |= S_00B22C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B22C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_TESS_CTRL:
       if (gfx_level >= GFX9) {
@@ -2112,7 +2132,8 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
       if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
          config->rsrc1 |= S_00B428_MEM_ORDERED(config->mem_ordered);
       config->rsrc1 |= S_00B428_WGP_MODE(config->wgp_mode);
-      config->rsrc2 |= S_00B42C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B42C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_VERTEX:
       if (info->is_ngg) {
@@ -2149,24 +2170,31 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
          if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
             config->rsrc1 |= S_00B128_MEM_ORDERED(config->mem_ordered);
       }
-      config->rsrc2 |= S_00B12C_SHARED_VGPR_CNT(num_shared_vgpr_blocks) | S_00B12C_EXCP_EN(excp_en);
+      config->rsrc2 |= S_00B12C_EXCP_EN(excp_en);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B12C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_MESH:
       if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
          config->rsrc1 |= S_00B228_MEM_ORDERED(config->mem_ordered);
-      config->rsrc2 |= S_00B12C_SHARED_VGPR_CNT(num_shared_vgpr_blocks) | S_00B12C_EXCP_EN(excp_en);
+      config->rsrc2 |= S_00B12C_EXCP_EN(excp_en);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B12C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_FRAGMENT:
       if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
          config->rsrc1 |= S_00B028_MEM_ORDERED(config->mem_ordered);
       config->rsrc1 |= S_00B028_LOAD_PROVOKING_VTX(info->ps.load_provoking_vtx);
-      config->rsrc2 |= S_00B02C_SHARED_VGPR_CNT(num_shared_vgpr_blocks) | S_00B02C_EXCP_EN(excp_en) |
-                       S_00B02C_LOAD_COLLISION_WAVEID(info->ps.pops && gfx_level < GFX11);
+      config->rsrc2 |= S_00B02C_EXCP_EN(excp_en) | S_00B02C_LOAD_COLLISION_WAVEID(info->ps.pops && gfx_level < GFX11);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B02C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_GEOMETRY:
       if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
          config->rsrc1 |= S_00B228_MEM_ORDERED(config->mem_ordered);
-      config->rsrc2 |= S_00B22C_SHARED_VGPR_CNT(num_shared_vgpr_blocks) | S_00B22C_EXCP_EN(excp_en);
+      config->rsrc2 |= S_00B22C_EXCP_EN(excp_en);
+      if (gfx_level < GFX13)
+         config->rsrc2 |= S_00B22C_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
       break;
    case MESA_SHADER_RAYGEN:
    case MESA_SHADER_CLOSEST_HIT:
@@ -2186,9 +2214,12 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
                                                                             : 0) |
                        S_00B84C_TG_SIZE_EN(info->cs.uses_local_invocation_idx) | S_00B84C_LDS_SIZE(lds_alloc) |
                        S_00B84C_EXCP_EN(excp_en) | S_00B84C_EXCP_EN_MSB(excp_en_msb);
-      config->rsrc3 |= S_00B8A0_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
+      if (gfx_level < GFX13)
+         config->rsrc3 |= S_00B8A0_SHARED_VGPR_CNT(num_shared_vgpr_blocks);
 
-      if (gfx_level >= GFX12)
+      if (gfx_level >= GFX13)
+         config->rsrc3 |= S_00B88C_INST_PREF_SIZE(radv_get_inst_pref_size(compiler_info, exec_size));
+      else if (gfx_level >= GFX12)
          config->rsrc3 |= S_00B8A0_INST_PREF_SIZE_GFX12(radv_get_inst_pref_size(compiler_info, exec_size));
       else if (gfx_level >= GFX11)
          config->rsrc3 |= S_00B8A0_INST_PREF_SIZE_GFX11(radv_get_inst_pref_size(compiler_info, exec_size));
@@ -2429,38 +2460,38 @@ radv_shader_dma_resize_upload_buf(struct radv_device *device, struct radv_shader
    return VK_SUCCESS;
 }
 
-struct radv_shader_dma_submission *
+static struct radv_shader_dma_submission *
 radv_shader_dma_pop_submission(struct radv_device *device)
 {
    struct radv_shader_dma_submission *submission;
 
-   mtx_lock(&device->shader_dma_submission_list_mutex);
+   mtx_lock(&device->shader_upload.dma_submission_list_mutex);
 
-   while (list_is_empty(&device->shader_dma_submissions))
-      cnd_wait(&device->shader_dma_submission_list_cond, &device->shader_dma_submission_list_mutex);
+   while (list_is_empty(&device->shader_upload.dma_submissions))
+      cnd_wait(&device->shader_upload.dma_submission_list_cond, &device->shader_upload.dma_submission_list_mutex);
 
-   submission = list_first_entry(&device->shader_dma_submissions, struct radv_shader_dma_submission, list);
+   submission = list_first_entry(&device->shader_upload.dma_submissions, struct radv_shader_dma_submission, list);
    list_del(&submission->list);
 
-   mtx_unlock(&device->shader_dma_submission_list_mutex);
+   mtx_unlock(&device->shader_upload.dma_submission_list_mutex);
 
    return submission;
 }
 
-void
+static void
 radv_shader_dma_push_submission(struct radv_device *device, struct radv_shader_dma_submission *submission, uint64_t seq)
 {
    submission->seq = seq;
 
-   mtx_lock(&device->shader_dma_submission_list_mutex);
+   mtx_lock(&device->shader_upload.dma_submission_list_mutex);
 
-   list_addtail(&submission->list, &device->shader_dma_submissions);
-   cnd_signal(&device->shader_dma_submission_list_cond);
+   list_addtail(&submission->list, &device->shader_upload.dma_submissions);
+   cnd_signal(&device->shader_upload.dma_submission_list_cond);
 
-   mtx_unlock(&device->shader_dma_submission_list_mutex);
+   mtx_unlock(&device->shader_upload.dma_submission_list_mutex);
 }
 
-struct radv_shader_dma_submission *
+static struct radv_shader_dma_submission *
 radv_shader_dma_get_submission(struct radv_device *device, struct radeon_winsys_bo *bo, uint64_t va, uint64_t size)
 {
    struct radv_shader_dma_submission *submission = radv_shader_dma_pop_submission(device);
@@ -2499,9 +2530,9 @@ fail:
 
 /*
  * If upload_seq_out is NULL, this function blocks until the DMA is complete. Otherwise, the
- * semaphore value to wait on device->shader_upload_sem is stored in *upload_seq_out.
+ * semaphore value to wait on device->shader_upload.sem is stored in *upload_seq_out.
  */
-bool
+static bool
 radv_shader_dma_submit(struct radv_device *device, struct radv_shader_dma_submission *submission,
                        uint64_t *upload_seq_out)
 {
@@ -2509,11 +2540,11 @@ radv_shader_dma_submit(struct radv_device *device, struct radv_shader_dma_submis
    struct radeon_winsys *ws = device->ws;
    VkResult result;
 
-   mtx_lock(&device->shader_upload_hw_ctx_mutex);
+   mtx_lock(&device->shader_upload.hw_ctx_mutex);
 
-   uint64_t upload_seq = device->shader_upload_seq + 1;
+   uint64_t upload_seq = device->shader_upload.seq + 1;
 
-   struct vk_semaphore *semaphore = vk_semaphore_from_handle(device->shader_upload_sem);
+   struct vk_semaphore *semaphore = vk_semaphore_from_handle(device->shader_upload.sem);
    struct vk_sync *sync = vk_semaphore_get_active_sync(semaphore);
    const struct vk_sync_signal signal_info = {
       .sync = sync,
@@ -2528,14 +2559,14 @@ radv_shader_dma_submit(struct radv_device *device, struct radv_shader_dma_submis
       .cs_count = 1,
    };
 
-   result = ws->cs_submit(device->shader_upload_hw_ctx, &submit, 0, NULL, 1, &signal_info);
+   result = ws->cs_submit(device->shader_upload.hw_ctx, &submit, 0, NULL, 1, &signal_info);
    if (result != VK_SUCCESS) {
-      mtx_unlock(&device->shader_upload_hw_ctx_mutex);
+      mtx_unlock(&device->shader_upload.hw_ctx_mutex);
       radv_shader_dma_push_submission(device, submission, 0);
       return false;
    }
-   device->shader_upload_seq = upload_seq;
-   mtx_unlock(&device->shader_upload_hw_ctx_mutex);
+   device->shader_upload.seq = upload_seq;
+   mtx_unlock(&device->shader_upload.hw_ctx_mutex);
 
    radv_shader_dma_push_submission(device, submission, upload_seq);
 
@@ -2668,11 +2699,8 @@ radv_get_max_waves(const struct radv_device *device, const struct ac_shader_conf
 
    if (conf->num_vgprs) {
       unsigned physical_vgprs = gpu_info->compiler_info.num_physical_wave64_vgprs_per_simd * (64 / wave_size);
-      unsigned vgprs = align(conf->num_vgprs, wave_size == 32 ? 8 : 4);
-      if (gfx_level >= GFX10_3) {
-         unsigned real_vgpr_gran = gpu_info->compiler_info.num_physical_wave64_vgprs_per_simd / 64;
-         vgprs = util_align_npot(vgprs, real_vgpr_gran * (wave_size == 32 ? 2 : 1));
-      }
+      unsigned vgpr_alloc_granularity = gpu_info->compiler_info.wave64_vgpr_alloc_granularity * 64 / wave_size;
+      unsigned vgprs = util_align_npot(conf->num_vgprs, vgpr_alloc_granularity);
       max_simd_waves = MIN2(max_simd_waves, physical_vgprs / vgprs);
    }
 
@@ -2681,9 +2709,12 @@ radv_get_max_waves(const struct radv_device *device, const struct ac_shader_conf
       simd_per_cu_wgp *= 2;
 
    if (lds_per_workgroup) {
-      unsigned lds_per_cu_wgp =
-         gpu_info->compiler_info.lds_size_per_workgroup * (gfx_level >= GFX10 && conf->wgp_mode ? 2 : 1);
-      unsigned max_cu_wgp_waves = lds_per_cu_wgp / lds_per_workgroup * waves_per_workgroup;
+      /* Use MESA_SHADER_COMPUTE because that's the maximum allocatable LDS size for occupancy calculations.
+       * Other shaders can allocate less per workgroup, but multiple workgroups can still allocate
+       * the maximum.
+       */
+      unsigned max_lds_size = ac_get_max_lds_size_per_wg(gfx_level, MESA_SHADER_COMPUTE, conf->wgp_mode);
+      unsigned max_cu_wgp_waves = max_lds_size / lds_per_workgroup * waves_per_workgroup;
       max_simd_waves = MIN2(max_simd_waves, DIV_ROUND_UP(max_cu_wgp_waves, simd_per_cu_wgp));
    }
 
@@ -2883,8 +2914,13 @@ radv_shader_part_create(struct radv_device *device, struct radv_shader_part_bina
 
    shader_part->ref_count = 1;
    shader_part->code_size = binary->code_size;
-   shader_part->rsrc1 =
-      S_00B848_VGPRS((binary->num_vgprs - 1) / (wave_size == 32 ? 8 : 4)) | S_00B228_SGPRS((binary->num_sgprs - 1) / 8);
+
+   const unsigned vgprs = radv_shader_encode_vgprs(&pdev->info.compiler_info, binary->num_vgprs, wave_size);
+   if (pdev->info.gfx_level >= GFX13)
+      shader_part->rsrc1 = S_00B848_VGPRS_GFX13(vgprs);
+   else
+      shader_part->rsrc1 = S_00B848_VGPRS_GFX6(vgprs) | S_00B228_SGPRS((binary->num_sgprs - 1) / 8);
+
    shader_part->disasm_string = binary->disasm_size ? strdup((const char *)(binary->data + binary->code_size)) : NULL;
 
    shader_part->spi_shader_col_format = binary->info.spi_shader_col_format;
@@ -3886,6 +3922,9 @@ radv_shader_part_destroy(struct radv_device *device, struct radv_shader_part *sh
 {
    assert(shader_part->ref_count == 0);
 
+   if (device->sqtt.bo)
+      radv_sqtt_unregister_shader_part(device, shader_part);
+
    if (device->shader_use_invisible_vram) {
       /* Wait for any pending upload to complete, or we'll be writing into freed shader memory. */
       radv_shader_wait_for_upload(device, shader_part->upload_seq);
@@ -3905,8 +3944,8 @@ radv_shader_get_va(const struct radv_shader *shader)
 struct radv_shader *
 radv_find_shader(struct radv_device *device, uint64_t pc)
 {
-   mtx_lock(&device->shader_arena_mutex);
-   list_for_each_entry (struct radv_shader_arena, arena, &device->shader_arenas, list) {
+   mtx_lock(&device->shader_arenas.mutex);
+   list_for_each_entry (struct radv_shader_arena, arena, &device->shader_arenas.arenas, list) {
 #ifdef __GNUC__
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wshadow"
@@ -3918,13 +3957,13 @@ radv_find_shader(struct radv_device *device, uint64_t pc)
          uint64_t start = radv_buffer_get_va(block->arena->bo) + block->offset;
          start &= ((1ull << 48) - 1);
          if (!block->freelist.prev && pc >= start && pc < start + block->size) {
-            mtx_unlock(&device->shader_arena_mutex);
+            mtx_unlock(&device->shader_arenas.mutex);
             return (struct radv_shader *)block->freelist.next;
          }
       }
    }
 
-   mtx_unlock(&device->shader_arena_mutex);
+   mtx_unlock(&device->shader_arenas.mutex);
    return NULL;
 }
 

@@ -26,6 +26,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <algorithm>
 
@@ -45,6 +46,7 @@
 #include "pipe/p_defines.h"
 #include "state_tracker/st_context.h"
 #include "util/u_atomic.h"
+#include "util/u_inlines.h"
 #include "mesa/glapi/glapi/glapi.h"
 
 #include "hgl/hgl_sw_winsys.h"
@@ -190,6 +192,12 @@ haiku_destroy_surface(struct _egl_display *disp, struct _egl_surface *surf)
 static void
 update_size(struct hgl_buffer *buffer)
 {
+   /* Pbuffers and other offscreen surfaces have no BitmapHook. Their size
+    * is fixed by the EGL surface attributes.
+    */
+   if (buffer->winsysContext == NULL)
+      return;
+
    uint32_t newWidth, newHeight;
    ((BitmapHook *)buffer->winsysContext)->GetSize(newWidth, newHeight);
    if (buffer->newWidth != newWidth || buffer->newHeight != newHeight) {
@@ -235,6 +243,13 @@ haiku_swap_buffers(struct _egl_display *disp, struct _egl_surface *surf)
       screen->flush_frontbuffer(screen, st->pipe, backBuffer, 0, 0,
                                 buffer->winsysContext, 1, NULL);
       std::swap(frontBuffer, backBuffer);
+
+      /* The new frame is on screen now, so the front buffer from before
+       * the resize can finally be released.
+       */
+      if (buffer->stale_front != NULL)
+         pipe_resource_reference(&buffer->stale_front, NULL);
+
       p_atomic_inc(&buffer->base.stamp);
    }
 
@@ -327,6 +342,7 @@ haiku_display_destroy(struct _egl_display *disp)
    hgl_dpy->disp = NULL;
    screen->destroy(screen); // destroy will deallocate object
 
+   disp->DriverDisplay = NULL;
    free(hgl_dpy);
 }
 
@@ -373,7 +389,11 @@ haiku_initialize_impl(struct _egl_display *disp, void *platformDisplay)
       disp->Extensions.KHR_gl_colorspace = EGL_TRUE;
 
    disp->Extensions.KHR_create_context = EGL_TRUE;
-   disp->Extensions.KHR_reusable_sync = EGL_TRUE;
+
+   /* EGL_KHR_reusable_sync is not advertised until the sync object
+    * callbacks (CreateSyncKHR/DestroySyncKHR/ClientWaitSyncKHR/
+    * WaitSyncKHR/SignalSyncKHR) are implemented.
+    */
 
    haiku_add_configs_for_visuals(disp);
 
@@ -510,6 +530,75 @@ haiku_make_current(struct _egl_display *disp, struct _egl_surface *dsurf, struct
    return EGL_TRUE;
 }
 
+static EGLBoolean
+haiku_wait_client(struct _egl_display *disp, struct _egl_context *ctx)
+{
+   (void)disp;
+   struct haiku_egl_context *hgl_ctx = haiku_egl_context(ctx);
+
+   if (hgl_ctx == NULL || hgl_ctx->ctx == NULL || hgl_ctx->ctx->st == NULL)
+      return EGL_TRUE;
+
+   struct pipe_fence_handle *fence = NULL;
+   st_context_flush(hgl_ctx->ctx->st, ST_FLUSH_END_OF_FRAME | ST_FLUSH_WAIT,
+                    &fence, NULL, NULL);
+   return EGL_TRUE;
+}
+
+static EGLBoolean
+haiku_wait_native(EGLint engine)
+{
+   if (engine != EGL_CORE_NATIVE_ENGINE)
+      return _eglError(EGL_BAD_PARAMETER, "eglWaitNative");
+
+   /* No native rendering engine is used by the Haiku platform. */
+   return EGL_TRUE;
+}
+
+static EGLBoolean
+haiku_bind_tex_image(struct _egl_display *disp, struct _egl_surface *surf,
+                     EGLint buffer)
+{
+   if (!_eglBindTexImage(disp, surf, buffer))
+      return EGL_FALSE;
+
+   /* The Haiku driver does not support binding a surface to a texture. */
+   _eglReleaseTexImage(disp, surf, buffer);
+   return _eglError(EGL_BAD_MATCH, "eglBindTexImage");
+}
+
+static EGLBoolean
+haiku_release_tex_image(struct _egl_display *disp, struct _egl_surface *surf,
+                        EGLint buffer)
+{
+   return _eglReleaseTexImage(disp, surf, buffer);
+}
+
+static EGLBoolean
+haiku_copy_buffers(struct _egl_display *disp, struct _egl_surface *surf,
+                   void *native_pixmap_target)
+{
+   (void)disp;
+   (void)surf;
+   (void)native_pixmap_target;
+   return _eglError(EGL_BAD_NATIVE_PIXMAP,
+                    "eglCopyBuffers: native pixmaps are not supported");
+}
+
+static const char *
+haiku_query_driver_name(struct _egl_display *disp)
+{
+   (void)disp;
+   return "haiku";
+}
+
+static char *
+haiku_query_driver_config(struct _egl_display *disp)
+{
+   (void)disp;
+   return strdup("<driver name=\"haiku\" />\n");
+}
+
 extern "C" const struct _egl_driver Driver = {
    .Initialize = haiku_initialize,
    .Terminate = haiku_terminate,
@@ -520,5 +609,12 @@ extern "C" const struct _egl_driver Driver = {
    .CreatePixmapSurface = haiku_create_pixmap_surface,
    .CreatePbufferSurface = haiku_create_pbuffer_surface,
    .DestroySurface = haiku_destroy_surface,
+   .BindTexImage = haiku_bind_tex_image,
+   .ReleaseTexImage = haiku_release_tex_image,
    .SwapBuffers = haiku_swap_buffers,
+   .CopyBuffers = haiku_copy_buffers,
+   .WaitClient = haiku_wait_client,
+   .WaitNative = haiku_wait_native,
+   .QueryDriverName = haiku_query_driver_name,
+   .QueryDriverConfig = haiku_query_driver_config,
 };

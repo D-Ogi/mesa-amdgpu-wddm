@@ -1,31 +1,43 @@
 include:
   - local: 'src/nouveau/ci/gitlab-ci-inc.yml'
 
-nvk-ga106-vkcts-valve:
+nvk-ga106-vkcts-valve-full:
   extends:
-    - .ci-tron-x86_64-test-vk-manual
+    - .ci-tron-x86_64-test-vk
     - .nvk-vkcts
     - .nvk-ga106-valve
     - .nvk-valve-manual-rules
-  timeout: 95m
+  timeout: 65m
   parallel: 2
   variables:
-    CI_TRON_TIMEOUT__OVERALL__MINUTES: 90  # usual run time: 75min
+    CI_TRON_TIMEOUT__OVERALL__MINUTES: 63  # usual run time: 40-50min
 
-nvk-ad106-vkcts-valve:
+nvk-ad107-vkcts-valve:
   extends:
-    - .ci-tron-x86_64-test-vk-manual
+    - .ci-tron-x86_64-test-vk
     - .nvk-vkcts
-    - .nvk-ad106-valve
-    - .nvk-valve-manual-rules
-  timeout: 60m
+    - .nvk-ad107-valve
+    - .nvk-valve-rules
+  timeout: 16m
   parallel: 2
   variables:
-    CI_TRON_TIMEOUT__OVERALL__MINUTES: 58  # usual run time: 46min
+    CI_TRON_TIMEOUT__OVERALL__MINUTES: 14  # usual run time: 11min
+    DEQP_FRACTION: 2
+
+nvk-ad107-vkcts-valve-full:
+  extends:
+    - .ci-tron-x86_64-test-vk
+    - .nvk-vkcts
+    - .nvk-ad107-valve
+    - .nvk-valve-manual-rules
+  timeout: 25m
+  parallel: 3
+  variables:
+    CI_TRON_TIMEOUT__OVERALL__MINUTES: 22  # usual run time: 20min
 
 nvk-ga106-vkd3d-valve:
   extends:
-    - .ci-tron-x86_64-test-vk-manual
+    - .ci-tron-x86_64-test-vk
     - .nvk-vkcts
     - .nvk-ga106-valve
     - .nvk-valve-manual-rules
@@ -36,11 +48,11 @@ nvk-ga106-vkd3d-valve:
     # Random tests fail/crash when trying to run them in parallel
     FDO_CI_CONCURRENT: 1
 
-nvk-ad106-vkd3d-valve:
+nvk-ad107-vkd3d-valve:
   extends:
-    - .ci-tron-x86_64-test-vk-manual
+    - .ci-tron-x86_64-test-vk
     - .nvk-vkcts
-    - .nvk-ad106-valve
+    - .nvk-ad107-valve
     - .nvk-valve-manual-rules
     - .test-vkd3d-proton
   timeout: 15m

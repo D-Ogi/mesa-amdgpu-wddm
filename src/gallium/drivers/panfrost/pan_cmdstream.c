@@ -1971,6 +1971,10 @@ static void
 panfrost_emit_null_texture(struct mali_texture_packed *out)
 
 {
+#if PAN_ARCH >= 9
+   pan_cast_and_pack(out, NULL_DESCRIPTOR, cfg)
+      ;
+#else
    /* Annoyingly, an all zero texture descriptor is not valid and will raise
     * a DATA_INVALID_FAULT if you try to texture it, instead of returning
     * 0000s! Fill in with sometthing that will behave robustly.
@@ -1986,6 +1990,7 @@ panfrost_emit_null_texture(struct mali_texture_packed *out)
       cfg.texel_ordering = MALI_TEXTURE_LAYOUT_LINEAR;
 #endif
    }
+#endif
 }
 #endif
 
@@ -4668,11 +4673,15 @@ prepare_shader(struct panfrost_compiled_shader *state,
       else if (vs)
          cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
 #endif
-
+#if PAN_ARCH >= 15
+      cfg.register_count = pan_register_count(state->info.work_reg_count);
+      cfg.preload.r0_r15 = state->info.preload;
+#else
       cfg.register_allocation =
          pan_register_allocation(state->info.work_reg_count);
-      cfg.binary = state->bin.gpu;
       cfg.preload.r48_r63 = (state->info.preload >> 48);
+#endif
+      cfg.binary = state->bin.gpu;
       cfg.flush_to_zero_mode = panfrost_ftz_mode(&state->info);
 
       if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
@@ -4688,10 +4697,15 @@ prepare_shader(struct panfrost_compiled_shader *state,
 #if PAN_ARCH < 12
       cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
 #endif
+#if PAN_ARCH >= 15
+      cfg.register_count = pan_register_count(state->info.work_reg_count);
+      cfg.preload.r0_r15 = state->info.preload;
+#else
       cfg.register_allocation =
          pan_register_allocation(state->info.work_reg_count);
-      cfg.binary = state->bin.gpu + state->info.vs.no_psiz_offset;
       cfg.preload.r48_r63 = (state->info.preload >> 48);
+#endif
+      cfg.binary = state->bin.gpu + state->info.vs.no_psiz_offset;
       cfg.flush_to_zero_mode = panfrost_ftz_mode(&state->info);
    }
 

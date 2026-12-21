@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import torch
+from executorch.backends.transforms.utils import is_param_node
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
 
@@ -13,6 +14,10 @@ LAYOUT_RUN_KEY = "torx_layout_run"
 
 def contiguous_order(rank: int) -> tuple:
     return tuple(range(rank))
+
+
+def channels_last_order() -> tuple:
+    return (0, 2, 3, 1)
 
 
 def is_contiguous(order: tuple) -> bool:
@@ -36,11 +41,11 @@ def dim_order(node: torch.fx.Node) -> tuple:
         raise RuntimeError(
             f"Torx: '{node.name}' carries no dim order; AnnotateDimOrderPass "
             f"has not run on its graph")
-    if node.op == "placeholder" and len(order) < 4 and not is_contiguous(order):
-        raise RuntimeError(
-            f"Torx: '{node.name}' enters the delegate in storage order "
-            f"{order}, but a tensor below rank 4 crossing the boundary is contiguous")
     return order
+
+
+def record_dim_order(node: torch.fx.Node, order: tuple) -> None:
+    node.meta[DIM_ORDER_KEY] = order
 
 
 def layout_run(node: torch.fx.Node) -> frozenset | None:
@@ -49,6 +54,22 @@ def layout_run(node: torch.fx.Node) -> frozenset | None:
 
 def delegates_layout_op(node: torch.fx.Node) -> bool:
     return layout_run(node) is not None
+
+
+def _boundary_order(node: torch.fx.Node) -> tuple:
+    return tuple(node.meta["val"].dim_order())
+
+
+# A value that another delegate produced enters this one through a
+# node ExecuTorch creates after the dim orders were annotated. A
+# delegate hands its outputs over in ExecuTorch's dim order, so that is
+# the order of such an input.
+def record_delegate_input_dim_orders(
+        graph_module: torch.fx.GraphModule) -> None:
+    for node in graph_module.graph.nodes:
+        if (node.op == "placeholder" and _rank(node) is not None and
+                DIM_ORDER_KEY not in node.meta):
+            node.meta[DIM_ORDER_KEY] = _boundary_order(node)
 
 
 def _rank(node) -> int | None:
@@ -92,12 +113,19 @@ def _quantisation_unchanged(node: torch.fx.Node) -> bool:
     return True
 
 
+def repeats_once(node: torch.fx.Node) -> bool:
+    return all(multiple == 1 for multiple in node.args[1])
+
+
 def is_data_layout_op(node) -> bool:
-    return (isinstance(node, torch.fx.Node) and node.op == "call_function" and
-            node.target in (exir_ops.edge.aten.view_copy.default,
-                            exir_ops.edge.aten.permute_copy.default,
-                            exir_ops.edge.aten.cat.default) and
-            _rank(node) == 3)
+    if not (isinstance(node, torch.fx.Node) and node.op == "call_function" and
+            _rank(node) == 3):
+        return False
+    if node.target == exir_ops.edge.aten.repeat.default:
+        return repeats_once(node)
+    return node.target in (exir_ops.edge.aten.view_copy.default,
+                           exir_ops.edge.aten.permute_copy.default,
+                           exir_ops.edge.aten.cat.default)
 
 
 def merges_spatial_dims(node: torch.fx.Node) -> bool:
@@ -110,6 +138,10 @@ def merges_spatial_dims(node: torch.fx.Node) -> bool:
     return (out_val.shape[0] == in_val.shape[0] and
             out_val.shape[1] == in_val.shape[1] and
             out_val.shape[2] == in_val.shape[2] * in_val.shape[3])
+
+
+def _spatial_merge_order(order: tuple) -> tuple:
+    return tuple(axis for axis in order if axis != 3)
 
 
 def _order(node: torch.fx.Node, orders: dict) -> tuple | None:
@@ -128,7 +160,8 @@ def _order(node: torch.fx.Node, orders: dict) -> tuple | None:
         else:
             return None
     if node.target == exir_ops.edge.aten.view_copy.default:
-        return (0, 2, 1) if merges_spatial_dims(node) else None
+        return (_spatial_merge_order(input_orders[0])
+                if merges_spatial_dims(node) else None)
     if any(_rank(inp) != 3 for inp in inputs):
         return None
     if node.target == exir_ops.edge.aten.permute_copy.default:
@@ -160,19 +193,79 @@ def _run(node: torch.fx.Node) -> set:
     return run
 
 
+def stored_channels_last(node: torch.fx.Node, reads_channels_last) -> bool:
+    pending = [node]
+    visited = set()
+    while pending:
+        n = pending.pop()
+        if n in visited:
+            continue
+        visited.add(n)
+        if reads_channels_last(n):
+            return True
+        if (n.op == "placeholder" and
+                _boundary_order(n) == channels_last_order()):
+            return True
+        pending.extend(inp for inp in n.all_input_nodes if _rank(inp) == 4)
+    return False
+
+
 class AnnotateDimOrderPass(PassBase):
+
+    def __init__(self, exported_program, reads_channels_last) -> None:
+        super().__init__()
+        self.exported_program = exported_program
+        self.reads_channels_last = reads_channels_last
+
+    def _gives_channels_last(self, node: torch.fx.Node) -> bool:
+        return (self.reads_channels_last(node) or
+                node.meta.get(DIM_ORDER_KEY) == channels_last_order())
+
+    def _storage_order(self, node: torch.fx.Node, rank: int) -> tuple:
+        if node.op == "placeholder":
+            return _boundary_order(node)
+        if rank == 4 and any(self._gives_channels_last(n)
+                             for n in [node, *node.all_input_nodes]):
+            return channels_last_order()
+        return contiguous_order(rank)
+
+    def _read_order(self, reader: torch.fx.Node, node: torch.fx.Node,
+                    rank: int) -> tuple | None:
+        if self.reads_channels_last(reader):
+            if _producer(reader.args[0]) is node:
+                return channels_last_order()
+            return None
+        if _rank(reader) == rank:
+            return reader.meta[DIM_ORDER_KEY]
+        return contiguous_order(rank)
+
+    def _constant_order(self, node: torch.fx.Node, rank: int) -> tuple:
+        orders = {self._read_order(reader, node, rank)
+                  for reader in _consumers(node)}
+        orders.discard(None)
+        if len(orders) > 1:
+            raise RuntimeError(
+                f"Torx: constant '{node.name}' is read in the storage orders "
+                f"{sorted(orders)}, but it can be stored in only one")
+        return orders.pop() if orders else contiguous_order(rank)
 
     def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
         for node in graph_module.graph.nodes:
             node.meta.pop(DIM_ORDER_KEY, None)
             node.meta.pop(LAYOUT_RUN_KEY, None)
 
-        # A rank-4 tensor is stored NHWC; one below rank 4 keeps its logical
-        # order and sits in the trailing entries of the four dims.
+        constants = []
         for node in graph_module.graph.nodes:
             rank = _rank(node)
-            if rank is not None:
-                node.meta[DIM_ORDER_KEY] = (0, 2, 3, 1) if rank == 4 else contiguous_order(rank)
+            if rank is None:
+                continue
+            if is_param_node(self.exported_program, node):
+                constants.append(node)
+            else:
+                node.meta[DIM_ORDER_KEY] = self._storage_order(node, rank)
+
+        for node in constants:
+            node.meta[DIM_ORDER_KEY] = self._constant_order(node, _rank(node))
 
         orders = {}
         for node in graph_module.graph.nodes:

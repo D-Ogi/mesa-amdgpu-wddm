@@ -445,7 +445,7 @@ impl Dst {
     }
 
     #[allow(dead_code)]
-    pub fn to_ssa(self) -> SSARef {
+    pub fn into_ssa(self) -> SSARef {
         match self {
             Dst::SSA(r) => r,
             _ => panic!("Expected ssa"),
@@ -632,7 +632,7 @@ impl SrcRef {
         }
     }
 
-    pub fn to_ssa(self) -> SSARef {
+    pub fn into_ssa(self) -> SSARef {
         match self {
             SrcRef::SSA(r) => r,
             _ => panic!(),
@@ -1043,9 +1043,9 @@ impl Src {
         }
     }
 
-    pub fn to_ssa(self) -> SSARef {
+    pub fn into_ssa(self) -> SSARef {
         if self.is_unmodified() {
-            self.src_ref.to_ssa()
+            self.src_ref.into_ssa()
         } else {
             panic!("Did not expect src_mod");
         }
@@ -3023,7 +3023,7 @@ impl fmt::Display for FSwzAddOp {
 }
 
 #[repr(C)]
-#[derive(SrcsAsSlice, DstsAsSlice)]
+#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
 pub struct OpFSwzAdd {
     #[dst_type(F32)]
     pub dst: Dst,
@@ -3036,6 +3036,20 @@ pub struct OpFSwzAdd {
     pub deriv_mode: TexDerivMode,
 
     pub ops: [FSwzAddOp; 4],
+}
+
+impl OpFSwzAdd {
+    #[allow(dead_code)]
+    pub fn fold(&self, a: f32, b: f32, lane: u8) -> f32 {
+        /* Like Foldable, but we also need the low bits of the lane id */
+        use FSwzAddOp::*;
+        match self.ops[usize::from(lane % 4)] {
+            Add => a + b,
+            SubRight => b - a,
+            SubLeft => a - b,
+            MoveLeft => b,
+        }
+    }
 }
 
 impl DisplayOp for OpFSwzAdd {
@@ -5847,7 +5861,7 @@ pub enum SuClampRound {
 }
 
 impl SuClampRound {
-    pub fn to_int(&self) -> u8 {
+    pub fn to_int(self) -> u8 {
         match self {
             SuClampRound::R1 => 1,
             SuClampRound::R2 => 2,
@@ -5858,7 +5872,7 @@ impl SuClampRound {
     }
 
     #[allow(dead_code)]
-    pub fn to_mask(&self) -> u32 {
+    pub fn to_mask(self) -> u32 {
         !(self.to_int() as u32 - 1)
     }
 }

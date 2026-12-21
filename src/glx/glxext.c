@@ -27,6 +27,7 @@
 #endif
 #include "glxextensions.h"
 
+#include "util/detect_os.h"
 #include "util/u_debug.h"
 
 #if defined(GLX_DIRECT_RENDERING)
@@ -236,7 +237,7 @@ FreeScreenConfigs(struct glx_display * priv)
          continue;
       glx_screen_cleanup(psc);
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
+#if defined(GLX_DIRECT_RENDERING)
       if (psc->driScreen.deinitScreen)
          psc->driScreen.deinitScreen(psc);
       /* Free the direct rendering per screen data */
@@ -548,7 +549,6 @@ __glXInitializeVisualConfigFromTags(struct glx_config * config, int count,
          /* We ignore this tag.  See the comment above this function. */
          ++bp;
          break;
-#ifndef GLX_USE_APPLEGL
       case GLX_BIND_TO_TEXTURE_RGB_EXT:
          config->bindToTextureRgb = *bp++;
          break;
@@ -564,7 +564,6 @@ __glXInitializeVisualConfigFromTags(struct glx_config * config, int count,
       case GLX_Y_INVERTED_EXT:
          config->yInverted = *bp++;
          break;
-#endif
       case GLX_FRAMEBUFFER_SRGB_CAPABLE_EXT:
          config->sRGBCapable = *bp++;
          break;
@@ -994,7 +993,7 @@ __glXInitialize(Display * dpy)
 
 #if defined(GLX_DIRECT_RENDERING)
    Bool glx_direct = !debug_get_bool_option("LIBGL_ALWAYS_INDIRECT", false);
-#if !defined(GLX_USE_APPLEGL)
+#if !DETECT_OS_APPLE
    Bool glx_accel = !debug_get_bool_option("LIBGL_ALWAYS_SOFTWARE", false);
 #endif
 #if defined(GLX_USE_DRM)
@@ -1036,7 +1035,7 @@ __glXInitialize(Display * dpy)
    if (glx_direct)
       glx_driver |= GLX_DRIVER_SW;
 
-#if !defined(GLX_USE_APPLEGL)
+#if !DETECT_OS_APPLE
    if (!dpyPriv->has_multibuffer && glx_accel && !debug_get_bool_option("LIBGL_KOPPER_DRI2", false)) {
       if (glx_driver & GLX_DRIVER_ZINK_YES) {
          /* only print error if zink was explicitly requested */

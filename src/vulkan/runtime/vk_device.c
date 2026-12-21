@@ -198,7 +198,7 @@ vk_device_init(struct vk_device *device,
                           "%s not supported",
                           pCreateInfo->ppEnabledExtensionNames[i]);
 
-#ifdef ANDROID_STRICT
+#ifdef MESA_ANDROID_STRICT
       if (!vk_android_allowed_device_extensions.extensions[idx])
          return vk_errorf(physical_device, VK_ERROR_EXTENSION_NOT_PRESENT,
                           "%s not supported",
@@ -250,11 +250,6 @@ vk_device_init(struct vk_device *device,
       UNREACHABLE("Invalid timeline mode");
    }
 
-   mtx_init(&device->swapchain_private_mtx, mtx_plain);
-   device->swapchain_private = NULL;
-
-   simple_mtx_init(&device->trace_mtx, mtx_plain);
-
    vk_foreach_struct_const (sType, ext, pCreateInfo->pNext) {
       switch (sType) {
       case VK_STRUCTURE_TYPE_DEVICE_PIPELINE_BINARY_INTERNAL_CACHE_CONTROL_KHR: {
@@ -294,6 +289,14 @@ vk_device_init(struct vk_device *device,
    result = vk_device_memory_report_init(device, pCreateInfo);
    if (result != VK_SUCCESS)
       return result;
+
+   mtx_init(&device->swapchain_private_mtx, mtx_plain);
+   device->swapchain_private = NULL;
+
+   mtx_init(&device->swapchain_name_mtx, mtx_plain);
+   device->swapchain_name = NULL;
+
+   simple_mtx_init(&device->trace_mtx, mtx_plain);
 
    device->robustness_state = (struct vk_pipeline_robustness_state) {
       .uniform_buffers = vk_device_default_robust_buffer_behavior(device),
@@ -335,6 +338,13 @@ vk_device_finish(struct vk_device *device)
       ralloc_free(device->swapchain_private);
    }
    mtx_destroy(&device->swapchain_private_mtx);
+
+   if (device->swapchain_name) {
+      hash_table_foreach(device->swapchain_name, entry)
+         vk_free(&device->alloc, entry->data);
+      _mesa_hash_table_destroy(device->swapchain_name, NULL);
+   }
+   mtx_destroy(&device->swapchain_name_mtx);
 
    simple_mtx_destroy(&device->trace_mtx);
 

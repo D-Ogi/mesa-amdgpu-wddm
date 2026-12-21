@@ -25,6 +25,10 @@ from .exir_to_gallium import (
     is_torx_supported,
     keeps_last_axis_innermost,
     max_pool_values,
+    multiplies_rank_4_batches,
+    reads_channels_last,
+    split_pieces,
+    takes_constant,
 )
 from .fold_qdq_with_annotated_qparams_pass import (
     is_dequantize,
@@ -200,6 +204,14 @@ def partition_supported_nodes(
     return list(members.values())
 
 
+def _readers(node: torch.fx.Node):
+    for user in node.users:
+        if is_quantize(user) or is_dequantize(user):
+            yield from _readers(user)
+        else:
+            yield user
+
+
 PER_CHANNEL_QDQ_OPS = (
     exir_ops.edge.quantized_decomposed.quantize_per_channel.default,
     torch.ops.quantized_decomposed.quantize_per_channel.default,
@@ -233,6 +245,21 @@ class TorxSupportedOperators(OperatorSupportBase):
         return len(users) == 1 and users[0].op == "output"
 
     @staticmethod
+    def _reads_graph_input(node: torch.fx.Node) -> bool:
+        """Whether node is computed from a graph input."""
+        seen = {node}
+        pending = [node]
+        while pending:
+            node = pending.pop()
+            if TorxSupportedOperators._is_graph_input(node):
+                return True
+            for input_node in node.all_input_nodes:
+                if input_node not in seen:
+                    seen.add(input_node)
+                    pending.append(input_node)
+        return False
+
+    @staticmethod
     def _is_frozen_param(node: torch.fx.Node) -> bool:
         """A placeholder carrying constant weights or biases (not a user input)."""
         return node.op == "placeholder" and "from_node" in node.meta
@@ -249,10 +276,11 @@ class TorxSupportedOperators(OperatorSupportBase):
             return True
         activation = fused_activation(node)
         values = max_pool_values(node)
+        pieces = split_pieces(node) or ()
         for user in node.users:
             if is_quantize(user):
                 continue
-            if user is activation or user is values:
+            if user is activation or user is values or user in pieces:
                 if all(is_quantize(reader) for reader in user.users):
                     continue
             return False
@@ -264,9 +292,18 @@ class TorxSupportedOperators(OperatorSupportBase):
             if not (is_dequantize(input_node) or
                     is_dequantize_per_channel(input_node) or
                     TorxSupportedOperators._is_frozen_param(input_node) or
-                    TorxSupportedOperators._is_integer(input_node)):
+                    TorxSupportedOperators._is_integer(input_node) or
+                    input_node.target == exir_ops.edge.aten.full.default):
                 return False
         return TorxSupportedOperators._writes_quantised(node)
+
+    @staticmethod
+    def _copied_node(node: torch.fx.Node) -> torch.fx.Node:
+        """The node whose output a clone copies, past any Q/DQ nodes."""
+        copied = node.args[0]
+        while is_quantize(copied) or is_dequantize(copied):
+            copied = copied.args[0]
+        return copied
 
     def is_node_supported(self, submodules, node: torch.fx.Node) -> bool:
 
@@ -303,18 +340,32 @@ class TorxSupportedOperators(OperatorSupportBase):
             return (isinstance(producer, torch.fx.Node) and
                     fused_activation(producer) is node)
 
-        # Max pooling's values getitem carries the operation's output tensor,
-        # so it is delegated together with the pooling that produces it.
         if node.target is operator.getitem:
             producer = node.args[0]
             return (isinstance(producer, torch.fx.Node) and
-                    max_pool_values(producer) is node)
+                    (max_pool_values(producer) is node or
+                     node in (split_pieces(producer) or ())))
 
-        # A clone fed directly by a graph input could end up passing that
-        # input straight to the partition output once removed, leaving the
-        # delegate's IO entries unresolvable.
-        if is_identity_clone(node) and node.args[0].op != "placeholder":
-            return True
+        if node.target == exir_ops.edge.aten.full.default:
+            readers = list(_readers(node))
+            if node.all_input_nodes or len(readers) != 1:
+                return False
+            reader = readers[0]
+            operands = [operand for operand, arg in enumerate(reader.args)
+                        for a in (arg if isinstance(arg, (list, tuple))
+                                  else [arg])
+                        if isinstance(a, torch.fx.Node) and
+                        _source(a) is node]
+            return (len(operands) > 0 and
+                    all(takes_constant(reader, operand)
+                        for operand in operands) and
+                    any(self._reads_graph_input(arg)
+                        for arg in reader.all_input_nodes) and
+                    self.is_node_supported(submodules, reader))
+
+        if is_identity_clone(node):
+            return self.is_node_supported(submodules,
+                                          self._copied_node(node))
 
         ml_device = get_ml_device()
         return (is_torx_supported(node, ml_device) and
@@ -337,10 +388,24 @@ class TorxPartitioner(Partitioner):
                         for input_node in node.all_input_nodes) and
                     all(is_quantize(user) for user in node.users))
 
-        return [torch.ops.aten.linear.default], is_quantised_linear
+        def is_quantised_matmul(node: torch.fx.Node) -> bool:
+            return (multiplies_rank_4_batches(node) and
+                    all(is_dequantize(input_node)
+                        for input_node in node.all_input_nodes) and
+                    all(is_quantize(user) for user in node.users))
+
+        def keeps_whole(node: torch.fx.Node) -> bool:
+            if node.target in (torch.ops.aten.matmul.default,
+                               exir_ops.edge.aten.matmul.default):
+                return is_quantised_matmul(node)
+            return is_quantised_linear(node)
+
+        return ([torch.ops.aten.linear.default, torch.ops.aten.matmul.default],
+                keeps_whole)
 
     def partition(self, edge_exported_program: ExportedProgram) -> PartitionResult:
-        AnnotateDimOrderPass()(edge_exported_program.graph_module)
+        AnnotateDimOrderPass(edge_exported_program, reads_channels_last)(
+            edge_exported_program.graph_module)
         dump_graph_support(edge_exported_program.graph_module, self.op_support)
 
         partition_tags = {}

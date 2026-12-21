@@ -1124,6 +1124,11 @@ enum pipe_ml_operation_type {
    PIPE_ML_OPERATION_TYPE_MINIMUM,
    PIPE_ML_OPERATION_TYPE_SOFTMAX,
    PIPE_ML_OPERATION_TYPE_MEAN,
+   PIPE_ML_OPERATION_TYPE_EXP,
+   PIPE_ML_OPERATION_TYPE_SUM,
+   PIPE_ML_OPERATION_TYPE_REDUCE_MAX,
+   PIPE_ML_OPERATION_TYPE_DIV,
+   PIPE_ML_OPERATION_TYPE_LOG,
 };
 
 enum pipe_ml_pooling_type {
@@ -1379,6 +1384,12 @@ struct pipe_ml_operation
       struct {
          unsigned axes;
       } mean;
+      struct {
+         unsigned axes;
+      } sum;
+      struct {
+         unsigned axes;
+      } reduce_max;
    };
 };
 

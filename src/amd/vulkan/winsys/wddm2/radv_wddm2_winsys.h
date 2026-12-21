@@ -341,7 +341,7 @@ radv_wddm2_winsys(struct radeon_winsys *base)
 }
 
 /* Per-IP IB chaining policy for WDDM2 command streams (BD-577 + Perf Wave 2).
- * ws->chain_ib carries the global debug toggle (!RADV_DEBUG_NO_IB_CHAINING).
+ * ws->chain_ib defaults to true (upstream removed RADV_DEBUG_NO_IB_CHAINING).
  * On BC-250, COMPUTE runs on MEC (no IB2 on any AMD GPU) and chains IB1s natively.
  * GFX chains IB1s natively whenever KMD advertises native multi-IB BC2S submission
  * (and neither gather-copy nor ib-dwords debug clamp forces the legacy single-IB gather),

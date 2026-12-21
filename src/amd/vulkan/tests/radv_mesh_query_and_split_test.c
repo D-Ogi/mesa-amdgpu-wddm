@@ -390,7 +390,7 @@ audit_lowered_mesh(nir_shader *mesh, unsigned expected_mod, uint32_t expected_ld
 static void
 test_split_mesh_invocation_query_guard(void)
 {
-   struct ac_compiler_info ac = {.gfx_level = GFX10, .lds_size_per_workgroup = 65536};
+   struct ac_compiler_info ac = {.gfx_level = GFX10};
    ac_nir_lower_ngg_options opts = {
       .compiler_info = &ac,
       .max_workgroup_size = 64,
@@ -467,7 +467,7 @@ test_split_mesh_invocation_query_guard(void)
 
    /* 4. GFX11 fast_launch_2 (s->workgroup_index == NULL): falls back to workgroup_id/num_workgroups
     *    with ZERO load_workgroup_index and ZERO load_push_constant. */
-   struct ac_compiler_info ac11 = {.gfx_level = GFX11, .lds_size_per_workgroup = 65536};
+   struct ac_compiler_info ac11 = {.gfx_level = GFX11};
    ac_nir_lower_ngg_options opts11 = {
       .compiler_info = &ac11,
       .max_workgroup_size = 64,
@@ -669,7 +669,7 @@ test_ray_query_bvh_readonly_and_split_mesh(void)
    nir_store_deref(&b, nir_build_deref_array(&b, nir_build_deref_var(&b, idx), lane),
                    nir_imm_ivec3(&b, 0, 1, 2), 0x7);
 
-   struct ac_compiler_info ac = {.gfx_level = GFX10, .lds_size_per_workgroup = 65536, .has_image_bvh_intersect_ray = false};
+   struct ac_compiler_info ac = {.gfx_level = GFX10, .has_image_bvh_intersect_ray = false};
    struct radv_compiler_info ci = {.ac = &ac};
    CHECK(radv_nir_lower_ray_queries(b.shader, &ci));
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
@@ -743,7 +743,7 @@ test_ray_query_bvh_readonly_and_split_mesh(void)
    nir_store_deref(&b2, nir_build_deref_array(&b2, nir_build_deref_var(&b2, idx2), lane2),
                    nir_imm_ivec3(&b2, 0, 1, 2), 0x7);
 
-   struct ac_compiler_info ac_hw = {.gfx_level = GFX10_3, .lds_size_per_workgroup = 65536, .has_image_bvh_intersect_ray = true};
+   struct ac_compiler_info ac_hw = {.gfx_level = GFX10_3, .has_image_bvh_intersect_ray = true};
    struct radv_compiler_info ci_hw = {.ac = &ac_hw};
    CHECK(radv_nir_lower_ray_queries(b2.shader, &ci_hw));
    nir_shader_gather_info(b2.shader, nir_shader_get_entrypoint(b2.shader));
@@ -1064,7 +1064,7 @@ test_bc250_hw_wg_counter_and_abi(void)
    CHECK(RADV_SHADER_QUERY_BUF_SIZE >= RADV_SHADER_QUERY_BC250_MESH_HW_WG_OFFSET + 4);
    CHECK(RADV_SHADER_QUERY_BUF_SIZE <= 64);
 
-   struct ac_compiler_info ac_gfx10 = {.gfx_level = GFX10, .wave64_vgpr_alloc_granularity = 4, .lds_size_per_workgroup = 65536};
+   struct ac_compiler_info ac_gfx10 = {.gfx_level = GFX10, .wave64_vgpr_alloc_granularity = 4};
    struct radv_graphics_state_key gfx_state = {0};
    struct radv_compiler_info ci = {.ac = &ac_gfx10};
 
@@ -1303,7 +1303,7 @@ test_query_pool_flags_stride_and_offsets(void)
 static void
 test_ms_prim_gen_query_discard_autocull_and_split(void)
 {
-   struct ac_compiler_info ac = {.gfx_level = GFX10, .lds_size_per_workgroup = 65536};
+   struct ac_compiler_info ac = {.gfx_level = GFX10};
    bool scratch_ring = false;
 
    /* 1. rasterizer_discard=true with SetMeshOutputsEXT(3, 2): prim query MUST add 2, not 0. */
@@ -1571,7 +1571,6 @@ test_bc250_largemesh_vram_staging(void)
    struct ac_compiler_info ac = {
       .gfx_level = GFX10,
       .wave64_vgpr_alloc_granularity = 4,
-      .lds_size_per_workgroup = 65536,
       .has_attr_ring = false,
    };
 
@@ -2173,7 +2172,7 @@ test_no_fs_mesh_view_instancing_expansion(void)
 
    radv_nir_lower_io(mesh);
    nir_shader_gather_info(mesh, nir_shader_get_entrypoint(mesh));
-   struct ac_compiler_info ac = {.gfx_level = GFX10, .lds_size_per_workgroup = 65536};
+   struct ac_compiler_info ac = {.gfx_level = GFX10};
    ac_nir_lower_ngg_options opts = {
       .compiler_info = &ac,
       .max_workgroup_size = 32,

@@ -20,6 +20,8 @@
  * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
  * USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+
+#include "compiler/glsl_types.h"
 #include "util/u_memory.h"
 #include "util/format/u_format.h"
 #include "util/format/u_format_s3tc.h"
@@ -828,6 +830,8 @@ virgl_destroy_screen(struct pipe_screen *screen)
 
    slab_destroy_parent(&vscreen->transfer_pool);
 
+   glsl_type_singleton_decref();
+
    if (vws)
       vws->destroy(vws);
 
@@ -1108,6 +1112,8 @@ virgl_create_screen(struct virgl_winsys *vws, const struct pipe_screen_config *c
    screen->tweak_l8_srgb_readback |= !!(virgl_debug & VIRGL_DEBUG_L8_SRGB_ENABLE_READBACK);
    screen->shader_sync |= !!(virgl_debug & VIRGL_DEBUG_SHADER_SYNC);
 
+   glsl_type_singleton_init_or_ref();
+
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++)
       screen->base.nir_options[i] = &screen->compiler_options;
 
@@ -1166,6 +1172,9 @@ virgl_create_screen(struct virgl_winsys *vws, const struct pipe_screen_config *c
    screen->compiler_options.lower_image_offset_to_range_base = true;
    screen->compiler_options.lower_atomic_offset_to_range_base = true;
    screen->compiler_options.support_indirect_outputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL);
+   screen->compiler_options.lower_ifind_msb = screen->base.caps.glsl_feature_level < 400;
+   screen->compiler_options.lower_ufind_msb = screen->base.caps.glsl_feature_level < 400;
+   screen->compiler_options.lower_find_lsb = screen->base.caps.glsl_feature_level < 400;
 
    if (screen->caps.caps.v2.capability_bits & VIRGL_CAP_INDIRECT_INPUT_ADDR) {
       screen->compiler_options.support_indirect_inputs |= BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |

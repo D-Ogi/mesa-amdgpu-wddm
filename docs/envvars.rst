@@ -920,6 +920,18 @@ Intel driver environment variables
    If none of widths for particular shader stage was specified, then all
    widths are allowed.
 
+.. envvar:: INTEL_SIMD_DEBUG_SRCHASH
+
+   Limits :envvar:`INTEL_SIMD_DEBUG` to shaders with the given source
+   hash, written in ``0x``-prefixed hex (for example ``0x12345678``).
+   All other shaders are compiled as if :envvar:`INTEL_SIMD_DEBUG` were
+   unset.
+
+   Only anv supports this filter. With other Intel drivers, or if the
+   hash is invalid, :envvar:`INTEL_SIMD_DEBUG` applies to no shader. An
+   invalid nonempty value is reported to stderr. An empty value is
+   treated as unset.
+
 .. envvar:: INTEL_THREADS_PER_EU_MIN
 
    Allows the user to specify the minimum number of threads per execution unit (EU).
@@ -1001,6 +1013,10 @@ Anvil(ANV) driver environment variables
     Print out what dirties descriptors
   ``experimental``
     Enable experimental features
+  ``gfx-dirty``
+    Print out what dirties the graphics state
+  ``gfx-hw-state-dirty``
+    Print out what dirties HW instructions and their reemission
   ``no-gpl``
     Disables `VK_EXT_graphics_pipeline_library` support
   ``no-sparse``
@@ -1438,6 +1454,13 @@ LLVMpipe driver environment variables
 
    Currently not available on Windows.
 
+.. envvar:: LP_ELLIPTICAL_ANISO
+
+   if set to ``true``, place anisotropic filtering taps along the major
+   axis of the pixel footprint ellipse and spread them evenly over it,
+   instead of using the default pattern along the raw screen-space x or y
+   derivative. Defaults to false.
+
 VMware SVGA driver environment variables
 ----------------------------------------
 
@@ -1557,8 +1580,6 @@ RADV driver environment variables
       disable VK_EXT_graphics_pipeline_library
    ``nohiz``
       disable HIZ for depthstencil images
-   ``noibchaining``
-      disable chaining IB buffers
    ``nomeshshader``
       disable mesh shader support on GFX10.3+
    ``nongg``

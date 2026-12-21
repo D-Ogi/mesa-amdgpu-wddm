@@ -2326,8 +2326,7 @@ opt_shader(const struct pipe_screen *screen,
    OPT(do_minmax_prune, shader->ir);
    OPT(do_rebalance_tree, shader->ir);
    OPT(do_algebraic, shader->ir);
-   OPT(do_lower_jumps, shader->ir, true,
-       !screen->shader_caps[shader->Stage].cont_supported);
+   OPT(do_lower_jumps, shader->ir, true);
 
 #undef OPT
 
@@ -2340,8 +2339,7 @@ opt_shader(const struct pipe_screen *screen,
    lower_packing_builtins(shader->ir, consts->GLSLHasHalfFloatPacking);
    do_mat_op_to_vec(shader->ir);
 
-   lower_instructions(shader->ir, consts->ForceGLSLAbsSqrt,
-                      exts->ARB_gpu_shader5);
+   lower_instructions(shader->ir, consts->ForceGLSLAbsSqrt);
 
    do_vec_index_to_cond_assign(shader->ir);
 

@@ -809,8 +809,8 @@ static pco_instr *trans_flush_tile_buffer(trans_ctx *tctx,
 
    pco_ref burst_len = pco_ref_new_ssa32(tctx->func);
    unsigned range = nir_intrinsic_range(intr);
-   assert(range <= 1024);
-   if (range == 1024)
+   assert(range <= ROGUE_MAX_REG_BURST_LEN);
+   if (range == ROGUE_MAX_REG_BURST_LEN)
       range = 0;
 
    pco_movi32(&tctx->b, burst_len, pco_ref_imm32(range));
@@ -2916,11 +2916,29 @@ static pco_instr *trans_intr(trans_ctx *tctx, nir_intrinsic_instr *intr)
       assert(tctx->stage == MESA_SHADER_FRAGMENT);
       assert(tctx->shader->data.fs.meta.count > 0);
 
-      return pco_mov(&tctx->b,
-                     dest,
-                     pco_ref_hwreg(tctx->shader->data.fs.meta.start,
-                                   PCO_REG_CLASS_SHARED));
+      instr = pco_mov(&tctx->b,
+                      dest,
+                      pco_ref_hwreg(tctx->shader->data.fs.meta.start,
+                                    PCO_REG_CLASS_SHARED));
       break;
+
+   case nir_intrinsic_load_depth_clamp_range_pco: {
+      assert(tctx->stage == MESA_SHADER_FRAGMENT);
+      assert(tctx->shader->data.fs.depth_clamp.count > 0);
+
+      unsigned chans = pco_ref_get_chans(dest);
+      assert(chans == 2);
+      assert(pco_ref_get_bits(dest) == 32);
+
+      pco_ref depth_clamp_range =
+         pco_ref_hwreg_vec(tctx->shader->data.fs.depth_clamp.start,
+                           PCO_REG_CLASS_SHARED,
+                           chans);
+
+      instr = pco_mov(&tctx->b, dest, depth_clamp_range, .rpt = chans);
+
+      break;
+   }
 
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddx_fine:

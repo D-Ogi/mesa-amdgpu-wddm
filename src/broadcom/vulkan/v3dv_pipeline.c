@@ -563,6 +563,7 @@ struct lower_pipeline_layout_state {
    struct v3dv_pipeline *pipeline;
    const struct v3dv_pipeline_layout *layout;
    bool needs_default_sampler_state;
+   bool unsupported;
 };
 
 
@@ -620,6 +621,137 @@ pipeline_get_descriptor_map(struct v3dv_pipeline *pipeline,
    }
 }
 
+/* Returns the number of blocks that the shader can index in the binding of
+ * res: the length of its block arrays, bounded by the binding layout.
+ */
+static unsigned
+dyn_buffer_array_length(nir_shader *s, nir_intrinsic_instr *res,
+                        const struct v3dv_pipeline_layout *layout)
+{
+   assert(res->intrinsic == nir_intrinsic_vulkan_resource_index);
+
+   const unsigned set = nir_intrinsic_desc_set(res);
+   const unsigned binding = nir_intrinsic_binding(res);
+   const unsigned max =
+      MAX2(layout->set[set].layout->binding[binding].array_size, 1);
+
+   /* Vulkan allows descriptor aliases, so we can have multiple NIR variables
+    * pointing to the same resource, we want the max length across all
+    * aliases.
+    */
+   unsigned length = 0;
+   nir_foreach_variable_with_modes(var, s, nir_var_mem_ubo | nir_var_mem_ssbo) {
+      if (var->data.descriptor_set != set || var->data.binding != binding)
+         continue;
+
+      if (!glsl_type_is_array(var->type)) {
+         length = MAX2(length, 1);
+         continue;
+      }
+
+      unsigned var_length = glsl_get_aoa_size(var->type);
+      if (var_length == 0)
+         return max;
+      length = MAX2(length, var_length);
+   }
+
+   return length ? MIN2(length, max) : max;
+}
+
+/* Returns the index that the backend uses for an element of a UBO/SSBO
+ * binding, adding it to the descriptor map.
+ */
+static unsigned
+buffer_map_index(nir_shader *s, nir_intrinsic_instr *instr, unsigned elem,
+                 struct lower_pipeline_layout_state *state)
+{
+   assert(instr->intrinsic == nir_intrinsic_vulkan_resource_index);
+
+   unsigned set = nir_intrinsic_desc_set(instr);
+   unsigned binding = nir_intrinsic_binding(instr);
+   struct v3dv_descriptor_set_binding_layout *binding_layout =
+      &state->layout->set[set].layout->binding[binding];
+
+   struct v3dv_descriptor_map *descriptor_map =
+      pipeline_get_descriptor_map(state->pipeline, binding_layout->type,
+                                  s->info.stage, false);
+
+   /* At compile-time we will need to know if we are processing a UBO load
+    * for an inline or a regular UBO so we can handle inline loads like
+    * push constants. At the NIR level, however, the inline information is
+    * gone, so we rely on the index to make this distinction.
+    * Particularly, we reserve indices 1..MAX_INLINE_UNIFORM_BUFFERS for
+    * inline buffers. This means that at the descriptor map level
+    * we store inline buffers at slots 0..MAX_INLINE_UNIFORM_BUFFERS - 1,
+    * and regular UBOs at indices starting from MAX_INLINE_UNIFORM_BUFFERS.
+    */
+   uint32_t start_index = 0;
+   if (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+       binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+      start_index += MAX_INLINE_UNIFORM_BUFFERS;
+   }
+
+   return descriptor_map_add(descriptor_map, set, binding, elem,
+                             binding_layout->array_size,
+                             start_index,
+                             true /* sampler_is_32b: doesn't really apply for this case */,
+                             0);
+}
+
+/* The constants that are buffer map indices are flagged, so
+ * lower_buffer_index_to_address() can tell them from any other constant.
+ */
+#define BUFFER_MAP_INDEX_PASS_FLAG 1
+
+/* Returns a flagged constant with a buffer map index in its first component.
+ * The others are zero.
+ */
+static nir_def *
+buffer_map_index_imm(nir_builder *b, unsigned num_components, unsigned index)
+{
+   nir_load_const_instr *load =
+      nir_load_const_instr_create(b->shader, num_components, 32);
+   load->value[0].u32 = index;
+   load->instr.pass_flags = BUFFER_MAP_INDEX_PASS_FLAG;
+   nir_builder_instr_insert(b, &load->instr);
+   return &load->def;
+}
+
+struct dyn_res_index_leaf_data {
+   nir_intrinsic_instr *instr;
+   struct lower_pipeline_layout_state *state;
+};
+
+static nir_def *
+emit_dyn_res_index_leaf(nir_builder *b, unsigned elem, void *_data)
+{
+   struct dyn_res_index_leaf_data *data = _data;
+   return buffer_map_index_imm(b, 1,
+                               buffer_map_index(b->shader, data->instr, elem,
+                                                data->state));
+}
+
+/* Lowers a resource index with a non-constant array index: selects the
+ * index that each element of the binding has with a constant index. The
+ * result identifies the block, which is all that a use like a pointer
+ * comparison needs, and lower_buffer_index_to_address() gets the address of
+ * the buffer from it for the accesses. If nothing uses it, DCE removes the
+ * select.
+ */
+static void
+lower_dyn_res_index(nir_builder *b, nir_intrinsic_instr *instr,
+                    struct lower_pipeline_layout_state *state)
+{
+   struct dyn_res_index_leaf_data data = { instr, state };
+   const unsigned count =
+      dyn_buffer_array_length(b->shader, instr, state->layout);
+   nir_def *index =
+      v3d_nir_build_index_select(b, instr->src[0].ssa, count,
+                                 emit_dyn_res_index_leaf, &data);
+
+   nir_def_replace(&instr->def, nir_vec2(b, index, nir_imm_int(b, 0)));
+}
+
 /* Gathers info from the intrinsic (set and binding) and then lowers it so it
  * could be used by the v3d_compiler */
 static void
@@ -644,38 +776,12 @@ lower_vulkan_resource_index(nir_builder *b,
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK: {
-      struct v3dv_descriptor_map *descriptor_map =
-         pipeline_get_descriptor_map(state->pipeline, binding_layout->type,
-                                     b->shader->info.stage, false);
-
       if (!const_val) {
-         mesa_loge("V3D_WEBGPU_OVERRIDE: Dawn shader uses dynamic descriptor "
-                   "indexing (type=%d) which is not implemented — expect "
-                   "corruption", binding_layout->type);
-         UNREACHABLE("non-constant vulkan_resource_index array index");
+         lower_dyn_res_index(b, instr, state);
+         return;
       }
 
-      /* At compile-time we will need to know if we are processing a UBO load
-       * for an inline or a regular UBO so we can handle inline loads like
-       * push constants. At the level of NIR level however, the inline
-       * information is gone, so we rely on the index to make this distinction.
-       * Particularly, we reserve indices 1..MAX_INLINE_UNIFORM_BUFFERS for
-       * inline buffers. This means that at the descriptor map level
-       * we store inline buffers at slots 0..MAX_INLINE_UNIFORM_BUFFERS - 1,
-       * and regular UBOs at indices starting from MAX_INLINE_UNIFORM_BUFFERS.
-       */
-      uint32_t start_index = 0;
-      if (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-          binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
-         start_index += MAX_INLINE_UNIFORM_BUFFERS;
-      }
-
-      index = descriptor_map_add(descriptor_map, set, binding,
-                                 const_val->u32,
-                                 binding_layout->array_size,
-                                 start_index,
-                                 true /* sampler_is_32b: doesn't really apply for this case */,
-                                 0);
+      index = buffer_map_index(b->shader, instr, const_val->u32, state);
       break;
    }
 
@@ -688,7 +794,7 @@ lower_vulkan_resource_index(nir_builder *b,
     * vulkan_load_descriptor return a vec2 providing an index and
     * offset. Our backend compiler only cares about the index part.
     */
-   nir_def_replace(&instr->def, nir_imm_ivec2(b, index, 0));
+   nir_def_replace(&instr->def, buffer_map_index_imm(b, 2, index));
 }
 
 static uint8_t
@@ -712,7 +818,6 @@ lower_tex_src(nir_builder *b,
               unsigned src_idx,
               struct lower_pipeline_layout_state *state)
 {
-   nir_def *index = NULL;
    unsigned base_index = 0;
    unsigned array_elements = 1;
    nir_tex_src *src = &instr->src[src_idx];
@@ -727,42 +832,16 @@ lower_tex_src(nir_builder *b,
          nir_def_as_deref(deref->parent.ssa);
 
       assert(deref->deref_type == nir_deref_type_array);
-
-      if (nir_src_is_const(deref->arr.index) && index == NULL) {
-         /* We're still building a direct index */
-         base_index += nir_src_as_uint(deref->arr.index) * array_elements;
-      } else {
-         if (index == NULL) {
-            /* We used to be direct but not anymore */
-            index = nir_imm_int(b, base_index);
-            base_index = 0;
-         }
-
-         index = nir_iadd(b, index,
-                          nir_imul_imm(b, deref->arr.index.ssa,
-                                       array_elements));
-      }
+      /* lower_dyn_deref_accesses() made the index constant */
+      assert(nir_src_is_const(deref->arr.index));
+      base_index += nir_src_as_uint(deref->arr.index) * array_elements;
 
       array_elements *= glsl_get_length(parent->type);
 
       deref = parent;
    }
 
-   if (index)
-      index = nir_umin(b, index, nir_imm_int(b, array_elements - 1));
-
-   /* We have the offsets, we apply them, rewriting the source or removing
-    * instr if needed
-    */
-   if (index) {
-      nir_src_rewrite(&src->src, index);
-
-      src->src_type = is_sampler ?
-         nir_tex_src_sampler_offset :
-         nir_tex_src_texture_offset;
-   } else {
-      nir_tex_instr_remove_src(instr, src_idx);
-   }
+   nir_tex_instr_remove_src(instr, src_idx);
 
    uint32_t set = deref->var->data.descriptor_set;
    uint32_t binding = deref->var->data.binding;
@@ -849,7 +928,6 @@ lower_image_deref(nir_builder *b,
                   struct lower_pipeline_layout_state *state)
 {
    nir_deref_instr *deref = nir_src_as_deref(instr->src[0]);
-   nir_def *index = NULL;
    unsigned array_elements = 1;
    unsigned base_index = 0;
 
@@ -858,29 +936,14 @@ lower_image_deref(nir_builder *b,
          nir_def_as_deref(deref->parent.ssa);
 
       assert(deref->deref_type == nir_deref_type_array);
-
-      if (nir_src_is_const(deref->arr.index) && index == NULL) {
-         /* We're still building a direct index */
-         base_index += nir_src_as_uint(deref->arr.index) * array_elements;
-      } else {
-         if (index == NULL) {
-            /* We used to be direct but not anymore */
-            index = nir_imm_int(b, base_index);
-            base_index = 0;
-         }
-
-         index = nir_iadd(b, index,
-                          nir_imul_imm(b, deref->arr.index.ssa,
-                                       array_elements));
-      }
+      /* lower_dyn_deref_accesses() made the index constant */
+      assert(nir_src_is_const(deref->arr.index));
+      base_index += nir_src_as_uint(deref->arr.index) * array_elements;
 
       array_elements *= glsl_get_length(parent->type);
 
       deref = parent;
    }
-
-   if (index)
-      nir_umin(b, index, nir_imm_int(b, array_elements - 1));
 
    uint32_t set = deref->var->data.descriptor_set;
    uint32_t binding = deref->var->data.binding;
@@ -911,9 +974,8 @@ lower_image_deref(nir_builder *b,
     * NIR_INTRINSIC_FORMAT). That is done by the v3d compiler.
     */
 
-   index = nir_imm_int(b, desc_index);
-
-   nir_rewrite_image_intrinsic(instr, index, nir_image_intrinsic_type_default);
+   nir_rewrite_image_intrinsic(instr, nir_imm_int(b, desc_index),
+                               nir_image_intrinsic_type_default);
 }
 
 static bool
@@ -929,6 +991,17 @@ lower_intrinsic(nir_builder *b,
    case nir_intrinsic_vulkan_resource_index:
       lower_vulkan_resource_index(b, instr, state);
       return true;
+
+   case nir_intrinsic_vulkan_resource_reindex:
+      /* fold_res_reindex() replaced the ones that valid SPIR-V can produce.
+       * The binding of any other is not known, so the shader can't be
+       * compiled.
+       */
+      mesa_loge("v3dv: unsupported vulkan_resource_reindex in %s shader",
+                broadcom_shader_stage_name(
+                   mesa_shader_stage_to_broadcom(b->shader->info.stage)));
+      state->unsupported = true;
+      return false;
 
    case nir_intrinsic_load_vulkan_descriptor: {
       /* Loading the descriptor happens as part of load/store instructions,
@@ -975,11 +1048,255 @@ lower_pipeline_layout_cb(nir_builder *b,
    return progress;
 }
 
+/* Returns the number of the buffer index source of a buffer access, or -1
+ * for any other intrinsic.
+ */
+static int
+buffer_access_index_src(nir_intrinsic_instr *intr)
+{
+   /* Only the compiler creates it (robust buffer access and null
+    * descriptors), after this pass.
+    */
+   assert(intr->intrinsic != nir_intrinsic_get_ubo_size);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_get_ssbo_size:
+      return nir_get_io_index_src_number(intr);
+   default:
+      return -1;
+   }
+}
+
+/* Once the pipeline layout is applied, the buffer index of an access is the
+ * map index of its block: a constant or, with a dynamically indexed array
+ * or with variable pointers, selects and phis of constants.
+ *
+ * The buffer of each access must be known at compile time, and the compiler
+ * takes a buffer index that is not constant for the address of the buffer
+ * (see v3d_nir_set_buffer_address()). So we build the same selects and phis
+ * with the address of each buffer in place of its index and keep a single
+ * access. A size query gets them with the size of each buffer.
+ *
+ * Only the constants that the layout flagged are map indices. Any other
+ * constant that can be selected is a null pointer, and an undef is a pointer
+ * that was never written, like an element of a local array of pointers (see
+ * lower_buffer_pointer_arrays()). The shader can't access either of them.
+ */
+struct buffer_index_tree {
+   nir_intrinsic_instr *access;
+   /* One of the buffers that can be selected, and whether there are others */
+   int64_t index;
+   bool multiple;
+   struct hash_table_u64 *visited;
+   struct hash_table_u64 *values;
+};
+
+static uint64_t
+buffer_index_scalar_key(nir_scalar s)
+{
+   return ((uint64_t)(uintptr_t)s.def << 4) | s.comp;
+}
+
+static bool
+scalar_is_buffer_map_index(nir_scalar s)
+{
+   nir_instr *instr = nir_def_instr(s.def);
+   return instr->type == nir_instr_type_load_const &&
+          instr->pass_flags == BUFFER_MAP_INDEX_PASS_FLAG;
+}
+
+/* Returns whether a buffer index only has selects and phis between the
+ * access and the constants, and gathers the buffers that it can select.
+ */
+static bool
+buffer_index_tree_is_valid(struct buffer_index_tree *tree, nir_scalar s)
+{
+   s = nir_scalar_resolved(s.def, s.comp);
+
+   uint64_t key = buffer_index_scalar_key(s);
+   if (_mesa_hash_table_u64_search(tree->visited, key))
+      return true;
+   _mesa_hash_table_u64_insert(tree->visited, key, (void *)1);
+
+   nir_instr *instr = nir_def_instr(s.def);
+   switch (instr->type) {
+   case nir_instr_type_alu:
+      return nir_scalar_alu_op(s) == nir_op_bcsel &&
+             buffer_index_tree_is_valid(tree, nir_scalar_chase_alu_src(s, 1)) &&
+             buffer_index_tree_is_valid(tree, nir_scalar_chase_alu_src(s, 2));
+
+   case nir_instr_type_phi:
+      nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
+         if (!buffer_index_tree_is_valid(tree,
+                                         nir_get_scalar(src->src.ssa, s.comp)))
+            return false;
+      }
+      return true;
+
+   case nir_instr_type_load_const:
+      /* A constant that the layout didn't flag is a null pointer, which the
+       * shader can't access.
+       */
+      if (scalar_is_buffer_map_index(s)) {
+         const uint32_t index = nir_scalar_as_uint(s);
+         if (tree->index >= 0 && tree->index != index)
+            tree->multiple = true;
+         tree->index = index;
+      }
+      return true;
+
+   case nir_instr_type_undef:
+      /* A pointer that was never written */
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+/* Builds the selects and phis of a buffer index accepted by
+ * buffer_index_tree_is_valid() with the address or the size of each buffer.
+ */
+static nir_def *
+build_buffer_index_tree(nir_builder *b, struct buffer_index_tree *tree,
+                        nir_scalar s)
+{
+   s = nir_scalar_resolved(s.def, s.comp);
+
+   uint64_t key = buffer_index_scalar_key(s);
+   nir_def *value = _mesa_hash_table_u64_search(tree->values, key);
+   if (value)
+      return value;
+
+   nir_instr *instr = nir_def_instr(s.def);
+   switch (instr->type) {
+   case nir_instr_type_alu: {
+      assert(nir_scalar_alu_op(s) == nir_op_bcsel);
+      nir_def *t = build_buffer_index_tree(b, tree,
+                                           nir_scalar_chase_alu_src(s, 1));
+      nir_def *f = build_buffer_index_tree(b, tree,
+                                           nir_scalar_chase_alu_src(s, 2));
+      b->cursor = nir_after_instr(instr);
+      nir_def *cond = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 0));
+      value = nir_bcsel(b, cond, t, f);
+      break;
+   }
+
+   case nir_instr_type_phi: {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_phi_instr *value_phi = nir_phi_instr_create(b->shader);
+      nir_def_init(&value_phi->instr, &value_phi->def, 1, 32);
+      /* Cache the phi before visiting its sources, a loop leads back to it */
+      _mesa_hash_table_u64_insert(tree->values, key, &value_phi->def);
+      nir_foreach_phi_src(src, phi) {
+         nir_def *v = build_buffer_index_tree(
+            b, tree, nir_get_scalar(src->src.ssa, s.comp));
+         nir_phi_instr_add_src(value_phi, src->pred, v);
+      }
+      nir_instr_insert(nir_before_block(instr->block), &value_phi->instr);
+      return &value_phi->def;
+   }
+
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef: {
+      /* A null or undefined pointer is never accessed, so any of the
+       * buffers will do for it. There is one: the tree is only built when
+       * the index can select more than one buffer.
+       */
+      assert(tree->index >= 0);
+      const unsigned index = scalar_is_buffer_map_index(s) ?
+         nir_scalar_as_uint(s) : tree->index;
+
+      /* Next to the index, which dominates the sources that use it */
+      b->cursor = nir_after_instr(instr);
+      if (tree->access->intrinsic == nir_intrinsic_get_ssbo_size) {
+         nir_intrinsic_instr *size = nir_instr_as_intrinsic(
+            nir_instr_clone(b->shader, &tree->access->instr));
+         size->src[0] = nir_src_for_ssa(nir_imm_int(b, index));
+         nir_builder_instr_insert(b, &size->instr);
+         value = &size->def;
+      } else {
+         value = v3d_nir_load_buffer_address(
+            b, tree->access->intrinsic == nir_intrinsic_load_ubo,
+            nir_imm_int(b, index));
+      }
+      break;
+   }
+
+   default:
+      UNREACHABLE("rejected by buffer_index_tree_is_valid");
+   }
+
+   _mesa_hash_table_u64_insert(tree->values, key, value);
+   return value;
+}
+
+static bool
+lower_buffer_index_to_address(nir_builder *b, nir_intrinsic_instr *intr,
+                              void *data)
+{
+   bool *unsupported = data;
+
+   int src_idx = buffer_access_index_src(intr);
+   if (src_idx < 0)
+      return false;
+
+   nir_scalar index = nir_scalar_resolved(intr->src[src_idx].ssa, 0);
+   if (nir_scalar_is_const(index))
+      return false;
+
+   struct buffer_index_tree tree = {
+      .access = intr,
+      .index = -1,
+      .visited = _mesa_hash_table_u64_create(NULL),
+   };
+   bool valid = buffer_index_tree_is_valid(&tree, index);
+   _mesa_hash_table_u64_destroy(tree.visited);
+
+   /* The compiler would take an index that we don't understand for the
+    * address of the buffer. No valid shader is known to get here, so assert,
+    * but fail the pipeline in a release build rather than read from a wrong
+    * address.
+    */
+   assert(valid);
+   if (!valid) {
+      *unsupported = true;
+      return false;
+   }
+
+   /* Every pointer that can be accessed is the same buffer: use its index.
+    * If there is none, they are all null or undefined: use the null index.
+    */
+   if (!tree.multiple) {
+      const uint32_t const_index =
+         tree.index >= 0 ? tree.index : V3DV_BUFFER_NULL_INDEX;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[src_idx], nir_imm_int(b, const_index));
+      return true;
+   }
+
+   tree.values = _mesa_hash_table_u64_create(NULL);
+   nir_def *value = build_buffer_index_tree(b, &tree, index);
+   _mesa_hash_table_u64_destroy(tree.values);
+
+   if (intr->intrinsic == nir_intrinsic_get_ssbo_size)
+      nir_def_replace(&intr->def, value);
+   else
+      v3d_nir_set_buffer_address(intr, &intr->src[src_idx], value);
+   return true;
+}
+
 static bool
 lower_pipeline_layout_info(nir_shader *shader,
                            struct v3dv_pipeline *pipeline,
                            const struct v3dv_pipeline_layout *layout,
-                           bool *needs_default_sampler_state)
+                           bool *needs_default_sampler_state,
+                           bool *unsupported)
 {
    bool progress = false;
 
@@ -989,11 +1306,29 @@ lower_pipeline_layout_info(nir_shader *shader,
       .needs_default_sampler_state = false,
    };
 
+   /* lower_pipeline_layout_cb() flags the buffer map indices and
+    * lower_buffer_index_to_address() uses the flags, so nothing else can run
+    * between them.
+    */
+   nir_shader_clear_pass_flags(shader);
+
    progress = nir_shader_instructions_pass(shader, lower_pipeline_layout_cb,
                                            nir_metadata_control_flow,
                                            &state);
 
+   bool unsupported_index = false;
+   progress |= nir_shader_intrinsics_pass(shader,
+                                          lower_buffer_index_to_address,
+                                          nir_metadata_control_flow,
+                                          &unsupported_index);
+   if (unsupported_index) {
+      mesa_loge("v3dv: unsupported buffer index in %s shader",
+                broadcom_shader_stage_name(
+                   mesa_shader_stage_to_broadcom(shader->info.stage)));
+   }
+
    *needs_default_sampler_state = state.needs_default_sampler_state;
+   *unsupported = state.unsupported || unsupported_index;
 
    return progress;
 }
@@ -1858,7 +2193,406 @@ link_shaders(nir_shader *producer, nir_shader *consumer)
    }
 }
 
+/* Gathers the local variables that a buffer index is loaded from. */
 static void
+gather_buffer_pointer_vars(nir_scalar s, struct hash_table_u64 *visited,
+                           struct set *vars)
+{
+   s = nir_scalar_resolved(s.def, s.comp);
+
+   uint64_t key = buffer_index_scalar_key(s);
+   if (_mesa_hash_table_u64_search(visited, key))
+      return;
+   _mesa_hash_table_u64_insert(visited, key, (void *)1);
+
+   nir_instr *instr = nir_def_instr(s.def);
+   switch (instr->type) {
+   case nir_instr_type_alu:
+      if (nir_scalar_alu_op(s) != nir_op_bcsel)
+         return;
+      gather_buffer_pointer_vars(nir_scalar_chase_alu_src(s, 1), visited,
+                                 vars);
+      gather_buffer_pointer_vars(nir_scalar_chase_alu_src(s, 2), visited,
+                                 vars);
+      return;
+
+   case nir_instr_type_phi:
+      nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
+         gather_buffer_pointer_vars(nir_get_scalar(src->src.ssa, s.comp),
+                                    visited, vars);
+      }
+      return;
+
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_deref)
+         return;
+
+      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      nir_variable *var = nir_deref_instr_get_variable(deref);
+      /* A load with a constant index is not lowered to SSA either if the
+       * array has an indirect access somewhere else.
+       */
+      if (var && var->data.mode == nir_var_function_temp)
+         _mesa_set_add(vars, var);
+      return;
+   }
+
+   default:
+      return;
+   }
+}
+
+static bool
+gather_buffer_pointer_vars_instr(nir_builder *b, nir_intrinsic_instr *intr,
+                                 void *data)
+{
+   int src_idx = buffer_access_index_src(intr);
+   if (src_idx < 0)
+      return false;
+
+   struct hash_table_u64 *visited = _mesa_hash_table_u64_create(NULL);
+   gather_buffer_pointer_vars(nir_get_scalar(intr->src[src_idx].ssa, 0),
+                              visited, data);
+   _mesa_hash_table_u64_destroy(visited);
+   return false;
+}
+
+/* Returns the innermost array deref with a non-constant index in a deref
+ * chain.
+ */
+static nir_deref_instr *
+find_dyn_array_deref(nir_deref_instr *deref)
+{
+   while (deref->deref_type != nir_deref_type_var) {
+      if (deref->deref_type == nir_deref_type_array &&
+          !nir_src_is_const(deref->arr.index))
+         return deref;
+      deref = nir_deref_instr_parent(deref);
+   }
+   return NULL;
+}
+
+/* Returns the number of elements of the array level indexed by deref. The
+ * binding layout bounds the outermost level and sizes runtime arrays.
+ */
+static unsigned
+dyn_array_deref_length(nir_deref_instr *deref,
+                       const struct v3dv_pipeline_layout *layout)
+{
+   nir_deref_instr *parent = nir_deref_instr_parent(deref);
+   unsigned length = glsl_get_length(parent->type);
+   if (parent->deref_type != nir_deref_type_var)
+      return length;
+
+   const nir_variable *var = parent->var;
+   const struct v3dv_descriptor_set_binding_layout *binding_layout =
+      &layout->set[var->data.descriptor_set].layout->
+         binding[var->data.binding];
+   unsigned inner = MAX2(glsl_get_aoa_size(deref->type), 1);
+   unsigned max = binding_layout->array_size / inner;
+
+   length = length ? MIN2(length, max) : max;
+   assert(length > 0);
+   return MAX2(length, 1);
+}
+
+/* Rebuilds the deref chain with a constant index in the target array level */
+static nir_deref_instr *
+rebuild_deref_with_const_index(nir_builder *b, nir_deref_instr *deref,
+                               nir_deref_instr *target, unsigned elem)
+{
+   /* The chain ends in the variable */
+   if (deref->deref_type == nir_deref_type_var)
+      return nir_build_deref_var(b, deref->var);
+
+   assert(deref->deref_type == nir_deref_type_array);
+   nir_deref_instr *parent =
+      rebuild_deref_with_const_index(b, nir_deref_instr_parent(deref),
+                                     target, elem);
+   if (deref == target)
+      return nir_build_deref_array_imm(b, parent, elem);
+
+   return nir_build_deref_array(b, parent, deref->arr.index.ssa);
+}
+
+struct dyn_deref_leaf_data {
+   nir_instr *instr;
+   nir_deref_instr *deref;
+   nir_deref_instr *target;
+};
+
+static nir_def *
+emit_dyn_image_leaf(nir_builder *b, unsigned elem, void *_data)
+{
+   struct dyn_deref_leaf_data *data = _data;
+
+   nir_deref_instr *deref =
+      rebuild_deref_with_const_index(b, data->deref, data->target, elem);
+
+   nir_intrinsic_instr *intr =
+      nir_instr_as_intrinsic(nir_instr_clone(b->shader, data->instr));
+   intr->src[0] = nir_src_for_ssa(&deref->def);
+   nir_builder_instr_insert(b, &intr->instr);
+
+   return nir_intrinsic_infos[intr->intrinsic].has_dest ? &intr->def : NULL;
+}
+
+static bool
+lower_dyn_image_access(nir_builder *b, nir_intrinsic_instr *intr,
+                       const struct v3dv_pipeline_layout *layout)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
+      break;
+   default:
+      return false;
+   }
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   nir_deref_instr *target = find_dyn_array_deref(deref);
+   if (!target)
+      return false;
+
+   struct dyn_deref_leaf_data data = {
+      .instr = &intr->instr,
+      .deref = deref,
+      .target = target,
+   };
+   v3d_nir_replace_with_index_ladder(b, &intr->instr, target->arr.index.ssa,
+                                     dyn_array_deref_length(target, layout),
+                                     emit_dyn_image_leaf, &data);
+   return true;
+}
+
+/* The texture and sampler derefs of a tex instruction that share one dynamic
+ * index are rebuilt in the same leaf. A combined image sampler uses the same
+ * deref for both sources.
+ */
+struct dyn_tex_deref {
+   nir_deref_instr *deref;
+   nir_deref_instr *target;
+   unsigned length;
+};
+
+struct dyn_tex_leaf_data {
+   nir_tex_instr *tex;
+   unsigned num_derefs;
+   struct dyn_tex_deref derefs[2];
+};
+
+static nir_def *
+emit_dyn_tex_leaf(nir_builder *b, unsigned elem, void *_data)
+{
+   struct dyn_tex_leaf_data *data = _data;
+   nir_tex_instr *orig = data->tex;
+   nir_tex_instr *tex =
+      nir_instr_as_tex(nir_instr_clone(b->shader, &orig->instr));
+
+   for (unsigned d = 0; d < data->num_derefs; d++) {
+      const struct dyn_tex_deref *dd = &data->derefs[d];
+      nir_deref_instr *deref =
+         rebuild_deref_with_const_index(b, dd->deref, dd->target,
+                                        MIN2(elem, dd->length - 1));
+
+      for (unsigned i = 0; i < tex->num_srcs; i++) {
+         if ((tex->src[i].src_type == nir_tex_src_texture_deref ||
+              tex->src[i].src_type == nir_tex_src_sampler_deref) &&
+             orig->src[i].src.ssa == &dd->deref->def)
+            tex->src[i].src = nir_src_for_ssa(&deref->def);
+      }
+   }
+   nir_builder_instr_insert(b, &tex->instr);
+
+   return &tex->def;
+}
+
+static bool
+lower_dyn_tex(nir_builder *b, nir_tex_instr *tex,
+              const struct v3dv_pipeline_layout *layout)
+{
+   struct dyn_tex_leaf_data data = { .tex = tex };
+   nir_def *index = NULL;
+   unsigned length = 0;
+
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      if (tex->src[i].src_type != nir_tex_src_texture_deref &&
+          tex->src[i].src_type != nir_tex_src_sampler_deref)
+         continue;
+
+      nir_deref_instr *deref = nir_src_as_deref(tex->src[i].src);
+      if (data.num_derefs > 0 && data.derefs[0].deref == deref)
+         continue;
+
+      nir_deref_instr *target = find_dyn_array_deref(deref);
+      if (!target)
+         continue;
+
+      /* A different dynamic index gets its own ladder in the next round */
+      if (index && target->arr.index.ssa != index)
+         continue;
+
+      index = target->arr.index.ssa;
+      assert(data.num_derefs < ARRAY_SIZE(data.derefs));
+      struct dyn_tex_deref *dd = &data.derefs[data.num_derefs++];
+      dd->deref = deref;
+      dd->target = target;
+      dd->length = dyn_array_deref_length(target, layout);
+      length = MAX2(length, dd->length);
+   }
+
+   if (!index)
+      return false;
+
+   v3d_nir_replace_with_index_ladder(b, &tex->instr, index, length,
+                                     emit_dyn_tex_leaf, &data);
+   return true;
+}
+
+/* With variable pointers a shader can keep pointers to buffers in a local
+ * array and load one of them with an index that is not constant. The buffer
+ * index of the accesses through it is then a value loaded from the array,
+ * and lower_buffer_index_to_address() needs it to be selects and phis of the
+ * indices that were stored. Lower the indirect accesses to those arrays so
+ * they become SSA values, as preprocess_nir() only does it for the arrays of
+ * up to two elements.
+ *
+ * FIXME: check if we should instead remove the 2-element limit on
+ * preprocess_nir() and drop this code if the perf impact isn't too
+ * important.
+ */
+static bool
+lower_buffer_pointer_arrays(nir_shader *shader)
+{
+   bool progress = false;
+
+   /* A pointer that is loaded can have been stored in another array */
+   while (true) {
+      struct set *vars = _mesa_pointer_set_create(NULL);
+      nir_shader_intrinsics_pass(shader, gather_buffer_pointer_vars_instr,
+                                 nir_metadata_all, vars);
+
+      bool lowered = false;
+      if (vars->entries > 0) {
+         NIR_PASS(lowered, shader,
+                  nir_lower_indirect_var_derefs_to_if_else_trees, vars);
+      }
+      _mesa_set_destroy(vars, NULL);
+      if (!lowered)
+         break;
+
+      NIR_PASS(_, shader, nir_lower_vars_to_ssa);
+      progress = true;
+   }
+
+   return progress;
+}
+
+/* vulkan_resource_reindex adds to the array index of a resource index.
+ * spirv_to_nir emits it when the array of blocks that is indexed is not a
+ * variable, like a pointer to the array that a function takes as a
+ * parameter. After inlining its source is the vulkan_resource_index of the
+ * array: SPIR-V does not allow selecting between pointers to arrays of
+ * blocks. Replace it with a vulkan_resource_index of the same binding, so
+ * the pipeline layout only has to deal with those.
+ */
+static bool
+fold_res_reindex(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_vulkan_resource_reindex)
+      return false;
+
+   nir_instr *src_instr = nir_def_instr(intr->src[0].ssa);
+
+   /* An undefined pointer to the array, which stays undefined */
+   if (src_instr->type == nir_instr_type_undef ||
+       src_instr->type == nir_instr_type_load_const) {
+      nir_def_replace(&intr->def, intr->src[0].ssa);
+      return true;
+   }
+
+   /* Valid SPIR-V doesn't get here with anything else: a variable pointer
+    * can't point to an array of blocks. If a release build gets here, we
+    * return false and the compile will fail when the pipeline layout
+    * lowering sees the unlowered reindex intrinsic.
+    */
+   const bool is_res_index =
+      src_instr->type == nir_instr_type_intrinsic &&
+      nir_instr_as_intrinsic(src_instr)->intrinsic ==
+         nir_intrinsic_vulkan_resource_index;
+   assert(is_res_index);
+   if (!is_res_index)
+      return false;
+   nir_intrinsic_instr *src = nir_instr_as_intrinsic(src_instr);
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *elem;
+   if (nir_src_is_const(src->src[0]) && nir_src_is_const(intr->src[1])) {
+      /* Keep a constant element constant */
+      elem = nir_imm_int(b, nir_src_as_uint(src->src[0]) +
+                            nir_src_as_uint(intr->src[1]));
+   } else {
+      elem = nir_iadd(b, nir_u2u32(b, src->src[0].ssa),
+                      nir_u2u32(b, intr->src[1].ssa));
+   }
+
+   nir_intrinsic_instr *res =
+      nir_instr_as_intrinsic(nir_instr_clone(b->shader, &src->instr));
+   res->src[0] = nir_src_for_ssa(elem);
+   nir_builder_instr_insert(b, &res->instr);
+
+   nir_def_replace(&intr->def, &res->def);
+   return true;
+}
+
+static bool
+lower_dyn_deref_access(nir_builder *b, nir_instr *instr, void *data)
+{
+   const struct v3dv_pipeline_layout *layout = data;
+
+   switch (instr->type) {
+   case nir_instr_type_tex:
+      return lower_dyn_tex(b, nir_instr_as_tex(instr), layout);
+   case nir_instr_type_intrinsic:
+      return lower_dyn_image_access(b, nir_instr_as_intrinsic(instr), layout);
+   default:
+      return false;
+   }
+}
+
+/* Lowers the accesses to texture, sampler and image arrays with an index
+ * that is not constant. It runs before the pipeline layout is applied
+ * because it works on the derefs. Buffers don't need it: see
+ * lower_buffer_index_to_address().
+ */
+static bool
+lower_dyn_deref_accesses(nir_shader *shader,
+                           const struct v3dv_pipeline_layout *layout)
+{
+   bool progress = false;
+   bool round_progress;
+
+   /* The instructions that a round adds are visited in the next one. A leaf
+    * may still have a dynamic index, like a sampler array that has its own
+    * index, so iterate until nothing changes.
+    */
+   do {
+      round_progress =
+         nir_shader_instructions_pass(shader, lower_dyn_deref_access,
+                                      nir_metadata_none, (void *)layout);
+      progress |= round_progress;
+   } while (round_progress);
+
+   return progress;
+}
+
+/* Returns false if the shader uses something that we can't lower. */
+static bool
 pipeline_lower_nir(struct v3dv_pipeline *pipeline,
                    struct v3dv_pipeline_stage *p_stage,
                    struct v3dv_pipeline_layout *layout)
@@ -1867,6 +2601,18 @@ pipeline_lower_nir(struct v3dv_pipeline *pipeline,
 
    assert(pipeline->shared_data &&
           pipeline->shared_data->maps[p_stage->stage]);
+
+   NIR_PASS(_, p_stage->nir, lower_buffer_pointer_arrays);
+
+   /* The resource indices that this leaves without uses must be gone before
+    * the pipeline layout adds their blocks to the descriptor maps.
+    */
+   bool progress = false;
+   NIR_PASS(progress, p_stage->nir, nir_shader_intrinsics_pass,
+            fold_res_reindex, nir_metadata_control_flow, NULL);
+   NIR_PASS(progress, p_stage->nir, lower_dyn_deref_accesses, layout);
+   if (progress)
+      NIR_PASS(_, p_stage->nir, nir_opt_dce);
 
    NIR_PASS(_, p_stage->nir, nir_vk_lower_ycbcr_tex,
             lookup_ycbcr_conversion, layout);
@@ -1892,8 +2638,9 @@ pipeline_lower_nir(struct v3dv_pipeline *pipeline,
 
    /* Apply the actual pipeline layout to UBOs, SSBOs, and textures */
    bool needs_default_sampler_state = false;
+   bool unsupported = false;
    NIR_PASS(_, p_stage->nir, lower_pipeline_layout_info, pipeline, layout,
-            &needs_default_sampler_state);
+            &needs_default_sampler_state, &unsupported);
 
    /* If in the end we didn't need to use the default sampler states and the
     * shader doesn't need any other samplers, get rid of them so we can
@@ -1904,6 +2651,8 @@ pipeline_lower_nir(struct v3dv_pipeline *pipeline,
       maps->sampler_map.num_desc = 0;
 
    p_stage->feedback.duration += os_time_get_nano() - stage_start;
+
+   return !unsupported;
 }
 
 /**
@@ -2745,15 +3494,18 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
       struct v3dv_subpass *subpass = &pass->subpasses[pCreateInfo->subpass];
       NIR_PASS(_, p_stage_fs->nir, lower_tlb_input_attachments, subpass);
    }
-   pipeline_lower_nir(pipeline, p_stage_fs, pipeline->layout);
+   if (!pipeline_lower_nir(pipeline, p_stage_fs, pipeline->layout))
+      return VK_ERROR_UNKNOWN;
    lower_fs_io(p_stage_fs->nir);
 
    if (p_stage_gs) {
-      pipeline_lower_nir(pipeline, p_stage_gs, pipeline->layout);
+      if (!pipeline_lower_nir(pipeline, p_stage_gs, pipeline->layout))
+         return VK_ERROR_UNKNOWN;
       lower_gs_io(p_stage_gs->nir);
    }
 
-   pipeline_lower_nir(pipeline, p_stage_vs, pipeline->layout);
+   if (!pipeline_lower_nir(pipeline, p_stage_vs, pipeline->layout))
+      return VK_ERROR_UNKNOWN;
    lower_vs_io(p_stage_vs->nir);
 
    /* Compiling to vir */
@@ -3413,7 +4165,8 @@ pipeline_compile_compute(struct v3dv_pipeline *pipeline,
       return result;
 
    v3d_optimize_nir(NULL, p_stage->nir);
-   pipeline_lower_nir(pipeline, p_stage, pipeline->layout);
+   if (!pipeline_lower_nir(pipeline, p_stage, pipeline->layout))
+      return VK_ERROR_UNKNOWN;
    lower_compute(p_stage->nir);
 
    struct v3d_key key;

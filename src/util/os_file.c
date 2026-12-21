@@ -336,3 +336,35 @@ os_mkdir(const char *pathname, int mode)
    return mkdir(pathname, mode);
 #endif
 }
+
+char *
+os_realpath(const char *path)
+{
+#if DETECT_OS_WINDOWS
+   /* POSIX realpath returns NULL in these instances automatically. */
+   if (!path || !*path) {
+      return NULL;
+   }
+
+   char *resolved = _fullpath(NULL, path, 0);
+   /* _fullpath doesn't actually check the path exists on disk. */
+   if (resolved && _access(resolved, 0) != 0) {
+      free(resolved);
+      return NULL;
+   }
+
+   return resolved;
+#else
+   return realpath(path, NULL);
+#endif
+}
+
+long
+os_name_max(const char *path)
+{
+#if DETECT_OS_WINDOWS
+   return 255;
+#else
+   return pathconf(path, _PC_NAME_MAX);
+#endif
+}

@@ -170,6 +170,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_acquire_unmodified = true,
       .EXT_external_memory_dma_buf = true,
+      .EXT_external_semaphore_drm_syncobj = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -809,6 +810,9 @@ panvk_per_arch(get_physical_device_features)(
       .descriptorBufferCaptureReplay = false,
       .descriptorBufferPushDescriptors = PAN_ARCH >= 9,
       .descriptorBufferImageLayoutIgnored = PAN_ARCH >= 9,
+
+      /* VK_EXT_external_semaphore_drm_syncobj */
+      .externalSemaphoreDrmSyncobj = true,
    };
 }
 
@@ -834,6 +838,20 @@ get_conformance_version()
    return (VkConformanceVersion){0, 0, 0, 0};
 }
 
+static uint32_t
+get_device_id(uint64_t gpu_id)
+{
+   if (PAN_ARCH >= 15)
+      return ((PAN_ID64_32BIT_ARCH_MAJOR_COMPAT << 28) |
+              (PAN_ID64_ARCH_MAJOR(gpu_id) << 20) |
+              (PAN_ID64_ARCH_MINOR(gpu_id) << 12) |
+              ((PAN_ID64_PRODUCT_MAJOR(gpu_id) & 0xF) << 8) |
+              ((PAN_ID64_VERSION_MAJOR(gpu_id) & 0xF) << 4) |
+              (PAN_ID64_VERSION_MINOR(gpu_id) & 0xF));
+   assert(gpu_id <= UINT32_MAX);
+   return gpu_id;
+}
+
 void
 panvk_per_arch(get_physical_device_properties)(
    const struct panvk_instance *instance,
@@ -851,9 +869,11 @@ panvk_per_arch(get_physical_device_properties)(
    os_get_page_size(&os_page_size);
 
    const bool has_disk_cache = device->vk.disk_cache != NULL;
+   unsigned max_threads_per_wg =
+      pan_max_threads_per_wg(&device->kmod.dev->props);
 
    /* Ensure that the max threads count per workgroup is valid for Bifrost */
-   assert(PAN_ARCH > 8 || device->kmod.dev->props.max_threads_per_wg <= 1024);
+   assert(PAN_ARCH > 8 || max_threads_per_wg <= 1024);
 
    float pointSizeRangeMin;
    float pointSizeRangeMax;
@@ -872,7 +892,7 @@ panvk_per_arch(get_physical_device_properties)(
       .driverVersion = vk_get_driver_version(),
       .vendorID =
          instance->drirc.debug.force_vk_vendor ? instance->drirc.debug.force_vk_vendor : ARM_VENDOR_ID,
-      .deviceID = device->kmod.dev->props.gpu_id,
+      .deviceID = get_device_id(device->kmod.dev->props.gpu_id),
       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
 
       /* Vulkan 1.0 limits */
@@ -987,11 +1007,10 @@ panvk_per_arch(get_physical_device_properties)(
       /* We could also split into serveral jobs but this has many limitations.
        * As such we limit to the max threads per workgroup supported by the GPU.
        */
-      .maxComputeWorkGroupInvocations =
-         device->kmod.dev->props.max_threads_per_wg,
-      .maxComputeWorkGroupSize = {device->kmod.dev->props.max_threads_per_wg,
-                                  device->kmod.dev->props.max_threads_per_wg,
-                                  device->kmod.dev->props.max_threads_per_wg},
+      .maxComputeWorkGroupInvocations = max_threads_per_wg,
+      .maxComputeWorkGroupSize = {max_threads_per_wg,
+                                  max_threads_per_wg,
+                                  max_threads_per_wg},
       /* 8-bit subpixel precision. */
       .subPixelPrecisionBits = 8,
       .subTexelPrecisionBits = 8,
@@ -1180,8 +1199,7 @@ panvk_per_arch(get_physical_device_properties)(
       .minSubgroupSize = pan_subgroup_size(PAN_ARCH),
       .maxSubgroupSize = pan_subgroup_size(PAN_ARCH),
       .maxComputeWorkgroupSubgroups =
-         device->kmod.dev->props.max_threads_per_wg /
-         pan_subgroup_size(PAN_ARCH),
+         max_threads_per_wg / pan_subgroup_size(PAN_ARCH),
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
       .maxInlineUniformBlockSize = MAX_INLINE_UNIFORM_BLOCK_SIZE,
       .maxPerStageDescriptorInlineUniformBlocks =

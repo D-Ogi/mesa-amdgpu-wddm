@@ -31,11 +31,11 @@ radv_amdgpu_winsys_query_value(struct radeon_winsys *rws, enum radeon_value_id v
 
    switch (value) {
    case RADEON_ALLOCATED_VRAM:
-      return ws->alloc_tracker->allocated_vram;
+      return p_atomic_read_relaxed(&ws->alloc_tracker->allocated_vram);
    case RADEON_ALLOCATED_VRAM_VIS:
-      return ws->alloc_tracker->allocated_vram_vis;
+      return p_atomic_read_relaxed(&ws->alloc_tracker->allocated_vram_vis);
    case RADEON_ALLOCATED_GTT:
-      return ws->alloc_tracker->allocated_gtt;
+      return p_atomic_read_relaxed(&ws->alloc_tracker->allocated_gtt);
    case RADEON_TIMESTAMP:
       ac_drm_query_info(ws->dev, AMDGPU_INFO_TIMESTAMP, 8, &retval);
       return retval;
@@ -165,10 +165,12 @@ radv_amdgpu_winsys_destroy(struct radeon_winsys *rws)
 {
    struct radv_amdgpu_winsys *ws = (struct radv_amdgpu_winsys *)rws;
 
-   if (ws->info.compiler_info.has_smem_with_null_prt_bug) {
+   if (ws->info.compiler_info.has_smem_with_null_prt_bug || ws->info.has_sparse_render_vmfault_bug) {
       simple_mtx_destroy(&ws->null_prt_bug.lock);
       if (ws->null_prt_bug.bo)
          ws->base.buffer_destroy(&ws->base, ws->null_prt_bug.bo);
+      if (ws->null_prt_bug.wr_bo)
+         ws->base.buffer_destroy(&ws->base, ws->null_prt_bug.wr_bo);
    }
 
    u_rwlock_destroy(&ws->global_bo_list.lock);
@@ -180,6 +182,8 @@ radv_amdgpu_winsys_destroy(struct radeon_winsys *rws)
    if (ws->bo_history_logfile)
       fclose(ws->bo_history_logfile);
 
+   list_for_each_entry_safe (struct radv_amdgpu_winsys_bo_log, bo_log, &ws->log_bo_list, list)
+      free(bo_log);
    u_rwlock_destroy(&ws->log_bo_list_lock);
 
    radv_amdgpu_alloc_tracker_release(ws->alloc_tracker);
@@ -251,10 +255,14 @@ radv_amdgpu_winsys_create(int fd, const struct radeon_info *info, const struct r
 
    memcpy(&ws->info, info, sizeof(ws->info));
 
-   ws->chain_ib = options->chain_ib;
    ws->debug_all_bos = options->debug_all_bos;
    ws->debug_log_bos = options->debug_log_bos;
    ws->dump_ibs = options->dump_ibs;
+
+   if (ac_drm_cs_create_syncobj2(ws->dev, 0, &ws->vm_timeline_syncobj)) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto winsys_fail;
+   }
 
    if (options->dump_bo_history) {
       ws->bo_history_logfile = fopen("/tmp/radv_bo_history.log", "w+");
@@ -262,13 +270,11 @@ radv_amdgpu_winsys_create(int fd, const struct radeon_info *info, const struct r
          fprintf(stderr, "radv/amdgpu: Failed to create /tmp/radv_bo_history.log.\n");
    }
 
-   if (ac_drm_cs_create_syncobj2(ws->dev, 0, &ws->vm_timeline_syncobj))
-      goto winsys_fail;
-
    simple_mtx_init(&ws->vm_ioctl_lock, mtx_plain);
 
    ws->gtt_spill = options->gtt_spill;
    ws->always_valid_bos = options->always_valid_bos;
+   ws->vm_pad_1page = options->vm_pad_1page;
    ws->cs_domain_mode = options->cs_domain_mode;
    ws->debug_vm = options->debug_vm;
    u_rwlock_init(&ws->global_bo_list.lock);
@@ -289,7 +295,7 @@ radv_amdgpu_winsys_create(int fd, const struct radeon_info *info, const struct r
    radv_amdgpu_bo_init_functions(ws);
    radv_amdgpu_cs_init_functions(ws);
 
-   if (ws->info.compiler_info.has_smem_with_null_prt_bug)
+   if (ws->info.compiler_info.has_smem_with_null_prt_bug || ws->info.has_sparse_render_vmfault_bug)
       simple_mtx_init(&ws->null_prt_bug.lock, mtx_plain);
 
    *winsys = &ws->base;
@@ -297,6 +303,8 @@ radv_amdgpu_winsys_create(int fd, const struct radeon_info *info, const struct r
    return result;
 
 winsys_fail:
+   if (ws->bo_history_logfile)
+      fclose(ws->bo_history_logfile);
    if (ws->alloc_tracker)
       radv_amdgpu_alloc_tracker_release(ws->alloc_tracker);
    free(ws);
@@ -362,7 +370,7 @@ radv_amdgpu_winsys_query_info(int fd, bool is_virtio, bool cache_compat, struct 
    info->base.ip[AMD_IP_SDMA].num_queues = MIN2(info->base.ip[AMD_IP_SDMA].num_queues, MAX_RINGS_PER_TYPE);
    info->base.ip[AMD_IP_COMPUTE].num_queues = MIN2(info->base.ip[AMD_IP_COMPUTE].num_queues, MAX_RINGS_PER_TYPE);
 
-   info->syncobj_sync_type = vk_drm_syncobj_get_type(fd);
+   info->syncobj_sync_type = vk_drm_syncobj_get_type_from_provider(ac_drm_device_get_sync_provider(dev));
 
    /* Determine which context priorities are supported. */
    for (uint32_t p = RADEON_CTX_PRIORITY_LOW; p <= RADEON_CTX_PRIORITY_REALTIME; p++) {
@@ -391,9 +399,9 @@ radv_amdgpu_winsys_query_heap_info(ac_drm_device *dev, struct radeon_winsys_heap
       return -1;
 
    /* Allocated memory for the current process. */
-   heap_info->allocated_vram = alloc_tracker->allocated_vram;
-   heap_info->allocated_vram_vis = alloc_tracker->allocated_vram_vis;
-   heap_info->allocated_gtt = alloc_tracker->allocated_gtt;
+   heap_info->allocated_vram = p_atomic_read_relaxed(&alloc_tracker->allocated_vram);
+   heap_info->allocated_vram_vis = p_atomic_read_relaxed(&alloc_tracker->allocated_vram_vis);
+   heap_info->allocated_gtt = p_atomic_read_relaxed(&alloc_tracker->allocated_gtt);
 
    radv_amdgpu_alloc_tracker_release(alloc_tracker);
 

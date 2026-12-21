@@ -725,8 +725,11 @@ fn compile_nir_to_args(
     } {}
 
     nir_pass!(nir, rusticl_insert_libclc_config);
+    nir_pass!(nir, nir_lower_returns);
+    nir_pass!(nir, nir_link_shader_functions, lib_clc.get_nir());
+    nir_pass!(nir, rusticl_fix_libclc);
+    nir_pass!(nir, nir_inline_functions);
 
-    nir.inline(lib_clc);
     nir = nir
         .cleanup_functions()
         .ok_or(c"nir_shader not fully linked")?;
@@ -1613,6 +1616,8 @@ impl Kernel {
         }
 
         let new_block = block_sizes.last().unwrap();
+
+        #[allow(clippy::manual_memcpy)]
         for i in 0..work_dim {
             block[i] = new_block[i];
             grid[i] /= block[i];

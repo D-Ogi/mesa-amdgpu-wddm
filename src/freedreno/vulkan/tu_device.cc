@@ -1120,7 +1120,7 @@ tu_get_physical_device_properties_1_3(struct tu_physical_device *pdevice,
 {
    p->minSubgroupSize = pdevice->info->threadsize_base;
    p->maxSubgroupSize = tu_subgroup_size(pdevice);
-   p->maxComputeWorkgroupSubgroups = pdevice->info->max_waves;
+   p->maxComputeWorkgroupSubgroups = pdevice->info->max_wg_waves;
    /* Only compute and fragment shaders can run with a doubled wave size, the
     * geometry stages always run at threadsize_base.  So when we expose more
     * than one possible subgroup size we can't honor a required subgroup size
@@ -1266,7 +1266,7 @@ tu_get_properties(struct tu_physical_device *pdevice,
       props->maxComputeWorkGroupCount[1] =
       props->maxComputeWorkGroupCount[2] = 65535;
    props->maxComputeWorkGroupInvocations =
-      tu_subgroup_size(pdevice) * pdevice->info->max_waves;
+      tu_subgroup_size(pdevice) * pdevice->info->max_wg_waves;
    props->maxComputeWorkGroupSize[0] =
       props->maxComputeWorkGroupSize[1] =
       props->maxComputeWorkGroupSize[2] =
@@ -1325,8 +1325,8 @@ tu_get_properties(struct tu_physical_device *pdevice,
       pdevice->info->props.line_width_max == 1.0 ? 0.0 : 0.5;
    props->strictLines = !pdevice->info->props.is_a702;
    props->standardSampleLocations = true;
-   props->optimalBufferCopyOffsetAlignment = 128;
-   props->optimalBufferCopyRowPitchAlignment = 128;
+   props->optimalBufferCopyOffsetAlignment = 64;
+   props->optimalBufferCopyRowPitchAlignment = 64;
    props->nonCoherentAtomSize = 64;
 
    props->apiVersion =
@@ -1730,11 +1730,12 @@ tu_physical_device_init(struct tu_physical_device *device,
    const struct fd_dev_info info = fd_dev_info(&device->dev_id);
    assert(info.chip);
 
-   /* Print a suffix if raytracing is disabled by the SW fuse, in an attempt
-    * to avoid confusion when apps don't work.
+   /* Print a suffix for GPUs with ray-intersection support if raytracing is
+    * disabled by the SW fuse, in an attempt to avoid confusion when apps
+    * don't work.
     */
-   bool raytracing_disabled = info.props.has_sw_fuse &&
-      !device->has_raytracing;
+   bool raytracing_disabled = info.props.has_ray_intersection &&
+      info.props.has_sw_fuse && !device->has_raytracing;
    const char *rt_suffix = raytracing_disabled ? " (raytracing disabled)" : "";
 
    if (strncmp(fd_name, "FD", 2) == 0) {
@@ -1759,6 +1760,10 @@ tu_physical_device_init(struct tu_physical_device *device,
    case 8: {
       device->dev_info = info;
       device->info = &device->dev_info;
+
+      /* MSM has PC_CHICKEN_BITS_3 b20 set and firmware with the fix. */
+      if (!is_kgsl(instance))
+         device->dev_info.quirks.QCTDD11454083_indexed_draw_degenerate_prims = false;
 
       device->usable_gmem_size_gmem =
          fd6_calc_gmem_cache_offsets(&info, device->gmem_size,
@@ -2952,6 +2957,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    device->instance = physical_device->instance;
    device->physical_device = physical_device;
    device->device_idx = device->physical_device->device_count++;
+   device->vm_bind_fence_fd = -1;
 
    result = tu_drm_device_init(device);
    if (result != VK_SUCCESS) {
@@ -2985,7 +2991,6 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
    u_rwlock_init(&device->dma_bo_lock);
    u_rwlock_init(&device->vm_bind_fence_lock);
    mtx_init(&device->submit_mutex, mtx_plain);
-   device->vm_bind_fence_fd = -1;
 
    if (physical_device->has_set_iova) {
       mtx_init(&device->vma_mutex, mtx_plain);
@@ -3449,9 +3454,6 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    tu_bo_suballocator_finish(&device->vis_stream_suballocator);
 
    tu_bo_finish(device, device->global_bo);
-
-   if (device->vm_bind_fence_fd != -1)
-      close(device->vm_bind_fence_fd);
 
    if (device->vis_stream_bo)
       tu_bo_finish(device, device->vis_stream_bo);

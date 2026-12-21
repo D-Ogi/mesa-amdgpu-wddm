@@ -384,7 +384,7 @@ radv_shader_object_init_graphics(struct radv_shader_object *shader_obj, struct r
 
       shader = shaders[stage];
 
-      ralloc_free(stages[stage].nir);
+      radv_shader_stage_finish(&stages[stage]);
       ralloc_free(stages[MESA_SHADER_GEOMETRY].gs_copy_shader);
 
       if (compile_result != VK_SUCCESS) {
@@ -417,7 +417,7 @@ radv_shader_object_init_graphics(struct radv_shader_object *shader_obj, struct r
 
          shader = shaders[stage];
 
-         ralloc_free(stages[stage].nir);
+         radv_shader_stage_finish(&stages[stage]);
          ralloc_free(stages[MESA_SHADER_GEOMETRY].gs_copy_shader);
 
          if (compile_result != VK_SUCCESS) {
@@ -460,7 +460,7 @@ radv_shader_object_init_compute(struct radv_shader_object *shader_obj, struct ra
 
    cs_shader = radv_compute_shader_create(device, NULL, &stage, true, false);
 
-   ralloc_free(stage.nir);
+   radv_shader_stage_finish(&stage);
 
    if (!cs_shader)
       return radv_shader_stage_failure(&stage, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -897,8 +897,7 @@ radv_shader_object_create_linked(VkDevice _device, uint32_t createInfoCount, con
       }
       shaders[s] = NULL;
 
-      ralloc_free(stages[s].nir);
-      stages[s].nir = NULL;
+      radv_shader_stage_finish(&stages[s]);
 
       radv_bc250_report_mesh_route(device, shader_obj->shader, "linked_shader_object",
                                   MAX2(shader_obj->bc250_plan.direct_pieces, shader_obj->bc250_plan.split_pieces),

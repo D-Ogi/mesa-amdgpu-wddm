@@ -1318,13 +1318,24 @@ radv_wddm2_bo_get_flags_from_handle(struct radeon_winsys *_ws, void *handle,
    return true;
 }
 
-static void
+static bool
+radv_wddm2_bo_set_metadata(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo,
+                           struct radeon_bo_metadata *md)
+{
+   struct radv_wddm2_bo *bo = radv_wddm2_bo(_bo);
+
+   memcpy(&bo->md, md, sizeof(*md));
+   return true;
+}
+
+static bool
 radv_wddm2_bo_get_metadata(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo,
                            struct radeon_bo_metadata *md)
 {
    struct radv_wddm2_bo *bo = radv_wddm2_bo(_bo);
 
    memcpy(md, &bo->md, sizeof(*md));
+   return true;
 }
 
 /* The CPU mapping of bo. On a NULL result *lock_status is the refused Lock2's status, or STATUS_SUCCESS when no
@@ -1403,10 +1414,11 @@ radv_wddm2_bo_unlock(struct radv_wddm2_bo *bo)
    return true;
 }
 
-static void
+static bool
 radv_wddm2_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo, bool replace)
 {
    radv_wddm2_bo_unlock(radv_wddm2_bo(_bo));
+   return true;
 }
 
 static VkResult
@@ -4145,6 +4157,7 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
    ws->base.buffer_get_kmt_allocation = radv_wddm2_bo_get_kmt_allocation;
    ws->base.buffer_from_handle = radv_wddm2_bo_from_handle;
    ws->base.buffer_get_flags_from_handle = radv_wddm2_bo_get_flags_from_handle;
+   ws->base.buffer_set_metadata = radv_wddm2_bo_set_metadata;
    ws->base.buffer_get_metadata = radv_wddm2_bo_get_metadata;
    ws->base.buffer_virtual_bind_begin = radv_wddm2_virtual_bind_begin;
    ws->base.buffer_virtual_bind_end = radv_wddm2_virtual_bind_end;

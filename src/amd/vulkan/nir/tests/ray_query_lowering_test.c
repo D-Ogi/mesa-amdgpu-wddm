@@ -4,16 +4,8 @@
 #include "nir/radv_nir.h"
 #include "nir/radv_nir_rt_common.h"
 #include "radv_shader.h"
-#include "tools/radv_rra.h"
 #include <stdio.h>
 #include <stdlib.h>
-
-/* RRA tracing is disabled in this CPU test. Trap rather than silently emulate
- * the two diagnostic-only callbacks from the separate pipeline tracer.
- */
-nir_def *radv_build_token_begin(nir_builder *b, const struct radv_compiler_info *info,
-                               enum radv_packed_token_type type, uint32_t size) { abort(); }
-void radv_build_token_end(nir_builder *b) { abort(); }
 
 int main(void)
 {
@@ -36,7 +28,6 @@ int main(void)
    nir_metadata_require(b.impl, nir_metadata_block_index);
    struct ac_compiler_info ac = {0};
    ac.gfx_level = GFX10_3;
-   ac.lds_size_per_workgroup = 65536;
    struct radv_compiler_info info = {.ac = &ac};
    puts("begin actual radv_nir_lower_ray_queries");
    fflush(stdout);

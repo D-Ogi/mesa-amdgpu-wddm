@@ -18,6 +18,8 @@ struct jay_compile_params {
 
    union brw_any_prog_key *key;
 
+   uint8_t simd_override;
+
    uint64_t source_hash;
 
    struct intel_push_layout push_layout;
@@ -33,6 +35,7 @@ struct jay_compile_params {
    } cs;
 
    struct {
+      const struct intel_vue_map *vue_map;
       const struct brw_mue_map *mue_map;
    } fs;
 

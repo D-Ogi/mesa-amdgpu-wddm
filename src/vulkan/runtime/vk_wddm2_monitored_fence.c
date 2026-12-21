@@ -413,9 +413,9 @@ vk_wddm2_monitored_fence_wait_many(struct vk_device *device,
          result = VK_TIMEOUT;
          break;
       }
-      result = vk_async_event_wait(async_event,
-                                   MIN2(abs_timeout_ns - now_ns,
-                                        vk_wddm2_monitored_fence_wait_slice_ns));
+      const uint64_t step_ns = MIN2(abs_timeout_ns - now_ns,
+                                    vk_wddm2_monitored_fence_wait_slice_ns);
+      result = vk_async_event_wait(async_event, now_ns + step_ns);
       if (result != VK_TIMEOUT)
          break;
       result = vk_wddm2_monitored_fence_poll(device, wait_count, waits,

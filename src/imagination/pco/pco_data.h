@@ -111,6 +111,8 @@ typedef struct _pco_fs_data {
 
    gl_varying_slot view_index_slot;
 
+   pco_range depth_clamp;
+
    struct {
       bool w; /** Whether the shader uses pos.w. */
       bool z; /** Whether the shader uses pos.z */
@@ -118,6 +120,7 @@ typedef struct _pco_fs_data {
       bool phase_change; /** Whether the shader does a phase change. */
       bool fbfetch; /** Whether the shader fetches from the framebuffer. */
       bool depth_feedback;
+      bool depth_clamp;
       bool discard;
       bool sample_shading;
       bool sample_locations;
@@ -236,6 +239,7 @@ typedef struct _pco_common_data {
    bool robust_buffer_access;
    bool null_descriptor;
    bool image_2d_view_of_3d;
+   bool sampler_2d_view_of_3d;
    bool image_sliced_view_of_3d;
    bool multiview;
 } pco_common_data;

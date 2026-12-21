@@ -686,6 +686,7 @@ nir_function_impl_create_bare(nir_shader *shader)
 
    exec_list_make_empty(&impl->body);
    exec_list_make_empty(&impl->locals);
+   exec_list_make_empty(&impl->cf_tree_order);
    impl->ssa_alloc = 0;
    impl->num_blocks = 0;
    impl->valid_metadata = nir_metadata_none;
@@ -701,6 +702,7 @@ nir_function_impl_create_bare(nir_shader *shader)
    impl->end_block = end_block;
 
    exec_list_push_tail(&impl->body, &start_block->cf_node.node);
+   exec_list_push_tail(&impl->cf_tree_order, &start_block->cf_tree_order);
 
    start_block->successors[0] = end_block;
    nir_block_add_pred(end_block, start_block);
@@ -770,6 +772,9 @@ nir_if_create(nir_function_impl *impl)
    exec_list_make_empty(&if_stmt->else_list);
    exec_list_push_tail(&if_stmt->else_list, &else_stmt->cf_node.node);
    else_stmt->cf_node.parent = &if_stmt->cf_node;
+
+   then->cf_tree_order.next = &else_stmt->cf_tree_order;
+   else_stmt->cf_tree_order.prev = &then->cf_tree_order;
 
    return if_stmt;
 }
@@ -1921,6 +1926,9 @@ nir_def_all_uses_ignore_sign_bit(const nir_def *def)
          /* a * a doesn't care about sign of a. */
          if (src_index < 2 && nir_alu_srcs_equal(alu, alu, 0, 1))
             continue;
+      } else if (nir_op_is_vec_or_mov(alu->op) &&
+                 nir_def_all_uses_ignore_sign_bit(&alu->def)) {
+         continue;
       }
 
       return false;
@@ -1929,43 +1937,8 @@ nir_def_all_uses_ignore_sign_bit(const nir_def *def)
 }
 
 nir_block *
-nir_block_unstructured_next(nir_block *block)
+nir_block_cf_tree_next_for_validation(nir_block *block)
 {
-   if (block == NULL) {
-      /* nir_foreach_block_unstructured_safe() will call this function on a
-       * NULL block after the last iteration, but it won't use the result so
-       * just return NULL here.
-       */
-      return NULL;
-   }
-
-   nir_cf_node *cf_next = nir_cf_node_next(&block->cf_node);
-   if (cf_next == NULL && block->cf_node.parent->type == nir_cf_node_function)
-      return NULL;
-
-   if (cf_next && cf_next->type == nir_cf_node_block)
-      return nir_cf_node_as_block(cf_next);
-
-   return nir_block_cf_tree_next(block);
-}
-
-nir_block *
-nir_unstructured_start_block(nir_function_impl *impl)
-{
-   return nir_start_block(impl);
-}
-
-nir_block *
-nir_block_cf_tree_next(nir_block *block)
-{
-   if (block == NULL) {
-      /* nir_foreach_block_safe() will call this function on a NULL block
-       * after the last iteration, but it won't use the result so just return
-       * NULL here.
-       */
-      return NULL;
-   }
-
    assert(block->impl->structured);
 
    nir_cf_node *cf_next = nir_cf_node_next(&block->cf_node);
@@ -2003,13 +1976,8 @@ nir_block_cf_tree_next(nir_block *block)
 }
 
 nir_block *
-nir_block_cf_tree_prev(nir_block *block)
+nir_block_cf_tree_prev_for_validation(nir_block *block)
 {
-   if (block == NULL) {
-      /* do this for consistency with nir_block_cf_tree_next() */
-      return NULL;
-   }
-
    assert(block->impl->structured);
 
    nir_cf_node *cf_prev = nir_cf_node_prev(&block->cf_node);

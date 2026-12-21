@@ -1916,11 +1916,13 @@ driParseConfigFiles(driOptionCache *cache, const driOptionCache *info,
    } else {
       parseConfigDir(&userData, DATADIR "/drirc.d");
       parseOneConfigFile(&userData, SYSCONFDIR "/drirc");
+      parseConfigDir(&userData, SYSCONFDIR "/drirc.d");
    }
 #else
    /* amdgpu-wddm BD-167: no configuration directory from the environment in the release flavour. */
    parseConfigDir(&userData, DATADIR "/drirc.d");
    parseOneConfigFile(&userData, SYSCONFDIR "/drirc");
+   parseConfigDir(&userData, SYSCONFDIR "/drirc.d");
 #endif
 
    if ((home = os_get_option("HOME"))) {

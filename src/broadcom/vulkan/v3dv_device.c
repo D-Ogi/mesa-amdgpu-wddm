@@ -85,7 +85,7 @@
 
 #define V3DV_API_VERSION VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION)
 
-#ifdef ANDROID_STRICT
+#ifdef MESA_ANDROID_STRICT
 #if ANDROID_API_LEVEL <= 32
 /* Android 12.1 and lower support only Vulkan API v1.1 */
 #undef V3DV_API_VERSION
@@ -304,10 +304,10 @@ get_device_extensions(const struct v3dv_physical_device *device,
 #endif
 }
 
-/* V3D_WEBGPU_OVERRIDE=1 advertises higher limits and features required by
- * Dawn/WebGPU implementation that is over what V3D actually supports. Turn
- * on for WebGPU usage with the understanding that the over-advertised paths
- * may fail or assert.
+/* V3D_WEBGPU_OVERRIDE=1 advertises higher limits required by Dawn/WebGPU
+ * implementation that are over what V3D actually supports. Turn on for WebGPU
+ * usage with the understanding that the over-advertised paths may fail or
+ * assert.
  */
 bool
 v3dv_webgpu_override_enabled(void)
@@ -322,8 +322,6 @@ static void
 get_features(const struct v3dv_physical_device *physical_device,
              struct vk_features *features)
 {
-   const bool webgpu = v3dv_webgpu_override_enabled();
-
    *features = (struct vk_features) {
       /* Vulkan 1.0 */
       .robustBufferAccess = true, /* This feature is mandatory */
@@ -335,7 +333,7 @@ get_features(const struct v3dv_physical_device *physical_device,
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
-      .multiDrawIndirect = false,
+      .multiDrawIndirect = true,
       .drawIndirectFirstInstance = true,
       .depthClamp = physical_device->devinfo.ver >= 71,
       .depthClampZeroOne = physical_device->devinfo.ver >= 71,
@@ -364,14 +362,10 @@ get_features(const struct v3dv_physical_device *physical_device,
       .shaderStorageImageMultisample = false,
       .shaderStorageImageReadWithoutFormat = true,
       .shaderStorageImageWriteWithoutFormat = false,
-      /* Next four features are not actually implemented yet; advertise them
-       * only under V3D_WEBGPU_OVERRIDE=1 so Dawn/WebGPU setups can claim they
-       * are available. Debug build will assert if feature is really used.
-       */
-      .shaderUniformBufferArrayDynamicIndexing = webgpu,
-      .shaderSampledImageArrayDynamicIndexing = webgpu,
-      .shaderStorageBufferArrayDynamicIndexing = webgpu,
-      .shaderStorageImageArrayDynamicIndexing = webgpu,
+      .shaderUniformBufferArrayDynamicIndexing = true,
+      .shaderSampledImageArrayDynamicIndexing = true,
+      .shaderStorageBufferArrayDynamicIndexing = true,
+      .shaderStorageImageArrayDynamicIndexing = true,
       .shaderClipDistance = true,
       .shaderCullDistance = false,
       .shaderFloat16 = physical_device->devinfo.ver >= 71,
@@ -454,6 +448,9 @@ get_features(const struct v3dv_physical_device *physical_device,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = true,
+
+      .shaderUniformTexelBufferArrayDynamicIndexing = true,
+      .shaderStorageTexelBufferArrayDynamicIndexing = true,
 
       .bufferDeviceAddress = true,
       .bufferDeviceAddressCaptureReplay = false,

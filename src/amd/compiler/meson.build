@@ -43,6 +43,7 @@ libaco_files = files(
   'instruction_selection/aco_select_trap_handler.cpp',
   'instruction_selection/aco_select_vs_prolog.cpp',
   'util/aco_bitfield.h',
+  'util/aco_bitset.h',
   'util/aco_helpers.h',
   'util/aco_idset.h',
   'util/aco_monotonic_allocator.h',
@@ -88,6 +89,9 @@ libaco_files = files(
 )
 
 cpp_args_aco = cpp.get_supported_arguments(['-fno-exceptions', '-fno-rtti', '-Wimplicit-fallthrough', '-Wshadow'])
+
+# Avoid losing modifier bits when updating overlapping bitfield helpers.
+cpp_args_aco += cpp.get_supported_arguments(['-fno-strict-aliasing'])
 
 _libaco = static_library(
   'aco',

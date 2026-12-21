@@ -168,8 +168,15 @@ def add_fabs_fneg(pattern, replacements, commutative = True):
 
 # Convenience function for use in replacement patterns that need to know
 # a->bit_size as a contant value in the replacement.
-def bit_size(a):
+def get_bit_size(a):
     return ('bit_count', ('ior', a, -1))
+
+def get_intmin(x):
+    return ('ineg', ('ishl', 1, ('iadd', get_bit_size(x), -1)))
+
+def get_intmax(x):
+    # Don't use bfm because it won't work when x is 64-bit.
+    return ('iadd', ('ishl', 1, ('iadd', get_bit_size(x), -1)), -1)
 
 optimize_fcanonicalize = [
    # Eliminate all fcanonicalize if we are not required to flush denormals.
@@ -575,9 +582,24 @@ optimizations.extend([
    (('sdot_2x16_iadd_sat', a, b, c), ('iadd_sat', sdot_2x16_a_b, c), '!options->has_dot_2x16'),
 ])
 
-# Canonicalize shift counts.
+# Canonicalize shift counts (and the other sources that get masked by the bit
+# size, see nir_opcodes.py).  Shift counts make a lot more sense as (e.g.) a
+# positive 9 than a -23, and drivers can fold those immediates better.  We can
+# also drop additions of constant multiples of the bit size to them (such as
+# subtracting a variable from the bit size, common in some lowerings).  We only
+# handle constants in that case rather than using nir_def_num_lsb_zero() to find
+# variable multiples, since that's expensive and the constant case is the one
+# that comes up in practice.
+#
+# Note that bitz/bitnz are not included, since they get created by
+# algebraic_late, and their counts should be canonical already.
 for op in ['ishr', 'ushr', 'ishl', 'urol', 'uror']:
-    optimizations.append(((op, a, '#b(uint)'), (op, a, ('iand', b, ('iadd', bit_size(a), -1))), when('b >= a->bit_size')))
+    optimizations.extend([
+        ((op, a, '#b(uint)'), (op, a, ('iand', b, ('iadd', get_bit_size(a), -1))),
+         when('b >= a->bit_size')),
+        ((op, a, ('iadd', '#b(uint)', c)), (op, a, c),
+         when('(b & (a->bit_size - 1)) == 0')),
+    ])
 
 optimizations.extend([
     (('bfm', '#a(uint)', b), ('bfm', ('iand', a, 31), b), when('a >= 32')),
@@ -586,6 +608,19 @@ optimizations.extend([
     (('ibfe', a, b, '#c(uint)'), ('ibfe', a, b, ('iand', c, 31)), when('c >= 32')),
     (('ubfe', a, '#b(uint)', c), ('ubfe', a, ('iand', b, 31), c), when('b >= 32')),
     (('ubfe', a, b, '#c(uint)'), ('ubfe', a, b, ('iand', c, 31)), when('c >= 32')),
+    (('shfr', a, b, '#c(uint)'), ('shfr', a, b, ('iand', c, 31)), when('c >= 32')),
+    (('bfm', ('iadd', '#a(uint)', b), c), ('bfm', b, c), when('(a & 31) == 0')),
+    (('bfm', a, ('iadd', '#b(uint)', c)), ('bfm', a, c), when('(b & 31) == 0')),
+    (('ibfe', a, ('iadd', '#b(uint)', c), d),
+     ('ibfe', a, c, d), when('(b & 31) == 0')),
+    (('ibfe', a, b, ('iadd', '#c(uint)', d)),
+     ('ibfe', a, b, d), when('(c & 31) == 0')),
+    (('ubfe', a, ('iadd', '#b(uint)', c), d),
+     ('ubfe', a, c, d), when('(b & 31) == 0')),
+    (('ubfe', a, b, ('iadd', '#c(uint)', d)),
+     ('ubfe', a, b, d), when('(c & 31) == 0')),
+    (('shfr', a, b, ('iadd', '#c(uint)', d)),
+     ('shfr', a, b, d), when('(c & 31) == 0')),
 ])
 
 # Float sizes
@@ -655,13 +690,10 @@ optimizations.extend([
    (('fmul', ('fadd', ('bcsel', a, ('fmul', b, c), 0), '#d'), '#e'),
     ('bcsel', a, ('fmul', ('fadd', ('fmul', b, c), d), e), ('fmul', ('fadd', d, 0.0), e))),
 
-   (('fdph', a, b), ('fdot4', ('vec4', 'a.x', 'a.y', 'a.z', 1.0), b), 'options->lower_fdph'),
-
    (('fdot4(nnan,nsz)', a, 0.0), 0.0),
    (('fdot3(nnan,nsz)', a, 0.0), 0.0),
    (('fdot2(nnan,nsz)', a, 0.0), 0.0),
 
-   (('fdot4', ('vec4', a, b,   c,   1.0), d), ('fdph',  ('vec3', a, b, c), d), '!options->lower_fdph'),
    (('fdot4(nnan,nsz)', ('vec4', a, 0.0, 0.0, 0.0), b), ('fmul', a, 'b.x')),
    (('fdot4(nnan,nsz)', ('vec4', a, b,   0.0, 0.0), c), ('fdot2', ('vec2', a, b), c)),
    (('fdot4(nnan,nsz)', ('vec4', a, b,   c,   0.0), d), ('fdot3', ('vec3', a, b, c), d)),
@@ -1395,13 +1427,13 @@ for s in [16, 32, 64]:
        # copysign piece because we would require extra instructions to handle
        # the various floating point special cases. Specializing to the pow
        # sequence lets us collapse all the sign fixup code.
-       (('fmul', ('fexp2', ('fmul', ('flog2', ('fabs', a)), b)),
+       (('fmul(nnan)', ('fexp2', ('fmul', ('flog2', ('fabs', a)), b)),
          ('i2f', ('iadd',           ('b2i', ('flt', 0.0, a)),
                           ('ineg', ('b2i', ('flt', a, 0.0)))))),
 
         ('bcsel', ('flt', a, 0.0),
          ('fneg', ('fexp2', ('fmul', ('flog2', ('fabs', a)), b))),
-                  ('fexp2', ('fmul', ('flog2', ('fabs', a)), b))), 'true', TestStatus.XFAIL), # XFAIL is that a=0.0, b=-1.0 ends up producing inf instead of NaN (thanks to eliding an fmul(inf, 0.0))
+                  ('fexp2', ('fmul', ('flog2', ('fabs', a)), b)))),
 
        # The C spec says, "If the value of the integral part cannot be represented
        # by the integer type, the behavior is undefined."  "Undefined" can mean
@@ -1582,6 +1614,8 @@ optimizations.extend([
     (('ishl', a, ('iand', b, '#c(uint)')), ('ishl', a, b), when('c == (a->bit_size - 1)'), TestStatus.UNSUPPORTED),
     (('ishr', a, ('iand', b, '#c(uint)')), ('ishr', a, b), when('c == (a->bit_size - 1)'), TestStatus.UNSUPPORTED),
     (('ushr', a, ('iand', b, '#c(uint)')), ('ushr', a, b), when('c == (a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+    (('urol', a, ('iand', b, '#c(uint)')), ('urol', a, b), when('c == (a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+    (('uror', a, ('iand', b, '#c(uint)')), ('uror', a, b), when('c == (a->bit_size - 1)'), TestStatus.UNSUPPORTED),
 
     (('ushr', a, ('ishl(is_used_once)', ('iand', b, 1), '#c(uint)')),
      ('ushr', a, ('ishl', b, c)),
@@ -1736,12 +1770,12 @@ optimizations.extend([
    (('sne', ('sge', a, b), 0.0), ('sge', a, b)),
    (('seq', ('seq', a, b), 0.0), ('sne', a, b)),
    (('seq', ('sne', a, b), 0.0), ('seq', a, b)),
-   (('seq', ('slt', a, b), 0.0), ('sge', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
-   (('seq', ('sge', a, b), 0.0), ('slt', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
+   (('seq', ('slt(nnan)', a, b), 0.0), ('sge', a, b)),
+   (('seq', ('sge(nnan)', a, b), 0.0), ('slt', a, b)),
    (('sne', ('seq', a, b), 1.0), ('sne', a, b)),
    (('sne', ('sne', a, b), 1.0), ('seq', a, b)),
-   (('sne', ('slt', a, b), 1.0), ('sge', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
-   (('sne', ('sge', a, b), 1.0), ('slt', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
+   (('sne', ('slt(nnan)', a, b), 1.0), ('sge', a, b)),
+   (('sne', ('sge(nnan)', a, b), 1.0), ('slt', a, b)),
 
    # Vulkan allows us to use any rounding mode, so choose rtz because it's simple.
    # Avoid some NaNs being converted to Inf if the lsb are cut off.
@@ -1837,12 +1871,12 @@ optimizations.extend([
    (('fneu', ('sge', a, b), 0.0), ('fge', a, b)),
    (('feq', ('seq', a, b), 0.0), ('fneu', a, b)),
    (('feq', ('sne', a, b), 0.0), ('feq', a, b)),
-   (('feq', ('slt', a, b), 0.0), ('fge', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
-   (('feq', ('sge', a, b), 0.0), ('flt', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
+   (('feq', ('slt(nnan)', a, b), 0.0), ('fge', a, b)),
+   (('feq', ('sge(nnan)', a, b), 0.0), ('flt', a, b)),
    (('fneu', ('seq', a, b), 1.0), ('fneu', a, b)),
    (('fneu', ('sne', a, b), 1.0), ('feq', a, b)),
-   (('fneu', ('slt', a, b), 1.0), ('fge', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
-   (('fneu', ('sge', a, b), 1.0), ('flt', a, b), 'true', TestStatus.XFAIL), # XFAIL is that a=NaN, b=0.0 produces the wrong answer
+   (('fneu', ('slt(nnan)', a, b), 1.0), ('fge', a, b)),
+   (('fneu', ('sge(nnan)', a, b), 1.0), ('flt', a, b)),
 
    (('fneu', ('fneg', a), a), ('fneu', a, 0.0)),
    (('feq', ('fneg', a), a), ('feq', a, 0.0)),
@@ -1975,22 +2009,18 @@ optimizations.extend([
    (('bcsel', ('ine', b, 0), ('ushr', a, b), a), ('ushr', a, b)),
    (('bcsel', ('ine', b, 0), ('ishr', a, b), a), ('ishr', a, b)),
    (('bcsel', ('ine', b, 0), ('ishl', a, b), a), ('ishl', a, b)),
-   (('ior', ('ishl@16', a, b), ('ushr@16', a, ('iadd', 16, ('ineg', b)))), ('urol', a, b), 'options->has_rotate16'),
-   (('ior', ('ishl@16', a, b), ('ushr@16', a, ('isub', 16, b))), ('urol', a, b), 'options->has_rotate16'),
-   (('ior', ('ishl@32', a, b), ('ushr@32', a, ('iadd', 32, ('ineg', b)))), ('urol', a, b), 'options->has_rotate32'),
-   (('ior', ('ishl@32', a, b), ('ushr@32', a, ('isub', 32, b))), ('urol', a, b), 'options->has_rotate32'),
-   (('ior', ('ushr@16', a, b), ('ishl@16', a, ('iadd', 16, ('ineg', b)))), ('uror', a, b), 'options->has_rotate16'),
-   (('ior', ('ushr@16', a, b), ('ishl@16', a, ('isub', 16, b))), ('uror', a, b), 'options->has_rotate16'),
-   (('ior', ('ushr@32', a, b), ('ishl@32', a, ('iadd', 32, ('ineg', b)))), ('uror', a, b), 'options->has_rotate32'),
-   (('ior', ('ushr@32', a, b), ('ishl@32', a, ('isub', 32, b))), ('uror', a, b), 'options->has_rotate32'),
-   (('urol@8',  a, b), ('ior', ('ishl', a, b), ('ushr', a, ('isub',  8, b))), '!options->has_rotate8'),
-   (('urol@16', a, b), ('ior', ('ishl', a, b), ('ushr', a, ('isub', 16, b))), '!options->has_rotate16'),
-   (('urol@32', a, b), ('ior', ('ishl', a, b), ('ushr', a, ('isub', 32, b))), '!options->has_rotate32'),
-   (('urol@64', a, b), ('ior', ('ishl', a, b), ('ushr', a, ('isub', 64, b)))),
-   (('uror@8',  a, b), ('ior', ('ushr', a, b), ('ishl', a, ('isub',  8, b))), '!options->has_rotate8'),
-   (('uror@16', a, b), ('ior', ('ushr', a, b), ('ishl', a, ('isub', 16, b))), '!options->has_rotate16'),
-   (('uror@32', a, b), ('ior', ('ushr', a, b), ('ishl', a, ('isub', 32, b))), '!options->has_rotate32'),
-   (('uror@64', a, b), ('ior', ('ushr', a, b), ('ishl', a, ('isub', 64, b)))),
+   (('ior', ('ishl@16', a, b), ('ushr@16', a, ('ineg', b))), ('urol', a, b), 'options->has_rotate16'),
+   (('ior', ('ishl@32', a, b), ('ushr@32', a, ('ineg', b))), ('urol', a, b), 'options->has_rotate32'),
+   (('ior', ('ushr@16', a, b), ('ishl@16', a, ('ineg', b))), ('uror', a, b), 'options->has_rotate16'),
+   (('ior', ('ushr@32', a, b), ('ishl@32', a, ('ineg', b))), ('uror', a, b), 'options->has_rotate32'),
+   (('urol@8',  a, b), ('ior', ('ishl', a, b), ('ushr', a, ('ineg', b))), '!options->has_rotate8'),
+   (('urol@16', a, b), ('ior', ('ishl', a, b), ('ushr', a, ('ineg', b))), '!options->has_rotate16'),
+   (('urol@32', a, b), ('ior', ('ishl', a, b), ('ushr', a, ('ineg', b))), '!options->has_rotate32'),
+   (('urol@64', a, b), ('ior', ('ishl', a, b), ('ushr', a, ('ineg', b)))),
+   (('uror@8',  a, b), ('ior', ('ushr', a, b), ('ishl', a, ('ineg', b))), '!options->has_rotate8'),
+   (('uror@16', a, b), ('ior', ('ushr', a, b), ('ishl', a, ('ineg', b))), '!options->has_rotate16'),
+   (('uror@32', a, b), ('ior', ('ushr', a, b), ('ishl', a, ('ineg', b))), '!options->has_rotate32'),
+   (('uror@64', a, b), ('ior', ('ushr', a, b), ('ishl', a, ('ineg', b)))),
 
    (('bitfield_select', 0xff000000, ('ishl', 'b@32', 24), ('ushr', a, 8)), ('shfr', b, a, 8), 'options->has_shfr32'),
    (('bitfield_select', 0xffff0000, ('ishl', 'b@32', 16), ('extract_u16', a, 1)), ('shfr', b, a, 16), 'options->has_shfr32'),
@@ -2001,9 +2031,9 @@ optimizations.extend([
    (('ior', ('ishl', 'b@32', 24), ('ushr', a, 8)), ('shfr', b, a, 8), 'options->has_shfr32'),
    (('ior', ('ishl', 'b@32', 16), ('extract_u16', a, 1)), ('shfr', b, a, 16), 'options->has_shfr32'),
    (('ior', ('ishl', 'b@32', 8), ('extract_u8', a, 3)), ('shfr', b, a, 24), 'options->has_shfr32'),
-   (('bcsel', ('ieq', c, 0), a, ('ior', ('ishl', 'b@32', ('iadd', 32, ('ineg', c))), ('ushr@32', a, c))), ('shfr', b, a, c), 'options->has_shfr32', TestStatus.XFAIL),
-   (('bcsel', ('ine', c, 0), ('ior', ('ishl', 'b@32', ('iadd', 32, ('ineg', c))), ('ushr@32', a, c)), a), ('shfr', b, a, c), 'options->has_shfr32', TestStatus.XFAIL),
-   (('ior', ('ishl', 'a@32', ('iadd', 32, ('ineg', b))), ('ushr@32', a, b)), ('shfr', a, a, b), 'options->has_shfr32 && !options->has_rotate32'),
+   (('bcsel', ('ieq', ('iand', c, 0x1f), 0), a, ('ior', ('ishl', 'b@32', ('ineg', c)), ('ushr@32', a, c))), ('shfr', b, a, c), 'options->has_shfr32'),
+   (('bcsel', ('ine', ('iand', c, 0x1f), 0), ('ior', ('ishl', 'b@32', ('ineg', c)), ('ushr@32', a, c)), a), ('shfr', b, a, c), 'options->has_shfr32'),
+   (('ior', ('ishl', 'a@32', ('ineg', b)), ('ushr@32', a, b)), ('shfr', a, a, b), 'options->has_shfr32 && !options->has_rotate32'),
 
    # bfi(X, a, b) = (b & ~X) | (a & X)
    # If X = ~0: (b & 0) | (a & 0xffffffff) = a
@@ -2658,10 +2688,9 @@ optimizations.extend([
    (('find_lsb', ('bitfield_reverse', 'a@32')), ('ufind_msb_rev', a), 'options->has_find_msb_rev'),
    (('ufind_msb_rev', ('bitfield_reverse', 'a@32')), ('find_lsb', a), '!options->lower_find_lsb'),
 
-   (('ifind_msb', ('f2i32(is_used_once)', a)), ('ufind_msb', ('f2i32', ('fabs', a))), 'true', TestStatus.XFAIL), # ifind_msb(f2i32(-1.0)) goes from ~0 to 0.
-   (('ifind_msb', ('extract_u8', a, b)),       ('ufind_msb', ('extract_u8', a, b))),
-   (('ifind_msb', ('extract_u16', a, b)),      ('ufind_msb', ('extract_u16', a, b))),
-   (('ifind_msb', ('imax', a, 1)),             ('ufind_msb', ('imax', a, 1))),
+   (('ifind_msb', ('extract_u8', a, b)),  ('ufind_msb', ('extract_u8', a, b))),
+   (('ifind_msb', ('extract_u16', a, b)), ('ufind_msb', ('extract_u16', a, b))),
+   (('ifind_msb', ('imax', a, 1)),        ('ufind_msb', ('imax', a, 1))),
 
    (('fmul', ('bcsel(is_used_once)', c, -1.0, 1.0), b), ('bcsel', c, ('fneg', b), ('fcanonicalize', b))),
    (('fmul', ('bcsel(is_used_once)', c, 1.0, -1.0), b), ('bcsel', c, ('fcanonicalize', b), ('fneg', b))),
@@ -2812,15 +2841,21 @@ optimizations.extend([
    (('bfm', 'bits', ('iand', 31, 'offset')), ('bfm', 'bits', 'offset')),
    (('bfm', ('iand', 31, 'bits'), 'offset'), ('bfm', 'bits', 'offset')),
 
-   # Optimizations for ubitfield_extract(value, offset, umin(bits, 32-(offset&0x1f))) and such
+   # Optimizations for ubitfield_extract(value, offset, umin(bits & 0x1f, 32-(offset&0x1f))) and such
    (('ult', a, ('umin', ('iand', a, b), c)), False),
    (('ult', 31, ('umin', '#bits(is_ult_32)', a)), False),
-   (('ubfe', 'value', 'offset', ('umin', 'width', ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
-    ('ubfe', 'value', 'offset', 'width'), 'true', TestStatus.XFAIL),
-   (('ibfe', 'value', 'offset', ('umin', 'width', ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
-    ('ibfe', 'value', 'offset', 'width'), 'true', TestStatus.XFAIL),
-   (('bfm', ('umin', 'width', ('iadd', 32, ('ineg', ('iand', 31, 'offset')))), 'offset'),
-    ('bfm', 'width', 'offset'), 'true', TestStatus.XFAIL),
+   (('ubfe', 'value', 'offset', ('umin', ('iand', 'width', 31), ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
+    ('ubfe', 'value', 'offset', 'width')),
+   (('ubfe', 'value', 'offset', ('umin', '#width(is_ult_32)', ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
+    ('ubfe', 'value', 'offset', 'width')),
+   (('ibfe', 'value', 'offset', ('umin', ('iand', 'width', 31), ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
+    ('ibfe', 'value', 'offset', 'width')),
+   (('ibfe', 'value', 'offset', ('umin', '#width(is_ult_32)', ('iadd', 32, ('ineg', ('iand', 31, 'offset'))))),
+    ('ibfe', 'value', 'offset', 'width')),
+   (('bfm', ('umin', ('iand', 'width', 31), ('iadd', 32, ('ineg', ('iand', 31, 'offset')))), 'offset'),
+    ('bfm', 'width', 'offset')),
+   (('bfm', ('umin', '#width(is_ult_32)', ('iadd', 32, ('ineg', ('iand', 31, 'offset')))), 'offset'),
+    ('bfm', 'width', 'offset')),
 
    # open-coded BFM
    (('iadd@32', ('ishl', 1, a), -1), ('bfm', a, 0), 'options->has_bfm'),
@@ -2849,36 +2884,14 @@ optimizations.extend([
    (('ibfe', ('iadd', -128, ('extract_u8', a, b)), 0, 9), ('iadd', -128, ('extract_u8', a, b))),
 
    (('ifind_msb', 'value'),
-    ('ufind_msb', ('bcsel', ('ilt', 'value', 0), ('inot', 'value'), 'value')),
-    'options->lower_ifind_msb && !options->has_find_msb_rev && !options->has_uclz'),
+    ('ufind_msb', ('ixor', 'value', ('ishr', 'value', 31))),
+    'options->lower_ifind_msb && !options->has_find_msb_rev'),
 
    (('ifind_msb', 'value'),
     ('bcsel', ('ige', ('ifind_msb_rev', 'value'), 0),
      ('isub', 31, ('ifind_msb_rev', 'value')),
      ('ifind_msb_rev', 'value')),
     'options->lower_ifind_msb && options->has_find_msb_rev'),
-
-   # uclz of an absolute value source almost always does the right thing.
-   # There are a couple problem values:
-   #
-   # * 0x80000000.  Since abs(0x80000000) == 0x80000000, uclz returns 0.
-   #   However, findMSB(int(0x80000000)) == 30.
-   #
-   # * 0xffffffff.  Since abs(0xffffffff) == 1, uclz returns 31.  Section 8.8
-   #   (Integer Functions) of the GLSL 4.50 spec says:
-   #
-   #    For a value of zero or negative one, -1 will be returned.
-   #
-   # * Negative powers of two.  uclz(abs(-(1<<x))) returns x, but
-   #   findMSB(-(1<<x)) should return x-1.
-   #
-   # For all negative number cases, including 0x80000000 and 0xffffffff, the
-   # correct value is obtained from uclz if instead of negating the (already
-   # negative) value the logical-not is used.  A conditional logical-not can
-   # be achieved by (x ^ (x >> 31)).
-   (('ifind_msb', 'value'),
-    ('isub', 31, ('uclz', ('ixor', 'value', ('ishr', 'value', 31)))),
-    'options->lower_ifind_msb && options->has_uclz'),
 
    (('ufind_msb', 'value@32'),
     ('bcsel', ('ige', ('ufind_msb_rev', 'value'), 0),
@@ -2890,18 +2903,42 @@ optimizations.extend([
     ('isub', 31, ('uclz', 'value')),
     'options->lower_ufind_msb && options->has_uclz'),
 
+   # Similar to http://graphics.stanford.edu/~seander/bithacks.html#ZerosOnRightFloatCast
+   # - use floating point convert (without rounding)
+   # - extract the exponent
+   # - adjust for exponent bias
+   # - imax to ensure that ufind_msb(0) is -1
+   (('ufind_msb', 'value@32'),
+    ('imax', -1, ('iadd', ('ushr', ('u2f32', ('bcsel', ('uge', 'value', 0x100), ('iand', 'value', ~0xff), 'value')), 23), -0x7f)),
+    'options->lower_ufind_msb && !options->has_uclz && !options->has_find_msb_rev'),
+
+   # Optimize the case where the ufind_msb above was a lowered find_lsb
+   # Because a & -a is a single bit, the rounding prevention is not needed.
+   (('bcsel', ('uge', ('iand', a, ('ineg', a)), '#b(uint)'), ('iand', ('iand', a, ('ineg', a)), ('#c(uint)')), ('iand', a, ('ineg', a))),
+    ('iand', a, ('ineg', a)),
+    when('b > (~c & u_uintN_max(a->bit_size))')),
+
    (('uclz', a), ('umin', 32, ('ufind_msb_rev', a)), '!options->has_uclz && options->has_find_msb_rev'),
 
    (('find_lsb', 'value@64'),
     ('ufind_msb', ('iand', 'value', ('ineg', 'value'))),
     'options->lower_find_lsb'),
 
+   # Widen before reversing, so that the lowest bit lands in bit 31.  (64-bit
+   # values were handled above.)
+   (('find_lsb', 'value'),
+    ('ufind_msb_rev', ('bitfield_reverse', ('u2u32', 'value'))),
+    'options->lower_find_lsb && options->has_find_msb_rev && !options->lower_bitfield_reverse'),
+
    (('find_lsb', 'value'),
     ('ufind_msb', ('u2u32', ('iand', 'value', ('ineg', 'value')))),
     'options->lower_find_lsb'),
 
+   # Shift the field to the top of the value, then arithmetic-shift it back
+   # down.
    (('extract_i8', a, 'b@32'),
-    ('ishr', ('ishl', a, ('imul', ('isub', 3, b), 8)), 24),
+    ('ishr', ('ishl', a, ('isub', ('iadd', get_bit_size(a), -8), ('imul', b, 8))),
+     ('iadd', get_bit_size(a), -8)),
     'options->lower_extract_byte'),
 
    (('extract_u8', a, 'b@32'),
@@ -2909,7 +2946,8 @@ optimizations.extend([
     'options->lower_extract_byte'),
 
    (('extract_i16', a, 'b@32'),
-    ('ishr', ('ishl', a, ('imul', ('isub', 1, b), 16)), 16),
+    ('ishr', ('ishl', a, ('isub', ('iadd', get_bit_size(a), -16), ('imul', b, 16))),
+     ('iadd', get_bit_size(a), -16)),
     'options->lower_extract_word'),
 
    (('extract_u16', a, 'b@32'),
@@ -3151,7 +3189,7 @@ for sz in [8, 16, 32, 64]:
         (('ior',
          ('iand', 'base', ('inot', ('ishl', ('isub', ('ishl', 1, 'bits'), 1), 'offset'))),
          ('iand', ('ishl', 'insert', 'offset'), ('ishl', ('isub', ('ishl', 1, 'bits'), 1), 'offset'))))),
-        'true' if sz == 64 else 'options->lower_bitfield_insert && (!options->has_bfm || (!options->has_bfi && !options->has_bitfield_select))', TestStatus.XFAIL if sz == 64 else TestStatus.PASS),
+        'true' if sz == 64 else 'options->lower_bitfield_insert && (!options->has_bfm || (!options->has_bfi && !options->has_bitfield_select))'),
     ]
 
 for bit_size in [8, 16, 32, 64]:
@@ -3165,20 +3203,14 @@ for bit_size in [8, 16, 32, 64]:
       (('bcsel', ('uge', a, b), (add, a, ('ineg', b)), 0), ('usub_sat', a, b), cond),
    ]
 
-# bit_size dependent lowerings
-for bit_size in [8, 16, 32, 64]:
-   # convenience constants
-   intmax = (1 << (bit_size - 1)) - 1
-   intmin = 1 << (bit_size - 1)
-
-   optimizations += [
-      (('iadd_sat@' + str(bit_size), a, b),
-       ('bcsel', ('ige', b, 1), ('bcsel', ('ilt', ('iadd', a, b), a), intmax, ('iadd', a, b)),
-                                ('bcsel', ('ilt', a, ('iadd', a, b)), intmin, ('iadd', a, b))), 'options->lower_iadd_sat'),
-      (('isub_sat@' + str(bit_size), a, b),
-       ('bcsel', ('ilt', b, 0), ('bcsel', ('ilt', ('isub', a, b), a), intmax, ('isub', a, b)),
-                                ('bcsel', ('ilt', a, ('isub', a, b)), intmin, ('isub', a, b))), 'options->lower_iadd_sat'),
-   ]
+optimizations += [
+    (('iadd_sat', a, b),
+     ('bcsel', ('ige', b, 1), ('bcsel', ('ilt', ('iadd', a, b), a), get_intmax(a), ('iadd', a, b)),
+                              ('bcsel', ('ilt', a, ('iadd', a, b)), get_intmin(a), ('iadd', a, b))), 'options->lower_iadd_sat'),
+    (('isub_sat', a, b),
+     ('bcsel', ('ilt', b, 0), ('bcsel', ('ilt', ('isub', a, b), a), get_intmax(a), ('isub', a, b)),
+                              ('bcsel', ('ilt', a, ('isub', a, b)), get_intmin(a), ('isub', a, b))), 'options->lower_iadd_sat'),
+]
 
 invert = OrderedDict([('feq', 'fneu'), ('fneu', 'feq')])
 
@@ -3673,8 +3705,8 @@ optimizations += [
    # 'al * bl': If either 'al' or 'bl' is zero, return zero.
    (('umul_16x16', '#a(is_lower_half_zero)', 'b'), (0)),
    # '(al * bh) << 16 + c': If either 'al' or 'bh' is zero, return 'c'.
-   (('imadsh_mix16', '#a@32(is_lower_half_zero)', 'b@32', 'c@32'), ('c')),
-   (('imadsh_mix16', 'a@32', '#b@32(is_upper_half_zero)', 'c@32'), ('c')),
+   (('imadsh_mix16_ir3', '#a@32(is_lower_half_zero)', 'b@32', 'c@32'), ('c')),
+   (('imadsh_mix16_ir3', 'a@32', '#b@32(is_upper_half_zero)', 'c@32'), ('c')),
 ]
 
 # These kinds of sequences can occur after nir_opt_peephole_select.
@@ -3709,7 +3741,7 @@ for op in ['fpow']:
         (('bcsel', a, (op, b, c), (op + '(is_used_once)', d, c)), (op, ('bcsel', a, b, d), c)),
     ]
 
-for op in ['frcp', 'frsq', 'fsqrt', 'fexp2', 'flog2', 'fsign', 'fsin', 'fcos', 'fsin_normalized_2_pi', 'fcos_normalized_2_pi', 'fsin_mdg', 'fcos_mdg', 'fsin_agx', 'fneg', 'fabs', 'fsign', 'fcanonicalize']:
+for op in ['frcp', 'frsq', 'fsqrt', 'fexp2', 'flog2', 'fsign', 'fsin', 'fcos', 'fsin_normalized_2_pi', 'fcos_normalized_2_pi', 'fsin_mdg', 'fcos_mdg', 'fsin_agx', 'fsin_pi_etna', 'fcos_pi_etna', 'fsin_half_pi_etna', 'fcos_half_pi_etna', 'fneg', 'fabs', 'fsign', 'fcanonicalize']:
     optimizations += [
         (('bcsel', c, (op + '(is_used_once)', a), (op + '(is_used_once)', b)), (op, ('bcsel', c, a, b))),
     ]
@@ -3753,8 +3785,8 @@ optimizations.extend([
 # NaN propagation: Binary opcodes. If any operand is NaN, replace it with NaN.
 # (unary opcodes with NaN are evaluated by nir_opt_constant_folding, not here)
 for op in ['fadd', 'fdiv', 'fmod', 'fmul', 'fpow', 'frem', 'fsub']:
-    optimizations += [((op, '#a(is_nan)', b), NAN, 'true', TestStatus.XFAIL if op == 'fpow' else TestStatus.PASS)] # XFAIL is fpow(NaN, 0.0) producing NaN instead of 1.0.
-    optimizations += [((op, a, '#b(is_nan)'), NAN, 'true', TestStatus.XFAIL if op == 'fpow' else TestStatus.PASS)] # some opcodes are not commutative.  XFAIL is fpow(1.0, NaN) producing NaN instead of 1.0.
+    optimizations += [((op, '#a(is_nan)', b), NAN)]
+    optimizations += [((op, a, '#b(is_nan)'), NAN)]
 
 # NaN propagation: Trinary opcodes. If any operand is NaN, replace it with NaN.
 for op in ['ffma', 'flrp']:
@@ -3767,7 +3799,7 @@ for op in ['fmin', 'fmax']:
     optimizations += [((op, '#a(is_nan)', b), b)] # commutative
 
 # NaN propagation: ldexp is NaN if the first operand is NaN.
-optimizations += [(('ldexp', '#a(is_nan)', b), NAN, 'true', TestStatus.XFAIL)] # XFAIL is ldexp(NaN, 0.0) producing NaN instead of 0.0.
+optimizations += [(('ldexp', '#a(is_nan)', b), NAN)]
 
 # NaN propagation: Dot opcodes. If any component is NaN, replace it with NaN.
 for op in ['fdot2', 'fdot3', 'fdot4', 'fdot5', 'fdot8', 'fdot16']:
@@ -3987,7 +4019,7 @@ for int_sz in (8, 16, 32):
     # represent these values for upto 32 bits.
     uintmax = float((1 << int_sz) - 1)
     intmax = float((1 << (int_sz - 1)) - 1)
-    intmin = float(1 << (int_sz - 1))
+    intmin = -float(1 << (int_sz - 1))
 
     # Don't generate patterns that try to emit saturating conversion from
     # 64-bit float to 8-bit integer. These are generally not supported by any
@@ -4002,7 +4034,7 @@ for int_sz in (8, 16, 32):
             late_optimizations.extend([
                 # This requires is_a_number because f2i_sat(NaN) is zero, but
                 # fmax(intmin, NaN) is intmin.
-                ((f'f2i{int_sz}', ('fmax', f'a@{float_sz}(is_a_number)', intmin)), (f'f2i{int_sz}_sat', a), 'options->has_f2i_sat', TestStatus.UNSUPPORTED), # all inputs skipped
+                ((f'f2i{int_sz}', ('fmax', f'a@{float_sz}(is_a_number)', intmin)), (f'f2i{int_sz}_sat', a), 'options->has_f2i_sat'),
 
                 ((f'f2i{int_sz}', ('fmin', f'a@{float_sz}(is_a_number)', intmax)), (f'f2i{int_sz}_sat', a), 'options->has_f2i_sat'),
                 ((f'f2u{int_sz}', ('fmin', f'a@{float_sz}(is_a_number)', uintmax)), (f'f2u{int_sz}_sat', a), 'options->has_f2u_sat'),
@@ -4151,7 +4183,7 @@ late_optimizations.extend([
    (('fdot2', a, b), ('fdot2_replicated', a, b), 'options->fdot_replicates'),
    (('fdot3', a, b), ('fdot3_replicated', a, b), 'options->fdot_replicates'),
    (('fdot4', a, b), ('fdot4_replicated', a, b), 'options->fdot_replicates'),
-   (('fdph', a, b), ('fdph_replicated', a, b), 'options->fdot_replicates'),
+   (('fdot4_replicated', ('vec4', a, b, c, 1.0), d), ('fdph_replicated', ('vec3', a, b, c), d), 'options->has_fdph'),
 
    (('~flrp', ('fadd(is_used_once)', a, b), ('fadd(is_used_once)', a, c), d), ('fadd', ('flrp', b, c, d), a)),
 
@@ -4205,8 +4237,8 @@ late_optimizations.extend([
    (('~fmul@32', a, ('fadd', 2.0, ('fneg', a))),    ('flrp', a, 1.0, a), '!options->lower_flrp32'),
 
    # we do these late so that we don't get in the way of creating ffmas
-   (('fmin', ('fadd(is_used_once)', '#c', a), ('fadd(is_used_once)', '#c', b)), ('fadd', c, ('fmin', a, b)), 'true', TestStatus.XFAIL), # XFAIL is that fmin(fadd(inf, -inf), fadd(inf, 0)) produces -NaN instead of inf.
-   (('fmax', ('fadd(is_used_once)', '#c', a), ('fadd(is_used_once)', '#c', b)), ('fadd', c, ('fmax', a, b)), 'true', TestStatus.XFAIL), # XFAIL is that fmax(fadd(-inf, inf), fadd(-inf, 0)) produces -NaN instead of -inf.
+   (('fmin', ('fadd(is_used_once)', '#c(is_finite)', a), ('fadd(is_used_once)', '#c', b)), ('fadd', c, ('fmin', a, b))),
+   (('fmax', ('fadd(is_used_once)', '#c(is_finite)', a), ('fadd(is_used_once)', '#c', b)), ('fadd', c, ('fmax', a, b))),
 
    # Putting this in 'optimizations' interferes with the bcsel(a, op(b, c),
    # op(b, d)) => op(b, bcsel(a, c, d)) transformations.  I do not know why.
@@ -4581,17 +4613,17 @@ before_lower_int64_optimizations = [
        # Shifting less than 32 bits, so both 32-bit halves will have
        # some data. These (and the else case) shift counts are of 32-bit
        # values, so the shift counts are implicitly moduolo 32.
-       ('pack_64_2x32_split', ('ishl', ('i2i32', a), b), ('ishr', ('i2i32', a),          ('iadd', ('ineg', b), 32) )),
+       ('pack_64_2x32_split', ('ishl', ('i2i32', a), b), ('ishr', ('i2i32', a),          ('iadd', ('ineg', ('iand', b, 63)), 32) )),
        # Shifting 32 bits or more, so lower 32 bits must be zero.
-       ('pack_64_2x32_split', 0                        , ('ishl', ('i2i32', a), ('iabs', ('iadd', ('ineg', b), 32)))))),
-     '(options->lower_int64_options & nir_lower_shift64) != 0', TestStatus.XFAIL),
+       ('pack_64_2x32_split', 0                        , ('ishl', ('i2i32', a), ('iabs', ('iadd', ('ineg', ('iand', b, 63)), 32)))))),
+     '(options->lower_int64_options & nir_lower_shift64) != 0'),
 
     (('ishl', ('u2u64', a), b),
      ('bcsel', ('ieq', ('iand', b, 63), 0), ('u2u64', a),
       ('bcsel', ('ilt', ('iand', b, 63), 32),
-       ('pack_64_2x32_split', ('ishl', ('u2u32', a), b), ('ushr', ('u2u32', a),          ('iadd', ('ineg', b), 32) )),
-       ('pack_64_2x32_split', 0                        , ('ishl', ('u2u32', a), ('iabs', ('iadd', ('ineg', b), 32)))))),
-     '(options->lower_int64_options & nir_lower_shift64) != 0', TestStatus.XFAIL),
+       ('pack_64_2x32_split', ('ishl', ('u2u32', a), b), ('ushr', ('u2u32', a),          ('iadd', ('ineg', ('iand', b, 63)), 32) )),
+       ('pack_64_2x32_split', 0                        , ('ishl', ('u2u32', a), ('iabs', ('iadd', ('ineg', ('iand', b, 63)), 32)))))),
+     '(options->lower_int64_options & nir_lower_shift64) != 0'),
 
     # If ineg64 is lowered, then the negation is not free. Try to eliminate
     # some of the negations.
@@ -4601,7 +4633,6 @@ before_lower_int64_optimizations = [
     (('isub@64', ('ineg', a), ('ineg', b)), ('isub', b, a), '(options->lower_int64_options & nir_lower_ineg64) != 0'),
 
     (('imul@64', ('ineg', a), ('ineg', b)), ('imul', a, b)),
-    (('idiv@64', ('ineg', a), ('ineg', b)), ('idiv', a, b), 'true', TestStatus.XFAIL),
 
     # If the hardware can do int64, the shift is the same cost as the add. It
     # should be fine to do this transformation unconditionally.

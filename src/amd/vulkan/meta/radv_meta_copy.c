@@ -214,16 +214,25 @@ radv_meta_fixup_dst_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
           * uncompressed byte to DCC. And then it's needed to re-initialize DCC to its uncompressed
           * state after the copy.
           */
-         if (is_partial_region)
-            radv_decompress_dcc(cmd_buffer, image, &range);
+         if (is_partial_region) {
+            if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+               radv_transfer_decompress_dcc(cmd_buffer, image, &range);
+            } else {
+               radv_decompress_dcc(cmd_buffer, image, &range);
+            }
+         }
       } else {
          /* Fixup DCC after a copy on compute, but not for partial copies because decompressing the
           * image also means that DCC is re-initialized to its uncompressed state.
           */
          if (!is_partial_region) {
-            cmd_buffer->state.flush_bits |= radv_clear_dcc(cmd_buffer, image, &range, DCC_UNCOMPRESSED);
-
-            radv_update_dcc_metadata(cmd_buffer, image, &range, false);
+            if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+               radv_sdma_clear_dcc(device, cmd_buffer->cs, image, &range, DCC_UNCOMPRESSED);
+               radv_sdma_update_dcc_metadata(device, cmd_buffer->cs, image, &range, false);
+            } else {
+               cmd_buffer->state.flush_bits |= radv_clear_dcc(cmd_buffer, image, &range, DCC_UNCOMPRESSED);
+               radv_update_dcc_metadata(cmd_buffer, image, &range, false);
+            }
          }
       }
       return;
@@ -233,12 +242,18 @@ radv_meta_fixup_dst_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
       /* Expand HiZ to [0,1] because image stores to the Z image have no access to HiZ data. This
        * executes in parallel with the caller's dispatch.
        */
-      if (radv_image_has_hiz(image) && (subresource->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && !before)
-         radv_expand_hiz_range(cmd_buffer, image, &range);
+      if (radv_image_has_hiz(image) && (subresource->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && !before) {
+         if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+            radv_sdma_clear_hiz(device, cmd_buffer->cs, image, &range, radv_gfx12_get_hiz_initial_value());
+         } else {
+            radv_expand_hiz_range(cmd_buffer, image, &range);
+         }
+      }
    } else {
       if (!radv_htile_enabled(image, subresource->mipLevel))
          return;
 
+      const bool has_hiz = subresource->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT;
       const bool has_z_compression =
          subresource->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT &&
          radv_layout_is_htile_compressed(device, image, subresource->mipLevel, layout, queue_mask);
@@ -259,10 +274,14 @@ radv_meta_fixup_dst_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
       if (before) {
          if (decompress_before) {
             radv_describe_barrier_start(cmd_buffer, RGP_BARRIER_UNKNOWN_REASON);
-            radv_decompress_depth_stencil(cmd_buffer, image, &range, NULL);
+            if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+               radv_transfer_decompress_depth_stencil(cmd_buffer, image, &range);
+            } else {
+               radv_decompress_depth_stencil(cmd_buffer, image, &range, NULL);
+            }
             radv_describe_barrier_end(cmd_buffer);
          }
-      } else if (!decompress_before) {
+      } else if (!decompress_before && (has_hiz || has_stencil_compression)) {
          /* Decompression does this for us, so we have to do this only if we don't decompress.
           *
           * Reset HTILE after the caller's dispatch or in parallel with it. Certain HTILE fields
@@ -274,12 +293,20 @@ radv_meta_fixup_dst_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
           * If Z compression is disabled (like with the GENERAL layout), HiZ stays enabled, so we
           * must expand the Z bounds in this case too.
           */
-         enum radv_meta_htile_preserve_flags preserve = RADV_HTILE_PRESERVE_VRS | RADV_HTILE_DYNAMIC_ZRANGE_PRECISION;
+         enum radv_meta_htile_preserve_flags preserve = RADV_HTILE_DYNAMIC_ZRANGE_PRECISION;
+
+         /* Each HTILE element represents one 8x8 tile. */
+         const VkOffset2D htile_offset = {ROUND_DOWN_TO(offset->x, 8), ROUND_DOWN_TO(offset->y, 8)};
+         const VkExtent2D htile_extent = {align(offset->x + extent->width, 8), align(offset->y + extent->height, 8)};
+         const bool is_partial_htile_region = htile_offset.x || htile_offset.y ||
+                                              htile_extent.width < mip_extent.width ||
+                                              htile_extent.height < mip_extent.height;
 
          /* The tiles outside the region may still be compressed, so we must preserve that. */
-         if (image_stores_decompress) {
-            preserve |= (has_z_compression ? RADV_HTILE_PRESERVE_Z_COMPRESSION : 0) |
-                        (has_stencil_compression ? RADV_HTILE_PRESERVE_STENCIL_COMPRESSION : 0);
+         if (image_stores_decompress && is_partial_htile_region) {
+            preserve |=
+               (has_z_compression ? RADV_HTILE_PRESERVE_Z_COMPRESSION | RADV_HTILE_PRESERVE_HIZ_OF_CLEARED_TILES : 0) |
+               (has_stencil_compression ? RADV_HTILE_PRESERVE_STENCIL_COMPRESSION : 0);
          }
 
          /* If image stores update HTILE, we must wait before clearing, otherwise image stores
@@ -296,7 +323,11 @@ radv_meta_fixup_dst_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
                                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT, 0, image, &range);
          }
 
-         cmd_buffer->state.flush_bits |= radv_clear_htile_rmw_to_uncompressed(cmd_buffer, image, &range, preserve);
+         if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+            radv_transfer_clear_htile(cmd_buffer, image, &range, radv_get_htile_initial_value(device, image), preserve);
+         } else {
+            cmd_buffer->state.flush_bits |= radv_clear_htile_rmw_to_uncompressed(cmd_buffer, image, &range, preserve);
+         }
       }
    }
 }
@@ -463,7 +494,7 @@ radv_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIm
          transfer_copy_memory_image(cmd_buffer, src_copy_flags, dst_image, &copy, true);
       } else {
          const bool use_compute =
-            cmd_buffer->qf == RADV_QUEUE_COMPUTE || !radv_image_is_renderable(pdev, dst_image) ||
+            cmd_buffer->qf == RADV_QUEUE_COMPUTE || !radv_image_is_renderable(dst_image) ||
             radv_copy_needs_bit_exact_depth_compute(dst_image->vk.format, aspect_mask) ||
             ((pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_COMPUTE ||
               pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_FAST_CLEAR_ELSE_COMPUTE) &&
@@ -535,7 +566,7 @@ radv_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMe
          transfer_copy_memory_image(cmd_buffer, copy_flags, dst_image, region, true);
       } else {
          const bool use_compute =
-            cmd_buffer->qf == RADV_QUEUE_COMPUTE || !radv_image_is_renderable(pdev, dst_image) ||
+            cmd_buffer->qf == RADV_QUEUE_COMPUTE || !radv_image_is_renderable(dst_image) ||
             radv_copy_needs_bit_exact_depth_compute(dst_image->vk.format, aspect_mask) ||
             pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_COMPUTE ||
             pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_FAST_CLEAR_ELSE_COMPUTE;
@@ -612,14 +643,20 @@ compute_copy_image_to_memory(struct radv_cmd_buffer *cmd_buffer, VkAddressCopyFl
                                      queue_mask)) {
          radv_describe_barrier_start(cmd_buffer, RGP_BARRIER_UNKNOWN_REASON);
 
-         radv_decompress_dcc(cmd_buffer, image,
-                             &(VkImageSubresourceRange){
-                                .aspectMask = region->imageSubresource.aspectMask,
-                                .baseMipLevel = region->imageSubresource.mipLevel,
-                                .levelCount = 1,
-                                .baseArrayLayer = region->imageSubresource.baseArrayLayer,
-                                .layerCount = vk_image_subresource_layer_count(&image->vk, &region->imageSubresource),
-                             });
+         const VkImageSubresourceRange range = {
+            .aspectMask = region->imageSubresource.aspectMask,
+            .baseMipLevel = region->imageSubresource.mipLevel,
+            .levelCount = 1,
+            .baseArrayLayer = region->imageSubresource.baseArrayLayer,
+            .layerCount = vk_image_subresource_layer_count(&image->vk, &region->imageSubresource),
+         };
+
+         if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
+            radv_transfer_decompress_dcc(cmd_buffer, image, &range);
+         } else {
+            radv_decompress_dcc(cmd_buffer, image, &range);
+         }
+
          img_info.disable_compression = true;
 
          radv_describe_barrier_end(cmd_buffer);
@@ -1110,6 +1147,7 @@ compute_or_transfer_copy_image(struct radv_cmd_buffer *cmd_buffer, struct radv_i
       .dst_layout = pCopyImageInfo->dstImageLayout,
       .src_stencil_layout = pCopyImageInfo->srcImageLayout,
       .dst_stencil_layout = pCopyImageInfo->dstImageLayout,
+      .dst_needs_metadata_consistent_codepath = true,
       .num_regions = num,
       .regions = regions,
       .is_copy = true,
@@ -1252,7 +1290,7 @@ radv_CmdCopyMemoryToImageIndirectKHR(VkCommandBuffer commandBuffer,
    radv_meta_begin(cmd_buffer);
 
    const bool use_compute =
-      cmd_buffer->qf == RADV_QUEUE_COMPUTE || !radv_image_is_renderable(pdev, dst_image) ||
+      cmd_buffer->qf == RADV_QUEUE_COMPUTE || !radv_image_is_renderable(dst_image) ||
       ((pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_COMPUTE ||
         pdev->drirc.performance.image_meta_path == RADV_IMAGE_META_PATH_FAST_CLEAR_ELSE_COMPUTE) &&
        !vk_format_is_depth_or_stencil(dst_image->vk.format));

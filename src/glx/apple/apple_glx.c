@@ -38,6 +38,7 @@
 #include "appledri.h"
 #include "apple_glx.h"
 #include "apple_glx_context.h"
+#include "apple_glx_surface_mask.h"
 #include "apple_cgl.h"
 
 static bool initialized = false;
@@ -61,6 +62,7 @@ surface_notify_handler(Display * dpy, unsigned int uid, int kind)
    switch (kind) {
    case AppleDRISurfaceNotifyDestroyed:
       apple_glx_log_debug("%s: surface destroyed %u", __func__, uid);
+      apple_glx_surface_mask_forget(uid);
       apple_glx_surface_destroy(uid);
       break;
 
@@ -76,6 +78,34 @@ surface_notify_handler(Display * dpy, unsigned int uid, int kind)
    default:
       fprintf(stderr, "unhandled kind of event: %d in %s\n", kind, __func__);
    }
+}
+
+static bool os_workarounds_enabled;
+
+static void
+os_workarounds_init(void)
+{
+   os_workarounds_enabled = getenv("APPLEGL_DISABLE_OS_WORKAROUNDS") == NULL;
+}
+
+/* The workarounds for OS bugs have no upper OS version bound.  Setting APPLEGL_DISABLE_OS_WORKAROUNDS in the
+ * environment turns them off.  This lets us test and validate newer OS versions without the workarounds.
+ */
+bool
+apple_glx_os_workarounds_enabled(void)
+{
+   static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+   pthread_once(&once, os_workarounds_init);
+
+   return os_workarounds_enabled;
+}
+
+static Bool
+surface_shape_handler(Display * dpy, unsigned int uid, unsigned int width, unsigned int height, int nboxes,
+                      const short *boxes)
+{
+   return apple_glx_surface_mask_set_shape(uid, width, height, nboxes, boxes) ? True : False;
 }
 
 xp_client_id
@@ -106,29 +136,36 @@ apple_init_glx(Display * dpy)
    if (!XAppleDRIQueryVersion(dpy, &major, &minor, &patch))
       return true;
 
-   if (initialized)
-      return false;
+   if (!initialized) {
+      apple_glx_log_init();
 
-   apple_glx_log_init();
+      apple_glx_log_info("Initializing libGL.");
 
-   apple_glx_log_info("Initializing libGL.");
+      apple_cgl_init();
+      (void) apple_glx_get_client_id();
 
-   apple_cgl_init();
-   (void) apple_glx_get_client_id();
+      XAppleDRISetSurfaceNotifyHandler(surface_notify_handler);
+      XAppleDRISetSurfaceShapeHandler(surface_shape_handler);
 
-   XAppleDRISetSurfaceNotifyHandler(surface_notify_handler);
+      /* This should really be per display. */
+      dri_event_base = eventBase;
+      initialized = true;
+   }
 
-   /* This should really be per display. */
-   dri_event_base = eventBase;
-   initialized = true;
+   /* The server sends the visible region of each surface from AppleDRI 1.1 on. */
+   if ((major > 1 || (major == 1 && minor >= 1)) &&
+       apple_glx_os_workarounds_enabled() && apple_glx_surface_mask_enable())
+      XAppleDRISelectSurfaceShape(dpy, True);
 
    return false;
 }
 
 void
-apple_glx_swap_buffers(void *ptr)
+apple_glx_swap_buffers(Display * dpy, void *ptr)
 {
    struct apple_glx_context *ac = ptr;
+
+   XAppleDRIResendSurfaceShape(dpy);
 
    apple_cgl.flush_drawable(ac->context_obj);
 }

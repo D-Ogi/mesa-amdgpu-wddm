@@ -27,6 +27,7 @@
 
 /* clang-format off */
 /* Note: @anholt's 4xx disasm was done on an a418 Nexus 5x */
+#define INSTR_3XX(i, d, ...) { .gpu_id = 307, .instr = #i, .instr_raw = 0, .expected = d, __VA_ARGS__ }
 #define INSTR_4XX(i, d, ...) { .gpu_id = 420, .instr = #i, .instr_raw = 0, .expected = d, __VA_ARGS__ }
 #define INSTR_5XX(i, d, ...) { .gpu_id = 540, .instr = #i, .instr_raw = 0, .expected = d, __VA_ARGS__ }
 #define INSTR_6XX(i, d, ...) { .gpu_id = 630, .instr = #i, .instr_raw = 0, .expected = d, __VA_ARGS__ }
@@ -180,9 +181,9 @@ static const struct test {
    INSTR_6XX(67018c02_1002e003, "(nop3) wmm.accu hr0.z, (neg)hr0.w, hr0.w, 2"),
    INSTR_6XX(6701c802_9002a003, "(nop3) wmm r0.z, r0.w, r0.w, 2"), /* (nop3) wmm.f32f32 r0.z, (r)r0.w, (r)r0.w, 2 */
    /* custom test with qcom_dot8 function from cl_qcom_dot_product8 */
-   INSTR_6XX(66818c02_0002e003, "(nop3) dp2acc.mixed.low (sat)r0.z, r0.w, r0.w, r0.z"), /* (nop3) dp2acc (sat)r0.z, (signed)(low)(r)r0.w, (low)(r)r0.w, r0.z */
-   INSTR_6XX(6681c802_8002a003, "(nop3) dp4acc.unsigned.low r0.z, r0.w, r0.w, (neg)r0.z"), /* (nop3) dp4acc r0.z, (unsigned)(r)r0.w, (r)r0.w, (neg)r0.z */
-   INSTR_6XX(7681c002_00002002, "(sy)dp4acc.unsigned.low r0.z, r0.z, r0.w, r0.x"),
+   INSTR_6XX(66818c02_0002e003, "(nop3) dp2acc (sat)r0.z, (signed)(low)r0.w, (low)r0.w, r0.z"), /* (nop3) dp2acc (sat)r0.z, (signed)(low)(r)r0.w, (low)(r)r0.w, r0.z */
+   INSTR_6XX(6681c802_8002a003, "(nop3) dp4acc r0.z, (unsigned)r0.w, (unsigned)r0.w, (neg)r0.z"), /* (nop3) dp4acc r0.z, (unsigned)(r)r0.w, (r)r0.w, (neg)r0.z */
+   INSTR_6XX(7681c002_00002002, "(sy)dp4acc r0.z, (unsigned)r0.z, (unsigned)r0.w, r0.x"),
 
    INSTR_7XX(60070004_80136009, "mad32.u16 r1.x, (high)r2.y, (low)r3.z, (high)r4.w"),
    INSTR_7XX(60070004_40132009, "mad32.u16 r1.x, (low)r2.y, (high)r3.z, (low)r4.w"),
@@ -525,6 +526,10 @@ static const struct test {
 
    /* dEQP-VK.glsl.atomic_operations.add_unsigned_compute_reference */
    INSTR_6XX(c4160002_02000001, "atomic.g.add.untyped.1d.u32.1.g r0.z, r0.x, r0.z"),
+   /* a3xx: the a6xx atomic.g word; a5xx decodes it as atomic.s */
+   INSTR_3XX(c4160002_02000001, "atomic.g.add.untyped.1d.u32.1.g r0.z, r0.x, r0.z"),
+   INSTR_3XX(c5560002_02000001, "atomic.g.cmpxchg.untyped.1d.u32.1.g r0.z, r0.x, r0.z"),
+   INSTR_3XX(c5960002_02000001, "atomic.g.min.untyped.1d.u32.1.g r0.z, r0.x, r0.z"),
 
    /* Bindless atomic: */
    INSTR_6XX(c03a0003_01640000, "atomic.b.add.untyped.1d.s32.1.imm r0.w, r0.y, 0"), /* atomic.b.add.g.s32.1d.mode0.base0 r0.w,r0.y,0 */

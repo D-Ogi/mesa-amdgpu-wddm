@@ -4,7 +4,7 @@
     - .ci-tron-b2c-job-v1
   variables:
     GIT_STRATEGY: none
-    B2C_VERSION: v0.9.17  # Linux 6.16.3
+    B2C_VERSION: v0.11.0  # Linux 7.1.13
 
     CI_TRON_PATTERN__JOB_SUCCESS__REGEX: 'hwci: mesa: exit_code: 0\r$'
     CI_TRON_PATTERN__SESSION_END__REGEX: '^.*It''s now safe to turn off your computer\r$'
@@ -113,7 +113,7 @@
     - job: debian-x86_64-asan
       artifacts: false
 
-.ci-tron-x86_64-test-vk-manual:
+.ci-tron-x86_64-test-vk-manual-only:
   extends:
     - .use-debian/x86_64_test-vk
     - .ci-tron-x86_64-test
@@ -148,7 +148,7 @@
     - job: debian-x86_64
       artifacts: false
 
-.ci-tron-x86_64-test-gl-manual:
+.ci-tron-x86_64-test-gl-manual-only:
   extends:
     - .use-debian/x86_64_test-gl
     - .ci-tron-x86_64-test
@@ -161,7 +161,7 @@
     - job: debian-build-x86_64
       artifacts: false
 
-.ci-tron-x86_64-test-gl-asan-manual:
+.ci-tron-x86_64-test-gl-asan-manual-only:
   extends:
     - .use-debian/x86_64_test-gl
     - .ci-tron-x86_64-test

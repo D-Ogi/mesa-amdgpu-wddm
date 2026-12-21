@@ -83,14 +83,6 @@ radv_is_format_emulated(const struct radv_physical_device *pdev, VkFormat format
    return false;
 }
 
-bool
-radv_image_can_fast_clear(const struct radv_device *device, const struct radv_image *image)
-{
-   (void)device;
-   (void)image;
-   return false;
-}
-
 unsigned
 radv_plane_from_aspect(VkImageAspectFlags mask)
 {
@@ -241,7 +233,7 @@ build_msaa_desc(enum amd_gfx_level gfx_level, VkImageViewType view_type, VkForma
    memset(desc, 0, 8 * sizeof(uint32_t));
    radv_make_texture_descriptor(&device, &image, false, view_type, format, &identity, 0, 0, 0, 0,
                                 image.vk.array_layers - 1, 64, 64, 1, min_lod, desc, NULL, NULL,
-                                NULL, false, false, false, false, center_sample_locations);
+                                NULL, false, false, false, false, center_sample_locations, false);
 
    if (gfx_level >= GFX9) {
       const struct ac_mutable_tex_state mutable_state = {

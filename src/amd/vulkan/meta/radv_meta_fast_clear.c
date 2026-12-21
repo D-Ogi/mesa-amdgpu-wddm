@@ -564,20 +564,19 @@ radv_decompress_dcc_compute(struct radv_cmd_buffer *cmd_buffer, struct radv_imag
          radv_image_view_finish(&store_iview);
       }
    }
-
-   /* Mark this image as actually being decompressed. */
-   radv_update_dcc_metadata(cmd_buffer, image, subresourceRange, false);
 }
 
 void
 radv_decompress_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
                     const VkImageSubresourceRange *subresourceRange)
 {
-   const bool use_gang = cmd_buffer->qf == RADV_QUEUE_TRANSFER;
    struct radv_barrier_data barrier = {0};
 
-   if (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE && !use_gang)
+   if (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE &&
+       cmd_buffer->qf != RADV_QUEUE_TRANSFER)
       return;
+
+   assert(cmd_buffer->qf != RADV_QUEUE_TRANSFER || cmd_buffer->gang.compute_active);
 
    /* Decompression is pixel-preserving and updates metadata predicates unconditionally; never predicate it off. */
    radv_suspend_conditional_rendering(cmd_buffer);
@@ -591,12 +590,6 @@ radv_decompress_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image
 
       cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META;
    } else {
-      /* Fallback to compute because DCC decopmression on SDMA isn't possible. */
-      if (use_gang && !radv_meta_gang_compute_begin(cmd_buffer)) {
-         radv_resume_conditional_rendering(cmd_buffer);
-         return;
-      }
-
       cmd_buffer->state.flush_bits |= radv_dst_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                                             VK_ACCESS_2_SHADER_READ_BIT, 0, image, subresourceRange);
 
@@ -606,12 +599,11 @@ radv_decompress_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image
                                       radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                                             VK_ACCESS_2_SHADER_WRITE_BIT, 0, image, subresourceRange);
 
-      /* Wait on SDMA for the ACE decompression to finish before clearing DCC metadata. */
-      if (use_gang)
-         radv_meta_gang_compute_end(cmd_buffer);
-
       /* Initialize the DCC metadata as "fully expanded". */
-      cmd_buffer->state.flush_bits |= radv_clear_dcc(cmd_buffer, image, subresourceRange, DCC_UNCOMPRESSED);
+      if (cmd_buffer->qf != RADV_QUEUE_TRANSFER) {
+         cmd_buffer->state.flush_bits |= radv_clear_dcc(cmd_buffer, image, subresourceRange, DCC_UNCOMPRESSED);
+         radv_update_dcc_metadata(cmd_buffer, image, subresourceRange, false);
+      }
    }
 
    radv_resume_conditional_rendering(cmd_buffer);

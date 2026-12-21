@@ -149,13 +149,17 @@ panthor_dev_query_thread_props(struct panthor_kmod_dev *panthor_dev)
    props->max_tasks_per_core = panthor_dev->props.gpu.thread_features >> 24;
    props->num_registers_per_core =
       panthor_dev->props.gpu.thread_features & 0x3fffff;
+   props->num_threads_active_granularity =
+      panthor_dev->props.gpu.thread_num_active_granularity;
 
-   /* We assume that all thread properties are populated. If we ever have a GPU
-    * that have one of the THREAD_xxx register that's zero, we can always add a
-    * quirk here.
+   /* We assume that all required thread properties are populated. If we ever
+    * have a GPU that have one of the required THREAD_xxx register that's zero,
+    * we can always add a quirk here.
     */
-   assert(props->max_threads_per_wg && props->max_threads_per_core &&
-          props->max_tasks_per_core && props->num_registers_per_core);
+   assert(
+      (props->max_threads_per_wg || props->num_threads_active_granularity) &&
+      props->max_threads_per_core && props->max_tasks_per_core &&
+      props->num_registers_per_core);
 
    /* There is no THREAD_TLS_ALLOC register on v10+, and the maximum number
     * of TLS instance per core is assumed to be the maximum number of threads
@@ -169,8 +173,15 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
 {
    struct pan_kmod_dev_props *props = &panthor_dev->base.props;
 
+   bool has_wide_id = panthor_dev->props.gpu.gpu_id_wide != 0;
+   assert(!has_wide_id || panthor_dev->props.gpu.gpu_id == 0);
+
+   bool has_wide_l2_features = panthor_dev->props.gpu.l2_features_wide != 0;
+   assert(!has_wide_l2_features || panthor_dev->props.gpu.l2_features == 0);
+
    *props = (struct pan_kmod_dev_props){
-      .gpu_id = panthor_dev->props.gpu.gpu_id,
+      .gpu_id = has_wide_id ? panthor_dev->props.gpu.gpu_id_wide
+                            : panthor_dev->props.gpu.gpu_id,
       .gpu_variant = panthor_dev->props.gpu.core_features & 0xff,
       .gpu_features = panthor_dev->props.gpu.gpu_features,
       .shader_present = panthor_dev->props.gpu.shader_present,
@@ -178,7 +189,9 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
       .mem_features = panthor_dev->props.gpu.mem_features,
       .mmu_features = panthor_dev->props.gpu.mmu_features,
       .pgsize_bitmap = panthor_dev->props.mmu.page_size_bitmap,
-      .l2_features = panthor_dev->props.gpu.l2_features,
+      .l2_features = has_wide_l2_features
+                        ? panthor_dev->props.gpu.l2_features_wide
+                        : panthor_dev->props.gpu.l2_features,
 
       /* This register does not exist because AFBC is no longer optional. */
       .afbc_features = 0,
@@ -221,6 +234,7 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
           sizeof(props->texture_features));
 
    panthor_dev_query_thread_props(panthor_dev);
+   props->supports_madvise = false;
 }
 
 static struct pan_kmod_dev *

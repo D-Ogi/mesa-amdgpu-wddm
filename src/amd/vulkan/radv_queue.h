@@ -26,6 +26,7 @@ struct radv_queue_ring_info {
    uint32_t compute_scratch_waves;
    uint32_t esgs_ring_size;
    uint32_t gsvs_ring_size;
+   uint32_t task_payload_entry_size;
    bool tess_rings;
    bool task_rings;
    bool mesh_scratch_ring;
@@ -121,9 +122,14 @@ radv_queue_is_unbound(const struct radv_queue *queue)
 
 void radv_queue_handle_fault_state(struct radv_queue *queue);
 
-int radv_queue_init(struct radv_device *device, struct radv_queue *queue, int idx,
-                    const VkDeviceQueueCreateInfo *create_info,
-                    const VkDeviceQueueGlobalPriorityCreateInfo *global_priority);
+VkResult radv_queue_init(struct radv_device *device, struct radv_queue *queue, int idx,
+                         const VkDeviceQueueCreateInfo *create_info,
+                         const VkDeviceQueueGlobalPriorityCreateInfo *global_priority);
+
+VkResult radv_queue_init_emulated(struct radv_device *device, struct radv_queue *queue, int idx,
+                                  const VkDeviceQueueCreateInfo *create_info,
+                                  const VkDeviceQueueGlobalPriorityCreateInfo *global_priority,
+                                  struct radv_queue *real_queue);
 
 void radv_queue_finish(struct radv_queue *queue);
 

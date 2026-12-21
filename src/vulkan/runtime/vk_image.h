@@ -110,6 +110,9 @@ struct vk_image {
     */
    VkImageCreateInfo *android_deferred_create_info;
 #endif
+
+   /* VK_EXT_image_tiling_control */
+   VkImageTilingControlEXT tiling_control;
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(vk_image, base, VkImage,
                                VK_OBJECT_TYPE_IMAGE);
@@ -450,6 +453,10 @@ VkImageLayout vk_att_ref_stencil_layout(const VkAttachmentReference2 *att_ref,
                                         const VkAttachmentDescription2 *attachments);
 VkImageLayout vk_att_desc_stencil_layout(const VkAttachmentDescription2 *att_desc,
                                            bool final);
+
+bool vk_depth_and_stencil_layouts_equal(VkImageLayout depth_layout,
+                                        VkImageLayout stencil_layout);
+VkImageLayout vk_depth_to_depth_stencil_layout(VkImageLayout depth_layout);
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
 static inline bool

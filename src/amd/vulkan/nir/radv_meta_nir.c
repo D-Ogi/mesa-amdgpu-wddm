@@ -662,8 +662,11 @@ radv_meta_nir_build_clear_depthstencil_vertex_shader(bool multiview)
 }
 
 nir_shader *
-radv_meta_nir_build_clear_htile_mask_shader(bool mask_zbase_conditionally, bool full_mask)
+radv_meta_nir_build_clear_htile_mask_shader(struct radv_meta_nir_htile_options options)
 {
+   const bool load_htile = options.masked_clear || options.preserve_hiz_of_cleared_tiles_z_encoding ||
+                           options.preserve_hiz_of_cleared_tiles_zs_encoding;
+
    nir_builder b = radv_meta_nir_init_shader(MESA_SHADER_COMPUTE, "meta_clear_htile_mask");
    b.shader->info.workgroup_size[0] = 64;
 
@@ -672,33 +675,49 @@ radv_meta_nir_build_clear_htile_mask_shader(bool mask_zbase_conditionally, bool 
    nir_def *offset = nir_imul_imm(&b, global_id, 16);
    offset = nir_channel(&b, offset, 0);
 
-   nir_def *constants = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0), .range = 16);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *constants = nir_load_push_constant(&b, 4, 32, zero, .range = 16);
    nir_def *va = nir_pack_64_2x32(&b, nir_channels(&b, constants, 0x3));
    va = nir_iadd(&b, va, nir_u2u64(&b, offset));
 
-   nir_def *masked_clear_value0 = nir_channel(&b, constants, 2);
-   nir_def *masked_clear_value1 = NULL;
-   nir_def *mask = nir_channel(&b, constants, 3);
-   nir_def *select_value0 = NULL;
+   nir_def *clear_value = nir_channel(&b, constants, 2);
+   nir_def *clear_value_zbase0 = NULL;
+   nir_def *inv_mask = options.masked_clear ? nir_channel(&b, constants, 3) : zero;
+   nir_def *select_value_zbase0 = NULL;
 
-   if (mask_zbase_conditionally) {
-      nir_def *constants2 = nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 0), .base = 16, .range = 8);
+   /* If the zrange precision predicate != 0, zbase is cleared to 0 instead of the clear value.
+    * Calculate the clear value with zbase=0 and load the predicate to select_value_zbase0.
+    */
+   if (options.mask_zbase_conditionally) {
+      nir_def *constants2 = nir_load_push_constant(&b, 2, 32, zero, .base = 16, .range = 8);
       nir_def *value_select_cond_va = nir_pack_64_2x32(&b, nir_channels(&b, constants2, 0x3));
-      masked_clear_value1 = nir_iand_imm(&b, masked_clear_value0, ~(ac_htile_dword){.zs.zbase = ~0}.dword);
+      clear_value_zbase0 = nir_iand_imm(&b, clear_value, ~(ac_htile_dword){.zs.zbase = ~0}.dword);
 
-      select_value0 =
+      select_value_zbase0 =
          nir_load_global(&b, 1, 32, value_select_cond_va, .access = ACCESS_NON_WRITEABLE | ACCESS_RESTRICT);
-      select_value0 = nir_ieq_imm(&b, select_value0, 0);
+      select_value_zbase0 = nir_ine_imm(&b, select_value_zbase0, 0);
    }
 
-   nir_def *load = full_mask ? NULL : nir_load_global(&b, 4, 32, va, .align_mul = 16);
+   nir_def *load = load_htile ? nir_load_global(&b, 4, 32, va, .align_mul = 16) : nir_imm_zero(&b, 4, 32);
 
-   if (mask_zbase_conditionally)
-      masked_clear_value0 = nir_bcsel(&b, select_value0, masked_clear_value0, masked_clear_value1);
+   if (options.mask_zbase_conditionally)
+      clear_value = nir_bcsel(&b, select_value_zbase0, clear_value_zbase0, clear_value);
 
-   /* data = (data & ~htile_mask) | (htile_value & htile_mask) */
-   nir_def *data = full_mask ? nir_imm_ivec4(&b, 0, 0, 0, 0) : nir_iand(&b, load, mask);
-   data = nir_ior(&b, data, masked_clear_value0);
+   if (options.preserve_hiz_of_cleared_tiles_z_encoding || options.preserve_hiz_of_cleared_tiles_zs_encoding) {
+      /* 8x8 tiles are cleared if zmask == 0. Note that is_cleared_tile is a bvec4. */
+      const uint32_t zmask_bits = (ac_htile_dword){.z.zmask = ~0}.dword;
+      const uint32_t hiz_bits = options.preserve_hiz_of_cleared_tiles_z_encoding
+                                   ? (ac_htile_dword){.z.minz = ~0, .z.maxz = ~0}.dword
+                                   : (ac_htile_dword){.zs.zbase = ~0, .zs.zdelta = ~0}.dword;
+      nir_def *is_cleared_tile = nir_ieq_imm(&b, nir_iand_imm(&b, load, zmask_bits), 0);
+
+      /* If zmask is 0 in the loaded value, unset all hiz bits in the clear value and set those bits in inv_mask. */
+      clear_value = nir_bcsel(&b, is_cleared_tile, nir_iand_imm(&b, clear_value, ~hiz_bits), clear_value);
+      inv_mask = nir_bcsel(&b, is_cleared_tile, nir_ior_imm(&b, inv_mask, hiz_bits), inv_mask);
+   }
+
+   /* data = (load & ~htile_mask) | (clear_value & htile_mask) */
+   nir_def *data = nir_ior(&b, nir_iand(&b, load, inv_mask), clear_value);
 
    nir_store_global(&b, data, va, .access = ACCESS_NON_READABLE, .align_mul = 16);
 

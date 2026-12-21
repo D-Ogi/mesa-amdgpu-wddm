@@ -231,18 +231,6 @@ v3dv-rpi4-vk-ubsan:arm64:
 
 v3d-rpi5-gl:arm64:
   extends:
-    - .igalia-bcm2712-rpi-5
-    - .broadcom-test:arm64-gl
-    - .test-piglit
-    - .v3d-rules
-  timeout: 25m
-  variables:
-    HWCI_START_WESTON: 1
-    DEQP_SUITE: broadcom-rpi5-gl
-    DEQP_FRACTION: 3
-
-v3d-rpi5-gl-ci-tron:arm64:
-  extends:
     - .ci-tron-arm64-test-gl
     - .ci-tron-broadcom-rpi5:arm64
     - .test-piglit
@@ -256,7 +244,7 @@ v3d-rpi5-gl-ci-tron:arm64:
 
 v3d-rpi5-gl-full:arm64:
   extends:
-    - v3d-rpi5-gl-ci-tron:arm64
+    - v3d-rpi5-gl:arm64
     - .v3d-manual-rules
   timeout: 1h
   variables:
@@ -329,7 +317,7 @@ v3dv-rpi5-vk:arm64:
     DEQP_FRACTION: 6
     FLAKES_CHANNEL: "#videocore-ci"
 
-.ci-tron-v3dv-rpi5-vk:arm64:
+v3dv-rpi5-vk-ci-tron:arm64:
   extends:
     - .ci-tron-arm64-test-vk
     - .ci-tron-broadcom-rpi5:arm64
@@ -337,14 +325,14 @@ v3dv-rpi5-vk:arm64:
   timeout: 25m
   parallel: 2
   variables:
-    CI_TRON_TIMEOUT__OVERALL__MINUTES: 145
+    CI_TRON_TIMEOUT__OVERALL__MINUTES: 20
     HWCI_START_WESTON: 1
     DEQP_SUITE: broadcom-rpi5-vk
     DEQP_FRACTION: 6
 
 v3dv-rpi5-vk-full:arm64:
   extends:
-    - .ci-tron-v3dv-rpi5-vk:arm64
+    - v3dv-rpi5-vk-ci-tron:arm64
     - .v3dv-manual-rules
   timeout: 2h 30m
   variables:

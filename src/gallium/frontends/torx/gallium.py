@@ -76,6 +76,11 @@ PIPE_ML_OPERATION_TYPE_MAXIMUM         = 29
 PIPE_ML_OPERATION_TYPE_MINIMUM         = 30
 PIPE_ML_OPERATION_TYPE_SOFTMAX         = 31
 PIPE_ML_OPERATION_TYPE_MEAN            = 32
+PIPE_ML_OPERATION_TYPE_EXP             = 33
+PIPE_ML_OPERATION_TYPE_SUM             = 34
+PIPE_ML_OPERATION_TYPE_REDUCE_MAX      = 35
+PIPE_ML_OPERATION_TYPE_DIV             = 36
+PIPE_ML_OPERATION_TYPE_LOG             = 37
 
 PIPE_ML_POOLING_TYPE_AVG = 0
 PIPE_ML_POOLING_TYPE_MAX = 1
@@ -180,6 +185,12 @@ class _softmax(Structure):
 class _mean(Structure):
     _fields_ = [("axes", c_uint)]
 
+class _sum(Structure):
+    _fields_ = [("axes", c_uint)]
+
+class _reduce_max(Structure):
+    _fields_ = [("axes", c_uint)]
+
 class _op_union(Union):
     _fields_ = [
         ("conv",            _conv),
@@ -199,6 +210,8 @@ class _op_union(Union):
         ("leakyrelu",       _leakyrelu),
         ("softmax",         _softmax),
         ("mean",            _mean),
+        ("sum",             _sum),
+        ("reduce_max",      _reduce_max),
     ]
 
 class pipe_ml_operation(Structure):
@@ -241,13 +254,6 @@ pipe_ml_device._fields_ = [
 torx_device_probe = _libtorx.torx_device_probe
 torx_device_probe.argtypes = []
 torx_device_probe.restype = POINTER(pipe_ml_device)
-
-
-def libtorx_build_id():
-    torx_build_id = _libtorx.torx_build_id
-    torx_build_id.argtypes = []
-    torx_build_id.restype = c_char_p
-    return torx_build_id().decode()
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +413,10 @@ def check_abi():
          pipe_ml_operation.softmax.offset + _softmax.beta.offset, True),
         ("pipe_ml_operation.mean.axes",
          pipe_ml_operation.mean.offset + _mean.axes.offset, True),
+        ("pipe_ml_operation.sum.axes",
+         pipe_ml_operation.sum.offset + _sum.axes.offset, True),
+        ("pipe_ml_operation.reduce_max.axes",
+         pipe_ml_operation.reduce_max.offset + _reduce_max.axes.offset, True),
         ("sizeof(pipe_ml_subgraph)", ctypes.sizeof(pipe_ml_subgraph), True),
         ("pipe_ml_subgraph.device", pipe_ml_subgraph.device.offset, True),
         ("sizeof(pipe_ml_device)", ctypes.sizeof(pipe_ml_device), True),
@@ -474,6 +484,12 @@ def check_abi():
         ("PIPE_ML_OPERATION_TYPE_SOFTMAX",
          PIPE_ML_OPERATION_TYPE_SOFTMAX, True),
         ("PIPE_ML_OPERATION_TYPE_MEAN", PIPE_ML_OPERATION_TYPE_MEAN, True),
+        ("PIPE_ML_OPERATION_TYPE_EXP", PIPE_ML_OPERATION_TYPE_EXP, True),
+        ("PIPE_ML_OPERATION_TYPE_SUM", PIPE_ML_OPERATION_TYPE_SUM, True),
+        ("PIPE_ML_OPERATION_TYPE_REDUCE_MAX",
+         PIPE_ML_OPERATION_TYPE_REDUCE_MAX, True),
+        ("PIPE_ML_OPERATION_TYPE_DIV", PIPE_ML_OPERATION_TYPE_DIV, True),
+        ("PIPE_ML_OPERATION_TYPE_LOG", PIPE_ML_OPERATION_TYPE_LOG, True),
         ("PIPE_ML_POOLING_TYPE_AVG", PIPE_ML_POOLING_TYPE_AVG, True),
         ("PIPE_ML_POOLING_TYPE_MAX", PIPE_ML_POOLING_TYPE_MAX, True),
     ]

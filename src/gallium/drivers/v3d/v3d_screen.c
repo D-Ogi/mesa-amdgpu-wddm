@@ -273,6 +273,10 @@ v3d_init_screen_caps(struct v3d_screen *screen)
 
         caps->query_timestamp =
         caps->query_time_elapsed = screen->has_cpu_queue && screen->has_multisync;
+        /* We take timestamps on the CPU and the clocks on both Pi4 and Pi5
+         * run at 54MHz.
+         */
+        caps->timer_resolution = 19;
         caps->texture_sampler_independent = false;
 
         /* We can't enable this flag, because it results in load_ubo
@@ -569,6 +573,7 @@ v3d_screen_get_compiler_options(struct pipe_screen *pscreen,
         static bool initialized = false;
         static nir_shader_compiler_options options = {
                 .compact_arrays = true,
+                .lower_image_offset_to_range_base = true,
                 .lower_uadd_sat = true,
                 .lower_usub_sat = true,
                 .lower_iadd_sat = true,
@@ -642,7 +647,6 @@ v3d_screen_get_compiler_options(struct pipe_screen *pscreen,
                  */
                 .max_unroll_iterations = 16,
                 .max_samples = 4,
-                .force_indirect_unrolling_sampler = true,
                 .scalarize_ddx = true,
                 .max_varying_expression_cost = 4,
         };

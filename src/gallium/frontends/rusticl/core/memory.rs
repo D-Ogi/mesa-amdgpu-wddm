@@ -233,8 +233,9 @@ impl ResourceAllocation {
             return Err(CL_OUT_OF_HOST_MEMORY);
         };
 
-        // If the content isn't valid on dev we need to migrate it to it.
-        if matches!(rw, RWFlags::RD | RWFlags::RW) && !valid_on.contains(&dev_entity) {
+        // If the content isn't valid on dev we need to migrate it to it. This includes write only
+        // accesses, as those might not overwrite the entire resource.
+        if !valid_on.contains(&dev_entity) {
             // valid_on is a vec with at least one element, so this call won't panic.
             let entity = Self::get_best_valid_entity_for_transfer(&valid_on);
 
@@ -293,7 +294,7 @@ impl ResourceAllocation {
                 let bx = pipe_box {
                     width: from_res.width() as i32,
                     height: from_res.height() as i32,
-                    depth: from_res.depth() as i16,
+                    depth: from_res.num_layers() as i16,
                     ..Default::default()
                 };
 
@@ -307,7 +308,7 @@ impl ResourceAllocation {
                 let bx = pipe_box {
                     width: to_res.width() as i32,
                     height: to_res.height() as i32,
-                    depth: to_res.depth() as i16,
+                    depth: to_res.num_layers() as i16,
                     ..Default::default()
                 };
 
@@ -1291,10 +1292,10 @@ impl Buffer {
         let src_res = self.get_res_for_access(ctx, RWFlags::RD)?;
 
         let dst_offset = CLVec::calc_offset(dst_origin, [1, dst_row_pitch, dst_slice_pitch]);
-        let mut dst_offset = self.apply_offset(dst_offset)?;
+        let mut dst_offset = dst.apply_offset(dst_offset)?;
         let dst_res = dst.get_res_for_access(ctx, RWFlags::WR)?;
 
-        if src_row_pitch == dst_row_pitch && region[1] == src_row_pitch {
+        if src_row_pitch == dst_row_pitch && region[0] == src_row_pitch {
             let slice_size = (region[0] * region[1]).try_into_with_err(CL_OUT_OF_RESOURCES)?;
             for _ in 0..region[2] {
                 ctx.resource_copy_buffer(
@@ -1668,7 +1669,7 @@ impl Buffer {
         let mut dst_offset = self.apply_offset(dst_offset)?;
         let dst_res = self.get_res_for_access(ctx, RWFlags::WR)?;
 
-        if src_row_pitch == dst_row_pitch && region[1] == src_row_pitch {
+        if src_row_pitch == dst_row_pitch && region[0] == src_row_pitch {
             let slice_size = (region[0] * region[1]).try_into_with_err(CL_OUT_OF_RESOURCES)?;
             for _ in 0..region[2] {
                 ctx.buffer_subdata(dst_res, dst_offset as u32, src, slice_size);

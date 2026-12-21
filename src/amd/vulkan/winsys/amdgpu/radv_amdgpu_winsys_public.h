@@ -25,9 +25,9 @@ enum radv_amdgpu_cs_domain_mode {
 
 struct radv_amdgpu_winsys_options {
    bool is_virtio;
+   bool vm_pad_1page;
 
    /* Debugging */
-   bool chain_ib;
    bool debug_all_bos;
    bool debug_log_bos;
    bool debug_vm;

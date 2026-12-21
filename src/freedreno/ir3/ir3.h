@@ -204,6 +204,10 @@ typedef enum ir3_register_flags {
     * Encoded the same as the (neg) bit.
     */
    IR3_REG_HI = BIT(25),
+
+   /* Some instructions can take either unsigned or signed value for a src.
+    */
+   IR3_REG_SIGNED = BIT(26),
 } ir3_register_flags;
 
 #define IR3_REG_SRC_MODS (IR3_REG_FNEG | IR3_REG_FABS | IR3_REG_SNEG | \
@@ -467,14 +471,6 @@ struct ir3_instruction {
          } condition;
       } cat2;
       struct {
-         enum {
-            IR3_SRC_UNSIGNED = 0,
-            IR3_SRC_MIXED = 1,
-         } signedness;
-         enum {
-            IR3_SRC_PACKED_LOW = 0,
-            IR3_SRC_PACKED_HIGH = 1,
-         } packed;
          bool swapped;
       } cat3;
       struct {
@@ -1083,6 +1079,7 @@ void ir3_collect_info(struct ir3_shader_variant *v);
 void *ir3_alloc(struct ir3 *shader, int sz);
 
 unsigned ir3_get_reg_dependent_max_waves(const struct ir3_compiler *compiler,
+                                         mesa_shader_stage stage,
                                          unsigned reg_count,
                                          bool double_threadsize);
 
@@ -3055,6 +3052,7 @@ INSTR3(MAD_U24)
 INSTR3(MAD_S24)
 INSTR3(MAD_F16)
 INSTR3(MAD_F32)
+INSTR3(MAD32_BF16)
 INSTR3(DP2ACC)
 INSTR3(DP4ACC)
 /* NOTE: SEL_B32 checks for zero vs nonzero */
@@ -3195,6 +3193,19 @@ INSTR2(SHFL)
 #elif GPU >= 500
 INSTR5(LDG_A);
 INSTR6NODST(STG_A);
+#endif
+#if defined(GPU) && (GPU >= 300) && (GPU < 400)
+INSTR2(ATOMIC_G_ADD)
+INSTR2(ATOMIC_G_SUB)
+INSTR2(ATOMIC_G_XCHG)
+INSTR2(ATOMIC_G_INC)
+INSTR2(ATOMIC_G_DEC)
+INSTR2(ATOMIC_G_CMPXCHG)
+INSTR2(ATOMIC_G_MIN)
+INSTR2(ATOMIC_G_MAX)
+INSTR2(ATOMIC_G_AND)
+INSTR2(ATOMIC_G_OR)
+INSTR2(ATOMIC_G_XOR)
 #endif
 #ifndef GPU
 #elif GPU >= 600

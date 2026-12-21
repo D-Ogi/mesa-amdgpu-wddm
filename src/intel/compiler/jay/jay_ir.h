@@ -999,19 +999,6 @@ jay_inst_is_unordered(const struct intel_device_info *devinfo,
            (I->type == JAY_TYPE_F64 || jay_src_type(I, 0) == JAY_TYPE_F64));
 }
 
-/*
- * Returns whether an instruction contains cross-lane access.
- */
-static inline bool
-jay_is_shuffle_like(const jay_inst *I)
-{
-   return I->op == JAY_OPCODE_SHUFFLE ||
-          I->op == JAY_OPCODE_QUAD_SWIZZLE ||
-          I->op == JAY_OPCODE_BROADCAST_IMM ||
-          I->op == JAY_OPCODE_MOV_INDIRECT ||
-          I->op == JAY_OPCODE_MOVI;
-}
-
 static inline bool
 jay_clobbers_address_reg(const jay_inst *I)
 {
@@ -1072,12 +1059,9 @@ jay_dst_alignment(jay_shader *shader, const jay_inst *I)
 
    /* As above but for GPRs */
    /* Src2 restrictions: When Src2 is not a scalar, Src2 offset and Dst offset
-    * must be aligned to the same word. Experimentally, mul.s16 as the same
-    * issue on Xe2 hardware, but the sim doesn't know about that.
+    * must be aligned to the same word.
     */
-   if ((jay_type_is_float_or_64(I->type) ||
-        I->op == JAY_OPCODE_MUL ||
-        (I->num_srcs >= 3)) &&
+   if ((jay_type_is_float_or_64(I->type) || I->num_srcs >= 3) &&
        I->dst.file == GPR &&
        (shader->dispatch_width < 32 || !jay_type_is_any_float(I->type))) {
       a = MAX2(a, 2);
@@ -1161,10 +1145,15 @@ jay_src_alignment(jay_shader *shader, const jay_inst *I, unsigned s)
    }
 
    /* As above but for GPRs */
-   if ((jay_type_is_float_or_64(I->type) || I->op == JAY_OPCODE_MUL || s == 2) &&
+   if ((jay_type_is_float_or_64(I->type) || s == 2) &&
        I->src[s].file == GPR &&
        (shader->dispatch_width < 32 || !jay_type_is_any_float(I->type))) {
       a = MAX2(a, 2);
+   }
+
+   /* As above more generally for conversions */
+   if (jay_type_is_float_or_64(I->type)) {
+      a = MAX2(a, jay_type_size_bits(I->type) / 16);
    }
 
    /* Forbid "mov.u16 r114, r16.2<4>:u8". Special src0 restrictions. */
@@ -1202,19 +1191,7 @@ jay_src_alignment(jay_shader *shader, const jay_inst *I, unsigned s)
       a = MAX2(a, I->src[s].file == UGPR ? jay_grf_size_B(shader) / 2 : 2);
    }
 
-   /* If the destination is 64-bit, we need the sources to be aligned. Along
-    * with a suitable partitioning, this ensures only the aligned low half of
-    * a strided register is used, preventing invalid assembly like:
-    *
-    *    mov.s64 g40, g42.1<2>:s32
-    *
-    * ..which would violate the rule:
-    *
-    *    Register Regioning patterns where register data bit location of the LSB
-    *    of the channels are changed between source and destination are not
-    *    supported except for broadcast of a scalar.
-    */
-   return MAX2(a, jay_type_size_bits(I->type) / 16);
+   return a;
 }
 
 unsigned jay_simd_split(const jay_shader *s, const jay_inst *I);
@@ -1238,6 +1215,10 @@ jay_simd_width_logical(const jay_shader *s, const jay_inst *I)
    }
 
    bool simd1 = I->uniform && !I->broadcast_flag;
+
+   /* Execute HALT at the full dispatch to do .all predication */
+   simd1 &= !(I->op == JAY_OPCODE_HALT && jay_halt_predicate_all(I));
+
    unsigned base = simd1 ? 1 : s->dispatch_width;
 
    /* Handle vectors-of-UGPR operations with special care for bitsizes */
@@ -1457,6 +1438,13 @@ typedef struct jay_block {
     */
    bool physical_loop_header;
 
+   /**
+    * (Post-RA) Is this the jump target to terminate the thread early?
+    * After an early exit, the lane masking of non-uniform instructions in
+    * this block is unpredictable. See jay_to_binary().
+    */
+   bool eot_halt_target;
+
    /** True if all non-exited lanes execute this block together */
    bool uniform;
 
@@ -1503,18 +1491,6 @@ static inline bool
 jay_op_is_control_flow(enum jay_opcode op)
 {
    return op >= JAY_OPCODE_BRD && op <= JAY_OPCODE_HALT;
-}
-
-/**
- * Returns the control flow instruction at the end of a block or NULL.
- */
-static inline jay_inst *
-jay_block_ending_jump(jay_block *block)
-{
-   jay_inst *last = list_is_empty(&block->instructions) ?
-                       NULL :
-                       list_last_entry(&block->instructions, jay_inst, link);
-   return last && jay_op_is_control_flow(last->op) ? last : NULL;
 }
 
 static inline struct util_dynarray *
@@ -1727,15 +1703,6 @@ jay_last_block(jay_function *f)
       return list_last_entry(&f->blocks, jay_block, link);
 }
 
-static inline jay_block *
-jay_last_source_block(jay_function *f)
-{
-   if (list_is_empty(&f->blocks) || list_is_singular(&f->blocks))
-      return NULL;
-   else
-      return list_last_entry(&jay_last_block(f)->link, jay_block, link);
-}
-
 static inline jay_inst *
 jay_last_inst(jay_block *block)
 {
@@ -1743,6 +1710,25 @@ jay_last_inst(jay_block *block)
       return NULL;
    else
       return list_last_entry(&block->instructions, jay_inst, link);
+}
+
+/**
+ * Returns the control flow instruction at the end of a block or NULL.
+ */
+static inline jay_inst *
+jay_block_ending_jump(jay_block *block)
+{
+   jay_inst *last = NULL;
+
+   jay_foreach_inst_in_block_rev(block, I) {
+      if (!jay_op_is_control_flow(I->op)) {
+         break;
+      }
+
+      last = I;
+   }
+
+   return last;
 }
 
 static inline jay_block *
@@ -1883,7 +1869,7 @@ jay_def_to_footprint(jay_function *func,
          unsigned split = I->simd_split, offs = I->simd_offs;
 
          /* Cross-lane access needs to wait on the whole subgroup */
-         if (jay_is_shuffle_like(I)) {
+         if (jay_opcode_infos[I->op].shuffle) {
             split = 0;
             offs = 0;
          }

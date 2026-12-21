@@ -27,16 +27,14 @@ Usage:
                                [--float-module <module_name>]...
                                <pt2_file> <out_dir> <stamp_file>
 
---all compiles every numbered per-op directory under <model_dir>, in
-parallel across processes.
+--all compiles every numbered per-op directory under <model_dir>, one
+after the other.
 
 Requires MESA_ML_DEVICE to be set.
 """
 
 import argparse
-import os
 import sys
-from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy
@@ -50,7 +48,6 @@ import torch.ao.quantization.fx._decomposed  # noqa: F401
 from extract_subgraph import is_dequantize, is_quantize  # noqa: E402
 from compile_torx_common import (
     QuantisationError,
-    build_identity,
     check_quantisation,
     clone_inputs,
     compile_to_pte,
@@ -132,7 +129,6 @@ def _write_artifacts(out_dir, module, example_inputs, quant_outputs,
     }
     if output_convention is not None:
         meta["output_convention"] = output_convention
-    meta.update(build_identity())
     write_json(out_dir / (device + ".json"), meta)
 
 
@@ -274,15 +270,6 @@ def compile_model(pt2_path, out_dir, device, output_convention=None,
                      output_qparams, device, output_convention)
 
 
-def _compile_op_worker(op_dir_str):
-    configure_known_warning_filters()
-    try:
-        compile_op(Path(op_dir_str), get_device())
-        return op_dir_str, None
-    except Exception as e:
-        return op_dir_str, f"{type(e).__name__}: {e}"
-
-
 def compile_all_ops(model_dir, device):
     op_dirs = sorted(d for d in model_dir.iterdir()
                      if d.is_dir() and d.name.isdigit())
@@ -291,13 +278,13 @@ def compile_all_ops(model_dir, device):
         sys.exit(1)
 
     failures = 0
-    with ProcessPoolExecutor(max_workers=os.cpu_count()) as pool:
-        for op_dir, error in pool.map(_compile_op_worker,
-                                      [str(d) for d in op_dirs]):
-            if error is not None:
-                failures += 1
-                print(f"    FAIL {Path(op_dir).name}: {error}",
-                      file=sys.stderr)
+    for op_dir in op_dirs:
+        try:
+            compile_op(op_dir, device)
+        except Exception as e:
+            failures += 1
+            print(f"    FAIL {op_dir.name}: {type(e).__name__}: {e}",
+                  file=sys.stderr)
 
     if failures:
         print(f"{failures} of {len(op_dirs)} ops failed to compile",
@@ -307,7 +294,6 @@ def compile_all_ops(model_dir, device):
 
 def main():
     configure_known_warning_filters()
-    build_identity()
 
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()

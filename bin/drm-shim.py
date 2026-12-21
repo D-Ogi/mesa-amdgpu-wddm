@@ -50,6 +50,7 @@ TARGETS = {
     "renoir": ["amd", "RENOIR"],
     "cezanne": ["amd", "RENOIR"],
     "vega20": ["amd", "VEGA20"],
+    "gfx944": ["amd", "GFX944"],
     "navi10": ["amd", "NAVI10"],
     "navi21": ["amd", "NAVI21"],
     "vangogh": ["amd", "VANGOGH"],
@@ -152,7 +153,8 @@ DISASM = {
     "nouveau": [("NAK_DEBUG", "print")],
     "panfrost": [
         ("MIDGARD_MESA_DEBUG", "shaders"),
-        ("BIFROST_MESA_DEBUG", "shaders")
+        ("BIFROST_MESA_DEBUG", "shaders"),
+        ("KRAID_DEBUG", "print")
     ],
     "vc4": [("VC4_DEBUG", "nir,vir,qpu")],
     "v3d": [("V3D_DEBUG", "nir,vir,qpu")],

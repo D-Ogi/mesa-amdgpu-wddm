@@ -755,7 +755,7 @@ pick_regs_from_block(jay_ra_state *ra,
     *
     * SIMD splitting ray queries has a similar issue due to our late fixup.
     */
-   bool may_tie = !jay_is_shuffle_like(I) &&
+   bool may_tie = !jay_opcode_infos[I->op].shuffle &&
                   !(I->op == JAY_OPCODE_SEND &&
                     jay_send_sfid(I) == GEN_SFID_RAY_TRACE_ACCELERATOR &&
                     I->simd_split);
@@ -791,8 +791,9 @@ pick_regs_from_block(jay_ra_state *ra,
             continue;
          }
 
-         for (unsigned i = 0; i < (I->predication - 1); ++i) {
-            cost += (I->src[I->num_srcs - i].reg != r);
+         for (unsigned i = 0; i < I->predication; ++i) {
+            jay_def src = I->src[(I->num_srcs - 1) - i];
+            cost += (src.file == file && src.reg != r);
          }
       }
 
@@ -880,7 +881,9 @@ pick_regs(jay_ra_state *ra,
    bool eot = jay_is_early_eot_send(ra->b.shader, I) && file != FLAG;
    bool allow_split = !jay_is_send_like(I) &&
                       I->op != JAY_OPCODE_DPAS &&
-                      I->op != JAY_OPCODE_SLICE_REPACK;
+                      I->op != JAY_OPCODE_SLICE_REPACK &&
+                      !(I->op == JAY_OPCODE_SHUFFLE && is_src &&
+                        jay_defs_equivalent(var, I->src[0]));
    unsigned split = I->simd_split;
    struct affinity affinity =
       ra->phi_web[phi_web_find(ra->phi_web, jay_channel(var, 0))].affinity;

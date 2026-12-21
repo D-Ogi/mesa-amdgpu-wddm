@@ -180,13 +180,13 @@ fd5_get_compute_state_info(struct pipe_context *pctx, void *cso, struct pipe_com
 
    uint32_t threadsize = threadsize_base << v->info.double_threadsize;
 
-   cinfo->max_threads = threadsize * info->max_waves;
+   cinfo->max_threads = threadsize * info->max_wg_waves;
    cinfo->simd_sizes = threadsize;
    cinfo->preferred_simd_size = threadsize;
 
    unsigned regs_count = v->info.max_reg + 1 + (v->info.max_half_reg + 2) / 2;
    unsigned reg_max_waves = ir3_get_reg_dependent_max_waves(
-      v->compiler, regs_count, v->info.double_threadsize);
+      v->compiler, MESA_SHADER_COMPUTE, regs_count, v->info.double_threadsize);
 
    /* the waves are counted at the single size, a double wave pays in registers */
    cinfo->max_threads = MIN2(cinfo->max_threads, reg_max_waves * threadsize_base);

@@ -875,9 +875,9 @@ impl<'a> ShaderFromNir<'a> {
                 assert!(b.sm() >= 86);
 
                 let dst = b.alloc_ssa(RegFile::GPR);
-                let src = srcs(0).to_ssa();
+                let src = srcs(0).into_ssa();
                 b.push_op(OpF2FP {
-                    dst: dst.clone().into(),
+                    dst: dst.into(),
                     srcs: [src[1].into(), src[0].into()],
                     rnd_mode: match alu.op {
                         nir_op_f2f16_rtne => FRndMode::NearestEven,
@@ -1504,7 +1504,7 @@ impl<'a> ShaderFromNir<'a> {
                 let prmt_lo: [u8; 4] = prmt[0..4].try_into().unwrap();
                 let prmt_hi: [u8; 4] = prmt[4..8].try_into().unwrap();
 
-                let src = srcs(0).to_ssa();
+                let src = srcs(0).into_ssa();
                 if src_bits == 64 {
                     if dst_bits == 64 {
                         src
@@ -1564,8 +1564,8 @@ impl<'a> ShaderFromNir<'a> {
                 dst.into()
             }
             nir_op_ige | nir_op_ilt | nir_op_uge | nir_op_ult => {
-                let x = srcs(0).to_ssa();
-                let y = srcs(1).to_ssa();
+                let x = srcs(0).into_ssa();
+                let y = srcs(1).into_ssa();
                 let (cmp_type, cmp_op) = match alu.op {
                     nir_op_ige => (IntCmpType::I32, IntCmpOp::Ge),
                     nir_op_ilt => (IntCmpType::I32, IntCmpOp::Lt),
@@ -1617,7 +1617,7 @@ impl<'a> ShaderFromNir<'a> {
                     srcs: [srcs(0), srcs(1), srcs(2)],
                     signed: false,
                 });
-                dst.into()
+                dst
             }
             nir_op_imul_high | nir_op_umul_high => {
                 let signed = alu.op == nir_op_imul_high;
@@ -1817,8 +1817,8 @@ impl<'a> ShaderFromNir<'a> {
                 dst
             }
             nir_op_uadd_sat => {
-                let x = srcs(0).to_ssa();
-                let y = srcs(1).to_ssa();
+                let x = srcs(0).into_ssa();
+                let y = srcs(1).into_ssa();
                 let sum_lo = b.alloc_ssa(RegFile::GPR);
                 let ovf_lo = b.alloc_ssa(RegFile::Pred);
                 b.push_op(OpIAdd3 {
@@ -1846,8 +1846,8 @@ impl<'a> ShaderFromNir<'a> {
                 }
             }
             nir_op_usub_sat => {
-                let x = srcs(0).to_ssa();
-                let y = srcs(1).to_ssa();
+                let x = srcs(0).into_ssa();
+                let y = srcs(1).into_ssa();
                 let sum_lo = b.alloc_ssa(RegFile::GPR);
                 let ovf_lo = b.alloc_ssa(RegFile::Pred);
                 // The result of OpIAdd3X is the 33-bit value
@@ -1888,7 +1888,7 @@ impl<'a> ShaderFromNir<'a> {
                 b.prmt(srcs(0), 0.into(), [2, 3, 4, 4]).into()
             }
             nir_op_unpack_64_2x32 | nir_op_unpack_64_4x16 => {
-                let src0 = srcs(0).to_ssa();
+                let src0 = srcs(0).into_ssa();
                 [b.copy(src0[0].into()), b.copy(src0[1].into())].into()
             }
             nir_op_unpack_64_2x32_split_x => {
@@ -2499,11 +2499,7 @@ impl<'a> ShaderFromNir<'a> {
                 }
                 self.set_dst(&intrin.def, dst);
             }
-            nir_intrinsic_ddx
-            | nir_intrinsic_ddx_coarse
-            | nir_intrinsic_ddx_fine => {
-                // TODO: Real coarse derivatives
-
+            nir_intrinsic_ddx | nir_intrinsic_ddx_fine => {
                 assert!(intrin.def.bit_size() == 32);
                 let ftype = FloatType::F32;
 
@@ -2561,11 +2557,7 @@ impl<'a> ShaderFromNir<'a> {
 
                 self.set_dst(&intrin.def, dst.into());
             }
-            nir_intrinsic_ddy
-            | nir_intrinsic_ddy_coarse
-            | nir_intrinsic_ddy_fine => {
-                // TODO: Real coarse derivatives
-
+            nir_intrinsic_ddy | nir_intrinsic_ddy_fine => {
                 assert!(intrin.def.bit_size() == 32);
                 let ftype = FloatType::F32;
                 let dst = b.alloc_ssa(RegFile::GPR);
@@ -2698,7 +2690,7 @@ impl<'a> ShaderFromNir<'a> {
 
                 let bits = intrin.def.bit_size() * intrin.def.num_components();
                 assert!(bits % 32 == 0);
-                let dst = b.alloc_ssa_vec(RegFile::GPR, (bits / 32) as u8);
+                let dst = b.alloc_ssa_vec(RegFile::GPR, bits / 32);
 
                 let data = if intrin.intrinsic
                     == nir_intrinsic_bindless_image_atomic_swap
@@ -3114,7 +3106,7 @@ impl<'a> ShaderFromNir<'a> {
 
                 let bits = intrin.def.bit_size() * intrin.def.num_components();
                 assert!(bits % 32 == 0);
-                let dst = b.alloc_ssa_vec(RegFile::GPR, (bits / 32) as u8);
+                let dst = b.alloc_ssa_vec(RegFile::GPR, bits / 32);
 
                 let is_reduction =
                     atom_op.is_reduction() && intrin.def.components_read() == 0;
@@ -3148,7 +3140,7 @@ impl<'a> ShaderFromNir<'a> {
 
                 let bits = intrin.def.bit_size() * intrin.def.num_components();
                 assert!(bits % 32 == 0);
-                let dst = b.alloc_ssa_vec(RegFile::GPR, (bits / 32) as u8);
+                let dst = b.alloc_ssa_vec(RegFile::GPR, bits / 32);
 
                 b.push_op(OpAtom {
                     dst: dst.clone().into(),
@@ -3857,7 +3849,7 @@ impl<'a> ShaderFromNir<'a> {
 
                 let bits = intrin.def.bit_size() * intrin.def.num_components();
                 assert!(bits % 32 == 0);
-                let dst = b.alloc_ssa_vec(RegFile::GPR, (bits / 32) as u8);
+                let dst = b.alloc_ssa_vec(RegFile::GPR, bits / 32);
 
                 b.push_op(OpAtom {
                     dst: dst.clone().into(),
@@ -3889,7 +3881,7 @@ impl<'a> ShaderFromNir<'a> {
 
                 let bits = intrin.def.bit_size() * intrin.def.num_components();
                 assert!(bits % 32 == 0);
-                let dst = b.alloc_ssa_vec(RegFile::GPR, (bits / 32) as u8);
+                let dst = b.alloc_ssa_vec(RegFile::GPR, bits / 32);
 
                 b.push_op(OpAtom {
                     dst: dst.clone().into(),

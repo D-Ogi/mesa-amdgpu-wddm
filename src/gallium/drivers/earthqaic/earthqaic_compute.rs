@@ -56,7 +56,13 @@ pub extern "C" fn earthqaic_create_compute_state(
         ..Default::default()
     });
 
-    let (operator, elf_data, exe_name) = jitdev.compile_nir(&estate).unwrap();
+    let (operator, elf_data, exe_name) = match jitdev.compile_nir(&estate) {
+        Ok(result) => result,
+        Err(e) => {
+            eqaic_eprintln!("create_compute_state: failed to compile NIR: {}", e);
+            return std::ptr::null_mut();
+        }
+    };
     estate.operator = operator;
     estate.elf_data = elf_data;
     estate.exe_name = exe_name;
@@ -87,15 +93,24 @@ pub extern "C" fn earthqaic_create_compute_state(
 
 pub unsafe extern "C" fn earthqaic_bind_compute_state(pctx: *mut pipe_context, data: *mut c_void) {
     let ectx = pctx as *mut EarthqaicContext;
-    let shader = data as *mut EarthqaicComputeShader;
-    (*ectx).shader = shader;
+    (*ectx).shader = std::ptr::NonNull::new(data.cast::<EarthqaicComputeShader>());
 }
 
 pub unsafe extern "C" fn earthqaic_delete_compute_state(
-    _pctx: *mut pipe_context,
+    pctx: *mut pipe_context,
     data: *mut c_void,
 ) {
+    if data.is_null() {
+        return;
+    }
+
+    let ectx = pctx as *mut EarthqaicContext;
     let shader = data as *mut EarthqaicComputeShader;
+    if let Some(bound) = (*ectx).shader {
+        if bound.as_ptr() == shader {
+            (*ectx).shader = None;
+        }
+    }
 
     // TODO: free memory once we have a proper allocator
     let _ = Box::from_raw(shader);
@@ -126,7 +141,10 @@ pub unsafe extern "C" fn earthqaic_set_global_binding(
     handles: *mut *mut u32,
 ) {
     let ectx = pctx as *mut EarthqaicContext;
-    let shader = (*ectx).shader;
+    let Some(shader) = (*ectx).shader else {
+        return;
+    };
+    let shader = shader.as_ptr();
     let jitdev = get_jitdev!(pctx);
 
     // If NIR cant be compiled, theres nothing to bind
@@ -185,12 +203,18 @@ pub unsafe extern "C" fn earthqaic_set_global_binding(
 
 pub unsafe extern "C" fn earthqaic_set_constant_buffer(
     pctx: *mut pipe_context,
-    _shader: i32,
-    _index: u32,
+    shader_stage: i32,
+    index: u32,
     cb: *const pipe_constant_buffer,
 ) {
+    assert_eq!(shader_stage, mesa_shader_stage_MESA_SHADER_COMPUTE);
+    assert_eq!(index, 0);
+
     let ectx = pctx as *mut EarthqaicContext;
-    let shader = (*ectx).shader;
+    let Some(shader) = (*ectx).shader else {
+        return;
+    };
+    let shader = shader.as_ptr();
     let jitdev = get_jitdev!(pctx);
 
     // If NIR cant be compiled, theres nothing to bind
@@ -229,7 +253,10 @@ pub unsafe extern "C" fn earthqaic_launch_grid(
     let jitdev = get_jitdev!(pctx);
 
     let econtext = pctx as *mut EarthqaicContext;
-    let shader = (*econtext).shader as *const EarthqaicComputeShader;
+    let Some(shader) = (*econtext).shader else {
+        return;
+    };
+    let shader = shader.as_ptr() as *const EarthqaicComputeShader;
     let nsp_count = get_earthqaic_screen!((*pctx).screen)
         .network
         .metadata

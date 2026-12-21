@@ -109,14 +109,6 @@ static void si_set_streamout_targets(struct pipe_context *ctx, unsigned num_targ
       si_mark_atom_dirty(sctx, &sctx->atoms.s.barrier);
    }
 
-   /* TODO: This is a hack that fixes these failures. It shouldn't be necessary.
-    *    spec@ext_transform_feedback@immediate-reuse
-    *    spec@ext_transform_feedback@immediate-reuse-index-buffer
-    *    spec@ext_transform_feedback@immediate-reuse-uniform-buffer
-    */
-   if (sctx->gfx_level >= GFX11 && sctx->gfx_level < GFX12 && old_num_targets)
-      si_flush_gfx_cs(sctx, 0, NULL);
-
    /* Streamout buffers must be bound in 2 places:
     * 1) in VGT by setting the VGT_STRMOUT registers
     * 2) as shader resources
@@ -254,13 +246,6 @@ static void si_set_streamout_targets(struct pipe_context *ctx, unsigned num_targ
    }
 }
 
-static void si_flush_vgt_streamout(struct si_context *sctx)
-{
-   struct radeon_cmdbuf *cs = &sctx->gfx_cs;
-
-   ac_cmdbuf_flush_vgt_streamout(&cs->current, sctx->gfx_level);
-}
-
 static void si_emit_streamout_begin(struct si_context *sctx, unsigned index)
 {
    struct radeon_cmdbuf *cs = &sctx->gfx_cs;
@@ -268,7 +253,7 @@ static void si_emit_streamout_begin(struct si_context *sctx, unsigned index)
    bool first_target = true;
 
    if (sctx->gfx_level < GFX11)
-      si_flush_vgt_streamout(sctx);
+      ac_cmdbuf_flush_vgt_streamout(&sctx->gfx_cs.current, sctx->gfx_level);
 
    for (unsigned i = 0; i < sctx->streamout.num_targets; i++) {
       if (!t[i])
@@ -284,9 +269,9 @@ static void si_emit_streamout_begin(struct si_context *sctx, unsigned index)
                                R_0309B0_GE_GS_ORDERED_ID_BASE >> 2, COPY_DATA_SRC_MEM,
                                t[i]->buf_filled_size, t[i]->buf_filled_size_offset);
             } else {
-               radeon_begin(cs);
-               radeon_set_uconfig_reg(R_0309B0_GE_GS_ORDERED_ID_BASE, 0);
-               radeon_end();
+               ac_cmdbuf_begin(&cs->current);
+               ac_cmdbuf_set_ucfg_reg(R_0309B0_GE_GS_ORDERED_ID_BASE, 0);
+               ac_cmdbuf_end();
             }
 
             first_target = false;
@@ -300,9 +285,12 @@ static void si_emit_streamout_begin(struct si_context *sctx, unsigned index)
                             t[i]->buf_filled_size_offset);
          } else {
             /* Set to 0. */
-            radeon_begin(cs);
-            radeon_set_uconfig_reg(R_031088_GDS_STRMOUT_DWORDS_WRITTEN_0 + i * 4, 0);
-            radeon_end();
+            ac_cmdbuf_begin(&cs->current);
+            ac_cmdbuf_set_ucfg_perfctr_reg(
+               sctx->gfx_level,
+               sctx->is_gfx_queue ? AMD_IP_GFX : AMD_IP_COMPUTE,
+               R_031088_GDS_STRMOUT_DWORDS_WRITTEN_0 + i * 4, 0);
+            ac_cmdbuf_end();
          }
       } else {
          /* Legacy streamout.
@@ -310,34 +298,34 @@ static void si_emit_streamout_begin(struct si_context *sctx, unsigned index)
           * The hw binds streamout buffers as shader resources. VGT only counts primitives
           * and tells the shader through SGPRs what to do.
           */
-         radeon_begin(cs);
-         radeon_set_context_reg_seq(R_028AD0_VGT_STRMOUT_BUFFER_SIZE_0 + 16 * i, 2);
-         radeon_emit((t[i]->b.buffer_offset + t[i]->b.buffer_size) >> 2); /* BUFFER_SIZE (in DW) */
-         radeon_emit(sctx->streamout.stride_in_dw[i]);                                    /* VTX_STRIDE (in DW) */
+         ac_cmdbuf_begin(&cs->current);
+         ac_cmdbuf_set_ctx_reg_seq(R_028AD0_VGT_STRMOUT_BUFFER_SIZE_0 + 16 * i, 2);
+         ac_cmdbuf_emit((t[i]->b.buffer_offset + t[i]->b.buffer_size) >> 2); /* BUFFER_SIZE (in DW) */
+         ac_cmdbuf_emit(sctx->streamout.stride_in_dw[i]);                                    /* VTX_STRIDE (in DW) */
 
          if (sctx->streamout.append_bitmask & (1 << i) && t[i]->buf_filled_size_valid) {
             uint64_t va = t[i]->buf_filled_size->gpu_address + t[i]->buf_filled_size_offset;
 
             /* Append. */
-            radeon_emit(PKT3(PKT3_STRMOUT_BUFFER_UPDATE, 4, 0));
-            radeon_emit(STRMOUT_SELECT_BUFFER(i) | STRMOUT_DATA_TYPE(1) | /* offset in bytes */
-                        STRMOUT_OFFSET_SOURCE(STRMOUT_OFFSET_FROM_MEM));  /* control */
-            radeon_emit(0);                                               /* unused */
-            radeon_emit(0);                                               /* unused */
-            radeon_emit(va);                                              /* src address lo */
-            radeon_emit(va >> 32);                                        /* src address hi */
+            ac_cmdbuf_emit(PKT3(PKT3_STRMOUT_BUFFER_UPDATE, 4, 0));
+            ac_cmdbuf_emit(STRMOUT_SELECT_BUFFER(i) | STRMOUT_DATA_TYPE(1) | /* offset in bytes */
+                           STRMOUT_OFFSET_SOURCE(STRMOUT_OFFSET_FROM_MEM));  /* control */
+            ac_cmdbuf_emit(0);                                               /* unused */
+            ac_cmdbuf_emit(0);                                               /* unused */
+            ac_cmdbuf_emit(va);                                              /* src address lo */
+            ac_cmdbuf_emit(va >> 32);                                        /* src address hi */
 
             radeon_add_to_buffer_list(sctx, &sctx->gfx_cs, t[i]->buf_filled_size,
                                       RADEON_USAGE_READ | RADEON_PRIO_SO_FILLED_SIZE);
          } else {
             /* Start from the beginning. */
-            radeon_emit(PKT3(PKT3_STRMOUT_BUFFER_UPDATE, 4, 0));
-            radeon_emit(STRMOUT_SELECT_BUFFER(i) | STRMOUT_DATA_TYPE(1) |   /* offset in bytes */
-                        STRMOUT_OFFSET_SOURCE(STRMOUT_OFFSET_FROM_PACKET)); /* control */
-            radeon_emit(0);                                                 /* unused */
-            radeon_emit(0);                                                 /* unused */
-            radeon_emit(t[i]->b.buffer_offset >> 2); /* buffer offset in DW */
-            radeon_emit(0);                          /* unused */
+            ac_cmdbuf_emit(PKT3(PKT3_STRMOUT_BUFFER_UPDATE, 4, 0));
+            ac_cmdbuf_emit(STRMOUT_SELECT_BUFFER(i) | STRMOUT_DATA_TYPE(1) |   /* offset in bytes */
+                           STRMOUT_OFFSET_SOURCE(STRMOUT_OFFSET_FROM_PACKET)); /* control */
+            ac_cmdbuf_emit(0);                                                 /* unused */
+            ac_cmdbuf_emit(0);                                                 /* unused */
+            ac_cmdbuf_emit(t[i]->b.buffer_offset >> 2); /* buffer offset in DW */
+            ac_cmdbuf_emit(0);                          /* unused */
          }
          radeon_end_update_context_roll();
       }
@@ -363,7 +351,7 @@ void si_emit_streamout_end(struct si_context *sctx)
       /* Wait for streamout to finish before reading GDS_STRMOUT registers. */
       si_emit_barrier_direct(sctx, AC_BARRIER_SYNC_VS);
    } else {
-      si_flush_vgt_streamout(sctx);
+      ac_cmdbuf_flush_vgt_streamout(&sctx->gfx_cs.current, sctx->gfx_level);
    }
 
    for (unsigned i = 0; i < sctx->streamout.num_targets; i++) {
@@ -380,20 +368,20 @@ void si_emit_streamout_end(struct si_context *sctx)
       } else {
          uint64_t va = t[i]->buf_filled_size->gpu_address + t[i]->buf_filled_size_offset;
 
-         radeon_begin(cs);
-         radeon_emit(PKT3(PKT3_STRMOUT_BUFFER_UPDATE, 4, 0));
-         radeon_emit(STRMOUT_SELECT_BUFFER(i) | STRMOUT_OFFSET_SOURCE(STRMOUT_OFFSET_NONE) |
-                     STRMOUT_DATA_TYPE(1) | STRMOUT_STORE_BUFFER_FILLED_SIZE); /* control */
-         radeon_emit(va);                                  /* dst address lo */
-         radeon_emit(va >> 32);                            /* dst address hi */
-         radeon_emit(0);                                   /* unused */
-         radeon_emit(0);                                   /* unused */
+         ac_cmdbuf_begin(&cs->current);
+         ac_cmdbuf_emit(PKT3(PKT3_STRMOUT_BUFFER_UPDATE, 4, 0));
+         ac_cmdbuf_emit(STRMOUT_SELECT_BUFFER(i) | STRMOUT_OFFSET_SOURCE(STRMOUT_OFFSET_NONE) |
+                        STRMOUT_DATA_TYPE(1) | STRMOUT_STORE_BUFFER_FILLED_SIZE); /* control */
+         ac_cmdbuf_emit(va);                                  /* dst address lo */
+         ac_cmdbuf_emit(va >> 32);                            /* dst address hi */
+         ac_cmdbuf_emit(0);                                   /* unused */
+         ac_cmdbuf_emit(0);                                   /* unused */
 
          /* Zero the buffer size. The counters (primitives generated,
           * primitives emitted) may be enabled even if there is not
           * buffer bound. This ensures that the primitives-emitted query
           * won't increment. */
-         radeon_set_context_reg(R_028AD0_VGT_STRMOUT_BUFFER_SIZE_0 + 16 * i, 0);
+         ac_cmdbuf_set_ctx_reg(R_028AD0_VGT_STRMOUT_BUFFER_SIZE_0 + 16 * i, 0);
          radeon_end_update_context_roll();
 
          radeon_add_to_buffer_list(sctx, &sctx->gfx_cs, t[i]->buf_filled_size,
@@ -419,15 +407,15 @@ static void si_emit_streamout_enable(struct si_context *sctx, unsigned index)
       SET_FIELD(sctx->current_gs_state, GS_STATE_STREAMOUT_QUERY_ENABLED,
                 si_get_streamout_enable_state(sctx));
    } else {
-      radeon_begin(&sctx->gfx_cs);
-      radeon_set_context_reg_seq(R_028B94_VGT_STRMOUT_CONFIG, 2);
-      radeon_emit(S_028B94_STREAMOUT_0_EN(si_get_streamout_enable_state(sctx)) |
-                  S_028B94_RAST_STREAM(0) |
-                  S_028B94_STREAMOUT_1_EN(si_get_streamout_enable_state(sctx)) |
-                  S_028B94_STREAMOUT_2_EN(si_get_streamout_enable_state(sctx)) |
-                  S_028B94_STREAMOUT_3_EN(si_get_streamout_enable_state(sctx)));
-      radeon_emit(sctx->streamout.hw_enabled_mask & sctx->streamout.enabled_stream_buffers_mask);
-      radeon_end();
+      ac_cmdbuf_begin(&sctx->gfx_cs.current);
+      ac_cmdbuf_set_ctx_reg_seq(R_028B94_VGT_STRMOUT_CONFIG, 2);
+      ac_cmdbuf_emit(S_028B94_STREAMOUT_0_EN(si_get_streamout_enable_state(sctx)) |
+                     S_028B94_RAST_STREAM(0) |
+                     S_028B94_STREAMOUT_1_EN(si_get_streamout_enable_state(sctx)) |
+                     S_028B94_STREAMOUT_2_EN(si_get_streamout_enable_state(sctx)) |
+                     S_028B94_STREAMOUT_3_EN(si_get_streamout_enable_state(sctx)));
+      ac_cmdbuf_emit(sctx->streamout.hw_enabled_mask & sctx->streamout.enabled_stream_buffers_mask);
+      ac_cmdbuf_end();
    }
 }
 

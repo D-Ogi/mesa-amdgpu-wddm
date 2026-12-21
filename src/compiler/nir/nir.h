@@ -2701,6 +2701,9 @@ typedef enum nir_tex_src_type {
    nir_num_tex_src_types
 } nir_tex_src_type;
 
+const char *nir_tex_src_type_name(nir_tex_src_type t);
+nir_tex_src_type nir_tex_src_type_from_name(const char *name);
+
 /** A texture instruction source */
 typedef struct nir_tex_src {
    /** Base source */
@@ -2800,7 +2803,12 @@ typedef enum nir_texop {
    nir_texop_sparse_residency_intel,
    /** Returns red data and a sparse residency code for texel fetches */
    nir_texop_sparse_residency_txf_intel,
+
+   nir_texop_count
 } nir_texop;
+
+const char *nir_texop_name(nir_texop op);
+nir_texop nir_texop_from_name(const char *name);
 
 /** Represents a texture instruction */
 typedef struct nir_tex_instr {
@@ -3682,6 +3690,9 @@ typedef struct nir_block {
    struct util_dynarray predecessors;
    nir_block *_preds_storage[2];
 
+   /* Link in list, maintained in source-code order */
+   struct exec_node cf_tree_order;
+
    /*
     * this node's immediate dominator in the dominance tree - set to NULL for
     * the start block and any unreachable blocks.
@@ -4181,6 +4192,9 @@ typedef struct nir_function_impl {
    /** list of nir_cf_node */
    struct exec_list body;
 
+   /** list of nir_block */
+   struct exec_list cf_tree_order;
+
    nir_block *end_block;
 
    /** list for all local variables in the function */
@@ -4230,21 +4244,13 @@ nir_impl_last_block(nir_function_impl *impl)
 static inline nir_cf_node *
 nir_cf_node_next(nir_cf_node *node)
 {
-   struct exec_node *next = exec_node_get_next(&node->node);
-   if (exec_node_is_tail_sentinel(next))
-      return NULL;
-   else
-      return exec_node_data(nir_cf_node, next, node);
+   return exec_node_data_next(nir_cf_node, node, node);
 }
 
 static inline nir_cf_node *
 nir_cf_node_prev(nir_cf_node *node)
 {
-   struct exec_node *prev = exec_node_get_prev(&node->node);
-   if (exec_node_is_head_sentinel(prev))
-      return NULL;
-   else
-      return exec_node_data(nir_cf_node, prev, node);
+   return exec_node_data_prev(nir_cf_node, node, node);
 }
 
 static inline bool
@@ -5254,35 +5260,53 @@ nir_def_is_unused(nir_def *ssa)
  */
 void nir_sort_unstructured_blocks(nir_function_impl *impl);
 
-/** Returns the next block
- *
- * For structured control-flow, this follows the same order as
- * nir_block_cf_tree_next().  For unstructured control-flow the blocks are in
- * reverse post-DFS order.  (See nir_sort_unstructured_blocks() above.)
- */
-nir_block *nir_block_unstructured_next(nir_block *block);
-nir_block *nir_unstructured_start_block(nir_function_impl *impl);
+#define nir_foreach_block_unstructured(block, impl) \
+   foreach_list_typed(nir_block, block, cf_tree_order, &impl->cf_tree_order)
 
-#define nir_foreach_block_unstructured(block, impl)                           \
-   for (nir_block *block = nir_unstructured_start_block(impl); block != NULL; \
-        block = nir_block_unstructured_next(block))
-
-#define nir_foreach_block_unstructured_safe(block, impl)       \
-   for (nir_block *block = nir_unstructured_start_block(impl), \
-                  *next = nir_block_unstructured_next(block);  \
-        block != NULL;                                         \
-        block = next, next = nir_block_unstructured_next(block))
+#define nir_foreach_block_unstructured_safe(block, impl) \
+   foreach_list_typed_safe(nir_block, block, cf_tree_order, &impl->cf_tree_order)
 
 /*
  * finds the next basic block in source-code order, returns NULL if there is
  * none
  */
 
-nir_block *nir_block_cf_tree_next(nir_block *block);
+static inline nir_block*
+nir_block_cf_tree_next(nir_block *block)
+{
+   if (block == NULL) {
+      /* nir_foreach_block_safe() will call this function on a NULL block
+       * after the last iteration, but it won't use the result so just return
+       * NULL here.
+       */
+      return NULL;
+   }
+
+   /*
+    * The linked list is still valid for unstructured but may have weaker
+    * ordering properties than passes using this function will expect
+    */
+   assert(block->impl->structured);
+
+   return exec_node_data_next(nir_block, block, cf_tree_order);
+}
+
+nir_block *nir_block_cf_tree_next_for_validation(nir_block *block);
 
 /* Performs the opposite of nir_block_cf_tree_next() */
 
-nir_block *nir_block_cf_tree_prev(nir_block *block);
+static inline nir_block*
+nir_block_cf_tree_prev(nir_block *block)
+{
+   if (block == NULL) {
+      /* do this for consistency with nir_block_cf_tree_next() */
+      return NULL;
+   }
+   assert(block->impl->structured);
+   return exec_node_data_prev(nir_block, block, cf_tree_order);
+}
+
+nir_block *nir_block_cf_tree_prev_for_validation(nir_block *block);
 
 /* Gets the first block in a CF node in source-code order */
 
@@ -5391,10 +5415,10 @@ void nir_shader_clear_pass_flags(nir_shader *shader);
 unsigned nir_shader_index_vars(nir_shader *shader, nir_variable_mode modes);
 unsigned nir_function_impl_index_vars(nir_function_impl *impl);
 
-void nir_print_shader_dbg(nir_shader *shader, FILE *fp);
+void nir_print_shader_dbg(const nir_shader *shader, FILE *fp);
 void nir_print_shader(nir_shader *shader, FILE *fp);
 void nir_print_function_body(nir_function_impl *impl, FILE *fp);
-void nir_print_shader_annotated(nir_shader *shader, FILE *fp, struct hash_table *errors);
+void nir_print_shader_annotated(const nir_shader *shader, FILE *fp, struct hash_table *errors);
 void nir_print_instr(const nir_instr *instr, FILE *fp);
 void nir_print_deref(const nir_deref_instr *deref, FILE *fp);
 void nir_log_shader_annotated_tagged(enum mesa_log_level level, const char *tag, nir_shader *shader, struct hash_table *annotations);
@@ -5436,6 +5460,8 @@ nir_variable *nir_variable_clone(const nir_variable *c, nir_shader *shader);
 void nir_shader_replace(nir_shader *dest, nir_shader *src);
 
 void nir_shader_serialize_deserialize(nir_shader *s);
+
+bool nir_validate_function(nir_function *func, const char *when);
 
 #ifndef NDEBUG
 void nir_validate_shader(nir_shader *shader, const char *when);
@@ -6456,6 +6482,7 @@ typedef struct nir_lower_subgroups_options {
    bool lower_shuffle_to_32bit : 1;
    bool lower_shuffle_to_swizzle_amd : 1;
    bool lower_shuffle : 1;
+   bool lower_coarse_derivs : 1;
    bool lower_quad : 1;
    bool lower_quad_broadcast_dynamic : 1;
    bool lower_quad_broadcast_dynamic_to_const : 1;
@@ -6787,12 +6814,29 @@ typedef struct nir_lower_tex_shadow_swizzle {
    unsigned swizzle_a : 3;
 } nir_lower_tex_shadow_swizzle;
 
+typedef struct nir_lower_tex_shadow_options {
+   /* Number of entries in compare_func and tex_swizzles */
+   unsigned n_states;
+   const enum compare_func *compare_func;
+   const nir_lower_tex_shadow_swizzle *tex_swizzles;
+
+   /* Mask for samplers with a fixed point format. Their reference value is clamped
+    * to [0, 1].
+    * The mask is indexed by sampler binding. Bindings >= 32 are in no
+    * mask.
+    */
+   uint32_t fixed_point_samplers;
+
+   /* Samplers to leave alone, e.g. when the HW can do the compare */
+   uint32_t skip_samplers;
+
+   /* Lower shadow textureGather() to a plain gather and a compare */
+   bool lower_tg4;
+} nir_lower_tex_shadow_options;
+
 bool
 nir_lower_tex_shadow(nir_shader *s,
-                     unsigned n_states,
-                     enum compare_func *compare_func,
-                     nir_lower_tex_shadow_swizzle *tex_swizzles,
-                     bool is_fixed_point_format);
+                     const nir_lower_tex_shadow_options *options);
 
 bool
 nir_update_image_intrinsic_from_var(nir_shader *nir);
@@ -7156,6 +7200,13 @@ typedef struct nir_lower_ssbo_options {
     * add bounds checks for all SSBO accesses.
     */
    bool bounds_check;
+
+   /* Bit size of addresses generated by the pass. This applies to
+    * load_ssbo_address and global memory accesses. 0 means 64.
+    * Drivers with 32-bit GPU addresses can use 32 to avoid
+    * narrowing the addresses afterwards.
+    */
+   unsigned addr_bit_size;
 } nir_lower_ssbo_options;
 
 bool nir_lower_ssbo(nir_shader *shader, const nir_lower_ssbo_options *opts);
@@ -7252,9 +7303,11 @@ bool nir_opt_mqsad(nir_shader *shader);
 bool nir_opt_uadd_carry(nir_shader *shader, unsigned bit_sizes);
 
 typedef enum {
-   nir_opt_if_optimize_phi_true_false = (1 << 0),
-   nir_opt_if_avoid_64bit_phis = (1 << 1),
+   nir_opt_if_optimize_phi_true_false = BITFIELD_BIT(0),
+   nir_opt_if_avoid_64bit_phis =        BITFIELD_BIT(1),
+   nir_opt_if_avoid_fusing_successors = BITFIELD_BIT(2),
 } nir_opt_if_options;
+MESA_DEFINE_CPP_ENUM_BITFIELD_OPERATORS(nir_opt_if_options)
 
 bool nir_opt_if(nir_shader *shader, nir_opt_if_options options);
 

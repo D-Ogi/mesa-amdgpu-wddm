@@ -952,7 +952,8 @@ cmd_buffer_flush_gfx_state(struct anv_cmd_buffer *cmd_buffer)
       }
    }
 
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP) ||
+   if ((cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_RENDER_TARGETS) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP) ||
        (cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_PS))
       cmd_buffer_maybe_flush_rt_writes(cmd_buffer, gfx, dyn);
 
@@ -964,12 +965,6 @@ cmd_buffer_flush_gfx_state(struct anv_cmd_buffer *cmd_buffer)
    genX(cmd_buffer_rhwo_wa_14024015672)(cmd_buffer,
                                         dyn->ms.rasterization_samples > 1);
 #endif
-
-   /* Apply any pending pipeline flushes we may have.  We want to apply them
-    * now because, if any of those flushes are for things like push constants,
-    * the GPU will read the state at weird times.
-    */
-   genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
 
    /* Check what vertex buffers have been rebound against the set of bindings
     * being used by the current set of vertex attributes.
@@ -984,7 +979,18 @@ cmd_buffer_flush_gfx_state(struct anv_cmd_buffer *cmd_buffer)
    if (vb_emit) {
       cmd_buffer_flush_vertex_buffers(cmd_buffer, vb_emit);
       cmd_buffer->state.gfx.vb_dirty &= ~vb_emit;
+      cmd_buffer->state.gfx.vb_emitted |= vb_emit;
    }
+
+#if GFX_VER == 9
+   if (cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_INDEX_BUFFER) {
+      genX(cmd_buffer_set_binding_for_gfx8_vb_flush)(
+         cmd_buffer, -1,
+         anv_address_from_u64(cmd_buffer->device->info,
+                              cmd_buffer->state.gfx.index_addr),
+         cmd_buffer->state.gfx.index_size);
+   }
+#endif
 
    /* If the current shaders are writing XFB outputs, make sure the output
     * buffers are initialized.
@@ -993,6 +999,12 @@ cmd_buffer_flush_gfx_state(struct anv_cmd_buffer *cmd_buffer)
        !cmd_buffer->state.gfx.xfb_bindings_emitted &&
        anv_gfx_uses_streamout(gfx))
       cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_XFB_ENABLE;
+
+   /* Apply any pending pipeline flushes we may have.  We want to apply them
+    * now because, if any of those flushes are for things like push constants,
+    * the GPU will read the state at weird times.
+    */
+   genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
 
    const bool any_dynamic_state_dirty =
       vk_dynamic_graphics_state_any_dirty(dyn);
@@ -1051,6 +1063,7 @@ cmd_buffer_flush_gfx_state(struct anv_cmd_buffer *cmd_buffer)
    if (cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_RENDER_TARGETS)
       cmd_buffer->state.descriptors_dirty |= VK_SHADER_STAGE_FRAGMENT_BIT;
 
+   cmd_buffer->state.gfx.emitted |= cmd_buffer->state.gfx.dirty;
    cmd_buffer->state.gfx.dirty = 0;
 }
 
@@ -1345,7 +1358,9 @@ cmd_buffer_post_draw_wa(struct anv_cmd_buffer *cmd_buffer,
                       cmd_buffer->state.gfx.dyn_state.vft.PrimitiveTopologyType,
                       vertex_count);
 
+#if GFX_VER == 9
    update_dirty_vbs_for_gfx8_vb_flush(cmd_buffer, access_type);
+#endif
 
    genX(emit_breakpoint)(&cmd_buffer->batch, cmd_buffer->device, false);
 
@@ -1825,14 +1840,10 @@ void genX(CmdDrawIndirectByteCount2EXT)(
    genX(flush_pipeline_select_3d)(cmd_buffer);
 
 #if GFX_VER < 11
-   assert(gfx->shaders[MESA_SHADER_VERTEX] != NULL);
-   const struct intel_shader_info *info =
-      &gfx->shaders[MESA_SHADER_VERTEX]->bin->info;
-   if (info->vs.uses_firstvertex ||
-       info->vs.uses_baseinstance)
-      emit_base_vertex_instance(cmd_buffer, firstVertex, firstInstance);
-   if (info->vs.uses_drawid)
-      emit_draw_index(cmd_buffer, 0);
+   cmd_buffer_emit_vertex_constants_and_flush(cmd_buffer,
+                                              get_gfx_vs_info(gfx),
+                                              firstVertex, firstInstance, 0,
+                                              false /* force_flush */);
 #endif
 
    cmd_buffer_flush_gfx(cmd_buffer);
@@ -1993,7 +2004,6 @@ emit_indirect_draws(struct anv_cmd_buffer *cmd_buffer,
       &gfx->shaders[MESA_SHADER_VERTEX]->bin->info;
 #endif
 
-#if GFX_VER >= 20
    if (cmd_buffer->state.mi_indirect_data_needs_cs_stall) {
       anv_add_pending_pipe_bits(cmd_buffer,
                                 VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
@@ -2001,7 +2011,6 @@ emit_indirect_draws(struct anv_cmd_buffer *cmd_buffer,
                                 ANV_PIPE_CS_STALL_BIT,
                                 "MI commands load indirect data");
    }
-#endif
 
    cmd_buffer_flush_gfx(cmd_buffer);
 
@@ -2012,7 +2021,7 @@ emit_indirect_draws(struct anv_cmd_buffer *cmd_buffer,
    for (uint32_t i = 0; i < draw_count; i++) {
       struct anv_address draw = anv_address_add(indirect_data_addr, offset);
 
-#if GFX_VER < 11
+#if GFX_VER == 9
       /* TODO: We need to stomp base vertex to 0 somehow */
 
       /* With sequential draws, we're dealing with the VkDrawIndirectCommand
@@ -2030,12 +2039,12 @@ emit_indirect_draws(struct anv_cmd_buffer *cmd_buffer,
       }
       if (info->vs.uses_drawid)
          emit_draw_index(cmd_buffer, i);
-#endif
 
       /* Emitting draw index or vertex index BOs may result in needing
        * additional VF cache flushes.
        */
       genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+#endif
 
       load_indirect_parameters(cmd_buffer, draw, indexed, i);
 
@@ -2123,7 +2132,8 @@ cmd_buffer_set_indirect_stride(struct anv_cmd_buffer *cmd_buffer,
    if (gfx_state->indirect_data_stride != stride) {
       gfx_state->indirect_data_stride = aligned ? 0 : stride;
       gfx_state->indirect_data_stride_set = !aligned;
-      gfx_state->dirty |= ANV_CMD_DIRTY_INDIRECT_DATA_STRIDE;
+      anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_INDIRECT_DATA_STRIDE,
+                               "indirect data stride");
    }
 #endif
 
@@ -2518,12 +2528,14 @@ void genX(CmdBeginTransformFeedback2EXT)(
     *    process or otherwise pending at the point that the MI_LOAD/STORE
     *    commands are processed. This will likely require a pipeline flush."
     */
-   anv_add_pending_pipe_bits(cmd_buffer,
-                             VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
-                             VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
-                             ANV_PIPE_CS_STALL_BIT,
-                             "begin transform feedback");
-   genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+   if (cmd_buffer->state.xfb_read_needs_cs_stall) {
+      anv_add_pending_pipe_bits(cmd_buffer,
+                                VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
+                                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                                ANV_PIPE_CS_STALL_BIT,
+                                "MI commands load XFB counters");
+      genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+   }
 
    struct mi_builder b;
    mi_builder_init(&b, cmd_buffer->device->info, &cmd_buffer->batch);
@@ -2548,7 +2560,7 @@ void genX(CmdBeginTransformFeedback2EXT)(
    }
 
    cmd_buffer->state.gfx.xfb_enabled = true;
-   cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_XFB_ENABLE;
+   anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_XFB_ENABLE, "begin xfb");
 }
 
 void genX(CmdEndTransformFeedback2EXT)(
@@ -2602,7 +2614,7 @@ end_xfb:
    trace_intel_end_xfb(&cmd_buffer->trace);
 
    cmd_buffer->state.gfx.xfb_enabled = false;
-   cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_XFB_ENABLE;
+   anv_cmd_buffer_dirty_gfx(cmd_buffer, ANV_CMD_DIRTY_XFB_ENABLE, "xfb end");
 }
 
 #if GFX_VERx10 >= 125

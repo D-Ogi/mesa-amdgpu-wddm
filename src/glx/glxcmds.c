@@ -20,7 +20,6 @@
 #ifdef GLX_USE_APPLEGL
 #include "apple/apple_glx_context.h"
 #include "apple/apple_glx.h"
-#include "util/u_debug.h"
 #else
 #ifndef GLX_USE_WINDOWSGL
 #include <X11/extensions/xf86vmode.h>
@@ -639,12 +638,6 @@ __glXCopyContext(Display *dpy, struct glx_context *source,
       return;
    }
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
-   if (gc->isDirect) {
-      /* NOT_DONE: This does not work yet */
-   }
-#endif
-
    /*
     ** If the source is the current context, send its tag so that the context
     ** can be flushed before the copy.
@@ -1154,12 +1147,6 @@ glXChooseVisual(Display * dpy, int screen, int *attribList)
       }
    }
 
-#ifdef GLX_USE_APPLEGL
-   if(visualList && debug_get_bool_option("LIBGL_DUMP_VISUALID", false)) {
-      printf("visualid 0x%lx\n", visualList[0].visualid);
-   }
-#endif
-
    return visualList;
 }
 
@@ -1181,8 +1168,12 @@ glXQueryExtensionsString(Display * dpy, int screen)
             __glXQueryServerString(dpy, screen, GLX_EXTENSIONS);
       }
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL)
-      is_direct_capable = (psc->display->driver != 0);
+#if defined(GLX_DIRECT_RENDERING)
+      /* AppleGL does not populate direct_support; it relies on server and
+       * force-enabled extensions instead.
+       */
+      is_direct_capable = (psc->display->driver != GLX_DRIVER_NONE &&
+                           psc->display->driver != GLX_DRIVER_APPLEGL);
 #endif
       __glXCalculateUsableExtensions(psc, is_direct_capable);
    }
@@ -1257,7 +1248,6 @@ _GLX_PUBLIC
 GLX_ALIAS(Display *, glXGetCurrentDisplayEXT, (void), (),
           glXGetCurrentDisplay)
 
-#ifndef GLX_USE_APPLEGL
 _GLX_PUBLIC GLXContext
 glXImportContextEXT(Display *dpy, GLXContextID contextID)
 {
@@ -1363,8 +1353,6 @@ glXImportContextEXT(Display *dpy, GLXContextID contextID)
 
    return (GLXContext) ctx;
 }
-
-#endif
 
 _GLX_PUBLIC int
 glXQueryContext(Display * dpy, GLXContext ctx_user, int attribute, int *value)
@@ -2357,7 +2345,7 @@ static const struct name_address_pair GLX_functions[] = {
    GLX_FUNCTION(glXReleaseTexImageEXT),
 #endif
 
-#if defined(GLX_DIRECT_RENDERING) && defined(GLX_USE_DRM)
+#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
    /*** DRI configuration ***/
    GLX_FUNCTION(glXGetScreenDriver),
    GLX_FUNCTION(glXGetDriverConfig),
@@ -2373,7 +2361,7 @@ static const struct name_address_pair GLX_functions[] = {
    GLX_FUNCTION(glXQueryCurrentRendererStringMESA),
 
    /*** GLX_MESA_gl_interop ***/
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
+#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
    GLX_FUNCTION2(glXGLInteropQueryDeviceInfoMESA, MesaGLInteropGLXQueryDeviceInfo),
    GLX_FUNCTION2(glXGLInteropExportObjectMESA, MesaGLInteropGLXExportObject),
    GLX_FUNCTION2(glXGLInteropFlushObjectsMESA, MesaGLInteropGLXFlushObjects),
@@ -2433,7 +2421,7 @@ GLX_ALIAS(__GLXextFuncPtr, glXGetProcAddress,
           (const GLubyte * procName),
           (procName), glXGetProcAddressARB)
 
-#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) && !defined(GLX_USE_WINDOWSGL)
+#if defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL)
 
 PUBLIC int
 MesaGLInteropGLXQueryDeviceInfo(Display *dpy, GLXContext context,
@@ -2444,7 +2432,7 @@ MesaGLInteropGLXQueryDeviceInfo(Display *dpy, GLXContext context,
 
    __glXLock();
 
-   if (!gc || gc->xid == None || !gc->isDirect) {
+   if (!gc || gc->xid == None || !gc->isDirect || !gc->psc->frontend_screen) {
       __glXUnlock();
       return MESA_GLINTEROP_INVALID_CONTEXT;
    }
@@ -2464,7 +2452,7 @@ MesaGLInteropGLXExportObject(Display *dpy, GLXContext context,
 
    __glXLock();
 
-   if (!gc || gc->xid == None || !gc->isDirect) {
+   if (!gc || gc->xid == None || !gc->isDirect || !gc->psc->frontend_screen) {
       __glXUnlock();
       return MESA_GLINTEROP_INVALID_CONTEXT;
    }
@@ -2485,7 +2473,7 @@ MesaGLInteropGLXFlushObjects(Display *dpy, GLXContext context,
 
    __glXLock();
 
-   if (!gc || gc->xid == None || !gc->isDirect) {
+   if (!gc || gc->xid == None || !gc->isDirect || !gc->psc->frontend_screen) {
       __glXUnlock();
       return MESA_GLINTEROP_INVALID_CONTEXT;
    }
@@ -2495,4 +2483,4 @@ MesaGLInteropGLXFlushObjects(Display *dpy, GLXContext context,
    return ret;
 }
 
-#endif /* defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_APPLEGL) */
+#endif /* defined(GLX_DIRECT_RENDERING) && !defined(GLX_USE_WINDOWSGL) */

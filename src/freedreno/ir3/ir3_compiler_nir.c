@@ -432,41 +432,53 @@ resize_shift_amount(struct ir3_context *ctx, unsigned nrpt,
       return src;
 }
 
+struct dpacc_info {
+      nir_op op;
+      bool src1_signed;
+      bool src2_signed;
+      /* if src1 and src2 are unsigned, then dst and src3 are unsigned */
+      bool sat;              /* signed or unsigned sat depending on dst type */
+} infos[] = {
+   { nir_op_udot_4x8_uadd,       false, false, false },
+   { nir_op_udot_4x8_uadd_sat,   false, false, true  },
+   { nir_op_sdot_4x8_iadd,       true,  true,  false },
+   { nir_op_sdot_4x8_iadd_sat,   true,  true,  true  },
+   { nir_op_sudot_4x8_iadd,      true,  false, false },
+   { nir_op_sudot_4x8_iadd_sat,  true,  false, true  },
+};
+
+static const struct dpacc_info *
+get_dpacc_info(struct ir3_context *ctx, nir_op op)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(infos); i++)
+      if (infos[i].op == op)
+         return &infos[i];
+   ir3_context_error(ctx, "bad dot8 op");
+}
+
 static void
 emit_alu_dot_4x8_as_dp4acc(struct ir3_context *ctx, nir_alu_instr *alu,
                            struct ir3_instruction **dst,
                            struct ir3_instruction **src)
 {
+   const struct dpacc_info *info = get_dpacc_info(ctx, alu->op);
+
    if (ctx->compiler->info->props.has_compliant_dp4acc) {
       dst[0] = ir3_DP4ACC(&ctx->build, src[0], 0, src[1], 0, src[2], 0);
 
-      /* This is actually the LHS signedness attribute.
-       * IR3_SRC_UNSIGNED ~ unsigned LHS (i.e. OpUDot and OpUDotAccSat).
-       */
-      if (alu->op == nir_op_udot_4x8_uadd ||
-          alu->op == nir_op_udot_4x8_uadd_sat) {
-         dst[0]->cat3.signedness = IR3_SRC_UNSIGNED;
-      } else {
-         dst[0]->cat3.signedness = IR3_SRC_MIXED;
-      }
+      if (info->src1_signed)
+         dst[0]->srcs[0]->flags |= IR3_REG_SIGNED;
 
-      /* This is actually the RHS signedness attribute.
-       * IR3_SRC_PACKED_HIGH ~ signed RHS (i.e. OpSDot and OpSDotAccSat).
-       */
-      if (alu->op == nir_op_sdot_4x8_iadd ||
-          alu->op == nir_op_sdot_4x8_iadd_sat) {
-         dst[0]->cat3.packed = IR3_SRC_PACKED_HIGH;
-      } else {
-         dst[0]->cat3.packed = IR3_SRC_PACKED_LOW;
-      }
+      if (info->src2_signed)
+         dst[0]->srcs[1]->flags |= IR3_REG_SIGNED;
 
-      if (alu->op == nir_op_udot_4x8_uadd_sat ||
-          alu->op == nir_op_sdot_4x8_iadd_sat ||
-          alu->op == nir_op_sudot_4x8_iadd_sat) {
+      if (info->sat)
          dst[0]->flags |= IR3_INSTR_SAT;
-      }
+
       return;
    }
+
+   assert(!info->src2_signed);
 
    struct ir3_instruction *accumulator = NULL;
    if (alu->op == nir_op_udot_4x8_uadd_sat) {
@@ -477,12 +489,8 @@ emit_alu_dot_4x8_as_dp4acc(struct ir3_context *ctx, nir_alu_instr *alu,
 
    dst[0] = ir3_DP4ACC(&ctx->build, src[0], 0, src[1], 0, accumulator, 0);
 
-   if (alu->op == nir_op_udot_4x8_uadd ||
-       alu->op == nir_op_udot_4x8_uadd_sat) {
-      dst[0]->cat3.signedness = IR3_SRC_UNSIGNED;
-   } else {
-      dst[0]->cat3.signedness = IR3_SRC_MIXED;
-   }
+   if (info->src1_signed)
+      dst[0]->srcs[0]->flags |= IR3_REG_SIGNED;
 
    /* For some reason (sat) doesn't work in unsigned case so
     * we have to emulate it.
@@ -490,7 +498,7 @@ emit_alu_dot_4x8_as_dp4acc(struct ir3_context *ctx, nir_alu_instr *alu,
    if (alu->op == nir_op_udot_4x8_uadd_sat) {
       dst[0] = ir3_ADD_U(&ctx->build, dst[0], 0, src[2], 0);
       dst[0]->flags |= IR3_INSTR_SAT;
-   } else if (alu->op == nir_op_sudot_4x8_iadd_sat) {
+   } else if (info->sat) {
       dst[0]->flags |= IR3_INSTR_SAT;
    }
 }
@@ -500,29 +508,25 @@ emit_alu_dot_4x8_as_dp2acc(struct ir3_context *ctx, nir_alu_instr *alu,
                            struct ir3_instruction **dst,
                            struct ir3_instruction **src)
 {
-   int signedness;
-   if (alu->op == nir_op_udot_4x8_uadd ||
-       alu->op == nir_op_udot_4x8_uadd_sat) {
-      signedness = IR3_SRC_UNSIGNED;
-   } else {
-      signedness = IR3_SRC_MIXED;
-   }
+   const struct dpacc_info *info = get_dpacc_info(ctx, alu->op);
+
+   assert(!info->src2_signed);
 
    struct ir3_instruction *accumulator = NULL;
-   if (alu->op == nir_op_udot_4x8_uadd_sat ||
-       alu->op == nir_op_sudot_4x8_iadd_sat) {
+   if (info->sat) {
       accumulator = create_immed(&ctx->build, 0);
    } else {
       accumulator = src[2];
    }
 
    dst[0] = ir3_DP2ACC(&ctx->build, src[0], 0, src[1], 0, accumulator, 0);
-   dst[0]->cat3.packed = IR3_SRC_PACKED_LOW;
-   dst[0]->cat3.signedness = signedness;
+   if (info->src1_signed)
+      dst[0]->srcs[0]->flags |= IR3_REG_SIGNED;
 
    dst[0] = ir3_DP2ACC(&ctx->build, src[0], 0, src[1], 0, dst[0], 0);
-   dst[0]->cat3.packed = IR3_SRC_PACKED_HIGH;
-   dst[0]->cat3.signedness = signedness;
+   if (info->src1_signed)
+      dst[0]->srcs[0]->flags |= IR3_REG_SIGNED;
+   dst[0]->srcs[1]->flags |= IR3_REG_HI;
 
    if (alu->op == nir_op_udot_4x8_uadd_sat) {
       dst[0] = ir3_ADD_U(&ctx->build, dst[0], 0, src[2], 0);
@@ -748,6 +752,9 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
          dst = ir3_MAD_F32_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
       }
       break;
+   case nir_op_bffmad_mixed_ir3:
+      dst = ir3_MAD32_BF16_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
+      break;
    case nir_op_flt:
       dst = ir3_CMPS_F_rpt(b, dst_sz, src[0], 0, src[1], 0);
       set_cat2_condition(dst.rpts, dst_sz, IR3_COND_LT);
@@ -848,7 +855,7 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
    case nir_op_umul_16x16:
       dst = ir3_MULL_U_rpt(b, dst_sz, src[0], 0, src[1], 0);
       break;
-   case nir_op_imadsh_mix16:
+   case nir_op_imadsh_mix16_ir3:
       if (use_shared) {
          struct ir3_instruction_rpt sixteen =
             create_immed_shared_rpt(b, dst_sz, 16, true);
@@ -1074,14 +1081,15 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
       break;
    }
    case nir_op_ufind_msb_rev:
+   case nir_op_uclz:
+      /* NIR will have lowered to one or the other of these opcodes based on the
+       * GPU generation's behavior for CLZ_B(0).
+       */
+      assert((ctx->compiler->gen == 3) == (alu->op == nir_op_uclz));
       dst = ir3_CLZ_B_rpt(b, dst_sz, src[0], 0);
       break;
    case nir_op_ifind_msb_rev:
       dst = ir3_CLZ_S_rpt(b, dst_sz, src[0], 0);
-      break;
-   case nir_op_find_lsb:
-      dst = ir3_BFREV_B_rpt(b, dst_sz, src[0], 0);
-      dst = ir3_CLZ_B_rpt(b, dst_sz, dst, 0);
       break;
    case nir_op_bitfield_reverse:
       dst = ir3_BFREV_B_rpt(b, dst_sz, src[0], 0);

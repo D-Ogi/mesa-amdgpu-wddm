@@ -1009,6 +1009,12 @@ intrinsic("load_vulkan_descriptor", src_comp=[-1], dest_comp=0,
 # BC-250 SAFE_FAST diagnostic output address, supplied only for opt-in builds.
 intrinsic("load_ngg_safe_stats_buf_va_amd", dest_comp=1, bit_sizes=[64], flags=[CAN_ELIMINATE])
 #
+# The _etna variants take a 32-bit base address and a 32-bit byte offset.
+# atomic_swap_etna takes the data in X and the compare value in Y of one
+# vec2, and returns the old value in X of a vec4. With a vec4 result the
+# destination always starts at X. HALTI5 cores pick the two source lanes by
+# the lanes of the destination.
+#
 # Note on vector atomics:
 # These work per component, not on the whole vector at once. Each component
 # is atomic by itself. This means other threads might see some components
@@ -1025,6 +1031,7 @@ intrinsic("global_atomic_agx",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS
 intrinsic("global_atomic_nv",  src_comp=[1, 1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_pan",  src_comp=[1, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_pco",  src_comp=[3], dest_comp=0, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
+intrinsic("atomic_etna",  src_comp=[1, 1, 1], dest_comp=1, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
 
 intrinsic("deref_atomic_swap",  src_comp=[-1, 0, 0], dest_comp=0, indices=[ACCESS, ATOMIC_OP])
 intrinsic("ssbo_atomic_swap",  src_comp=[-1, 1, 0, 0], dest_comp=0, indices=[ACCESS, ATOMIC_OP, OFFSET_SHIFT])
@@ -1038,6 +1045,7 @@ intrinsic("global_atomic_swap_agx",  src_comp=[1, 0, 0, 1], dest_comp=0, indices
 intrinsic("global_atomic_swap_nv",  src_comp=[1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_swap_pan",  src_comp=[1, 0, 0], dest_comp=0, indices=[ACCESS, BASE, ATOMIC_OP])
 intrinsic("global_atomic_swap_pco",  src_comp=[4], dest_comp=0, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
+intrinsic("atomic_swap_etna",  src_comp=[1, 1, 2], dest_comp=4, indices=[ACCESS, ATOMIC_OP], bit_sizes=[32])
 
 def system_value(name, dest_comp, indices=[], bit_sizes=[32], can_reorder=True):
     flags = [CAN_ELIMINATE, CAN_REORDER] if can_reorder else [CAN_ELIMINATE]
@@ -1728,12 +1736,26 @@ store("shared_ir3", [1], [BASE, ALIGN_MUL, ALIGN_OFFSET])
 # src[] = { offset }.
 load("shared_ir3", [1], [BASE, ALIGN_MUL, ALIGN_OFFSET], [CAN_ELIMINATE])
 
-# Etnaviv-specific load/glboal intrinsics. They take a 32-bit base address and
-# a 32-bit offset, which doesn't need to be an immediate.
-# src[] = { value, address, 32-bit offset }.
-store("global_etna", [1, 1], [WRITE_MASK, ACCESS, ALIGN_MUL, ALIGN_OFFSET])
-# src[] = { address, 32-bit offset }.
-load("global_etna", [1, 1], [ACCESS, ALIGN_MUL, ALIGN_OFFSET], [CAN_ELIMINATE])
+# Etnaviv-specific load/store of global memory.
+#
+# The accessed address is address + (offset << OFFSET_SHIFT).
+#
+# load_constant_etna reads read-only memory.
+#
+# src[] = { address, offset }.
+#
+# DEST_TYPE is the type and size of the memory access. With float|16 the
+# memory unit converts f16 to f32, so the load reads 16 bits from memory
+# and writes a 32-bit f32 to the destination.
+load("etna",          [1, 1], [ACCESS, OFFSET_SHIFT, DEST_TYPE], [CAN_ELIMINATE])
+load("constant_etna", [1, 1], [ACCESS, OFFSET_SHIFT, DEST_TYPE], [CAN_ELIMINATE, CAN_REORDER])
+# src[] = { value, address, offset }.
+#
+# SRC_TYPE is the type and size of the memory access. With float|16 the
+# memory unit converts f32 to f16, so the store reads a 32-bit f32 value
+# and writes 16 bits to memory. ROUNDING_MODE=rtz makes this conversion
+# round toward zero.
+store("etna",        [1, 1], [ACCESS, OFFSET_SHIFT, SRC_TYPE, ROUNDING_MODE])
 
 # IR3-specific bindless handle specifier. Similar to vulkan_resource_index, but
 # without the binding because the hardware expects a single flattened index
@@ -2589,6 +2611,13 @@ intrinsic("load_fb_layers_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
 # V3D-specific intrinsic to load W coordinate from the fragment shader payload
 intrinsic("load_fep_w_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# V3D-specific intrinsic to load the address of a UBO, which the driver
+# provides in a uniform. The buffer index is the one that load_ubo takes and
+# it must be constant by the time the backend compiles the shader.
+# src[] = { buffer_index }
+intrinsic("load_ubo_address_v3d", src_comp=[1], dest_comp=1, bit_sizes=[32],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Active invocation index within the subgroup.
 # Equivalent to popcount(ballot(true) & ((1 << subgroup_invocation) - 1))
 intrinsic("load_active_subgroup_invocation_agx", dest_comp=1, flags=[CAN_ELIMINATE])
@@ -3316,6 +3345,25 @@ intrinsic("load_point_coord_maybe_flipped", dest_comp=2, bit_sizes=[32], src_com
 intrinsic("load_texture_size_etna", src_comp=[1], dest_comp=3,
           flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# Takes a sampler # and returns the unclamped float border depth.
+intrinsic("load_sampler_border_depth_etna", src_comp=[1], dest_comp=1,
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Etnaviv image descriptor.
+#
+# Takes an image binding and returns the hardware descriptor as a vec4 of
+# 32-bit values: base address, stride, (height << 16) | width and format.
+# Passes use it as the handle of the bindless image intrinsics without
+# knowing where the descriptors are kept. The etnaviv compute backend
+# replaces it with a load of its own uniforms.
+intrinsic("load_bindless_texture_descriptor_etna", src_comp=[1], dest_comp=4,
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Load the system value BASE (enum ctn_sv). For values that exist once per
+# image, BINDING selects the image.
+intrinsic("load_sysval_etna", dest_comp=0, src_comp=[], bit_sizes=[32],
+          indices=[BASE, BINDING], flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Zink specific intrinsics
 
 # src[] = { field }.
@@ -3403,6 +3451,8 @@ system_value("face_ccw_pco", 1, bit_sizes=[32])
 system_value("front_face_op_pco", 1, bit_sizes=[32])
 
 system_value("fs_meta_pco", 1, bit_sizes=[32])
+
+system_value("depth_clamp_range_pco", 2, bit_sizes=[32])
 
 intrinsic("flush_tile_buffer_pco", src_comp=[1, 1], indices=[BASE, RANGE])
 

@@ -524,10 +524,14 @@ dump_cmdstream(void)
 
    printf("got rb_base=%" PRIx64 "\n", rb_base);
 
-   options.ibs[1].base = regval64("CP_IB1_BASE");
+   /* The highest bit of addresses seems to enable privileged fetches, e.g.
+    * from the preemption record.
+    */
+   const uint64_t mask = ~(1ull << 63);
+   options.ibs[1].base = regval64("CP_IB1_BASE") & mask;
    if (have_rem_info())
       options.ibs[1].rem = regval("CP_IB1_REM_SIZE");
-   options.ibs[2].base = regval64("CP_IB2_BASE");
+   options.ibs[2].base = regval64("CP_IB2_BASE") & mask;
    if (have_rem_info())
       options.ibs[2].rem = regval("CP_IB2_REM_SIZE");
    uint32_t rb_rptr = regval("CP_RB_RPTR");
@@ -697,7 +701,7 @@ decode_bos(void)
          add_buffer(iova, size, buf);
 
          if (size <= SNAPSHOT_MAX_GPU_OBJECT) {
-            snapshot_gpu_object(iova, size, buf);
+            snapshot_gpu_object(SNAPSHOT_GPU_OBJECT_GENERIC, iova, size, buf);
          } else {
             mesa_logw_once("note: BO %016" PRIx64 " (%u bytes) too large for "
                            "snapshot, not included as a GPU object\n",
@@ -867,7 +871,7 @@ dump_scratch_control_regs(uint32_t *regs)
     * is doubled to 0x100-0x1ff, and on a7xx gen3 this is shuffled to
     * 0x400-0x4ff to make space for expanded shared regs.
     */
-   uint32_t scratch_size = is_a7xx() ? 0x100 : 0x80;
+   uint32_t scratch_size = !is_a6xx() ? 0x100 : 0x80;
    uint32_t scratch_base = has_a7xx_gen3_control_regs() ? 0x400 : 0x100;
 
    for (uint32_t i = 0; i < scratch_size; i++) {
@@ -878,8 +882,10 @@ dump_scratch_control_regs(uint32_t *regs)
    }
 }
 
+static uint64_t preempt_base_aqe0;
+
 static void
-dump_control_regs(uint32_t *regs)
+dump_control_regs(uint32_t *regs, const char *pipe)
 {
    if (!rnn_control)
       return;
@@ -889,13 +895,18 @@ dump_control_regs(uint32_t *regs)
    for (uint32_t i = 0; i < 0x400; i++) {
       if (regacc_push(&r, i, regs[i])) {
          printf("\t%08"PRIx64"\t", r.value);
+         if (strcmp(pipe, "PIPE_AQE0") == 0) {
+            const char *name = rnn_regname(rnn_control, r.regbase, false);
+            if (name && strcmp(name, "AQE0_PREEMPT_BASE") == 0)
+               preempt_base_aqe0 = r.value;
+         }
          dump_register(&r);
       }
    }
 }
 
 static void
-dump_cp_ucode_dbg(uint32_t *dbg)
+dump_cp_ucode_dbg(uint32_t *dbg, const char *pipe)
 {
    /* Notes on the data:
     * There seems to be a section every 4096 DWORD's. The sections aren't
@@ -936,7 +947,7 @@ dump_cp_ucode_dbg(uint32_t *dbg)
       /* TODO check if this exists prior to a750 */
       case 7:
          printf("\tSQE control regs:\n");
-         dump_control_regs(dbg);
+         dump_control_regs(dbg, pipe);
          break;
       }
    }
@@ -961,6 +972,19 @@ const static struct {
    {"CP_MEMPOOL", "CP_MEM_POOL_DBG"},
    {"CP_BV_MEMPOOL", "CP_BV_MEM_POOL_DBG"},
 };
+
+static uint32_t aqe_stack_base[2];
+static uint32_t aqe_sp[2];
+
+static void
+set_aqe_regs(const uint32_t *buf, int index)
+{
+    /* By convention: $17 contains the stack base, $1a contains the
+     * stack pointer (and is disassembled as $sp).
+     */
+    aqe_stack_base[index] = buf[0x17];
+    aqe_sp[index] = buf[0x1a];
+}
 
 static void
 decode_indexed_registers(void)
@@ -995,12 +1019,26 @@ decode_indexed_registers(void)
                      !strcmp(name, "CP_DRAW_STATE") ||
                      !strcmp(name, "CP_ROQ_DBG") || 0;
 
-         if (!strcmp(name, "CP_SQE_STAT") || !strcmp(name, "CP_BV_SQE_STAT"))
+         if (!strcmp(name, "CP_SQE_STAT") || !strcmp(name, "CP_BV_SQE_STAT") ||
+             !strcmp(name, "CP_AQE_STAT_0") || !strcmp(name, "CP_AQE_STAT_1"))
             dump_cp_sqe_stat(buf);
 
-         if (!strcmp(name, "CP_SQE_UCODE_DBG") ||
-             !strcmp(name, "CP_BV_SQE_UCODE_DBG"))
-            dump_cp_ucode_dbg(buf);
+         if (!strcmp(name, "CP_AQE_STAT_0")) {
+            set_aqe_regs(buf, 0);
+         }
+
+         if (!strcmp(name, "CP_AQE_STAT_1")) {
+            set_aqe_regs(buf, 1);
+         }
+
+         if (!strcmp(name, "CP_SQE_UCODE_DBG"))
+            dump_cp_ucode_dbg(buf, "PIPE_BR");
+         if (!strcmp(name, "CP_BV_SQE_UCODE_DBG"))
+            dump_cp_ucode_dbg(buf, "PIPE_BV");
+         if (!strcmp(name, "CP_AQE_UCODE_DBG_0"))
+            dump_cp_ucode_dbg(buf, "PIPE_AQE0");
+         if (!strcmp(name, "CP_AQE_UCODE_DBG_1"))
+            dump_cp_ucode_dbg(buf, "PIPE_AQE1");
 
          if (!strcmp(name, "CP_MEM_POOL_DBG"))
             dump_cp_mem_pool(buf, sizedwords, false);
@@ -1097,6 +1135,71 @@ decode_shader_blocks(void)
 
    free(type);
    free(pipe);
+}
+
+static void
+decode_aqe(void)
+{
+   /* Try to dump AQE stack. To recover the high 32 bits, which are stored
+    * implicitly in LOAD_STORE_HI, assume that all preemption records have the
+    * same high 32 bits and use the last one.
+    */
+   if (aqe_sp[0] != 0) {
+      uint32_t aqe0_hi = (preempt_base_aqe0 >> 32) & ~(1u << 31);
+      uint64_t aqe0_stack_iova = ((uint64_t)aqe0_hi << 32) | aqe_sp[0];
+      void *aqe0_stack = hostptr(aqe0_stack_iova);
+      if (aqe0_stack) {
+         printf("   AQE0 stack:\n");
+         dump_hex_ascii(aqe0_stack, aqe_stack_base[0] + 0x4000 - aqe_sp[0], 1);
+      }
+   }
+
+   /* Try to dump the contents of the AQE ringbuffer, which should be in one
+    * of the preemption records. Check if it's AQE by seeing if the high
+    * privilege bit is set.
+    */
+   uint64_t ib1_base = regval64("CP_IB1_BASE");
+   if (ib1_base & (1ull << 63)) {
+      const uint64_t mask = ~(1ull << 63);
+      ib1_base &= mask;
+      uint32_t dwords = regval("CP_IB1_INIT_SIZE");
+      uint32_t *ib1 = hostptr(ib1_base);
+      if (ib1) {
+         printf("   AQE0 ringbuffer:\n");
+
+         /* Reset register state so we aren't seeing values from
+          * decode_registers();
+          */
+         reset_regs();
+
+         handle_prefetch(NULL, dwords);
+         dump_commands(ib1, dwords, 1);
+      }
+   }
+}
+
+static void
+decode_preemption_records(void)
+{
+   uint64_t iova;
+   uint32_t size;
+
+   foreach_line_in_section (line) {
+      if (startswith(line, "    iova:")) {
+         parseline(line, "    iova: %" PRIx64, &iova);
+      } else if (startswith(line, "    size:")) {
+         parseline(line, "    size: %u", &size);
+      } else if (startswith(line, "    data: !!ascii85 |")) {
+         void *buf = popline_ascii85(size / 4);
+
+         snapshot_gpu_object(SNAPSHOT_GPU_OBJECT_GLOBAL, iova, size, buf);
+         add_buffer(iova, size, buf);
+
+         continue;
+      }
+
+      printf("%s", line);
+   }
 }
 
 /*
@@ -1200,11 +1303,17 @@ decode_snapshot_indexed_regs_v2(const struct snapshot_indexed_regs_v2 *hdr, uint
                !strcmp(name, "CP_DRAW_STATE_DATA_PIPE") ||
                !strcmp(name, "CP_ROQ_DBG_DATA_PIPE") || 0;
 
-   if (!strcmp(name, "CP_SQE_STAT_DATA_PIPE"))
+   if (!strcmp(name, "CP_SQE_STAT_DATA_PIPE")) {
       dump_cp_sqe_stat(buf);
+      if (!strcmp(pipe, "PIPE_AQE0"))
+         set_aqe_regs(buf, 0);
+
+      if (!strcmp(pipe, "PIPE_AQE1"))
+         set_aqe_regs(buf, 1);
+   }
 
    if (!strcmp(name, "CP_SQE_UCODE_DBG_DATA_PIPE"))
-      dump_cp_ucode_dbg(buf);
+      dump_cp_ucode_dbg(buf, pipe);
 
 // TODO
 //   if (!strcmp(name, "CP_SLICE_MEM_POOL_DBG_DATA_PIPE"))
@@ -1313,6 +1422,10 @@ decode_snapshot_gpu_object_v2(const struct snapshot_gpu_object_v2 *hdr, uint32_t
    printf("      type: %s\n", name);
    printf("      iova: 0x%016" PRIx64 "\n", hdr->gpuaddr);
    printf("      size: 0x%016" PRIx64 "\n", hdr->size);
+
+   void *buf = malloc(hdr->size * sizeof(uint32_t));
+   memcpy(buf, mem, hdr->size * sizeof(uint32_t));
+   add_buffer(hdr->gpuaddr, hdr->size * sizeof(uint32_t), buf);
 
    if (verbose)
       dump_hex_ascii(mem, mem_len, 1);
@@ -1645,6 +1758,8 @@ decode(void)
          decode_clusters();
       } else if (startswith(line, "debugbus:")) {
          decode_debugbus();
+      } else if (startswith(line, "preempt-records:")) {
+         decode_preemption_records();
       }
    }
 }
@@ -1653,6 +1768,8 @@ static void
 decode_finalize(void)
 {
    snapshot_linux.ptbase = ptbase;
+
+   decode_aqe();
 
    /* Dump cmdstream at the end after we know we've decoded all sections that might
     * contain reg vals needed for locating the cmdstream:
@@ -1676,6 +1793,9 @@ usage(void)
            "Options:\n"
            "\t-a, --allregs   - show all registers (including ones not written since\n"
            "\t                  previous draw) at each draw\n"
+           "\t--bindless[=N]  - also dump bindless descriptors with unknown usage,\n"
+           "\t                  at most N non-empty descriptors per set if given\n"
+           "\t--bindless-all[=N] - same, but dump them as every possible type\n"
            "\t-c, --color     - use colors\n"
            "\t-f, --file=FILE - read input from specified file (rather than stdin)\n"
            "\t-h, --help      - this usage message\n"
@@ -1691,9 +1811,16 @@ usage(void)
    exit(2);
 }
 
+enum {
+   OPT_BINDLESS = 0x100,
+   OPT_BINDLESS_ALL,
+};
+
 /* clang-format off */
 static const struct option opts[] = {
       { .name = "allregs", .has_arg = 0, NULL, 'a' },
+      { .name = "bindless",.has_arg = 2, NULL, OPT_BINDLESS },
+      { .name = "bindless-all",.has_arg = 2, NULL, OPT_BINDLESS_ALL },
       { .name = "color",   .has_arg = 0, NULL, 'c' },
       { .name = "file",    .has_arg = 1, NULL, 'f' },
       { .name = "help",    .has_arg = 0, NULL, 'h' },
@@ -1734,6 +1861,12 @@ main(int argc, char **argv)
       switch (c) {
       case 'a':
          options.allregs = true;
+         break;
+      case OPT_BINDLESS:
+      case OPT_BINDLESS_ALL:
+         options.dump_bindless = 1;
+         options.dump_all_bindless = c == OPT_BINDLESS_ALL;
+         options.bindless_limit = optarg ? atoi(optarg) : 0;
          break;
       case 'c':
          options.color = true;

@@ -1217,6 +1217,10 @@ uint32_t ac_compute_num_tess_patches(const struct ac_compiler_info *info, uint32
 uint32_t ac_apply_cu_en(uint32_t value, uint32_t clear_mask, unsigned value_shift,
                         const struct radeon_info *info)
 {
+   /* Do nothing for GFX13+ since the AMD_CU_MASK env var is not needed. */
+   if (info->gfx_level >= GFX13)
+      return value;
+
    /* Register field position and mask. */
    uint32_t cu_en_mask = ~clear_mask;
    unsigned cu_en_shift = ffs(cu_en_mask) - 1;
@@ -1312,9 +1316,11 @@ union ac_hw_cache_flags ac_get_hw_cache_flags(enum amd_gfx_level gfx_level,
 
       if (access & ACCESS_NON_TEMPORAL) {
          if (type == ac_access_type_load) {
-            result.gfx12.temporal_hint = gfx12_load_non_temporal;
+            result.gfx12.temporal_hint = gfx_level >= GFX13 ? gfx12_load_regular_temporal
+                                                            : gfx12_load_non_temporal;
          } else if (is_store) {
-            result.gfx12.temporal_hint = gfx12_store_non_temporal;
+            result.gfx12.temporal_hint = gfx_level >= GFX13 ? gfx12_store_regular_temporal
+                                                            : gfx12_store_non_temporal;
          } else {
             result.gfx12.temporal_hint = gfx12_atomic_non_temporal;
          }

@@ -63,6 +63,10 @@ etna_alu_to_scalar_filter_cb(const nir_instr *instr, const void *data)
    case nir_op_fsqrt:
    case nir_op_fcos:
    case nir_op_fsin:
+   case nir_op_fcos_pi_etna:
+   case nir_op_fsin_pi_etna:
+   case nir_op_fcos_half_pi_etna:
+   case nir_op_fsin_half_pi_etna:
    case nir_op_fdiv:
    case nir_op_imul:
    case nir_op_imul_high:
@@ -247,6 +251,7 @@ src_swizzle(hw_src src, unsigned swizzle)
 #define TEXSCALE(x, i) CONST_VAL(ETNA_UNIFORM_TEXRECT_SCALE_X + (i), x)
 #define TEXSIZE(x, i) CONST_VAL(ETNA_UNIFORM_TEXTURE_WIDTH + (i), x)
 #define SAMPLERLOD(x, i) CONST_VAL(ETNA_UNIFORM_SAMPLER_LOD_MIN + (i), x)
+#define SAMPLER_BORDER_DEPTH(x) CONST_VAL(ETNA_UNIFORM_SAMPLER_BORDER_DEPTH, x)
 
 static int
 const_add(uint64_t *c, uint64_t value)
@@ -1192,6 +1197,9 @@ emit_shader(struct etna_compile *c, unsigned *num_temps, unsigned *num_consts)
                for (unsigned i = 0; i < intr->def.num_components; i++)
                   value[i] = TEXSIZE(sampler, i);
             } break;
+            case nir_intrinsic_load_sampler_border_depth_etna:
+               value[0] = SAMPLER_BORDER_DEPTH(nir_src_as_int(intr->src[0]));
+               break;
             case nir_intrinsic_load_sampler_lod_parameters: {
                int sampler = nir_src_as_int(intr->src[0]);
 
@@ -1476,6 +1484,10 @@ compile_shader(struct etna_shader_variant *v, bool spill_constants)
    NIR_PASS(_, s, nir_lower_alu_width, alu_width_cb, NULL);
 
    NIR_PASS(_, s, nir_lower_alu_to_scalar, etna_alu_to_scalar_filter_cb, c->info);
+
+   if (etna_core_has_feature(c->info, ETNA_FEATURE_HAS_SQRT_TRIG))
+      NIR_PASS(_, s, etna_nir_lower_sin_cos, c->info);
+
    if (c->info->halti >= 2) {
       nir_lower_idiv_options idiv_options = {
          .allow_fp16 = true,
@@ -1528,7 +1540,8 @@ compile_shader(struct etna_shader_variant *v, bool spill_constants)
 
    NIR_PASS(_, s, etna_nir_lower_bitfield_insert);
    NIR_PASS(_, s, nir_lower_bool_to_int32);
-   NIR_PASS(_, s, etna_lower_alu, etna_core_has_feature(c->info, ETNA_FEATURE_HAS_FAST_TRANSCENDENTALS));
+   if (etna_core_has_feature(c->info, ETNA_FEATURE_HAS_FAST_TRANSCENDENTALS))
+      NIR_PASS(_, s, etna_lower_alu);
 
    if (spill_constants)
       NIR_PASS(_, s, etna_nir_spill_constants);

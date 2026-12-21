@@ -2469,10 +2469,16 @@ lower_bit_size_callback(const nir_instr *instr, void *data)
       case nir_intrinsic_shuffle_down:
       case nir_intrinsic_shuffle_up_intel:
       case nir_intrinsic_shuffle_down_intel:
+         if (intrin->src[0].ssa->bit_size == 8)
+            return 16;
+         return 0;
+
       case nir_intrinsic_quad_broadcast:
       case nir_intrinsic_quad_swap_horizontal:
       case nir_intrinsic_quad_swap_vertical:
       case nir_intrinsic_quad_swap_diagonal:
+         if (intrin->src[0].ssa->bit_size == 1)
+            return 32;
          if (intrin->src[0].ssa->bit_size == 8)
             return 16;
          return 0;
@@ -2821,10 +2827,9 @@ brw_preprocess_nir(const struct brw_compiler *compiler, nir_shader *nir,
        */
       .lower_read_first_invocation = jay,
 
-      /* TODO: jay supports quad broadcast and should(?) do swaphorizontal */
-      .lower_quad = jay,
       .lower_quad_vote = jay,
       .lower_vote_bool_eq = jay,
+      .lower_coarse_derivs = jay,
    };
    OPT(nir_lower_subgroups, &subgroups_options);
 
@@ -3843,6 +3848,12 @@ brw_postprocess_nir_opts(brw_pass_tracker *pt)
    }
 
    OPT(brw_nir_tag_speculative_access);
+
+   /* Reassociate relatively late, but make sure we clean up after. */
+   if (jay) {
+      OPT(nir_opt_reassociate,
+          nir_reassociate_scalar_math | nir_reassociate_cse_heuristic);
+   }
 
    brw_nir_optimize(pt, true);
 

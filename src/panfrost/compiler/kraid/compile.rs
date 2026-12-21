@@ -26,7 +26,6 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         lower_isign: true,
         lower_find_lsb: true,
         lower_ifind_msb: true,
-        lower_fdph: true,
         lower_fsqrt: true,
 
         lower_fsign: true,
@@ -36,6 +35,13 @@ fn nir_opts(arch: u8, merge_wg: bool) -> nir_shader_compiler_options {
         lower_bitfield_extract8: true,
         lower_bitfield_extract16: true,
         has_bitfield_select: true,
+        has_uclz: true,
+
+        has_rotate8: true,
+        has_rotate16: true,
+        // In v11 32-bit shift/lops are on the CVT, we're better off with the
+        // lowered version instead of using the SFU.
+        has_rotate32: arch <= 10,
 
         lower_pack_64_4x16: true,
         lower_pack_half_2x16: true,
@@ -260,7 +266,7 @@ fn encode_no_psiz_variant(
 }
 
 fn print_disassembly(bin: &[u32], arch: u8) {
-    use crate::decode::{Args, disassemble};
+    use kraid_decode_rs::decode::{Args, disassemble};
 
     let mut lock = std::io::stderr().lock();
     let args = Args {

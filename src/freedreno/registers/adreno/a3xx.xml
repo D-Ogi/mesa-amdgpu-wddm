@@ -1145,16 +1145,28 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 		<reg32 offset="0" name="SIZE" type="uint"/>
 		<reg32 offset="1" name="OFFSET" type="uint"/>
 	</array>
-	<reg32 offset="0x2211" name="HLSQ_CL_CONTROL_0_REG"/>
-	<reg32 offset="0x2212" name="HLSQ_CL_CONTROL_1_REG"/>
-	<reg32 offset="0x2214" name="HLSQ_CL_KERNEL_CONST_REG"/>
+	<reg32 offset="0x2211" name="HLSQ_CL_CONTROL_0_REG">
+		<bitfield name="WGIDCONSTID" low="0" high="11" type="uint"/>
+		<bitfield name="KERNELDIMCONSTID" low="12" high="23" type="uint"/>
+		<bitfield name="LOCALIDREGID" low="24" high="31" type="a3xx_regid"/>
+	</reg32>
+	<reg32 offset="0x2212" name="HLSQ_CL_CONTROL_1_REG">
+		<bitfield name="BASEIDCONSTID" low="0" high="11" type="uint"/>
+		<bitfield name="WORKGROUPSIZECONSTID" low="12" high="23" type="uint"/>
+	</reg32>
+	<reg32 offset="0x2214" name="HLSQ_CL_KERNEL_CONST_REG">
+		<bitfield name="BASEIDCONSTID" low="0" high="11" type="uint"/>
+		<bitfield name="NUMWGCONSTID" low="12" high="23" type="uint"/>
+	</reg32>
 	<array offset="0x2215" name="HLSQ_CL_KERNEL_GROUP" stride="1" length="3">
 		<doc>indexed by dimension, global_size / local_size</doc>
 		<reg32 offset="0" name="RATIO" type="uint"/>
 	</array>
 	<reg32 offset="0x2216" name="HLSQ_CL_KERNEL_GROUP_Y_REG" type="uint"/>
 	<reg32 offset="0x2217" name="HLSQ_CL_KERNEL_GROUP_Z_REG" type="uint"/>
-	<reg32 offset="0x221a" name="HLSQ_CL_WG_OFFSET_REG"/>
+	<reg32 offset="0x221a" name="HLSQ_CL_WG_OFFSET_REG">
+		<bitfield name="BASEIDCONSTID" low="0" high="11" type="uint"/>
+	</reg32>
 
 	<!-- VFD registers -->
 	<reg32 offset="0x2240" name="VFD_CONTROL_0">
@@ -1640,8 +1652,17 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 	<reg32 offset="0x0ec9" name="SP_PERFCOUNTER5_SELECT" type="a3xx_sp_perfcounter_select"/>
 	<reg32 offset="0x0eca" name="SP_PERFCOUNTER6_SELECT" type="a3xx_sp_perfcounter_select"/>
 	<reg32 offset="0x0ecb" name="SP_PERFCOUNTER7_SELECT" type="a3xx_sp_perfcounter_select"/>
-	<reg32 offset="0x0ee0" name="UNKNOWN_0EE0">
-		<doc>seems to be always set to 0x00000003</doc>
+	<reg32 offset="0x0ee0" name="SP_MODE_CONTROL">
+		<doc>seems to be always be set</doc>
+		<bitfield name="UNK0" pos="0" type="boolean"/>
+		<!--
+		When set, half register integer loads from the constant file
+		load the 32-bit value (so hc10.y loads the same value as c10.y)
+		and convert it to 16 bits with saturation, signed for signed ops
+		and unsigned for unsigned/bitwise ops (measured on a306).  When
+		unset, hcN.c is the packed 16-bit half of c(N/2), low half first.
+		-->
+		<bitfield name="CONSTANT_DEMOTION_ENABLE" pos="1" type="boolean"/>
 	</reg32>
 	<reg32 offset="0x0f03" name="UNKNOWN_0F03">
 		<doc>seems to be always set to 0x00000001</doc>

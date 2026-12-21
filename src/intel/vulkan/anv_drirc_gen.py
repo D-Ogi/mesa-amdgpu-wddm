@@ -136,6 +136,9 @@ def declare_options(android_version):
         B("anv_enable_push_pointer_promotion", False,
           "Promote 64bit pointers in push constants to pushed buffers (3DSTATE_CONSTANT*)",
           c_name="enable_push_pointer_promotion"),
+        B("anv_scale_uncompressed_to_bc_copy_offset", False,
+          "Enable scaling of uncompressed to BC copy offset",
+          c_name="scale_uncompressed_to_bc_copy_offset"),
 
         # Workaround command emission
         B("anv_barrier_post_untyped_clear_shader", False,
@@ -204,6 +207,9 @@ def declare_options(android_version):
           4096, 1024, 128 * 1024,
           "Binding table block allocation size (3DSTATE_BINDING_TABLE_POOL_ALLOC)",
           c_name="bt_block_size"),
+        B("anv_ignore_implicit_dgc_access_mask", False,
+          "Do not consider COMMAND_PREPROCESS_WRITE_BIT_EXT access flags implicitly",
+          c_name="ignore_implicit_dgc_access_mask"),
         B("anv_promote_cbv_to_push_buffers", False,
           "Promote CBV 64bit pointers in push constant data to push buffers",
           c_name="promote_cbv_push_buffer"),
@@ -263,7 +269,7 @@ def declare_options(android_version):
         B("anv_dynamic_stack_id_control", False,
           "Enable Xe3 dynamic StackID control for ray tracing dispatches",
           c_name="dynamic_stack_id_control"),
-        E("anv_rt_dispatch_timeout", 512, 64, 4096,
+        E("anv_rt_dispatch_timeout", 128, 64, 4096,
           [EV(64,    "64 clocks"),
            EV(128,   "128 clocks"),
            EV(192,   "192 clocks"),

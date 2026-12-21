@@ -154,17 +154,26 @@ enum radv_meta_htile_preserve_flags {
    /* Implied when the stencil aspect bit is not set. */
    RADV_HTILE_PRESERVE_STENCIL_COMPRESSION = BITFIELD_BIT(2),
 
-   /* PRESERVE_VRS is never implied. */
-   RADV_HTILE_PRESERVE_VRS = BITFIELD_BIT(3),
-
-   RADV_HTILE_PRESERVE_ALL = BITFIELD_MASK(4),
+   /* Whether the Z range of cleared tiles should not be changed by HTILE RMW clears.
+    * If HTILE is TC-compatible, expanding the Z range of cleared tiles can flip the clear value
+    * between 0 and 1, as described in ac_descriptors.h.
+    */
+   RADV_HTILE_PRESERVE_HIZ_OF_CLEARED_TILES = BITFIELD_BIT(3),
 
    /* Whether ZRANGE_PRECISION can be dynamic. If not set, it's assumed that ZRANGE_PRECISION == 1.
     * It only affects images where radv_image_has_tc_compat_zrange_metadata is true.
     * Only allowed to be passed to radv_clear_htile_rmw_to_uncompressed.
     */
-   RADV_HTILE_DYNAMIC_ZRANGE_PRECISION = BITFIELD_BIT(31),
+   RADV_HTILE_DYNAMIC_ZRANGE_PRECISION = BITFIELD_BIT(15),
 };
+
+static inline bool
+radv_meta_decompress_needs_htile_clear(const struct radv_device *device, const struct radv_image *image,
+                                       VkImageAspectFlags aspects, bool use_draw_based_decompression)
+{
+   return (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ||
+          (!use_draw_based_decompression && !radv_image_decompress_htile_on_image_stores(device, image));
+}
 
 VkResult radv_device_init_meta(struct radv_device *device);
 void radv_device_finish_meta(struct radv_device *device);
@@ -357,6 +366,7 @@ struct radv_meta_cs_blit_info {
    VkResolveModeFlagBits resolve_mode;
    VkResolveModeFlagBits stencil_resolve_mode;
 
+   bool is_attachment_clear;
    bool linear_filter;
 
    /* True for vkCmdCopyImage2 (exact copy, not scaled blit, clear, or resolve). */
@@ -364,6 +374,15 @@ struct radv_meta_cs_blit_info {
 
    /* If false, DCC decompression and disablement won't be done if DCC formats are incompatible. */
    bool check_dcc_format_compatibility;
+
+   /* If the destination has DCC, HTILE, or CMASK planes, this indicates whether multiple invocations of
+    * radv_meta_cs_blit_execute should always choose the same codepath (compute or draws) for the same
+    * combination of image attributes, level, and image layout of the destination image. This is required
+    * to prevent mutually non-coherent metadata access and corruption that would happen if both draws and
+    * compute executed in parallel and wrote the same metadata. If both depth and stencil are present, both
+    * must take the same codepath.
+    */
+   bool dst_needs_metadata_consistent_codepath;
 
    unsigned num_regions;
    const struct radv_meta_cs_blit_region *regions;
@@ -465,6 +484,8 @@ uint32_t radv_clear_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *i
 uint32_t radv_clear_htile_rmw(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *image,
                               const VkImageSubresourceRange *range, uint32_t value,
                               enum radv_meta_htile_preserve_flags flags);
+bool radv_htile_clear_needs_rmw(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *image,
+                                const VkImageSubresourceRange *range, enum radv_meta_htile_preserve_flags flags);
 uint32_t radv_clear_htile_rmw_to_uncompressed(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *image,
                                               const VkImageSubresourceRange *range,
                                               enum radv_meta_htile_preserve_flags preserve);

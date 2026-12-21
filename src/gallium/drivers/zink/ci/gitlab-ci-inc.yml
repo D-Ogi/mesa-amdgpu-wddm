@@ -232,6 +232,16 @@
     - !reference [.zink-common-manual-rules, rules]
     - !reference [.rusticl-manual-rules, rules]
 
+.zink-imagination-manual-rules:
+  stage: layered-backends-nightly
+  extends: .no-auto-retry
+  rules:
+    - !reference [.enforce-hw-jobs-zink-rules, rules]
+    - !reference [.enforce-hw-jobs-imagination-rules, rules]
+    - !reference [.test, rules]
+    - !reference [.imagination-manual-rules, rules]
+    - !reference [.zink-common-manual-rules, rules]
+
 .zink-test:
   variables:
     MESA_LOADER_DRIVER_OVERRIDE: "zink"
@@ -320,12 +330,19 @@
 
 .zink-nvk-test-valve:
   extends:
-    - .ci-tron-x86_64-test-gl-manual
+    - .ci-tron-x86_64-test-gl
     - .nvk-vkcts
     - .test-piglit
     - .zink-test
   variables:
+    DRIVER_NAME: zink-nvk
     DEQP_SUITE: zink-nvk
+
+.zink-nvk-test-valve-full:
+  extends:
+    - .zink-nvk-test-valve
+  variables:
+    DEQP_SUITE: zink-nvk-full
 
 .tu-zink-test-valve:
   extends:
@@ -354,7 +371,7 @@
 .radv-zink-test-valve-asan:
   extends:
     - .ci-tron-test-amdgpu
-    - .ci-tron-x86_64-test-gl-asan-manual
+    - .ci-tron-x86_64-test-gl-asan-manual-only
     - .zink-test
     - .test-piglit
     - .ci-tron-test-radv

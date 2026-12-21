@@ -857,6 +857,7 @@ a7xx_gen2 = GPUProps(
         has_resbase = True,
         has_fsr_attachment_tile_mode = True,
         has_subpass_fence = True,
+        has_mad32_bf16 = True,
 
         QCTDD08049535 = True,
         QCTDD08901551 = True,
@@ -896,6 +897,7 @@ a7xx_gen3 = GPUProps(
         has_fsr_attachment_tile_mode = True,
         has_subpass_fence = True,
         subpass_fence_cleans_resolve = True,
+        has_mad32_bf16 = True,
 
         QCTDD08901551 = False,
         QCTDD10497382 = True,
@@ -1434,6 +1436,7 @@ a8xx_base = GPUProps(
         reg_size_vec4 = 96,
         supports_double_threadsize = False,
         has_dual_wave_dispatch = True,
+        has_fs_wave_pair_mode = True,
         round_robin_errata = False,
         max_texel_buffer_range_elements = (1 << 29) - 1,
         max_storage_buffer_range_bytes = (1 << 31) - 1,
@@ -1540,6 +1543,8 @@ add_gpus([
     ], A6xxGPUInfo(
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_sm, GPUProps(
+            # No RT support
+            has_ray_intersection = False,
             # This is possibly also needed for a830 (and all of a8xx),
             # move to a8xx_base if confirmed needed for a830.
             has_fs_tex_prefetch = False,
@@ -1584,7 +1589,8 @@ add_gpus([
         GPUId(chip_id=0x44050100, name="Adreno (TM) 831"), # KGSL
     ], A6xxGPUInfo(
         CHIP.A8XX,
-        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_lg],
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_lg,
+         GPUProps(QCTDD11454083 = True)],
         gmem_size = 12 * 1024 * 1024,
         num_ccu = 6,
         num_slices = 3,
@@ -1619,6 +1625,8 @@ add_gpus([
         cs_shared_mem_size = 32 * 1024,
         wave_granularity = 2,
         fibers_per_sp = 64 * 2 * 32,
+        max_waves = 32,
+        max_wg_waves = 16,
         raw_magic_regs = a8xx_base_raw_magic_regs,
     ))
 
@@ -1639,6 +1647,8 @@ add_gpus([
         cs_shared_mem_size = 32 * 1024,
         wave_granularity = 2,
         fibers_per_sp = 64 * 2 * 32,
+        max_waves = 32,
+        max_wg_waves = 16,
         raw_magic_regs = a8xx_base_raw_magic_regs,
     ))
 
@@ -1660,6 +1670,8 @@ add_gpus([
         cs_shared_mem_size = 32 * 1024,
         wave_granularity = 2,
         fibers_per_sp = 64 * 2 * 32,
+        max_waves = 32,
+        max_wg_waves = 16,
         raw_magic_regs = a8xx_base_raw_magic_regs,
     ))
 

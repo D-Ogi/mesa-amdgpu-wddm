@@ -36,6 +36,7 @@
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "draw/draw_context.h"
+#include "gallivm/lp_bld_debug.h"
 #include "gallivm/lp_bld_type.h"
 #include "gallivm/lp_bld_nir.h"
 #include "gallivm/lp_bld_init.h"
@@ -488,7 +489,6 @@ static const struct nir_shader_compiler_options gallivm_nir_options = {
    .lower_bitfield_extract8 = true,
    .lower_bitfield_extract16 = true,
    .lower_bitfield_extract = true,
-   .lower_fdph = true,
    .float_mul_add16 = nir_float_muladd_support_keep_weak_ffma,
    .float_mul_add32 = nir_float_muladd_support_keep_weak_ffma,
    .float_mul_add64 = nir_float_muladd_support_keep_weak_ffma,
@@ -914,6 +914,8 @@ lp_disk_cache_create(struct llvmpipe_screen *screen)
 #endif
 
    _mesa_blake3_update(&ctx, &gallivm_perf, sizeof(gallivm_perf));
+   _mesa_blake3_update(&ctx, &lp_elliptical_aniso,
+                       sizeof(lp_elliptical_aniso));
    update_cache_blake3_cpu(&ctx);
    _mesa_blake3_update(&ctx, &lp_native_vector_width, sizeof(lp_native_vector_width));
    _mesa_blake3_final(&ctx, blake3);
@@ -1101,7 +1103,7 @@ llvmpipe_create_screen(struct sw_winsys *winsys)
       screen->base.nir_options[i] = &gallivm_nir_options;
 
 #if defined(HAVE_LIBDRM) && defined(HAVE_LINUX_UDMABUF_H)
-   screen->udmabuf_fd = open("/dev/udmabuf", O_RDWR);
+   screen->udmabuf_fd = open("/dev/udmabuf", O_RDONLY | O_CLOEXEC);
    llvmpipe_init_screen_fence_funcs(&screen->base);
 #endif
 

@@ -908,10 +908,11 @@ vk_wddm2_fence_wait(struct radv_wddm2_winsys *ws, struct vk_wddm2_fence *fence)
    const uint64_t total_ns = MAX2(radv_wddm2_fence_wait_total_ns, slice_ns);
    bool lost = false;
    for (;;) {
-      result = vk_async_event_wait(async_event, MIN2(slice_ns, total_ns - waited_ns));
+      const uint64_t step_ns = MIN2(slice_ns, total_ns - waited_ns);
+      result = vk_async_event_wait(async_event, os_time_get_absolute_timeout(step_ns));
       if (result != VK_TIMEOUT)
          break;
-      waited_ns += MIN2(slice_ns, total_ns - waited_ns);
+      waited_ns += step_ns;
       observed = p_atomic_read(fence->value_map);
       if (!bc250_host_fence_valid(&ws->host, observed, "winsys fence wait: slice", fence->handle) ||
           observed == UINT64_MAX ||

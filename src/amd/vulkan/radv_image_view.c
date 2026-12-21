@@ -130,7 +130,7 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
                              uint32_t *state, uint32_t *fmask_state, const struct ac_surf_nbc_view *nbc_view,
                              const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
                              bool gfx6_bc_1d_workaround, bool subsampled_rgb_border, bool upgraded_depth,
-                             bool center_sample_locations)
+                             bool center_sample_locations, bool gfx103_mall_non_temporal)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const bool create_2d_view_of_3d =
@@ -238,6 +238,7 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
             .uav3d = array_pitch,
             .upgraded_depth = upgraded_depth,
             .center_sample_locations = center_sample_locations && !is_storage_image && image->vk.samples > 1,
+            .gfx103_mall_non_temporal = gfx103_mall_non_temporal,
          },
       .dcc_enabled = radv_dcc_enabled(image, first_level),
       .tc_compat_htile_enabled = radv_tc_compat_htile_enabled(image, first_level),
@@ -267,6 +268,7 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
             .num_storage_samples = image->vk.samples,
             .tc_compat_cmask = !fmask_as_storage_image && radv_image_is_tc_compat_cmask(image),
             .fmask_as_integer = fmask_as_storage_image,
+            .gfx103_mall_non_temporal = gfx103_mall_non_temporal,
          };
 
          ac_build_fmask_descriptor(pdev->info.gfx_level, &ac_state, &fmask_state[0]);
@@ -294,7 +296,7 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
                                 bool enable_compression, unsigned plane_id, unsigned descriptor_plane_id,
                                 const VkImageViewSlicedCreateInfoEXT *sliced_3d, bool fmask_as_storage_image,
                                 bool gfx6_bc_1d_workaround, bool subsampled_rgb_border, bool unorm_depth_clamp,
-                                bool center_sample_locations)
+                                bool center_sample_locations, bool gfx103_mall_non_temporal)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_image *image = iview->image;
@@ -390,7 +392,7 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
                                 iview->vk.min_lod, descriptor->plane_descriptors[descriptor_plane_id],
                                 descriptor_plane_id || is_storage_image ? NULL : descriptor->fmask_descriptor,
                                 &iview->nbc_view, sliced_3d, fmask_as_storage_image, gfx6_bc_1d_workaround,
-                                subsampled_rgb_border, upgraded_depth, center_sample_locs);
+                                subsampled_rgb_border, upgraded_depth, center_sample_locs, gfx103_mall_non_temporal);
 
    if (fmask_as_storage_image)
       return; /* the FMASK descriptor is complete now */
@@ -420,7 +422,8 @@ radv_image_view_make_descriptor(struct radv_image_view *iview, struct radv_devic
  * Determine if the given image view can be fast cleared.
  */
 static bool
-radv_image_view_can_fast_clear(const struct radv_device *device, const struct radv_image_view *iview)
+radv_image_view_can_fast_clear(const struct radv_device *device, const struct radv_image_view *iview,
+                               bool is_attachment)
 {
    struct radv_image *image;
 
@@ -429,7 +432,7 @@ radv_image_view_can_fast_clear(const struct radv_device *device, const struct ra
    image = iview->image;
 
    /* Only fast clear if the image itself can be fast cleared. */
-   if (!radv_image_can_fast_clear(device, image))
+   if (is_attachment ? !image->support_attachment_fast_clear : !image->support_image_fast_clear)
       return false;
 
    /* Only fast clear if all layers are bound when comp-to-single isn't supported. */
@@ -728,7 +731,8 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
       }
    }
 
-   iview->support_fast_clear = radv_image_view_can_fast_clear(device, iview);
+   iview->support_image_fast_clear = radv_image_view_can_fast_clear(device, iview, false);
+   iview->support_attachment_fast_clear = radv_image_view_can_fast_clear(device, iview, true);
    iview->disable_dcc_mrt = extra_create_info ? extra_create_info->disable_dcc_mrt : false;
    iview->disable_tc_compat_cmask_mrt = extra_create_info ? extra_create_info->disable_tc_compat_cmask_mrt : false;
 
@@ -738,15 +742,18 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
    bool enable_compression = extra_create_info ? extra_create_info->enable_compression : false;
    bool fmask_as_storage_image = extra_create_info ? extra_create_info->fmask_as_storage_image : false;
    bool gfx6_bc_1d_workaround = extra_create_info ? extra_create_info->gfx6_bc_1d_workaround : false;
+   bool gfx103_mall_non_temporal = extra_create_info ? extra_create_info->gfx103_mall_non_temporal : false;
 
    for (unsigned i = 0; i < plane_count; ++i) {
       VkFormat format = vk_format_get_plane_format(iview->vk.view_format, i);
       radv_image_view_make_descriptor(iview, device, format, &pCreateInfo->components, false, disable_compression,
                                       enable_compression, iview->plane_id + i, i, NULL, false, false,
-                                      subsampled_rgb_border, unorm_depth_clamp, center_sample_locations);
+                                      subsampled_rgb_border, unorm_depth_clamp, center_sample_locations,
+                                      gfx103_mall_non_temporal);
       radv_image_view_make_descriptor(iview, device, format, &pCreateInfo->components, true, disable_compression,
                                       enable_compression, iview->plane_id + i, i, sliced_3d, fmask_as_storage_image,
-                                      gfx6_bc_1d_workaround, subsampled_rgb_border, false, false);
+                                      gfx6_bc_1d_workaround, subsampled_rgb_border, false, false,
+                                      gfx103_mall_non_temporal);
    }
 
    if (iview->vk.usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR)

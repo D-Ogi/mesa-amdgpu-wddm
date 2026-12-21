@@ -1580,17 +1580,6 @@ Some require glsl version 1.30 (UIF/SWITCH/CASE/DEFAULT/ENDSWITCH).
       pc = pop()
 
 
-.. opcode:: CONT - Continue
-
-   Unconditionally moves the point of execution to the instruction after the
-   last BGNLOOP. The instruction must appear within a BGNLOOP/ENDLOOP.
-
-.. note::
-
-   Support for CONT is determined by a special capability bit,
-   ``TGSI_CONT_SUPPORTED``. See :ref:`Screen` for more information.
-
-
 .. opcode:: BGNLOOP - Begin a Loop
 
    Start a loop. Must have a matching ENDLOOP.

@@ -34,6 +34,7 @@
 #if defined(GLX_USE_APPLEGL)
 
 #include <stdbool.h>
+#include <string.h>
 
 #include "glxclient.h"
 #include "glxextensions.h"
@@ -127,7 +128,7 @@ applegl_swap_buffers(Display *dpy, GLXDrawable drawable)
 
    if (gc != &dummyContext &&
        apple_glx_is_current_drawable(dpy, gc->driContext, drawable))
-      apple_glx_swap_buffers(gc->driContext);
+      apple_glx_swap_buffers(dpy, gc->driContext);
    else
       __glXSendError(dpy, GLXBadCurrentWindow, 0, X_GLXSwapBuffers, false);
 }
@@ -269,11 +270,20 @@ applegl_create_context(struct glx_screen *psc,
    return gc;
 }
 
+static char *
+applegl_get_driver_name(struct glx_screen *psc)
+{
+   (void) psc;
+
+   return strdup("applegl");
+}
+
 static const struct glx_screen_vtable applegl_screen_vtable = {
    .create_context         = applegl_create_context,
    .create_context_attribs = applegl_create_context_attribs,
    .query_renderer_integer = NULL,
    .query_renderer_string  = NULL,
+   .get_driver_name        = applegl_get_driver_name,
 };
 
 static GLXPbuffer
@@ -282,7 +292,10 @@ applegl_create_pbuffer(Display *dpy, GLXFBConfig config, const int *attrib_list)
    int i, width = 0, height = 0, errorcode;
    GLXPbuffer result;
 
-   for (i = 0; attrib_list[i]; ++i) {
+   if (config == NULL)
+      return None;
+
+   for (i = 0; attrib_list && attrib_list[i]; ++i) {
       switch (attrib_list[i]) {
       case GLX_PBUFFER_WIDTH:
          width = attrib_list[i + 1];
@@ -530,6 +543,25 @@ static const struct glx_drawable_vtable applegl_drawable_vtable = {
    .destroy_glx_pixmap = applegl_destroy_glx_pixmap,
 };
 
+/* CGL does not support texture-from-pixmap, transparent pixels, or optimal
+ * pbuffer sizes. Reset any server-reported values to their
+ * glx_config_create_list() defaults.
+ */
+static void
+applegl_clear_unsupported_attribs(struct glx_config *configs)
+{
+   for (struct glx_config *c = configs; c; c = c->next) {
+      c->transparentPixel = GLX_NONE;
+      c->bindToTextureRgb = GLX_DONT_CARE;
+      c->bindToTextureRgba = GLX_DONT_CARE;
+      c->bindToMipmapTexture = GLX_DONT_CARE;
+      c->bindToTextureTargets = GLX_DONT_CARE;
+      c->yInverted = GLX_DONT_CARE;
+      c->optimalPbufferWidth = 0;
+      c->optimalPbufferHeight = 0;
+   }
+}
+
 struct glx_screen *
 applegl_create_screen(int screen, struct glx_display * priv)
 {
@@ -540,6 +572,8 @@ applegl_create_screen(int screen, struct glx_display * priv)
       return NULL;
 
    glx_screen_init(psc, screen, priv);
+   applegl_clear_unsupported_attribs(psc->configs);
+   applegl_clear_unsupported_attribs(psc->visuals);
    psc->vtable = &applegl_screen_vtable;
    psc->drawable_vtable = &applegl_drawable_vtable;
 
@@ -550,6 +584,11 @@ applegl_create_screen(int screen, struct glx_display * priv)
    __glXForceEnableExtension(psc, "GLX_SGI_swap_control");
    __glXForceEnableExtension(psc, "GLX_MESA_swap_control");
    __glXForceEnableExtension(psc, "GLX_EXT_swap_control");
+
+   /* All rendering goes through CGL in the client.  An indirect context would go to the X server, which does not know
+    * client-side drawables such as GLX pixmaps.
+    */
+   psc->force_direct_context = true;
 
    priv->driver = GLX_DRIVER_APPLEGL;
 

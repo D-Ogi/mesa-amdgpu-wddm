@@ -1153,6 +1153,7 @@ lower_input_attachment(nir_builder *b, nir_tex_instr *tex,
    /* Record which input attachments are used for tracking feedback loops */
    if (dynamic_renderpass)
       shader->fs.dynamic_input_attachments_used |= (1u << (idx / 2));
+   shader->fs.reads_input_attachments = true;
 
    BITSET_SET_RANGE_INSIDE_WORD(b->shader->info.textures_used, idx, (idx + offset_range * 2) - 2);
 
@@ -2708,6 +2709,9 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
          .sysval_regs_count = sysval_regs,
          .defer_wave_alloc_dis = true,
          .evict_buf_mode = 1,
+         .wave_pair_mode = cs->device->physical_device->info->props.has_fs_wave_pair_mode
+                              ? A8XX_WAVE_PAIR_ENABLE
+                              : A8XX_WAVE_PAIR_DISABLE,
       ));
    }
 

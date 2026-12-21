@@ -10,24 +10,46 @@ import torch
 from executorch.exir.backend.utils import exir_ops
 
 from . import gallium
-from .dim_order_pass import delegates_layout_op, dim_order, is_data_layout_op
+from .conv1d_unsqueeze_pass import height_one_form, is_one_dimensional_convolution
+from .dim_order_pass import (
+    channels_last_order,
+    contiguous_order,
+    delegates_layout_op,
+    dim_order,
+    is_data_layout_op,
+    stored_channels_last,
+)
 from .fold_qdq_with_annotated_qparams_pass import QuantArgs
 
 supported_ops = {
     exir_ops.edge.aten.convolution.default: gallium.PIPE_ML_OPERATION_TYPE_CONVOLUTION,
     exir_ops.edge.aten.add.Tensor: gallium.PIPE_ML_OPERATION_TYPE_ADD,
+    exir_ops.edge.aten.mul.Tensor: gallium.PIPE_ML_OPERATION_TYPE_MUL,
+    exir_ops.edge.aten.sub.Tensor: gallium.PIPE_ML_OPERATION_TYPE_SUBTRACT,
     exir_ops.edge.aten.cat.default: gallium.PIPE_ML_OPERATION_TYPE_CONCATENATION,
     exir_ops.edge.aten.sigmoid.default: gallium.PIPE_ML_OPERATION_TYPE_LOGISTIC,
+    exir_ops.edge.aten.rsqrt.default: gallium.PIPE_ML_OPERATION_TYPE_RSQRT,
+    exir_ops.edge.aten.exp.default: gallium.PIPE_ML_OPERATION_TYPE_EXP,
     exir_ops.edge.aten.linear.default: gallium.PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED,
+    exir_ops.edge.aten.matmul.default: gallium.PIPE_ML_OPERATION_TYPE_BATCH_MATMUL,
     exir_ops.edge.aten.upsample_nearest2d.vec: gallium.PIPE_ML_OPERATION_TYPE_RESIZE,
     exir_ops.edge.aten.view_copy.default: gallium.PIPE_ML_OPERATION_TYPE_RESHAPE,
+    exir_ops.edge.aten.unsqueeze_copy.default: gallium.PIPE_ML_OPERATION_TYPE_RESHAPE,
     exir_ops.edge.aten.permute_copy.default: gallium.PIPE_ML_OPERATION_TYPE_RESHAPE,
+    exir_ops.edge.aten.repeat.default: gallium.PIPE_ML_OPERATION_TYPE_RESHAPE,
+    exir_ops.edge.dim_order_ops._to_dim_order_copy.default: gallium.PIPE_ML_OPERATION_TYPE_RESHAPE,
     exir_ops.edge.aten.max_pool2d_with_indices.default: gallium.PIPE_ML_OPERATION_TYPE_POOLING,
+    exir_ops.edge.aten.avg_pool2d.default: gallium.PIPE_ML_OPERATION_TYPE_POOLING,
+    exir_ops.edge.aten.slice_copy.Tensor: gallium.PIPE_ML_OPERATION_TYPE_STRIDED_SLICE,
+    exir_ops.edge.aten.split_with_sizes_copy.default: gallium.PIPE_ML_OPERATION_TYPE_SPLIT,
+    exir_ops.edge.aten.sum.dim_IntList: gallium.PIPE_ML_OPERATION_TYPE_SUM,
+    exir_ops.edge.aten.amax.default: gallium.PIPE_ML_OPERATION_TYPE_REDUCE_MAX,
+    exir_ops.edge.aten.reciprocal.default: gallium.PIPE_ML_OPERATION_TYPE_DIV,
+    exir_ops.edge.aten.log.default: gallium.PIPE_ML_OPERATION_TYPE_LOG,
 }
 
 POOLING_STRIDE_MAX = 3
 
-CHANNEL_DIM = 1
 SPATIAL_DIMS = (2, 3)
 
 # Activation ops that are fused into the preceding convolution or add.
@@ -80,12 +102,78 @@ ACTIVATION_ABSORBING_OPS = {
     gallium.PIPE_ML_OPERATION_TYPE_ADD,
 }
 
+BINARY_ELEMENTWISE_OPS = {
+    gallium.PIPE_ML_OPERATION_TYPE_ADD,
+    gallium.PIPE_ML_OPERATION_TYPE_MUL,
+    gallium.PIPE_ML_OPERATION_TYPE_SUBTRACT,
+}
+
+
+def reads_channels_last(node: torch.fx.Node) -> bool:
+    if node.target not in (exir_ops.edge.aten.convolution.default,
+                           exir_ops.edge.aten.max_pool2d_with_indices.default,
+                           exir_ops.edge.aten.avg_pool2d.default,
+                           exir_ops.edge.aten.upsample_nearest2d.vec,
+                           torch.ops.aten.conv2d.default,
+                           torch.ops.aten.max_pool2d.default,
+                           torch.ops.aten.avg_pool2d.default,
+                           torch.ops.aten.upsample_nearest2d.vec):
+        return False
+    input_val = node.args[0].meta.get('val')
+    return isinstance(input_val, torch.Tensor) and input_val.dim() == 4
+
+
+def reads_logical_order(node: torch.fx.Node) -> bool:
+    return (node.target in (exir_ops.edge.aten.view_copy.default,
+                            exir_ops.edge.aten.unsqueeze_copy.default) and
+            not delegates_layout_op(node))
+
+
+def is_dim_order_copy(node: torch.fx.Node) -> bool:
+    return node.target == exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+
+
+def logical_permutation(node: torch.fx.Node) -> tuple[int, ...]:
+    if is_dim_order_copy(node):
+        return tuple(range(node.meta['val'].dim()))
+    return tuple(node.args[1])
+
+
+def keeps_dtype(node: torch.fx.Node) -> bool:
+    return node.meta['val'].dtype == node.args[0].meta['val'].dtype
+
+
+def keeps_storage_bytes(node: torch.fx.Node) -> bool:
+    shape = node.meta['val'].shape
+    input_axes = [axis for axis in dim_order(node.args[0]) if shape[axis] != 1]
+    output_axes = [axis for axis in dim_order(node) if shape[axis] != 1]
+    return input_axes == output_axes
+
+
+def gallium_operation_type(node: torch.fx.Node) -> int:
+    if (node.target == exir_ops.edge.aten.permute_copy.default and
+            not delegates_layout_op(node)):
+        return gallium.PIPE_ML_OPERATION_TYPE_TRANSPOSE
+    if is_dim_order_copy(node) and not keeps_storage_bytes(node):
+        return gallium.PIPE_ML_OPERATION_TYPE_TRANSPOSE
+    return supported_ops[node.target]
+
+
+def takes_constant(node: torch.fx.Node, operand: int) -> bool:
+    if node.target not in supported_ops:
+        return False
+    operation_type = gallium_operation_type(node)
+    if operation_type == gallium.PIPE_ML_OPERATION_TYPE_BATCH_MATMUL:
+        return operand == 1
+    return (operation_type in BINARY_ELEMENTWISE_OPS or
+            operation_type == gallium.PIPE_ML_OPERATION_TYPE_CONCATENATION)
+
 
 def fused_activation(node: torch.fx.Node) -> torch.fx.Node | None:
     """Return the activation user absorbed by node's operation, if any."""
     if node.target not in supported_ops:
         return None
-    op_type = supported_ops[node.target]
+    op_type = gallium_operation_type(node)
     if op_type not in ACTIVATION_ABSORBING_OPS:
         return None
     users = list(node.users.keys())
@@ -387,20 +475,145 @@ def set_conv_activation_range(node: torch.fx.Node,
                                              zp + int(high / scale + 0.5))
 
 
+def fits_four_dims(node: torch.fx.Node) -> bool:
+    output = node.meta.get('val')
+    return isinstance(output, torch.Tensor) and output.dim() <= 4
+
+
+def broadcasts_in_storage_order(node: torch.fx.Node) -> bool:
+    if not fits_four_dims(node):
+        return False
+    output = node.meta['val']
+    for arg in node.args:
+        val = arg.meta.get('val') if isinstance(arg, torch.fx.Node) else None
+        if not isinstance(val, torch.Tensor) or val.dim() > 4:
+            return False
+        if (val.dim() != output.dim() and val.numel() != 1 and
+                stored_channels_last(node, reads_channels_last)):
+            return False
+    return True
+
+
 def keeps_last_axis_innermost(node: torch.fx.Node) -> bool:
     output = node.meta.get('val')
     return isinstance(output, torch.Tensor) and 0 < output.dim() < 4
 
 
+def multiplies_rank_4_batches(node: torch.fx.Node) -> bool:
+    return all(isinstance(n, torch.fx.Node) and
+               isinstance(n.meta.get('val'), torch.Tensor) and
+               n.meta['val'].dim() == 4
+               for n in (node, *node.args[:2]))
+
+
+def places_batches_on_height(node: torch.fx.Node) -> bool:
+    return all(dim_order(n) == contiguous_order(4)
+               for n in (node, *node.args[:2]))
+
+
+def stores_logical_order(node: torch.fx.Node) -> bool:
+    shape = node.meta['val'].shape
+    order = [axis for axis in dim_order(node) if shape[axis] != 1]
+    return order == sorted(order)
+
+
+def reshapes_logical_order(node: torch.fx.Node) -> bool:
+    return (fits_four_dims(node) and fits_four_dims(node.args[0]) and
+            stores_logical_order(node))
+
+
+def slice_step(node: torch.fx.Node) -> int:
+    return node.args[4] if len(node.args) > 4 else 1
+
+
+def slices_with_unit_step(node: torch.fx.Node) -> bool:
+    output = node.meta.get('val')
+    return (isinstance(output, torch.Tensor) and output.dim() in (3, 4) and
+            slice_step(node) == 1)
+
+
+def slice_start(node: torch.fx.Node) -> int:
+    dim = node.args[1] if len(node.args) > 1 else 0
+    extent = node.args[0].meta['val'].shape[dim]
+    start = node.args[2] if len(node.args) > 2 and node.args[2] is not None else 0
+    if start < 0:
+        start += extent
+    return min(max(start, 0), extent)
+
+
+def reduces_one_axis_keeping_it(node: torch.fx.Node) -> bool:
+    dims = node.args[1] if len(node.args) > 1 else None
+    keepdim = node.args[2] if len(node.args) > 2 else False
+    return (fits_four_dims(node) and isinstance(dims, (list, tuple)) and
+            len(dims) == 1 and keepdim)
+
+
+def sums_one_axis_keeping_it(node: torch.fx.Node) -> bool:
+    return (reduces_one_axis_keeping_it(node) and
+            node.kwargs.get('dtype') is None)
+
+
 def admitted_input_ranks(node: torch.fx.Node, operation_type: int,
                          rank: int) -> tuple[int, ...] | None:
+    if reads_logical_order(node):
+        return ((node.args[0].meta['val'].dim(),)
+                if reshapes_logical_order(node) else None)
+    if is_dim_order_copy(node) and not keeps_dtype(node):
+        return None
+    if operation_type == gallium.PIPE_ML_OPERATION_TYPE_TRANSPOSE:
+        return (rank,) if rank in (3, 4) else None
+    if is_dim_order_copy(node):
+        return (rank,)
     if is_data_layout_op(node):
         return (3, 4) if delegates_layout_op(node) else None
+    if operation_type in BINARY_ELEMENTWISE_OPS:
+        return (0, 1, 2, 3, 4) if broadcasts_in_storage_order(node) else None
+    if operation_type in (gallium.PIPE_ML_OPERATION_TYPE_LOGISTIC,
+                          gallium.PIPE_ML_OPERATION_TYPE_RSQRT,
+                          gallium.PIPE_ML_OPERATION_TYPE_EXP,
+                          gallium.PIPE_ML_OPERATION_TYPE_DIV,
+                          gallium.PIPE_ML_OPERATION_TYPE_LOG):
+        return (rank,) if fits_four_dims(node) else None
     if operation_type == gallium.PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED:
         return (rank,) if keeps_last_axis_innermost(node) else None
+    if operation_type == gallium.PIPE_ML_OPERATION_TYPE_STRIDED_SLICE:
+        return (rank,) if slices_with_unit_step(node) else None
+    if operation_type == gallium.PIPE_ML_OPERATION_TYPE_SPLIT:
+        return (rank,) if fits_four_dims(node.args[0]) else None
+    if operation_type == gallium.PIPE_ML_OPERATION_TYPE_SUM:
+        return (rank,) if sums_one_axis_keeping_it(node) else None
+    if operation_type == gallium.PIPE_ML_OPERATION_TYPE_REDUCE_MAX:
+        return (rank,) if reduces_one_axis_keeping_it(node) else None
+    if operation_type == gallium.PIPE_ML_OPERATION_TYPE_BATCH_MATMUL:
+        return ((4,) if multiplies_rank_4_batches(node) and
+                places_batches_on_height(node) else None)
     if rank != 4 or operation_type == gallium.PIPE_ML_OPERATION_TYPE_RESHAPE:
         return None
     return (4,)
+
+
+def operand_dim_order(node: torch.fx.Node,
+                      input_node: torch.fx.Node) -> tuple[int, ...]:
+    if reads_channels_last(node):
+        return channels_last_order()
+    return dim_order(input_node)
+
+
+def lines_up_with_output(node: torch.fx.Node, input_node: torch.fx.Node,
+                         output_node: torch.fx.Node) -> bool:
+    if input_node.meta['val'].dim() != output_node.meta['val'].dim():
+        return True
+    return operand_dim_order(node, input_node) == dim_order(output_node)
+
+
+def transpose_storage_perm(node: torch.fx.Node) -> tuple[int, ...]:
+    input_order = dim_order(node.args[0])
+    output_order = dim_order(node)
+    rank = len(output_order)
+    logical_perm = logical_permutation(node)
+    return (tuple(range(4 - rank)) +
+            tuple(4 - rank + input_order.index(logical_perm[axis])
+                  for axis in output_order))
 
 
 def is_2x_resize(node: torch.fx.Node) -> bool:
@@ -435,8 +648,8 @@ def _spatial_pair(value, default: tuple[int, int]) -> tuple[int, int]:
     return (value, value)
 
 
-def _max_pool_geometry(node: torch.fx.Node):
-    """Return max pooling's (kernel, stride, padding) as (height, width) pairs."""
+def _pooling_geometry(node: torch.fx.Node):
+    """Return pooling's (kernel, stride, padding) as (height, width) pairs."""
     kernel = _spatial_pair(node.args[1], (1, 1))
     stride = _spatial_pair(node.args[2] if len(node.args) > 2 else None, kernel)
     padding = _spatial_pair(node.args[3] if len(node.args) > 3 else None, (0, 0))
@@ -454,7 +667,7 @@ def max_pool_values(node: torch.fx.Node) -> torch.fx.Node | None:
     if node.target != exir_ops.edge.aten.max_pool2d_with_indices.default:
         return None
 
-    _, stride, _ = _max_pool_geometry(node)
+    _, stride, _ = _pooling_geometry(node)
     if not all(1 <= s <= POOLING_STRIDE_MAX for s in stride):
         return None
     if _spatial_pair(node.args[4] if len(node.args) > 4 else None, (1, 1)) != (1, 1):
@@ -471,11 +684,36 @@ def max_pool_values(node: torch.fx.Node) -> torch.fx.Node | None:
     return values
 
 
+def split_pieces(node: torch.fx.Node) -> list[torch.fx.Node] | None:
+    if node.target != exir_ops.edge.aten.split_with_sizes_copy.default:
+        return None
+
+    pieces = [None] * len(node.meta['val'])
+    for user in node.users:
+        if (user.target is not operator.getitem or
+                pieces[user.args[1]] is not None):
+            return None
+        pieces[user.args[1]] = user
+    return None if None in pieces else pieces
+
+
+def averages_without_padding(node: torch.fx.Node) -> bool:
+    _, _, padding = _pooling_geometry(node)
+    ceil_mode = len(node.args) > 4 and node.args[4]
+    count_include_pad = node.args[5] if len(node.args) > 5 else True
+    divisor_override = node.args[6] if len(node.args) > 6 else None
+    return (not ceil_mode and divisor_override is None and
+            (not count_include_pad or padding == (0, 0)))
+
+
 def fill_pooling(node: torch.fx.Node, output_node: torch.fx.Node,
                  poperation: gallium.pipe_ml_operation):
-    kernel, stride, padding = _max_pool_geometry(node)
+    kernel, stride, padding = _pooling_geometry(node)
 
-    poperation.pooling.type = gallium.PIPE_ML_POOLING_TYPE_MAX
+    if node.target == exir_ops.edge.aten.avg_pool2d.default:
+        poperation.pooling.type = gallium.PIPE_ML_POOLING_TYPE_AVG
+    else:
+        poperation.pooling.type = gallium.PIPE_ML_POOLING_TYPE_MAX
     poperation.pooling.filter_height = kernel[0]
     poperation.pooling.filter_width = kernel[1]
     poperation.pooling.stride_y = stride[0]
@@ -496,9 +734,72 @@ def fill_pooling(node: torch.fx.Node, output_node: torch.fx.Node,
     )
 
 
+def fill_strided_slice(node: torch.fx.Node,
+                       poperation: gallium.pipe_ml_operation,
+                       graph: GalliumGraph):
+    rank = node.meta['val'].dim()
+    dim = (node.args[1] if len(node.args) > 1 else 0) % rank
+    output = poperation.output_tensors[0].contents
+
+    begin = [0] * 4
+    begin[4 - rank + dim_order(node).index(dim)] = slice_start(node)
+    poperation.slice.begin[:] = begin
+    poperation.slice.end[:] = [b + d for b, d in zip(begin, output.dims)]
+    poperation.slice.strides[:] = [1] * 4
+
+    begin_tensor = torch.tensor(begin, dtype=torch.int32)
+    begin_ptensor = gallium.pipe_tensor()
+    fill_tensor(begin_tensor, begin_ptensor, graph, is_constant=True,
+                dim_order=(0,))
+    _set_tensor_data(graph, begin_ptensor, begin_tensor)
+
+    input_tensors = (ctypes.POINTER(gallium.pipe_tensor) * 2)(
+        poperation.input_tensors[0], ctypes.pointer(begin_ptensor))
+    poperation.input_count = 2
+    poperation.input_tensors = input_tensors
+
+
+def fill_split(node: torch.fx.Node, poperation: gallium.pipe_ml_operation):
+    rank = node.args[0].meta['val'].dim()
+    dim = (node.args[2] if len(node.args) > 2 else 0) % rank
+    poperation.split.axis = 4 - rank + dim_order(node.args[0]).index(dim)
+
+
+def reduced_axis_bit(node: torch.fx.Node) -> int:
+    rank = node.args[0].meta['val'].dim()
+    dim = node.args[1][0] % rank
+    return 1 << (4 - rank + dim_order(node.args[0]).index(dim))
+
+
+def fill_sum(node: torch.fx.Node, poperation: gallium.pipe_ml_operation):
+    poperation.sum.axes = reduced_axis_bit(node)
+
+
+def fill_reduce_max(node: torch.fx.Node,
+                    poperation: gallium.pipe_ml_operation):
+    poperation.reduce_max.axes = reduced_axis_bit(node)
+
+
+def fill_reciprocal(poperation: gallium.pipe_ml_operation,
+                    graph: GalliumGraph):
+    one = torch.tensor([1], dtype=torch.int8)
+    one_ptensor = gallium.pipe_tensor()
+    fill_tensor(one, one_ptensor, graph, IDENTITY_QPARAMS, is_constant=True,
+                dim_order=(0,))
+    _set_tensor_data(graph, one_ptensor, one)
+
+    input_tensors = (ctypes.POINTER(gallium.pipe_tensor) * 2)(
+        ctypes.pointer(one_ptensor), poperation.input_tensors[0])
+    poperation.input_count = 2
+    poperation.input_tensors = input_tensors
+
+
 def exir_to_operation(node: torch.fx.Node, graph: GalliumGraph) -> gallium.pipe_ml_operation | None:
     if node.target not in supported_ops:
         return None
+
+    if is_one_dimensional_convolution(node):
+        return exir_to_operation(height_one_form(node), graph)
 
     # Max pooling's tensor output is carried by a getitem, so that node — not
     # this one — holds the output shape and the quantisation parameters.
@@ -507,6 +808,13 @@ def exir_to_operation(node: torch.fx.Node, graph: GalliumGraph) -> gallium.pipe_
         output_node = max_pool_values(node)
         if output_node is None:
             return None
+
+    output_nodes = [output_node]
+    if node.target == exir_ops.edge.aten.split_with_sizes_copy.default:
+        output_nodes = split_pieces(node)
+        if output_nodes is None:
+            return None
+        output_node = output_nodes[0]
 
     # Qparams are populated by FoldAndAnnotateQParamsPass during preprocess().
     # During partitioning the pass hasn't run yet, so we fall back to identity
@@ -529,27 +837,34 @@ def exir_to_operation(node: torch.fx.Node, graph: GalliumGraph) -> gallium.pipe_
     rank = output_val.dim()
 
     operation = gallium.pipe_ml_operation()
-    operation.type = supported_ops[node.target]
+    operation.type = gallium_operation_type(node)
 
     input_ranks = admitted_input_ranks(node, operation.type, rank)
     if input_ranks is None:
+        return None
+
+    if (operation.type == gallium.PIPE_ML_OPERATION_TYPE_SUBTRACT and
+            node.kwargs.get("alpha", 1) != 1):
         return None
 
     if (operation.type == gallium.PIPE_ML_OPERATION_TYPE_RESIZE and
             not is_2x_resize(node)):
         return None
 
+    if (node.target == exir_ops.edge.aten.avg_pool2d.default and
+            not averages_without_padding(node)):
+        return None
+
     if operation.type == gallium.PIPE_ML_OPERATION_TYPE_CONCATENATION:
         if not isinstance(node.args[0], (list, tuple)):
             return None
         dim = (node.args[1] if len(node.args) > 1 else 0) % rank
-        if rank == 4 and dim != CHANNEL_DIM:
-            return None
         input_nodes = list(node.args[0])
         list_arg_qparams = input_qparams.get(0, IDENTITY_QPARAMS)
         input_qps = [list_arg_qparams] * len(input_nodes)
     else:
-        if operation.type == gallium.PIPE_ML_OPERATION_TYPE_ADD:
+        if (operation.type in BINARY_ELEMENTWISE_OPS or
+                operation.type == gallium.PIPE_ML_OPERATION_TYPE_BATCH_MATMUL):
             input_nodes = list(node.args[:2])
         else:
             input_nodes = [node.args[0]]
@@ -559,29 +874,40 @@ def exir_to_operation(node: torch.fx.Node, graph: GalliumGraph) -> gallium.pipe_
     operation.input_count = len(input_nodes)
     operation.input_tensors = (ctypes.POINTER(gallium.pipe_tensor) * operation.input_count)()
 
+    layout_op = is_data_layout_op(node) or is_dim_order_copy(node)
     for inp_idx, input_node in enumerate(input_nodes):
         if not isinstance(input_node, torch.fx.Node):
             return None
         input_tensor = input_node.meta['val']
         if input_tensor.dim() not in input_ranks:
             return None
+        if not layout_op and not all(lines_up_with_output(node, input_node, n)
+                                     for n in output_nodes):
+            return None
         input_qp = input_qps[inp_idx]
         _require_quant_args_dtype_in(input_qp, f"input{inp_idx}", (torch.qint8, torch.int8))
         operation.input_tensors[inp_idx] = ctypes.pointer(gallium.pipe_tensor())
         existing_idx = graph.node_to_tensor_idx.get(input_node)
-        fill_tensor(input_tensor, operation.input_tensors[inp_idx].contents, graph, input_qp, index=existing_idx, dim_order=dim_order(input_node))
+        is_constant = 'torx_data' in input_node.meta
+        fill_tensor(input_tensor, operation.input_tensors[inp_idx].contents, graph, input_qp, index=existing_idx, is_constant=is_constant, dim_order=operand_dim_order(node, input_node))
+        if is_constant:
+            contents = input_node.meta['torx_data'].permute(dim_order(input_node)).contiguous()
+            _set_tensor_data(graph, operation.input_tensors[inp_idx].contents, contents)
         if input_node not in graph.node_to_tensor_idx:
             graph.node_to_tensor_idx[input_node] = operation.input_tensors[inp_idx].contents.index
 
-    operation.output_count = 1
+    operation.output_count = len(output_nodes)
     operation.output_tensors = (ctypes.POINTER(gallium.pipe_tensor) * operation.output_count)()
 
-    output_tensor = output_val
     output_qp = output_qparams.get(0, IDENTITY_QPARAMS)
-    _require_quant_args_dtype_in(output_qp, "output", (torch.qint8, torch.int8))
-    operation.output_tensors[0] = ctypes.pointer(gallium.pipe_tensor())
-    fill_tensor(output_tensor, operation.output_tensors[0].contents, graph, output_qp, dim_order=dim_order(output_node))
-    graph.node_to_tensor_idx[output_node] = operation.output_tensors[0].contents.index
+    for out_idx, out_node in enumerate(output_nodes):
+        out_qp = output_qp
+        if out_node is not output_node:
+            out_qp = out_node.meta.get("output_qparams", {}).get(0, IDENTITY_QPARAMS)
+        _require_quant_args_dtype_in(out_qp, "output", (torch.qint8, torch.int8))
+        operation.output_tensors[out_idx] = ctypes.pointer(gallium.pipe_tensor())
+        fill_tensor(out_node.meta['val'], operation.output_tensors[out_idx].contents, graph, out_qp, dim_order=dim_order(out_node))
+        graph.node_to_tensor_idx[out_node] = operation.output_tensors[out_idx].contents.index
 
     if operation.type in (gallium.PIPE_ML_OPERATION_TYPE_CONVOLUTION,
                           gallium.PIPE_ML_OPERATION_TYPE_FULLY_CONNECTED):
@@ -615,8 +941,30 @@ def exir_to_operation(node: torch.fx.Node, graph: GalliumGraph) -> gallium.pipe_
         for i in range(4):
             operation.reshape.shape[i] = out.dims[i]
 
+    elif operation.type == gallium.PIPE_ML_OPERATION_TYPE_TRANSPOSE:
+        operation.transpose.perm[:] = transpose_storage_perm(node)
+
     elif operation.type == gallium.PIPE_ML_OPERATION_TYPE_POOLING:
         fill_pooling(node, output_node, operation)
+
+    elif operation.type == gallium.PIPE_ML_OPERATION_TYPE_BATCH_MATMUL:
+        operation.batch_matmul.adj_x = False
+        operation.batch_matmul.adj_y = False
+
+    elif operation.type == gallium.PIPE_ML_OPERATION_TYPE_STRIDED_SLICE:
+        fill_strided_slice(node, operation, graph)
+
+    elif operation.type == gallium.PIPE_ML_OPERATION_TYPE_SPLIT:
+        fill_split(node, operation)
+
+    elif operation.type == gallium.PIPE_ML_OPERATION_TYPE_SUM:
+        fill_sum(node, operation)
+
+    elif operation.type == gallium.PIPE_ML_OPERATION_TYPE_REDUCE_MAX:
+        fill_reduce_max(node, operation)
+
+    elif operation.type == gallium.PIPE_ML_OPERATION_TYPE_DIV:
+        fill_reciprocal(operation, graph)
 
     return operation
 
@@ -653,11 +1001,13 @@ def exir_to_gallium(nodes: list[torch.fx.Node]) -> GalliumGraph:
         if n.target is operator.getitem:
             producer = n.args[0]
             if (isinstance(producer, torch.fx.Node) and
-                    max_pool_values(producer) is n):
+                    (max_pool_values(producer) is n or
+                     n in (split_pieces(producer) or ()))):
                 continue
             raise RuntimeError(
                 f"Torx: '{n.name}' does not select the values output of a "
-                f"delegated max pooling and has no lowering")
+                f"delegated max pooling nor a piece of a delegated split and "
+                f"has no lowering")
         operation = exir_to_operation(n, graph)
         if operation is not None:
             if operation.type == gallium.PIPE_ML_OPERATION_TYPE_CONVOLUTION:
@@ -671,13 +1021,14 @@ def exir_to_gallium(nodes: list[torch.fx.Node]) -> GalliumGraph:
                 if operation.fcon.bias_tensor and not operation.fcon.bias_tensor.contents.data:
                     raise RuntimeError(f"Torx: fully connected '{n.name}' has no bias data")
             else:
-                args = [a for arg in n.args
-                        for a in (arg if isinstance(arg, (list, tuple)) else [arg])]
-                for arg in args:
-                    if isinstance(arg, torch.fx.Node) and 'torx_data' in arg.meta:
-                        raise RuntimeError(
-                            f"Torx: '{n.name}' reads constant tensor '{arg.name}', "
-                            f"which only convolutions support")
+                for operand, arg in enumerate(n.args):
+                    for a in (arg if isinstance(arg, (list, tuple)) else [arg]):
+                        if (isinstance(a, torch.fx.Node) and
+                                'torx_data' in a.meta and
+                                not takes_constant(n, operand)):
+                            raise RuntimeError(
+                                f"Torx: '{n.name}' reads constant tensor '{a.name}', "
+                                f"which its operation does not take")
             graph.operations.append(operation)
             # Alias a fused activation to the operation's output index so
             # subsequent consumers reuse the same tensor.

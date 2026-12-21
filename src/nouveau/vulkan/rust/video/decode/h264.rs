@@ -451,7 +451,7 @@ impl Decoder {
                     i32_to_bits(vk_ref_info.PicOrderCnt[0])
                 };
 
-            dpb_entry.FrameIdx = vk_ref_info.FrameNum.try_into().unwrap();
+            dpb_entry.FrameIdx = vk_ref_info.FrameNum.into();
 
             dpb_entry.set_is_long_term(
                 vk_ref_info.flags.used_for_long_term_reference(),
@@ -510,7 +510,7 @@ impl VideoDecoder for Decoder {
         _cmd: &mut nvk_cmd_buffer,
         begin_info: &ffi::VkVideoBeginCodingInfoKHR,
     ) {
-        self.remove_invalid_slots(&begin_info);
+        self.remove_invalid_slots(begin_info);
     }
 
     fn decode(
@@ -568,7 +568,7 @@ impl VideoDecoder for Decoder {
         // wedged decode hangs the engine forever. Matches the blob.
         nvh264.gptimer_timeout_value = 81000000;
 
-        nvh264.slice_count = h264_pic_info.sliceCount.into();
+        nvh264.slice_count = h264_pic_info.sliceCount;
         nvh264.stream_len = u32::try_from(frame_info.srcBufferRange).unwrap()
             + u32::try_from(std::mem::size_of_val(&EOS_ARRAY)).unwrap();
 
@@ -693,7 +693,7 @@ impl VideoDecoder for Decoder {
 
         self.set_reference_frames(
             &mut nvh264,
-            &frame_info,
+            frame_info,
             (&mut luma_base, &mut chroma_base),
         );
 

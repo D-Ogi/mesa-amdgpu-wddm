@@ -68,6 +68,7 @@ rra_QueuePresentKHR(VkQueue _queue, const VkPresentInfoKHR *pPresentInfo)
 
       struct radv_ray_history_header *header = device->rra_trace.ray_history_buffer.map;
       header->offset = sizeof(struct radv_ray_history_header);
+      header->wave_id = 0;
    }
 
    if (!device->rra_trace.copy_after_build)
@@ -252,7 +253,7 @@ handle_accel_struct_write(VkCommandBuffer commandBuffer, VkAccelerationStructure
    VK_FROM_HANDLE(vk_buffer, dst_buffer, data->buffer->buffer.buffer);
 
    if (!_mesa_set_search(cmd_buffer->accel_struct_buffers, data->buffer)) {
-      radv_radv_rra_accel_struct_buffer_ref(data->buffer);
+      radv_rra_accel_struct_buffer_ref(data->buffer);
       _mesa_set_add(cmd_buffer->accel_struct_buffers, data->buffer);
    }
 

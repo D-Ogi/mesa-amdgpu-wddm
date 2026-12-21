@@ -1,5 +1,5 @@
 /*
- * Copyright © 2021 Intel Corporation
+ * Copyright © 2026 Microsoft Corporation
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -35,7 +35,7 @@ typedef void *HANDLE;
 #endif
 
 VkResult vk_async_event_create(HANDLE *event_out);
-VkResult vk_async_event_wait(HANDLE event, uint64_t rel_timeout_ns);
+VkResult vk_async_event_wait(HANDLE event, uint64_t abs_timeout_ns);
 void vk_async_event_close(HANDLE event);
 
 #ifdef __cplusplus

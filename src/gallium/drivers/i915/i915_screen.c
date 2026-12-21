@@ -25,6 +25,7 @@
  *
  **************************************************************************/
 
+#include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "draw/draw_context.h"
 #include "util/format/u_format.h"
@@ -113,9 +114,9 @@ static const nir_shader_compiler_options i915_compiler_options = {
    .lower_extract_byte = true,
    .lower_extract_word = true,
    .lower_fdiv = true,
-   .lower_fdph = true,
    .lower_flrp32 = true,
    .lower_fmod = true,
+   .lower_fsqrt = true,
    .lower_sincos = true,
    .lower_uniforms_to_ubo = true,
    .force_indirect_unrolling = nir_var_all,
@@ -133,7 +134,6 @@ static const struct nir_shader_compiler_options gallivm_nir_options = {
    .lower_fsat = true,
    .lower_bitfield_insert = true,
    .lower_bitfield_extract = true,
-   .lower_fdph = true,
    .lower_fmod = true,
    .lower_hadd = true,
    .lower_uadd_sat = true,
@@ -488,6 +488,8 @@ i915_destroy_screen(struct pipe_screen *screen)
    if (is->iws)
       is->iws->destroy(is->iws);
 
+   glsl_type_singleton_decref();
+
    FREE(is);
 }
 
@@ -552,6 +554,8 @@ i915_screen_create(struct i915_winsys *iws)
 
    is->base.nir_options[MESA_SHADER_VERTEX] = &gallivm_nir_options;
    is->base.nir_options[MESA_SHADER_FRAGMENT] = &i915_compiler_options;
+
+   glsl_type_singleton_init_or_ref();
 
    i915_init_screen_resource_functions(is);
 

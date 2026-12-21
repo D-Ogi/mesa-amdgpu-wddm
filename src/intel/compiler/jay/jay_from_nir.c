@@ -108,20 +108,18 @@ struct nir_to_jay_state {
    const struct intel_device_info *devinfo;
 
    jay_builder bld;
-   jay_block *current_block, *after_block, *break_block, *exit_block;
+   jay_block *current_block, *after_block, *break_block;
 
    /* Current block weight, see jay_block::weight */
    float weight;
 
-   /* Reconvergence tracking for break and halt instructions */
+   /* Reconvergence tracking for break instructions */
    jay_block *converge_block;
    struct util_dynarray converge_blocks;
-   unsigned loop_converge_block;
 
    /* Bitset of defs optimized for ballots */
    BITSET_WORD *zero_inactive;
 
-   bool needs_final_halt;
    bool efficient_64bit;
 
    /* We cache ballot(true), ctz(ballot(true)), and 4*ctz(ballot(true)) within a
@@ -829,16 +827,6 @@ jay_emit_alu(struct nir_to_jay_state *nj, nir_alu_instr *alu)
               JAY_ROUND, nir_alu_src_as_uint(alu->src[1]));
       break;
 
-   case nir_op_extract_u16:
-      jay_CVT(b, JAY_TYPE_U | alu->def.bit_size, dst, src[0], JAY_TYPE_U16,
-              JAY_ROUND, nir_alu_src_as_uint(alu->src[1]));
-      break;
-
-   case nir_op_extract_i16:
-      jay_CVT(b, JAY_TYPE_S | alu->def.bit_size, dst, src[0], JAY_TYPE_S16,
-              JAY_ROUND, nir_alu_src_as_uint(alu->src[1]));
-      break;
-
    default:
       if (nir_op_is_vec(alu->op)) {
          for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
@@ -1078,32 +1066,15 @@ jay_emit_barrier(struct nir_to_jay_state *nj, nir_intrinsic_instr *intrin)
 }
 
 static void
-jay_emit_derivative(jay_builder *b,
-                    jay_def dst,
-                    nir_intrinsic_instr *intr,
-                    enum jay_quad_swizzle swz0,
-                    enum jay_quad_swizzle swz1)
+jay_emit_ddx_fine(jay_builder *b, jay_def dst, nir_intrinsic_instr *intr)
 {
    assert(intr->def.bit_size == 32 && "todo");
    jay_def val = nj_src(b, intr->src[0]);
 
    /* Keep x - x for NaNs and Infs. */
-   if (jay_is_uniform(val)) {
-      jay_ADD(b, JAY_TYPE_F32, dst, val, jay_negate(val));
-      return;
-   }
+   jay_def v0 = jay_is_uniform(val) ? val : jay_QUAD_LEFT_u32(b, val);
+   jay_def v1 = jay_is_uniform(val) ? val : jay_QUAD_RIGHT_u32(b, val);
 
-   /* dFdyfine gets split down to SIMD4 which requires UGPR vector temporaries
-    * for correctness (to get NoMask in non-uniform control flow).
-    */
-   bool split = swz0 == JAY_QUAD_SWIZZLE_XYXY;
-   enum jay_file tmpfile = split ? UGPR : GPR;
-   unsigned tmp_nr = split ? jay_ugpr_per_gpr(b->shader) : 1;
-   jay_def v0 = jay_alloc_def(b, tmpfile, 32, tmp_nr);
-   jay_def v1 = jay_alloc_def(b, tmpfile, 32, tmp_nr);
-
-   jay_QUAD_SWIZZLE(b, v0, val, swz0);
-   jay_QUAD_SWIZZLE(b, v1, val, swz1);
    jay_ADD(b, JAY_TYPE_F32, dst, v1, jay_negate(v0));
 }
 
@@ -2379,6 +2350,13 @@ load_push_data(struct nir_to_jay_state *nj,
       unsigned range = DIV_ROUND_UP(nir_intrinsic_range(intr), 4);
       unsigned range_base = jay_base_index(push_data[base_offset / 4]);
       jay_def push_data = jay_contiguous_def(UGPR, 32, range_base, range);
+
+      if (range == 1 && intr->def.bit_size == 32) {
+         assert(jay_num_values(dst) == 1);
+         jay_MOV(b, dst, push_data);
+         return;
+      }
+
       jay_def offset = nj_src(b, intr->src[0]);
       if (!intr->def.divergent)
          offset = emit_uniformize(nj, offset);
@@ -2409,16 +2387,16 @@ static jay_def
 lane_id(jay_builder *b)
 {
    jay_shader *s = b->shader;
-   jay_def lid16 = jay_alloc_def(b, UGPR, 32, s->dispatch_width / 2);
-   jay_LANE_ID_8(b, jay_extract_range(lid16, 0, 4), 0);
+   jay_def lid16 = jay_alloc_def(b, UGPR, 16, s->dispatch_width);
+   jay_LANE_ID_8(b, jay_extract_range(lid16, 0, 8), 0);
 
    if (s->dispatch_width >= 16) {
-      jay_LANE_ID_8(b, jay_extract_range(lid16, 4, 4), 8);
+      jay_LANE_ID_8(b, jay_extract_range(lid16, 8, 8), 8);
    }
 
    if (s->dispatch_width == 32) {
-      jay_ADD(b, JAY_TYPE_U16, jay_extract_range(lid16, 8, 8),
-              jay_extract_range(lid16, 0, 8), 16);
+      jay_ADD(b, JAY_TYPE_U16, jay_extract_range(lid16, 16, 16),
+              jay_extract_range(lid16, 0, 16), 16);
    }
 
    jay_def lid = jay_alloc_def(b, GPR, 32, 1);
@@ -2439,6 +2417,21 @@ extract_subspan_info(struct nir_to_jay_state *nj,
    } else {
       return jay_AND(&nj->bld, JAY_TYPE_U32, dst,
                      jay_extract(nj->payload.u0, 9), mask);
+   }
+}
+
+static enum jay_quad_swap
+quad_swap_direction(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_quad_swap_horizontal:
+      return JAY_QUAD_SWAP_HORIZONTAL;
+   case nir_intrinsic_quad_swap_vertical:
+      return JAY_QUAD_SWAP_VERTICAL;
+   case nir_intrinsic_quad_swap_diagonal:
+      return JAY_QUAD_SWAP_DIAGONAL;
+   default:
+      UNREACHABLE("invalid quad swap direction");
    }
 }
 
@@ -2607,24 +2600,8 @@ jay_emit_intrinsic(struct nir_to_jay_state *nj, nir_intrinsic_instr *intr)
       jay_IS_HELPER(b, dst);
       break;
 
-   case nir_intrinsic_ddx:
-   case nir_intrinsic_ddx_coarse:
-      jay_emit_derivative(b, dst, intr, JAY_QUAD_SWIZZLE_XXXX,
-                          JAY_QUAD_SWIZZLE_YYYY);
-      break;
    case nir_intrinsic_ddx_fine:
-      jay_emit_derivative(b, dst, intr, JAY_QUAD_SWIZZLE_XXZZ,
-                          JAY_QUAD_SWIZZLE_YYWW);
-      break;
-
-   case nir_intrinsic_ddy:
-   case nir_intrinsic_ddy_coarse:
-      jay_emit_derivative(b, dst, intr, JAY_QUAD_SWIZZLE_XXXX,
-                          JAY_QUAD_SWIZZLE_ZZZZ);
-      break;
-   case nir_intrinsic_ddy_fine:
-      jay_emit_derivative(b, dst, intr, JAY_QUAD_SWIZZLE_XYXY,
-                          JAY_QUAD_SWIZZLE_ZWZW);
+      jay_emit_ddx_fine(b, dst, intr);
       break;
 
    case nir_intrinsic_first_invocation:
@@ -2680,7 +2657,7 @@ jay_emit_intrinsic(struct nir_to_jay_state *nj, nir_intrinsic_instr *intr)
       assert(cs);
       unsigned c = nir_intrinsic_component(intr);
       jay_def raw = nj->payload.cs.local_invocation_ids[c];
-      unsigned count = intr->def.divergent ? s->dispatch_width / 2 : 1;
+      unsigned count = intr->def.divergent ? s->dispatch_width : 1;
       jay_def packed = jay_extract_range(raw, 0, count);
       jay_CVT(b, JAY_TYPE_U32, dst, packed, JAY_TYPE_U16, JAY_ROUND, 0);
       break;
@@ -2797,16 +2774,20 @@ jay_emit_intrinsic(struct nir_to_jay_state *nj, nir_intrinsic_instr *intr)
       jay_def icp_handles = tcs ? tcs->icp_handles : gs->icp_handles;
       nir_src vertex_id = intr->src[0];
 
-      if (nir_src_is_const(vertex_id)) {
-         jay_copy(b, dst, jay_extract(icp_handles, nir_src_as_uint(vertex_id)));
+      if (nir_src_is_const(vertex_id) || jay_num_values(icp_handles) == 1) {
+         unsigned idx =
+            nir_src_is_const(vertex_id) ? nir_src_as_uint(vertex_id) : 0;
+         jay_copy(b, dst, jay_extract(icp_handles, idx));
       } else {
          jay_def addr = nj_src(b, vertex_id);
 
-         if (tcs) {
-            addr = jay_SHL_u32(b, addr, shift);
-         } else if (gs && s->info.gs.invocations == 1) {
-            addr =
-               jay_MAD_u32(b, jay_SHL_u32(b, lane_id(b), 2), addr, 1u << shift);
+         if (tcs || s->info.gs.invocations == 1) {
+            if (jay_is_uniform(addr)) {
+               addr = jay_SHL_u32(b, addr, shift);
+            } else {
+               addr = jay_MAD_u32(b, jay_SHL_u32(b, lane_id(b), 2u), addr,
+                                  1u << shift);
+            }
          } else {
             addr = jay_SHL_u32(b, addr, 2u);
          }
@@ -3052,9 +3033,24 @@ jay_emit_intrinsic(struct nir_to_jay_state *nj, nir_intrinsic_instr *intr)
    }
 
    case nir_intrinsic_quad_broadcast:
-      jay_QUAD_SWIZZLE(b, dst, nj_src(b, intr->src[0]),
-                       JAY_QUAD_SWIZZLE_XXXX + nir_src_as_uint(intr->src[1]));
+      jay_QUAD_BROADCAST(b, jay_type(JAY_TYPE_U, intr->def.bit_size), dst,
+                         nj_src(b, intr->src[0]),
+                         nir_src_as_uint(intr->src[1]));
       break;
+
+   case nir_intrinsic_quad_swap_horizontal:
+   case nir_intrinsic_quad_swap_vertical:
+   case nir_intrinsic_quad_swap_diagonal: {
+      unsigned bitsize = intr->def.bit_size;
+      assert(bitsize == 16 || bitsize == 32);
+      jay_def tmp = jay_alloc_def(b, UGPR, bitsize, b->shader->dispatch_width);
+      enum jay_type type = jay_type(JAY_TYPE_U, bitsize);
+
+      jay_QUAD_SWAP(b, type, tmp, nj_src(b, intr->src[0]),
+                    quad_swap_direction(intr));
+      jay_MOV(b, dst, tmp)->type = type;
+      break;
+   }
 
    case nir_intrinsic_select_active_intel: {
       uint64_t inactive_val = nir_intrinsic_inactive_value(intr);
@@ -3742,9 +3738,6 @@ jay_emit_jump(struct nir_to_jay_state *nj, nir_jump_instr *instr)
       jay_BREAK(&nj->bld);
       break;
    case nir_jump_halt:
-      nj->needs_final_halt = true;
-      jay_HALT(&nj->bld, false);
-      break;
    case nir_jump_return:
       /* Should be lowered */
    default:
@@ -3826,22 +3819,6 @@ jay_block_reconverge(struct nir_to_jay_state *nj,
       jay_block_add_successor(current_block, nj->break_block, GPR);
 
       util_dynarray_foreach_reverse(&nj->converge_blocks, jay_block *, conv) {
-         /* Break statements don't reconverge outside the current loop */
-         if (nj->loop_converge_block &&
-             util_dynarray_element(&nj->converge_blocks, jay_block *,
-                                   nj->loop_converge_block - 1) == conv) {
-            break;
-         }
-
-         jay_block_add_successor(current_block, *conv, UGPR);
-      }
-   } else if (jump && jump->op == JAY_OPCODE_HALT) {
-      jay_block_add_successor(current_block, nj->exit_block, GPR);
-
-      util_dynarray_foreach_reverse(&nj->converge_blocks, jay_block *, conv) {
-         /* Even though halt instructions skip the remainder of the program in
-          * the logical CFG, we could still reconverge physically
-          */
          jay_block_add_successor(current_block, *conv, UGPR);
       }
    } else {
@@ -3886,17 +3863,9 @@ jay_emit_if(struct nir_to_jay_state *nj, nir_if *nif)
    nj->after_block = else_first;
 
    /* Break and halt instructions in the else block may reconverge at the
-    * after block for a non-uniform IF, unless the then block is unreachable
-    * or always ends with a break or halt.
+    * after block for a non-uniform IF.
     */
-   if (!uniform &&
-       (then_first == then_last ||
-        jay_num_predecessors(then_last, GPR) > 0) &&
-       !jay_block_ending_jump(then_last)) {
-      nj->converge_block = after_block;
-   } else {
-      nj->converge_block = NULL;
-   }
+   nj->converge_block = !uniform ? after_block : NULL;
 
    jay_block *else_first_2 = jay_emit_cf_list(nj, &nif->else_list);
    jay_block *else_last = nj->current_block;
@@ -3905,13 +3874,6 @@ jay_emit_if(struct nir_to_jay_state *nj, nir_if *nif)
    if (!uniform) {
       /* For a non-uniform IF, we fall through both sides in the physical CFG */
       jay_block_add_successor(then_last, else_first, UGPR);
-   }
-
-   if (nj->converge_block) {
-      /* For a non-uniform IF, we also have to consider if we may fall through
-       * after the else block, due to reconvergence from the then block
-       */
-      jay_block_add_successor(else_last, nj->converge_block, UGPR);
    }
 
    /* Logical CFG edges */
@@ -3949,24 +3911,21 @@ jay_emit_loop(struct nir_to_jay_state *nj, nir_loop *nloop)
 
    jay_builder *b = &nj->bld;
    jay_block *saved_break = nj->break_block;
-   jay_block *converge_block = nj->converge_block;
-   unsigned saved_loop_converge = nj->loop_converge_block;
+   jay_block *saved_converge = nj->converge_block;
+   nj->converge_block = NULL;
+
+   /* Clear the list of reconvergence blocks for break instructions
+    * each time we enter another nested loop.
+    */
+   struct util_dynarray saved_converge_blocks = nj->converge_blocks;
+   util_dynarray_init_from_stack(&nj->converge_blocks,
+      (char *) nj->converge_blocks.data + nj->converge_blocks.size,
+      nj->converge_blocks.capacity - nj->converge_blocks.size);
 
    /* Make the block that will be after the loop exit */
    nj->break_block = jay_new_block(nj->f, nj->weight);
    float saved_weight = nj->weight;
    nj->weight *= 10.0f;
-
-   if (converge_block) {
-      util_dynarray_append(&nj->converge_blocks, converge_block);
-   }
-
-   /* Halt instructions inside the loop node could reconverge at the break
-    * block if the loop node contains any divergent break instructions.
-    */
-   nj->converge_block = nir_loop_is_divergent(nloop) ? nj->break_block : NULL;
-   nj->loop_converge_block =
-      util_dynarray_num_elements(&nj->converge_blocks, jay_block *);
 
    /* Make a block for the loop body, which is also the loop header */
    jay_block *loop_header = jay_new_block(nj->f, nj->weight);
@@ -3985,8 +3944,6 @@ jay_emit_loop(struct nir_to_jay_state *nj, nir_loop *nloop)
    jay_inst *jump = jay_block_ending_jump(nj->current_block);
    if (jump && jump->op == JAY_OPCODE_BREAK) {
       jump->op = JAY_OPCODE_LOOP_ONCE;
-   } else if (jump && jump->op == JAY_OPCODE_HALT) {
-      jump->op = JAY_OPCODE_LOOP_ONCE_HALT;
    } else {
       assert(!jump);
       jay_WHILE(b);
@@ -3999,13 +3956,11 @@ jay_emit_loop(struct nir_to_jay_state *nj, nir_loop *nloop)
    /* Pop */
    nj->after_block = nj->break_block;
    nj->break_block = saved_break;
-   nj->loop_converge_block = saved_loop_converge;
-   nj->converge_block = converge_block;
    nj->weight = saved_weight;
+   nj->converge_block = saved_converge;
 
-   if (converge_block) {
-      (void) util_dynarray_pop_ptr(&nj->converge_blocks, jay_block *);
-   }
+   util_dynarray_fini(&nj->converge_blocks);
+   nj->converge_blocks = saved_converge_blocks;
 
    b->cursor = jay_after_block(nj->after_block);
 }
@@ -4117,28 +4072,16 @@ static void
 jay_emit_eot(struct nir_to_jay_state *nj)
 {
    jay_builder *b = &nj->bld;
-   b->cursor = jay_after_block(nj->exit_block);
+   jay_block *exit_block = jay_last_block(nj->f);
+   b->cursor = jay_after_block(exit_block);
    const struct intel_device_info *devinfo = b->shader->devinfo;
-
-   /* Jump target for HALT */
-   if (nj->needs_final_halt && !nj->s->helpers_tracked) {
-      jay_HALT_TARGET(&nj->bld);
-   }
 
    if (nj->nir->info.stage == MESA_SHADER_FRAGMENT) {
       /* There should already be an EOT in pretty much any shader, so we don't
        * want to double up on EOT writes everywhere.
        */
-      jay_inst *I = jay_last_inst(jay_last_source_block(nj->f));
-      bool needs_eot = !(I && I->op == JAY_OPCODE_SEND && jay_send_eot(I));
-
-      /* In cases where we don't track helpers separately from control flow,
-       * we still need a jump target for when all lanes get demoted and EOT
-       * the thread without a RT write.
-       */
-      bool needs_halt = nj->needs_final_halt && !nj->s->helpers_tracked;
-
-      if (needs_eot || needs_halt) {
+      jay_inst *I = jay_last_inst(exit_block);
+      if (!(I && I->op == JAY_OPCODE_SEND && jay_send_eot(I))) {
          const struct intel_shader_info *info = &b->shader->info;
          unsigned width = MIN2(b->shader->dispatch_width,
                                reg_unit(b->shader->devinfo) * 16);
@@ -4177,10 +4120,13 @@ jay_emit_eot(struct nir_to_jay_state *nj)
          }
 
          jay_def pred = jay_null();
-         
+
          if (!nj->s->helpers_tracked) {
-            /* There's no flag register being initialized to predicate the
-             * instruction, we have to prepare one ourselves.
+            /* When helpers are not tracked, demote is lowered to halt and then
+             * halt is lowered to if/else, so we need to initialize a zero'd
+             * flag register to predicate the EOT. Otherwise we assume that the
+             * EOT was missing because it was unreachable, and the only way we
+             * get here is when all lanes have already been demoted.
              */
             pred = jay_alloc_def(b, FLAG, jay_flag_bits(b->func), 1);
             jay_MOV(b, pred, 0);
@@ -4231,16 +4177,12 @@ jay_emit_eot(struct nir_to_jay_state *nj)
                .uniform = true);
    } else if (nj->nir->info.stage >= MESA_SHADER_VERTEX &&
               nj->nir->info.stage <= MESA_SHADER_GEOMETRY) {
-      jay_block *block = jay_last_source_block(nj->f);
+      jay_block *block = jay_last_block(nj->f);
       jay_inst *I = jay_last_inst(block);
 
       if ((I && I->op == JAY_OPCODE_SEND) &&
-          jay_send_sfid(I) == GEN_SFID_URB &&
-          !nj->needs_final_halt) {
-         /* Pluck out the existing final SEND and put it in the exit block */
+          jay_send_sfid(I) == GEN_SFID_URB) {
          jay_set_send_eot(I, true);
-         jay_remove_instruction(I);
-         jay_builder_insert(b, I);
       } else if (nj->devinfo->ver >= 20) {
          /* There's no SEND to reuse, make a noop write for EOT */
          const gen_lsc_ex_desc gen_ex_desc = {
@@ -4472,8 +4414,10 @@ setup_compute_payload(struct nir_to_jay_state *nj, struct payload_builder *p)
       nj->payload.u1 = read_vector_payload(p, UGPR, jay_ugpr_per_grf(nj->s));
 
    u_foreach_bit(axis, nj->s->info.cs.generate_local_id) {
-      nj->payload.cs.local_invocation_ids[axis] =
-         read_vector_payload(p, UGPR, jay_ugpr_per_grf(nj->s));
+      jay_def def = jay_alloc_def(p->b, UGPR, 16, jay_ugpr_per_grf(nj->s) * 2);
+      jay_PRELOAD(p->b, def, p->offsets[UGPR]);
+      p->offsets[UGPR] += jay_ugpr_per_grf(nj->s);
+      nj->payload.cs.local_invocation_ids[axis] = def;
    }
 
    for (unsigned i = 0; i < jay_ugpr_per_grf(nj->s); ++i) {
@@ -4838,6 +4782,8 @@ jay_setup_payload(struct nir_to_jay_state *nj)
 
    const struct intel_push_layout *push_layout = &s->params->push_layout;
    jay_def mask = nj->payload.push_data[push_layout->push_reg_mask_param];
+   jay_def mask_v2i16 = jay_alloc_def(b, UGPR, 16, 2);
+   jay_UNPACK(b, mask_v2i16, mask);
    unsigned simd = b->shader->dispatch_width;
 
    /* To handle robustness, we need to zero some pushed data depending on a
@@ -4853,7 +4799,8 @@ jay_setup_payload(struct nir_to_jay_state *nj)
    u_foreach_bit(r, push_layout->robust_ubo_ranges) {
       unsigned sz_W = push_layout->push_sizes[r] / 4;
 
-      jay_def limit_16B = jay_CVT_u32(b, mask, JAY_TYPE_U8, JAY_ROUND, r);
+      jay_def limit_16B = jay_CVT_u32(b, jay_extract(mask_v2i16, r / 2),
+                                      JAY_TYPE_U8, JAY_ROUND, r % 2);
       jay_def limit_4B = jay_SHL_u32(b, limit_16B, 2);
       jay_def bitmask = jay_BFI1_u32(b, limit_4B, 0);
 
@@ -4990,12 +4937,8 @@ jay_from_nir_function(const struct intel_device_info *devinfo,
       jay_setup_payload(&nj);
    }
 
-   nj.exit_block = jay_new_block(f, nj.weight);
    nj.zero_inactive = BITSET_CALLOC(f->ssa_alloc);
    jay_emit_cf_list(&nj, &impl->body);
-   jay_block_add_successor(nj.current_block, nj.exit_block, GPR);
-
-   list_addtail(&nj.exit_block->link, &f->blocks);
    jay_emit_eot(&nj);
    free(nj.zero_inactive);
    util_dynarray_fini(&nj.converge_blocks);
@@ -5327,12 +5270,11 @@ jay_compile(const struct intel_device_info *devinfo,
    void *mem_ctx = params->mem_ctx;
    nir_shader *nir = params->nir;
 
-   struct jay_fs_perprim_data fs_perprim = {
-      .mue = params->fs.mue_map,
-   };
+   struct jay_fs_perprim_data fs_perprim = {};
 
    struct intel_shader_info info = {
       .source_hash = params->source_hash,
+      .simd_override = params->simd_override,
       .push_layout = params->push_layout,
 
       /* nir_shader_gather_info() clears this once ray queries are lowered. */
@@ -5359,7 +5301,8 @@ jay_compile(const struct intel_device_info *devinfo,
 
    jay_process_nir(devinfo, params, &fs_perprim, &info);
 
-   unsigned modes = jay_select_simd(devinfo, nir);
+   unsigned modes = jay_select_simd(devinfo, nir,
+                                    params->simd_override);
    if (modes == 0) {
       *params->error_str =
          ralloc_strdup(mem_ctx, "No supported SIMD mode for shader");

@@ -613,7 +613,7 @@ intel_shader_info_cs_prog_offset(const struct intel_shader_info *info,
     ~VARYING_BIT_POS & ~VARYING_BIT_FACE)
 
 #define BRW_FS_ONLY_VARYING_INPUT_MASK \
-   (VARYING_BIT_FACE | VARYING_BIT_PNTC)
+   (VARYING_BIT_FACE | VARYING_BIT_PNTC | VARYING_BIT_PRIMITIVE_ID)
 
 void brw_print_vue_map(FILE *fp, const struct intel_vue_map *vue_map,
                        mesa_shader_stage stage);
@@ -771,6 +771,12 @@ struct brw_compile_params {
    uint64_t debug_flag;
 
    uint64_t source_hash;
+
+   /**
+    * This shader's own SIMD modes, set by the driver, in the layout of
+    * intel_simd_stage_modes(), or 0 to use INTEL_SIMD_DEBUG.
+    */
+   uint8_t simd_override;
 
    struct {
       const struct intel_vue_map *input_vue_map;
@@ -954,8 +960,6 @@ brw_compute_sbe_per_primitive_urb_read(uint64_t inputs_read,
 #define BRW_TASK_MESH_PUSH_CONSTANTS_SIZE_DW \
    (BRW_TASK_MESH_INLINE_DATA_SIZE_DW - BRW_TASK_MESH_PUSH_CONSTANTS_START_DW)
 
-#define BRW_SRCHASH_EMPTY (uint64_t)-1
-
 /**
  * This enum is used as the base indice of the nir_load_topology_id_intel
  * intrinsic. This is used to return different values based on some aspect of
@@ -986,7 +990,7 @@ intel_vrt_register_file_size(const struct intel_device_info *devinfo,
 
    // Jay uses vrt_size here to determine its number of GRFs before its RA stage
    if (unlikely(intel_threads_per_eu_set != (uint32_t)-1)) {
-      if (intel_threads_per_eu_srchash == BRW_SRCHASH_EMPTY ||
+      if (intel_threads_per_eu_srchash == INTEL_SRCHASH_EMPTY ||
           intel_threads_per_eu_srchash == source_hash) {
          fprintf(stderr,
                  "INTEL_THREADS_PER_EU: set=%u for src_hash=0x%" PRIx64 "\n",
@@ -994,7 +998,7 @@ intel_vrt_register_file_size(const struct intel_device_info *devinfo,
          vrt_size = ROUND_DOWN_TO(1024 / intel_threads_per_eu_set, 32);
       }
    } else if (unlikely(intel_threads_per_eu_min != (uint32_t)-1)) {
-      if (intel_threads_per_eu_srchash == BRW_SRCHASH_EMPTY ||
+      if (intel_threads_per_eu_srchash == INTEL_SRCHASH_EMPTY ||
           intel_threads_per_eu_srchash == source_hash) {
          fprintf(stderr,
                  "INTEL_THREADS_PER_EU: min=%u for src_hash=0x%" PRIx64 "\n",
