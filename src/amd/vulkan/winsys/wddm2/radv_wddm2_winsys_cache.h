@@ -17,8 +17,22 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "util/hash_table.h"
+
+/* Hash/compare helpers for standalone WDDM2 adapter LUID keys (8 bytes, safe on 32-bit WoW64 too). */
+static inline uint32_t
+radv_wddm2_luid_hash(const void *key)
+{
+   return _mesa_hash_data(key, 8u);
+}
+
+static inline bool
+radv_wddm2_luid_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, 8u) == 0;
+}
 
 /* The cached winsys of key, or NULL when the table has none (also when there is no table). */
 static inline void *
@@ -28,12 +42,21 @@ radv_wddm2_cache_find(struct hash_table *table, const void *key)
    return entry ? entry->data : NULL;
 }
 
-/* Makes the table when there is none. False when it cannot be made (no memory). */
+/* Makes the pointer-keyed table (hosted devices) when there is none. False when it cannot be made. */
 static inline bool
 radv_wddm2_cache_prepare(struct hash_table **table)
 {
    if (!*table)
       *table = _mesa_pointer_hash_table_create(NULL);
+   return *table != NULL;
+}
+
+/* Makes the 64-bit LUID-keyed table (standalone devices) when there is none. False when it cannot be made. */
+static inline bool
+radv_wddm2_cache_prepare_luid(struct hash_table **table)
+{
+   if (!*table)
+      *table = _mesa_hash_table_create(NULL, radv_wddm2_luid_hash, radv_wddm2_luid_equal);
    return *table != NULL;
 }
 

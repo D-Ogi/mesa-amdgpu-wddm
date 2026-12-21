@@ -1607,17 +1607,12 @@ radv_GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice,
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT:
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT:
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT:
-      if (!pdev->vk.supported_extensions.KHR_external_memory_win32)
-         break;
-      /* BD-038: the extension stays listed in hosted mode, but the host opens and shares no NT handle. */
-      if (radv_physical_device_instance(pdev)->bc250_host.dispatch)
-         break;
-      flags = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
-      compat_flags = export_flags =
-         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT | VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT |
-         VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT;
+      /* WDDM2 winsys bo_get_handle() always returns false for buffers; do not promise
+       * export/import on external Win32 buffer memory (image external memory is unaffected). */
       break;
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
+      if (!pdev->vk.supported_extensions.EXT_external_memory_host)
+         break;
       flags = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
       compat_flags = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
       break;

@@ -117,6 +117,9 @@ radv_wddm2_read_mem_overflow(unsigned *out_internal)
 
 static simple_mtx_t winsys_creation_mutex = SIMPLE_MTX_INITIALIZER;
 static struct hash_table *winsyses = NULL;
+/* Hosted identity remains a pointer key. Standalone adapters have their own
+ * namespace, keyed by the complete 64-bit LUID (including on 32-bit WoW64). */
+static struct hash_table *standalone_winsyses = NULL;
 
 static NTSTATUS
 query_adapter_info(struct radv_wddm2_winsys *ws,
@@ -196,7 +199,7 @@ bc250_rd64(const uint8_t *p, uint32_t off)
  */
 static bool
 radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device *dev,
-                     struct drm_amdgpu_memory_info *mem, bool compiler_compat_mode)
+                     struct drm_amdgpu_memory_info *mem, NTSTATUS segment_status, bool compiler_compat_mode)
 {
    struct radeon_info *info = &ws->gpu_info;
    uint8_t blob[1472];
@@ -216,7 +219,12 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
    memcpy(dev, blob + BC250_OFF_DEVICE, sizeof(*dev));
    mem->vram.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 0 * 32);
    mem->cpu_accessible_vram.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 1 * 32);
-   mem->gtt.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 2 * 32);
+   /* Preserve a successful OS GTT query, including zero; only failure falls back to captured caps. */
+   if (!NT_SUCCESS(segment_status)) {
+      mem->gtt.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 2 * 32);
+      amdgpu_wddm_log("bc250: GETSEGMENTSIZE failed (NTSTATUS 0x%08x); using captured GTT size\n",
+                      (unsigned)segment_status);
+   }
 
    info->drm_major = bc250_rd32(blob, BC250_OFF_DRM_MAJOR);
    info->drm_minor = bc250_rd32(blob, BC250_OFF_DRM_MAJOR + 4);
@@ -285,6 +293,9 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
     * until shader/image and queued PTE relocation coverage is complete. */
    info->address_prt_wa_control_bit = RADV_WDDM2_PRT_CONTROL_BIT;
    info->has_sparse = false;
+   /* WDDM2 BO creation rejects cpu_ptr userptr imports (VK_ERROR_FEATURE_NOT_PRESENT);
+    * do not falsely advertise VK_EXT_external_memory_host to Vulkan/AI runtimes. */
+   info->has_userptr = false;
    info->has_vm_always_valid = true;
    info->has_timeline_syncobj = true;
    info->spi_cu_en = ~0u;
@@ -356,11 +367,14 @@ radv_wddm2_fill_gpu_info(struct radv_wddm2_winsys *ws,
    info->valid_luid = true;
    memcpy(info->luid, &ws->adapter_luid, sizeof(info->luid));
 
+   NTSTATUS segment_status;
+
    /* GTT size */
    {
       D3DKMT_SEGMENTSIZEINFO segment = {};
-      if (NT_SUCCESS(query_adapter_info(ws, KMTQAITYPE_GETSEGMENTSIZE,
-                                        &segment, sizeof(segment)))) {
+      segment_status = query_adapter_info(ws, KMTQAITYPE_GETSEGMENTSIZE,
+                                          &segment, sizeof(segment));
+      if (NT_SUCCESS(segment_status)) {
          mem.gtt.total_heap_size = segment.SharedSystemMemorySize;
       }
    }
@@ -393,7 +407,7 @@ radv_wddm2_fill_gpu_info(struct radv_wddm2_winsys *ws,
    }
 
    (void)node;
-   if (radv_wddm2_try_bc250(ws, &dev, &mem, compiler_compat_mode))
+   if (radv_wddm2_try_bc250(ws, &dev, &mem, segment_status, compiler_compat_mode))
       return STATUS_SUCCESS;
 
    struct PACKED umdprivatedata_header {
@@ -759,7 +773,8 @@ radv_wddm2_winsys_destroy(struct radeon_winsys *_ws)
    bool destroy = false;
 
    simple_mtx_lock(&winsys_creation_mutex);
-   destroy = radv_wddm2_cache_release(&winsyses, ws->cache_key, &ws->refcount);
+   struct hash_table **cache = ws->cache_hosted ? &winsyses : &standalone_winsyses;
+   destroy = radv_wddm2_cache_release(cache, ws->cache_key, &ws->refcount);
    simple_mtx_unlock(&winsys_creation_mutex);
    if (!destroy)
       return;
@@ -875,20 +890,22 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
    NTSTATUS status;
    amdgpu_wddm_log("radv_wddm2_winsys_create\n");
 
+   _Static_assert(sizeof(LUID) == 8u, "standalone winsys cache hashes an 8-byte LUID");
    if (adapter_query && !host)
       return VK_ERROR_INITIALIZATION_FAILED;
-   const void *key = host ? host->identity : (void *)1;
+   const void *key = host ? host->identity : &adapter_info->adapter_luid;
    if (host && memcmp(&host->adapter_luid, &adapter_info->adapter_luid, sizeof(uint64_t)))
       return VK_ERROR_INCOMPATIBLE_DRIVER;
    /* We have to keep this lock till insertion. */
    simple_mtx_lock(&winsys_creation_mutex);
-   if (!radv_wddm2_cache_prepare(&winsyses)) {
+   struct hash_table **cache = host ? &winsyses : &standalone_winsyses;
+   if (!(host ? radv_wddm2_cache_prepare(cache) : radv_wddm2_cache_prepare_luid(cache))) {
       amdgpu_wddm_log("radv/amdgpu: failed to alloc winsys hash table.\n");
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail;
    }
 
-   ws = radv_wddm2_cache_find(winsyses, key);
+   ws = radv_wddm2_cache_find(*cache, key);
    if (ws) {
       if (ws->adapter_query != adapter_query) {
          result = VK_ERROR_INITIALIZATION_FAILED;
@@ -910,7 +927,10 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
    }
 
    ws->refcount = 1;
-   ws->cache_key = key;
+   ws->cache_hosted = host != NULL;
+   /* The caller's adapter_info can expire after create. Keep the standalone key
+    * inside the cached winsys object until its last reference removes the entry. */
+   ws->cache_key = host ? key : &ws->adapter_luid;
    if (host) ws->host = *host;
    /* The host's knobs for this winsys; a host that named none leaves every compiled default, and the
     * environment is then still read for it (radv_wddm2_bo_init_functions). */
@@ -1054,7 +1074,7 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
       ws->bound_sync_types[2] = NULL;
    }
 
-   radv_wddm2_cache_insert(winsyses, key, ws);
+   radv_wddm2_cache_insert(*cache, ws->cache_key, ws);
    simple_mtx_unlock(&winsys_creation_mutex);
 
    *winsys = &ws->base;
