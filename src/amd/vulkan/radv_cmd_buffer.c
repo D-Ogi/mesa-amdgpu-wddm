@@ -4915,8 +4915,21 @@ radv_scissor_from_viewport(const float scale[3], const float translate[3])
 
    rect.offset.x = translate[0] - fabsf(scale[0]);
    rect.offset.y = translate[1] - fabsf(scale[1]);
-   rect.extent.width = ceilf(translate[0] + fabsf(scale[0])) - rect.offset.x;
-   rect.extent.height = ceilf(translate[1] + fabsf(scale[1])) - rect.offset.y;
+   /* BD-592: compute the extent with integers. A float difference assigned to the
+    * uint32_t extent makes LLVM emit the branchless float->unsigned sequence on
+    * 32-bit x86 (vcvttps2dq, vsubps 2^31, vcvttps2dq, blend by sign), and the
+    * vsubps raises SSE exceptions in a process that unmasks them. The float->int32_t
+    * conversion below needs no such sequence. VkViewport bounds keep every value
+    * within viewportBoundsRange ([-32768, 32767] on this device), where a float
+    * holds each integer exactly, so the result is the same as the float difference.
+    * The clamp covers only values outside that range.
+    */
+   int32_t max_x = (int32_t)ceilf(translate[0] + fabsf(scale[0]));
+   int32_t max_y = (int32_t)ceilf(translate[1] + fabsf(scale[1]));
+   int64_t width = (int64_t)max_x - (int64_t)rect.offset.x;
+   int64_t height = (int64_t)max_y - (int64_t)rect.offset.y;
+   rect.extent.width = width > 0 ? (uint32_t)width : 0u;
+   rect.extent.height = height > 0 ? (uint32_t)height : 0u;
 
    return rect;
 }
