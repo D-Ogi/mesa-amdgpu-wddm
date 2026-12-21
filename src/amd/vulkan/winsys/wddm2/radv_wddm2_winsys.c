@@ -689,37 +689,37 @@ radv_wddm2_query_allocated(struct radeon_winsys *base, uint64_t *vram,
          struct radv_wddm2_winsys *ws = entry->data;
          if (memcmp(&ws->adapter_luid, &source->adapter_luid, sizeof(LUID)))
             continue;
-         *vram += p_atomic_read(&ws->allocated_vram);
-         *vram_vis += p_atomic_read(&ws->allocated_vram_vis);
-         *gtt += p_atomic_read(&ws->allocated_gtt);
+         *vram = radv_wddm2_sat_add(*vram, p_atomic_read(&ws->allocated_vram));
+         *vram_vis = radv_wddm2_sat_add(*vram_vis, p_atomic_read(&ws->allocated_vram_vis));
+         *gtt = radv_wddm2_sat_add(*gtt, p_atomic_read(&ws->allocated_gtt));
       }
    }
    simple_mtx_unlock(&winsys_creation_mutex);
 }
 
-/* BD-096: the video memory budget the OS gives this process, local plus non-local segment groups
- * (D3DKMT_QUERYVIDEOMEMORYINFO.Budget, d3dkmthk.h). With the default memory overflow policy an allocation
- * fails only above the maximum budget, and the current budget is the share the OS asks the process to keep
- * to; VK_EXT_memory_budget reports it so that an application can size itself to it. False when either
- * query fails; the caller then keeps the heap-size arithmetic. */
-bool
-radv_wddm2_query_budget(struct radeon_winsys *base, uint64_t *budget)
+/* Query this process's WDDM2 LOCAL and NON_LOCAL video memory budget and
+ * current usage in one pair of QueryVideoMemoryInfo calls. Zeroes *out first
+ * and never exposes partial totals if either segment group query fails. */
+void
+radv_wddm2_query_memory_info(struct radeon_winsys *base,
+                             struct radv_wddm2_memory_info *out)
 {
    struct radv_wddm2_winsys *ws = radv_wddm2_winsys(base);
-   static const D3DKMT_MEMORY_SEGMENT_GROUP groups[2] = {
-      D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL, D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+   D3DKMT_QUERYVIDEOMEMORYINFO local_info = {
+      .hAdapter = ws->adapter_h,
+      .MemorySegmentGroup = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL,
    };
-   *budget = 0;
-   for (unsigned i = 0; i < 2; i++) {
-      D3DKMT_QUERYVIDEOMEMORYINFO mem_info = {
-         .hAdapter = ws->adapter_h,
-         .MemorySegmentGroup = groups[i],
-      };
-      if (!NT_SUCCESS(WDDM2_DISPATCH(QueryVideoMemoryInfo(&mem_info))))
-         return false;
-      *budget += mem_info.Budget;
-   }
-   return *budget != 0;
+   D3DKMT_QUERYVIDEOMEMORYINFO nonlocal_info = {
+      .hAdapter = ws->adapter_h,
+      .MemorySegmentGroup = D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+   };
+
+   const bool local_ok = NT_SUCCESS(WDDM2_DISPATCH(QueryVideoMemoryInfo(&local_info)));
+   const bool nonlocal_ok = NT_SUCCESS(WDDM2_DISPATCH(QueryVideoMemoryInfo(&nonlocal_info)));
+
+   radv_wddm2_memory_info_assemble(local_ok, local_info.Budget, local_info.CurrentUsage,
+                                   nonlocal_ok, nonlocal_info.Budget, nonlocal_info.CurrentUsage,
+                                   out);
 }
 
 static void
