@@ -1549,30 +1549,41 @@ bc250_unit_ibs(const struct radv_winsys_submit_info *submit, unsigned i)
    return count;
 }
 
+/* Whether every dword of the IB lies inside its BO. The checks subtract, so that no sum can wrap. An
+ * IB that starts below its BO is refused too, not clamped to the start of the BO (BD-599): the gather
+ * copy read the start of the BO for such an IB before, and the CP would read it as well.
+ *
+ * This is the one place that holds the rule. Every submit path asks it before the CP sees the IB: the
+ * gather path through bc250_ib_bytes, the native multi-IB path for each BC2S entry, and the single-IB
+ * direct path, which hands ib.va to the KMD as the IB1.
+ */
+static bool
+bc250_ib_in_bo(const struct radv_winsys_ib *ib)
+{
+   if (!ib->bo || ib->va < ib->bo->va)
+      return false;
+   const uint64_t off = ib->va - ib->bo->va;
+   return off <= ib->bo->size && (uint64_t)ib->cdw * 4 <= ib->bo->size - off;
+}
+
 /* Whether the CP may run this IB as an IB2 called from the gather slot: it calls no IB2
  * itself (there is no third level), and its address and size fit IB_BASE (dword aligned)
- * and IB_SIZE. The caller checked that the IB lies inside its BO.
+ * and IB_SIZE. The caller checked that the IB lies inside its BO (bc250_ib_in_bo).
  */
 static bool
 bc250_ib2_callable(const struct bc250_submit_ib *s)
 {
-   return !s->calls_ib2 && !s->chains_out && s->ib.va >= s->ib.bo->va && (s->ib.va & 3) == 0 &&
-          s->ib.cdw <= G_3F3_IB_SIZE(UINT32_MAX);
+   return !s->calls_ib2 && !s->chains_out && (s->ib.va & 3) == 0 && s->ib.cdw <= G_3F3_IB_SIZE(UINT32_MAX);
 }
 
 /* The CS BO bytes of one IB, NULL if the IB is not inside a mapped BO. */
 static const uint8_t *
 bc250_ib_bytes(struct radv_wddm2_winsys *ws, const struct radv_winsys_ib *ib)
 {
-   uint64_t off = 0;
-   if (!ib->bo)
-      return NULL;
-   if (ib->va >= ib->bo->va)
-      off = ib->va - ib->bo->va;
-   if (off + (uint64_t)ib->cdw * 4 > ib->bo->size)
+   if (!bc250_ib_in_bo(ib))
       return NULL;
    const uint8_t *src = ws->base.buffer_map(&ws->base, ib->bo, false, NULL);
-   return src ? src + off : NULL;
+   return src ? src + (ib->va - ib->bo->va) : NULL;
 }
 
 /* The progress write that ends an IB1 with BC250_PROGRESS_FENCE=gpu: a RELEASE_MEM of the 64-bit value to
@@ -2517,8 +2528,7 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
             amdgpu_wddm_log("bc250: multi-IB entry %u exceeds IB_SIZE field: %u dwords\n", i, ib->cdw);
             return STATUS_INVALID_PARAMETER;
          }
-         if (!ib->bo || ib->va == 0 || (ib->va & 3ull) != 0 || ib->va < ib->bo->va ||
-             (ib->va - ib->bo->va) > ib->bo->size || (uint64_t)ib->cdw * 4u > ib->bo->size - (ib->va - ib->bo->va)) {
+         if (ib->va == 0 || (ib->va & 3ull) != 0 || !bc250_ib_in_bo(ib)) {
             amdgpu_wddm_log("bc250: multi-IB entry %u invalid (bo=%p va=0x%" PRIx64 " cdw=%u)\n", i,
                             (const void *)ib->bo, ib->va, ib->cdw);
             return STATUS_INVALID_PARAMETER;
@@ -2563,10 +2573,8 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
                   const struct radv_winsys_ib *cib = &cont_ibs[ci].ib;
                   if (!cib->cdw)
                      continue;
-                  if (cib->cdw > G_3F3_IB_SIZE(UINT32_MAX) || !cib->bo || cib->va == 0 || (cib->va & 3ull) != 0 ||
-                      cib->va < cib->bo->va || (cib->va - cib->bo->va) > cib->bo->size ||
-                      (uint64_t)cib->cdw * 4u > cib->bo->size - (cib->va - cib->bo->va) ||
-                      cont_count >= BC250_SUBMIT_MAX_IBS - 1u) {
+                  if (cib->cdw > G_3F3_IB_SIZE(UINT32_MAX) || cib->va == 0 || (cib->va & 3ull) != 0 ||
+                      !bc250_ib_in_bo(cib) || cont_count >= BC250_SUBMIT_MAX_IBS - 1u) {
                      if (cont_ibs != local_cont)
                         free(cont_ibs);
                      p_atomic_inc(&ws->submit_stats.split_refused);
@@ -2696,6 +2704,15 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
             use_markers = false;
          }
          amdgpu_wddm_log("bc250: direct IB exceeds IB_SIZE field: %u dwords\n", ibs[0].ib.cdw);
+         return STATUS_INVALID_PARAMETER;
+      }
+      /* The KMD runs this IB as the IB1, so it takes the range check of a gathered IB and of a
+       * multi-IB entry (BD-599). Nothing else looks at this address before the CP reads it. */
+      if (!bc250_ib_in_bo(&ibs[0].ib)) {
+         if (use_markers)
+            radv_wddm2_note_markers_refused(ws, "ib-outside-bo");
+         amdgpu_wddm_log("bc250: direct IB outside its BO (bo=%p va=0x%" PRIx64 " cdw=%u)\n",
+                         (const void *)ibs[0].ib.bo, ibs[0].ib.va, ibs[0].ib.cdw);
          return STATUS_INVALID_PARAMETER;
       }
       va = ibs[0].ib.va;

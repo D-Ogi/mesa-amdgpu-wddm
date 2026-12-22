@@ -921,6 +921,10 @@ struct fake_cs {
    uint32_t written_primaries[RADV_WDDM2_CS_MAX_PRIMARIES];
    uint8_t num_written_primaries;
    struct radv_winsys_ib ib;
+   /* BD-599: the BO of a stream whose test names none. Every submit path refuses an IB that is not
+    * inside a BO, as RADV never records one: radv_winsys_cs_add_ib_buffer takes the stream's own
+    * command BO. A test that cares about the BO contents passes a mapped one instead. */
+   struct radv_wddm2_bo ib_bo;
 };
 _Static_assert(offsetof(struct fake_cs, buffers) == offsetof(struct radv_wddm2_cs, buffers) &&
                offsetof(struct fake_cs, written_primaries) == offsetof(struct radv_wddm2_cs, written_primaries) &&
@@ -931,6 +935,13 @@ static struct ac_cmdbuf *
 fake_cs(struct fake_cs *f, struct radeon_winsys_bo *bo, uint64_t va, unsigned cdw)
 {
    memset(f, 0, sizeof(*f));
+   if (!bo) {
+      /* A BO that holds exactly this IB, so that the stream passes bc250_ib_in_bo. It is never mapped
+       * and never named to the host: only the submit paths read its address and size. */
+      f->ib_bo.base.va = va;
+      f->ib_bo.base.size = (uint64_t)cdw * 4;
+      bo = &f->ib_bo.base;
+   }
    f->ib.bo = bo;
    f->ib.va = va;
    f->ib.cdw = cdw;
@@ -2253,6 +2264,80 @@ test_ib2_fallback(void)
    for (unsigned i = 0; i < 2; i++)
       ws->base.buffer_destroy(&ws->base, bo[i]);
    clear_ib_env();
+   contract();
+}
+
+/* BD-599: every submit path refuses an IB that is not inside its BO, before the kernel sees it. The
+ * direct path of one stream hands the IB to the KMD as the IB1; the gather path calls it as an IB2 or
+ * copies it. Both ask bc250_ib_in_bo. An IB that starts below its BO is refused, not clamped to offset
+ * zero: the gather copy read the start of the BO for such an IB before (BD-207 review R1).
+ *
+ * Each case makes its own streams on the same queue. A refusal loses the submission
+ * (VK_ERROR_DEVICE_LOST) and the queue goes on, as for any refused submission (R6, the repair signal). */
+static void
+test_ib_in_bo(void)
+{
+   void *const cookie = (void *)(uintptr_t)0xF0;
+   clear_ib_env();
+   struct radv_wddm2_winsys *ws = make_ib_ws();
+   struct radeon_winsys_ctx *c = new_ctx(ws);
+   check(bind(ws, c, cookie) == VK_SUCCESS, "the queue binds");
+   struct radv_wddm2_queue *q = gfx(c);
+
+   struct radeon_winsys_bo *bo[2];
+   uint32_t *map[2];
+   if (!pattern_bos(ws, 2, bo, map)) {
+      check(false, "two mapped command BOs");
+      return;
+   }
+   const uint64_t base = bo[0]->va, size = bo[0]->size;
+   const uint64_t last8 = base + size - 32;
+   struct fake_cs fa, fb;
+   struct ac_cmdbuf *cs[2];
+
+   /* The address of each case counts from the start or from the end of the BO. */
+   static const struct {
+      bool from_end;
+      int64_t offset;
+      unsigned cdw;
+      const char *what;
+   } outside[] = {
+      {false, -4, 8, "starts 4 bytes below its BO"},
+      {true, 0, 8, "starts at the end of its BO"},
+      {true, -4, 2, "has its last dword past the end of its BO"},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(outside); i++) {
+      const uint64_t va = (outside[i].from_end ? base + size : base) + outside[i].offset;
+      const unsigned mark = h.n_ev;
+      cs[0] = fake_cs(&fa, bo[0], va, outside[i].cdw);
+      check(submit(ws, c, 1, cs, 0, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST &&
+               count_op(mark, BC250_HOST_SubmitCommand) == 0,
+            "a direct IB that %s is refused before the kernel", outside[i].what);
+   }
+
+   /* The gather path, where the copy clamped an IB below its BO to the start of the BO. */
+   const unsigned mark = h.n_ev;
+   cs[0] = fake_cs(&fa, bo[0], base - 4, 8);
+   cs[1] = fake_cs(&fb, bo[1], bo[1]->va, 8);
+   check(submit(ws, c, 2, cs, 0, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST &&
+            count_op(mark, BC250_HOST_SubmitCommand) == 0,
+         "a gathered IB that starts 4 bytes below its BO is refused, not read from the start of the BO");
+
+   /* The positive control: the last eight dwords of the BO go through on both paths. */
+   cs[0] = fake_cs(&fa, bo[0], last8, 8);
+   check(submit(ws, c, 1, cs, 0, NULL, 0, NULL) == VK_SUCCESS && h.submit_va == last8 && h.submit_bytes == 32,
+         "a direct IB of the last 8 dwords of its BO is accepted where it is");
+   cs[0] = fake_cs(&fa, bo[0], last8, 8);
+   cs[1] = fake_cs(&fb, bo[1], bo[1]->va, 8);
+   check(submit(ws, c, 2, cs, 0, NULL, 0, NULL) == VK_SUCCESS && one_ib1(q, 8) &&
+            is_ib2_call(last_ib1(q), last8, 8),
+         "the same IB is called from the gather slot");
+
+   check(unbind(ws, c, cookie) == VK_SUCCESS, "the queue unbinds");
+   ws->base.ctx_destroy(c);
+   for (unsigned i = 0; i < 2; i++)
+      ws->base.buffer_destroy(&ws->base, bo[i]);
+   radv_wddm2_deferred_finish(ws);
    contract();
 }
 
@@ -9191,6 +9276,8 @@ test_bc250_multi_ib_submit(void)
    };
    for (unsigned bi = 0; bi < ARRAY_SIZE(bad_cases); bi++) {
       csbad[0] = fake_cs(&fbad, bad_cases[bi].b, bad_cases[bi].va, bad_cases[bi].cdw);
+      /* fake_cs stands a BO in for a stream that names none (BD-599); this case wants none. */
+      fbad.ib.bo = bad_cases[bi].b;
       mark = h.n_ev;
       check(submit(ws, c, 1, csbad, 0, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST &&
                count_op(mark, BC250_HOST_SubmitCommand) == 0,
@@ -9779,6 +9866,7 @@ static const struct {
    {"deferred_destroy", test_deferred_destroy},
    {"ib2_calls", test_ib2_calls},
    {"ib2_fallback", test_ib2_fallback},
+   {"ib_in_bo", test_ib_in_bo},
    {"deferred_cap", test_deferred_cap},
    {"deferred_oom", test_deferred_oom},
    {"deferred_no_entry", test_deferred_no_entry},
