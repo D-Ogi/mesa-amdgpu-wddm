@@ -2167,8 +2167,12 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
       goto fail;
    }
 
-   /* No-op for AMDGPU, but required for Windows */
-   vk_device_enable_threaded_submit(&device->vk);
+   /* Only a queue with a submit thread needs the threaded mode of the device (radv_queue_init). On WDDM2 no queue
+    * has one: the winsys queues the GPU waits and signals of a sparse bind itself (buffer_virtual_bind_end). The
+    * device keeps the immediate mode that vk_device_init gave it, because a submission in a software queue is
+    * outside the order that the BO destroy relies on, and a bound device submits inside the embedder's call. */
+   if (!device->ws->buffer_virtual_bind_end)
+      vk_device_enable_threaded_submit(&device->vk);
 
    device->overallocation_disallowed = overallocation_disallowed;
    mtx_init(&device->overallocation_mutex, mtx_plain);
