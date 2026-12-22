@@ -161,4 +161,5 @@ BC250_SITE(BC250_GET_ONCE_BOOL_OPTION, BC250_NATIVE_TASK_COMPILE, false, "src/am
 BC250_SITE(BC250_GET_ONCE_BOOL_OPTION, RADV_BC250_DCC_32B, true, "src/amd/common/ac_descriptors.c:1413", 1)
 BC250_SITE(BC250_GET_ONCE_BOOL_OPTION_P, RADV_BC250_NATIVE_TASK, false, "src/amd/common/ac_gpu_info.c:507", 1)
 BC250_SITE(BC250_GET_ONCE_OPTION, RADV_BC250_ACE_QUEUES, NULL, "src/amd/common/ac_gpu_info.c:506", 1)
+BC250_SITE(BC250_OS_OPTION, BC250_BVH_BUILD, _, "src/vulkan/runtime/vk_acceleration_structure.c:70", 1)
 BC250_SITE(BC250_OS_OPTION, RADV_BC250_COMPUTE_QUEUE_PRIORITY, _, "src/amd/vulkan/radv_queue.c:51", 1)
