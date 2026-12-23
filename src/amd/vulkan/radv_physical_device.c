@@ -76,7 +76,8 @@ radv_taskmesh_enabled(const struct radv_physical_device *pdev)
    if (RADV_DEBUG(instance, NO_MESH_SHADER))
       return false;
 
-   return pdev->use_ngg && !pdev->use_llvm && pdev->info.gfx_level >= GFX10_3 && radv_compute_queue_enabled(pdev) &&
+   return pdev->use_ngg && !pdev->use_llvm && !(pdev->ws && pdev->ws->no_gang_submit) &&
+          pdev->info.gfx_level >= GFX10_3 && radv_compute_queue_enabled(pdev) &&
           !pdev->info.has_taskmesh_indirect0_bug;
 }
 
@@ -184,6 +185,11 @@ bool
 radv_transfer_queue_enabled(const struct radv_physical_device *pdev)
 {
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+
+   /* Transfer queue copy and fill paths use gang submits and dedicated SDMA contexts,
+    * which are unavailable when the winsys disallows gang submits. */
+   if (pdev->ws && pdev->ws->no_gang_submit)
+      return false;
 
    /* Check if the GPU has SDMA support and transfer queues are allowed. The queue
     * is exposed when the experimental flag is set or when a per-application drirc

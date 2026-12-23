@@ -616,6 +616,19 @@ if with_tests
       suite : ['amd'],
       timeout : 3,
     )
+    test(
+      'radv_wddm2_phoenix_caps_test',
+      executable(
+        'radv_wddm2_phoenix_caps_test',
+        files('winsys/wddm2/tests/radv_wddm2_phoenix_caps_test.c'),
+        c_args : [c_msvc_compat_args],
+        include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, include_directories('.')],
+        link_with : [libamd_common],
+        dependencies : [idep_mesautil, idep_amd_generated_headers],
+      ),
+      suite : ['amd'],
+      timeout : 3,
+    )
   endif
   test(
     'radv_compute_border_color_test',
