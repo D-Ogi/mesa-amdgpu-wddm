@@ -64,7 +64,9 @@
 #include "tr_texture.h"
 
 
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
 static bool close_stream = false;
+#endif
 static FILE *stream = NULL;
 static simple_mtx_t call_mutex = SIMPLE_MTX_INITIALIZER;
 static long unsigned call_no = 0;
@@ -215,6 +217,7 @@ trace_dump_trace_flush(void)
    }
 }
 
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
 static void
 trace_dump_trace_close(void)
 {
@@ -230,6 +233,7 @@ trace_dump_trace_close(void)
       free(trigger_filename);
    }
 }
+#endif
 
 
 static void
@@ -248,6 +252,10 @@ trace_dump_call_time(int64_t time)
 bool
 trace_dump_trace_begin(void)
 {
+#ifndef AMDGPU_WDDM_LAB_FLAVOUR
+   /* Release flavour compiles out GALLIUM_TRACE (and its "stderr" target). */
+   return false;
+#else
    const char *filename;
 
    filename = debug_get_option("GALLIUM_TRACE", NULL);
@@ -292,6 +300,7 @@ trace_dump_trace_begin(void)
    }
 
    return true;
+#endif
 }
 
 bool trace_dump_trace_enabled(void)
