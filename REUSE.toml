@@ -1,0 +1,32 @@
+# REUSE 3.3. The files of this fork whose bytes must not change, and that therefore carry no
+# licence comment: data that a tool reads, a build description with a fixed format, and generated
+# reference output. Every other file of D-Ogi in this fork names its licence in its own first lines.
+#
+# tools/quality/licence_tags.py of https://github.com/D-Ogi/amdgpu-wddm reads this file. It never
+# changes a file that an entry here matches, and its gate fails when an entry matches no file.
+#
+# This file states the licence of the files of D-Ogi only. A Mesa file that D-Ogi did not change is
+# not listed, and keeps the terms that it states itself.
+
+version = 1
+SPDX-PackageName = "mesa-amdgpu-wddm"
+SPDX-PackageSupplier = "D-Ogi <6542335+D-Ogi@users.noreply.github.com>"
+SPDX-PackageDownloadLocation = "https://github.com/D-Ogi/mesa-amdgpu-wddm"
+
+# A list that bin/check_bitfield_overlay_unions.py reads line by line.
+[[annotations]]
+path = ["bin/bitfield-overlay-unions-allow.txt"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 D-Ogi"
+SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0"
+
+# The pull request template, which holds the box about the contribution terms of D-Ogi.
+[[annotations]]
+path = [".github/pull_request_template.md"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 D-Ogi, and the authors that the Git history of Mesa names"
+SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0"
+
+# A file of Mesa with changes of D-Ogi states the change in its own first lines. A file whose
+# format holds no comment, such as strict JSON, states it in a `<name>.license` file beside it, as
+# REUSE 3.3 describes. Such files are not listed here.

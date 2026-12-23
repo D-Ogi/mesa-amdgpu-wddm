@@ -1,0 +1,21 @@
+mesa-amdgpu-wddm - the Mesa fork that holds the user-mode driver of Nagi (amdgpu-wddm)
+
+The files and changes that name Nagi (amdgpu-wddm) or D-Ogi as the author are under the PolyForm Noncommercial License
+1.0.0. All other parts of this repository keep their own licenses and notices. The line below applies to our parts only.
+
+Required Notice: This product contains Nagi (amdgpu-wddm) by D-Ogi, https://github.com/D-Ogi/amdgpu-wddm. Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, https://polyformproject.org/licenses/noncommercial/1.0.0
+Required Notice: Unofficial community project, not affiliated with or endorsed by AMD, ASRock or Microsoft. Genuine releases are published only by D-Ogi, as source code with signed checksums (see SECURITY.md). Tester pre-releases are binary zips published by D-Ogi on the GitHub releases page of D-Ogi/amdgpu-wddm, with their SHA256 in the release notes and in manifest.json. A binary obtained anywhere else does not come from this project.
+
+Mesa keeps its own licenses. licenses/ holds the text of each one, and each file names its own terms.
+
+A file that D-Ogi added to this fork carries the copyright line of D-Ogi and one
+SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0. A file of Mesa with changes of D-Ogi keeps the notice and the
+license of its author, with one line under them that names the changes. A file that holds no content of D-Ogi is
+unchanged. A file whose format holds no comment, such as strict JSON, has that line in the file <name>.license beside
+it.
+
+Revision ba70f69dac90fb746323ef04ab5467458d201b3d and every earlier revision keep the MIT terms of Mesa for the
+changes of D-Ogi. That covers every release up to and including tester.39v10. The new terms apply from the revision
+that adds this file.
+
+Patches that another person sent to this fork and that Mesa already has keep their MIT terms.

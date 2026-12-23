@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026 D-Ogi -->
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # Nagi (`amdgpu-wddm`) - Mesa Fork
 
 Mesa side of [Nagi (`amdgpu-wddm`)](https://github.com/D-Ogi/amdgpu-wddm), an open Windows 11 WDDM driver stack for AMD GPUs.
@@ -101,7 +103,20 @@ Host unit tests run directly on the build host without GPU hardware:
 ## License and Provenance
 
 Upstream Mesa uses the MIT license and other permissive licenses listed in [docs/license.rst](docs/license.rst) and [licenses/MIT](licenses/MIT).
+Every Mesa file that this fork does not change keeps those terms.
+
 All `amdgpu-wddm` changes in this fork are Copyright (c) 2026 D-Ogi.
-They are offered under the same MIT license terms as Mesa so that upstream can adopt them directly.
+From the revision that adds [NOTICE](NOTICE) they are under the PolyForm Noncommercial License 1.0.0, the license of the driver ([licenses/PolyForm-Noncommercial-1.0.0](licenses/PolyForm-Noncommercial-1.0.0)).
+Private persons, universities, public institutions, and charities may use them at no cost.
+A company needs a separate agreement with D-Ogi.
+
+Revision `ba70f69dac90fb746323ef04ab5467458d201b3d` and every earlier revision keep the MIT terms for those changes.
+That covers every driver release up to and including `tester.39v10`, and nothing takes those terms away.
+
+A file that holds content of Mesa and changes of this fork keeps the notice of its author, with the terms of the fork under it.
+A file that holds no content of this fork is unchanged.
+[NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) hold the complete statement.
+
+If the Mesa project wants a change of this fork, ask D-Ogi: a part of it can be given to Mesa under MIT.
 
 Not affiliated with or endorsed by AMD, ASRock, Sony, or Microsoft.
