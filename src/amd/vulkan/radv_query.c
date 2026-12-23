@@ -2018,8 +2018,10 @@ radv_init_query_pool_flags(const struct radv_physical_device *pdev, VkQueryType 
                                      (stats & VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT);
 
    /* The number of task shader invocations needs to be queried on ACE; BC250
-    * emulates it through GFX snapshots instead. */
-   pool->uses_ace = (stats & VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT) && !pdev->bc250_native_mesh;
+    * emulates it through GFX snapshots instead, and winsyses without gang
+    * submit cannot attach an ACE command buffer. */
+   pool->uses_ace = (stats & VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT) &&
+                    !pdev->bc250_native_mesh && !(pdev->ws && pdev->ws->no_gang_submit);
 
    pool->uses_shader_query_buf =
       (pdev->info.gfx_level >= GFX11 && (query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||

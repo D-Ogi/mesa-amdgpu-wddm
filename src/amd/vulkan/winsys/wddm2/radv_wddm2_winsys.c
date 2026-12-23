@@ -37,6 +37,7 @@
 #include "radv_wddm2_winsys.h"
 #include "radv_wddm2_winsys_cache.h"
 #include "radv_wddm2_bc250.h"
+#include "radv_wddm2_bc250_caps.h"
 #include "util/amdgpu_wddm_stdio.h"
 
 #include "util/macros.h"
@@ -162,38 +163,6 @@ kmd_to_amdgpu_vram_type(uint32_t kmd_type)
    }
 }
 
-/* Offsets of driver/contract/bc250_umd_private.h version 3, checked by blob_off.c. */
-#define BC250_OFF_DEVICE 16u
-#define BC250_OFF_MEMORY 464u
-#define BC250_OFF_HW_IP 560u
-#define BC250_OFF_HW_IP_MASK 960u
-#define BC250_OFF_HW_IP_INST 964u
-#define BC250_OFF_GB_ADDR 1008u
-#define BC250_OFF_MC_ARB 1012u
-#define BC250_OFF_FW_ME 1208u
-#define BC250_OFF_FW_PFP 1216u
-#define BC250_OFF_FW_MEC 1232u
-#define BC250_OFF_DRM_MAJOR 1272u
-#define BC250_OFF_ADDR32 1284u
-#define BC250_OFF_MAX_IBS 1344u
-#define BC250_OFF_NODE_MASK 1408u /* submittable_node_mask, version 3 */
-
-static uint32_t
-bc250_rd32(const uint8_t *p, uint32_t off)
-{
-   uint32_t v;
-   memcpy(&v, p + off, sizeof(v));
-   return v;
-}
-
-static uint64_t
-bc250_rd64(const uint8_t *p, uint32_t off)
-{
-   uint64_t v;
-   memcpy(&v, p + off, sizeof(v));
-   return v;
-}
-
 /* True when QueryAdapterInfo returned our caps blob and radeon_info was filled from it.
  * The AMD private-data parser below is the wrong shape for this blob (1472 bytes, not 17248).
  */
@@ -203,111 +172,25 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
 {
    struct radeon_info *info = &ws->gpu_info;
    uint8_t blob[1472];
-   struct amdgpu_gpu_info amdinfo = {0};
    NTSTATUS status;
-   uint32_t mask, i;
-
-   _Static_assert(sizeof(*dev) == 448, "BC-250 device blob is the kernel's 448-byte structure");
-   /* ac_linux_drm.h's hw-ip struct drops the kernel's capabilities_flags, so it is not the
-    * 40-byte record. The fields below are copied from those kernel offsets.
-    */
 
    status = query_adapter_info(ws, KMTQAITYPE_UMDRIVERPRIVATE, blob, sizeof(blob));
-   if (!NT_SUCCESS(status) || bc250_rd32(blob, 0) != BC250_CAPS_MAGIC || bc250_rd32(blob, 4) < 3)
+   if (!NT_SUCCESS(status))
       return false;
 
-   memcpy(dev, blob + BC250_OFF_DEVICE, sizeof(*dev));
-   mem->vram.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 0 * 32);
-   mem->cpu_accessible_vram.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 1 * 32);
-   /* Preserve a successful OS GTT query, including zero; only failure falls back to captured caps. */
+   if (!radv_wddm2_parse_bc250_caps_blob(blob, NT_SUCCESS(segment_status), compiler_compat_mode,
+                                         (uint32_t)(RADV_WDDM2_32BIT_HEAP_START >> 32),
+                                         RADV_WDDM2_PRT_CONTROL_BIT,
+                                         dev, mem, info, &ws->bc250_multi_ib_submit)) {
+      if (bc250_rd32(blob, 0) == BC250_CAPS_MAGIC && bc250_rd32(blob, 4) >= 3)
+         amdgpu_wddm_log("bc250: ac_identify_chip refused the caps blob\n");
+      return false;
+   }
+
    if (!NT_SUCCESS(segment_status)) {
-      mem->gtt.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 2 * 32);
       amdgpu_wddm_log("bc250: GETSEGMENTSIZE failed (NTSTATUS 0x%08x); using captured GTT size\n",
                       (unsigned)segment_status);
    }
-
-   info->drm_major = bc250_rd32(blob, BC250_OFF_DRM_MAJOR);
-   info->drm_minor = bc250_rd32(blob, BC250_OFF_DRM_MAJOR + 4);
-   info->drm_patchlevel = bc250_rd32(blob, BC250_OFF_DRM_MAJOR + 8);
-   info->is_amdgpu = true;
-   /* This is a winsys VA policy, not a hardware capability. The reference
-    * blob carries Linux's high VA aperture; WDDM allocates 32-bit BOs in
-    * RADV_WDDM2_32BIT_HEAP_START. Shader pointer expansion must match it. */
-   info->address32_hi = RADV_WDDM2_32BIT_HEAP_START >> 32;
-   info->userq_ip_mask = 0;
-   /* Bit 2 of submittable_node_mask: node 2, the compute node, is open (bc250kmd
-    * docs/design/compute-node.md). ac_fill_hw_ip_info keeps the COMPUTE IP only then. */
-   info->has_bc250_compute_node = (bc250_rd32(blob, BC250_OFF_NODE_MASK) & (1u << BC250_COMPUTE_NODE)) != 0;
-   ws->bc250_multi_ib_submit = (bc250_rd32(blob, 12u) & BC250_CAPS_F_MULTI_IB_SUBMIT) != 0;
-
-   mask = bc250_rd32(blob, BC250_OFF_HW_IP_MASK);
-   for (i = 0; i < 10 && i < AMD_NUM_IP_TYPES; i++) {
-      struct drm_amdgpu_info_hw_ip ip;
-      uint32_t base;
-      if (!(mask & (1u << i)))
-         continue;
-      base = BC250_OFF_HW_IP + i * 40u;
-      memset(&ip, 0, sizeof(ip));
-      ip.hw_ip_version_major = bc250_rd32(blob, base + 0);
-      ip.hw_ip_version_minor = bc250_rd32(blob, base + 4);
-      /* kernel +8 is capabilities_flags (u64); Mesa's struct has no such field */
-      ip.ib_start_alignment = bc250_rd32(blob, base + 16);
-      ip.ib_size_alignment = bc250_rd32(blob, base + 20);
-      ip.available_rings = bc250_rd32(blob, base + 24);
-      ip.ip_discovery_version = bc250_rd32(blob, base + 28);
-      if (ac_fill_hw_ip_info(info, dev, i, &ip))
-         info->ip[i].num_instances = bc250_rd32(blob, BC250_OFF_HW_IP_INST + i * 4);
-   }
-   for (i = 0; i < 10 && i < AMD_NUM_IP_TYPES; i++)
-      info->max_submitted_ibs[i] = bc250_rd32(blob, BC250_OFF_MAX_IBS + i * 4);
-   /* Node 2 is one MEC queue. The VkQueues of one family and priority share one
-    * context (radv_queue_init), so the family has one queue. */
-   if (info->ip[AMD_IP_COMPUTE].num_queues)
-      info->ip[AMD_IP_COMPUTE].num_queues = 1;
-
-   info->me_fw_version = bc250_rd32(blob, BC250_OFF_FW_ME);
-   info->me_fw_feature = bc250_rd32(blob, BC250_OFF_FW_ME + 4);
-   info->pfp_fw_version = bc250_rd32(blob, BC250_OFF_FW_PFP);
-   info->pfp_fw_feature = bc250_rd32(blob, BC250_OFF_FW_PFP + 4);
-   info->mec_fw_version = bc250_rd32(blob, BC250_OFF_FW_MEC);
-   info->mec_fw_feature = bc250_rd32(blob, BC250_OFF_FW_MEC + 4);
-
-   if (!ac_identify_chip(info, dev)) {
-      amdgpu_wddm_log("bc250: ac_identify_chip refused the caps blob\n");
-      return false;
-   }
-
-   ac_fill_memory_info(info, dev, mem);
-   ac_fill_hw_info(info, dev);
-   amdinfo.gb_addr_cfg = bc250_rd32(blob, BC250_OFF_GB_ADDR);
-   amdinfo.mc_arb_ramcfg = bc250_rd32(blob, BC250_OFF_MC_ARB);
-   ac_fill_tiling_info(info, &amdinfo);
-   ac_fill_feature_info(info, dev);
-   ac_fill_bug_info(info);
-   ac_fill_tess_info(info);
-   ac_fill_compiler_info(info, dev, compiler_compat_mode);
-   ac_fill_raster_config(info);
-   ac_fill_scratch_info(info);
-
-   /* Native paired-view controls pass (E33). Sparse remains experimental
-    * until shader/image and queued PTE relocation coverage is complete. */
-   info->address_prt_wa_control_bit = RADV_WDDM2_PRT_CONTROL_BIT;
-   info->has_sparse = false;
-   /* WDDM2 BO creation rejects cpu_ptr userptr imports (VK_ERROR_FEATURE_NOT_PRESENT);
-    * do not falsely advertise VK_EXT_external_memory_host to Vulkan/AI runtimes. */
-   info->has_userptr = false;
-   info->has_vm_always_valid = true;
-   info->has_timeline_syncobj = true;
-   info->spi_cu_en = ~0u;
-   info->pcie_gen = dev->pcie_gen;
-   info->pcie_num_lanes = dev->pcie_num_lanes;
-   info->max_gflops = (info->gfx_level >= GFX11 ? 256 : 128) * info->num_cu * info->max_gpu_freq_mhz / 1000;
-   /* ac_query_gpu_info sets this outside the ac_fill_* helpers (ac_gpu_info.c). The SQ fetches up to
-    * SH_MEM_CONFIG.INITIAL_INST_PREFETCH (3) cache lines past the PC, and radv_alloc_shader_memory pads
-    * every shader by this distance. Left at 0, the last shader of a full arena prefetches into the next
-    * VA page, and if that page is unmapped the SQC raises an instruction fetch fault. */
-   info->instr_prefetch_distance = !info->has_graphics && info->family >= CHIP_MI200 ? 16 :
-                                   info->gfx_level >= GFX10 ? 3 : 0;
 
    ws->bc250 = true;
    amdgpu_wddm_log("bc250: caps blob, device 0x%x family %u gfx %u, compute node %s, compute queues %u, multi-IB %s\n",
@@ -984,10 +867,9 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
    status = radv_wddm2_query_marketing_name(ws, ws->gpu_info.marketing_name,
                                             sizeof(ws->gpu_info.marketing_name));
    if (ws->bc250) {
-      /* The render-adapter string is "Microsoft Basic Display Adapter". The part's
-       * name is not in that query. The Linux ICD reports AMD BC-250.
-       */
-      snprintf(ws->gpu_info.marketing_name, sizeof(ws->gpu_info.marketing_name), "AMD BC-250");
+      radv_wddm2_select_bc250_marketing_name(ws->gpu_info.pci_id, NT_SUCCESS(status),
+                                             ws->gpu_info.marketing_name,
+                                             sizeof(ws->gpu_info.marketing_name));
    } else if (!NT_SUCCESS(status)) {
       amdgpu_wddm_log("Can't query marketing name\n");
       result = VK_ERROR_INITIALIZATION_FAILED;
@@ -1063,6 +945,9 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
     * addresses in regs.generated.h and writes neither; driver/contract/bc250_umd_submit.h:109 names
     * GDS and OA as a WDDM gap). A shader's GDS access would therefore never retire. */
    ws->base.supports_gds = false;
+   /* BC2S carries one ip_type per submit and radv_wddm2_queue_init leaves ace_queue->handle == 0
+    * on ws->bc250, so gang submit (Task+Mesh) is unsupported until WDDM HwQueues land. */
+   ws->base.no_gang_submit = ws->bc250;
    ws->base.supports_wddm2_history_buffer =
       ws->bc250 && (ws->host.dispatch != NULL || ws->adapter_query) && ws->gpu_info.gfx_level >= GFX10;
    radv_wddm2_bo_init_functions(ws);
