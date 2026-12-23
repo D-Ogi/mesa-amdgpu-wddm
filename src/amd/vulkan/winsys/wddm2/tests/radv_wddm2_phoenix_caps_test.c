@@ -296,6 +296,51 @@ test_phoenix_negative_controls(void)
    wr32(blob, 0, BC250_CAPS_MAGIC);
    wr32(blob, 4, 2u);
    CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+
+   /* Negative 4: unsupported graphics family (GFX1200 > GFX11 and Vega10 GFX9 < GFX10)
+    * both pass ac_identify_chip and must fail closed at the GFX10..GFX11 family gate. */
+   build_phoenix_blob(blob, false, false, false, 0x0c0000u);
+   wr32(blob, BC250_OFF_DEVICE + offsetof(struct drm_amdgpu_info_device, family), FAMILY_NV4);
+   wr32(blob, BC250_OFF_DEVICE + offsetof(struct drm_amdgpu_info_device, external_rev), 0x40u);
+   wr32(blob, BC250_OFF_HW_IP + 0, 12u);
+   memset(&dev, 0, sizeof(dev));
+   memset(&mem, 0, sizeof(mem));
+   memset(&info, 0, sizeof(info));
+   CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(info.family == CHIP_GFX1200 && info.gfx_level == GFX12);
+
+   build_phoenix_blob(blob, false, false, false, 0x090000u);
+   wr32(blob, BC250_OFF_DEVICE + offsetof(struct drm_amdgpu_info_device, family), FAMILY_AI);
+   wr32(blob, BC250_OFF_DEVICE + offsetof(struct drm_amdgpu_info_device, external_rev), 0x01u);
+   wr32(blob, BC250_OFF_HW_IP + 0, 9u);
+   memset(&dev, 0, sizeof(dev));
+   memset(&mem, 0, sizeof(mem));
+   memset(&info, 0, sizeof(info));
+   CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(info.family == CHIP_VEGA10 && info.gfx_level == GFX9);
+
+   /* Adjacent excluded levels: GFX10_3 (Navi 21) and GFX11_5 (Strix Point) also fail closed. */
+   build_phoenix_blob(blob, false, false, false, 0x0a0300u);
+   wr32(blob, BC250_OFF_DEVICE + offsetof(struct drm_amdgpu_info_device, family), FAMILY_NV);
+   wr32(blob, BC250_OFF_DEVICE + offsetof(struct drm_amdgpu_info_device, external_rev), 0x28u);
+   wr32(blob, BC250_OFF_HW_IP + 0, 10u);
+   wr32(blob, BC250_OFF_HW_IP + 4, 3u);
+   memset(&dev, 0, sizeof(dev));
+   memset(&mem, 0, sizeof(mem));
+   memset(&info, 0, sizeof(info));
+   CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(info.family == CHIP_NAVI21 && info.gfx_level == GFX10_3);
+
+   build_phoenix_blob(blob, false, false, false, 0x0b0500u);
+   wr32(blob, BC250_OFF_DEVICE + offsetof(struct drm_amdgpu_info_device, family), FAMILY_STX);
+   wr32(blob, BC250_OFF_DEVICE + offsetof(struct drm_amdgpu_info_device, external_rev), 0x01u);
+   wr32(blob, BC250_OFF_HW_IP + 0, 11u);
+   wr32(blob, BC250_OFF_HW_IP + 4, 5u);
+   memset(&dev, 0, sizeof(dev));
+   memset(&mem, 0, sizeof(mem));
+   memset(&info, 0, sizeof(info));
+   CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(info.family == CHIP_STRIX1 && info.gfx_level == GFX11_5);
 }
 
 static void

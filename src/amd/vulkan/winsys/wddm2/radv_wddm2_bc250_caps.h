@@ -51,10 +51,10 @@ bc250_rd64(const uint8_t *p, uint32_t off)
    return v;
 }
 
-/* Parse a 1472-byte KMD v3 caps blob into Mesa's radeon_info for any AMD family
- * served by the BC25 WDDM2 KMD contract (Cyan Skillfish, Phoenix, and newer).
- * When has_os_gtt is true, mem->gtt.total_heap_size already holds the OS query
- * result and is preserved (including zero).
+/* Parse a 1472-byte KMD v3 caps blob into Mesa's radeon_info for supported AMD
+ * families served by the BC25 WDDM2 KMD contract (GFX10 and GFX11: Cyan Skillfish
+ * and Phoenix). When has_os_gtt is true, mem->gtt.total_heap_size already holds
+ * the OS query result and is preserved (including zero).
  */
 static inline bool
 radv_wddm2_parse_bc250_caps_blob(const uint8_t blob[1472], bool has_os_gtt,
@@ -131,6 +131,8 @@ radv_wddm2_parse_bc250_caps_blob(const uint8_t blob[1472], bool has_os_gtt,
    info->mec_fw_feature = bc250_rd32(blob, BC250_OFF_FW_MEC + 4);
 
    if (!ac_identify_chip(info, dev))
+      return false;
+   if (info->gfx_level != GFX10 && info->gfx_level != GFX11)
       return false;
 
    ac_fill_memory_info(info, dev, mem);
