@@ -936,7 +936,6 @@ if with_tests
     timeout : 10,
   )
   test(
-<<<<<<< HEAD
     'radv_tc_compat_htile_test',
     executable(
       'radv_tc_compat_htile_test',
@@ -977,12 +976,6 @@ if with_tests
     executable(
       'radv_barrier_track_cp_write_test',
       files('tests/radv_barrier_track_cp_write_test.c'),
-=======
-    'radv_bc250_refusal_test',
-    executable(
-      'radv_bc250_refusal_test',
-      files('tests/radv_bc250_refusal_test.c'),
->>>>>>> 09f1886c9dca... radv: Test the log line of a BC-250 command buffer refusal on the host
       objects : libvulkan_radeon.extract_all_objects(recursive : false),
       c_args : [radv_flags, c_msvc_compat_args],
       include_directories : [inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,
