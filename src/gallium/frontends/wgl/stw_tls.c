@@ -60,8 +60,8 @@ stw_tls_lookup_pending_data(DWORD dwThreadId);
 bool
 stw_tls_init(void)
 {
-   tlsIndex = TlsAlloc();
-   if (tlsIndex == TLS_OUT_OF_INDEXES) {
+   DWORD idx = TlsAlloc();
+   if (idx == TLS_OUT_OF_INDEXES) {
       return false;
    }
 
@@ -70,7 +70,11 @@ stw_tls_init(void)
     * the DLL is loaded by the process.  So enumerate and add our hook to all
     * previously existing threads.
     *
-    * XXX: Except for the current thread since it there is an explicit
+    * Publish tlsIndex only after g_pendingTlsData is populated so a hook
+    * callback running concurrently on another thread cannot miss the pending
+    * entry and install a duplicate WH_CALLWNDPROC hook.
+    *
+    * XXX: Except for the current thread since there is an explicit
     * stw_tls_init_thread() call for it later on.
     */
 #ifndef _GAMING_XBOX
@@ -104,6 +108,7 @@ stw_tls_init(void)
    }
 #endif /* _GAMING_XBOX */
 
+   InterlockedExchange((volatile LONG *)&tlsIndex, (LONG)idx);
    return true;
 }
 

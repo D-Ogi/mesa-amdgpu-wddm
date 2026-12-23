@@ -403,7 +403,8 @@ static int32_t Bc250HostDispatch(void *userdata, uint32_t operation, void *argum
    unsigned count=operation<64 ? ++s->calls[operation] : 0;
    /* The ICD asks GetDeviceState only for a fault report on its way to a loss. The hosted device has no kernel
     * device of its own and answers STATUS_NOT_SUPPORTED, which is the answer and not an error (K225). */
-   bool expected=hr==E_PENDING || (operation==BC250_HOST_GetDeviceState && hr==E_NOTIMPL);
+   bool expected=hr==E_PENDING ||
+      ((operation==BC250_HOST_GetDeviceState || operation==BC250_HOST_RETAG_ALLOCATION) && hr==E_NOTIMPL);
    if (count<=2 || (FAILED(hr) && !expected)) BC250_REPORT(FAILED(hr) && !expected,"BC250 hosted op=%u count=%u hr=%08lx\n",operation,count,hr);
    if (hr==E_PENDING && (operation==BC250_HOST_MapGpuVirtualAddress || operation==BC250_HOST_MakeResident)) return 0x103;
    return SUCCEEDED(hr) ? 0 : hr==E_NOTIMPL ? (int32_t)0xc00000bb :

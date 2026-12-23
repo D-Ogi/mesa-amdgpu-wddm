@@ -135,6 +135,8 @@ static inline struct stw_context *
 stw_lookup_context( DHGLRC dhglrc )
 {
    struct stw_context *ret;
+   if (!stw_dev)
+      return NULL;
    stw_lock_contexts(stw_dev);
    ret = stw_lookup_context_locked(dhglrc);
    stw_unlock_contexts(stw_dev);

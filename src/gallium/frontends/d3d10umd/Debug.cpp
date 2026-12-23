@@ -50,6 +50,7 @@ DebugPrintf(const char *format, ...)
     va_end(ap);
 
     if (IsDebuggerPresent()) OutputDebugStringA(buf);
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
     static volatile LONG lines = 0;
     if (InterlockedIncrement(&lines) <= 10000 || retained) {
        char path[MAX_PATH];
@@ -62,6 +63,7 @@ DebugPrintf(const char *format, ...)
           CloseHandle(f);
        }
     }
+#endif
 }
 
 

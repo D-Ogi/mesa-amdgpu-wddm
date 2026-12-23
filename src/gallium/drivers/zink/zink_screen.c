@@ -1744,11 +1744,6 @@ zink_destroy_screen(struct pipe_screen *pscreen)
    if (screen->dev) {
       if (screen->owned_instance) {
          VKSCR(DestroyDevice)(screen->dev, NULL);
-         if (screen->owned_zdev) {
-            simple_mtx_destroy(&screen->owned_zdev->queue_lock);
-            free(screen->owned_zdev);
-            screen->owned_zdev = NULL;
-         }
       } else {
          simple_mtx_lock(&device_lock);
          set_foreach(&device_table, entry) {
@@ -1768,6 +1763,12 @@ zink_destroy_screen(struct pipe_screen *pscreen)
          }
          simple_mtx_unlock(&device_lock);
       }
+   }
+
+   if (screen->owned_zdev) {
+      simple_mtx_destroy(&screen->owned_zdev->queue_lock);
+      free(screen->owned_zdev);
+      screen->owned_zdev = NULL;
    }
 
    if (screen->owned_instance) {
@@ -2955,14 +2956,14 @@ get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
    if (screen->owned_instance) {
       /* Hosted D3D10 devices own their private Vulkan instance and must not
        * share logical devices with WGL or other hosted instances via device_table. */
-      VkResult result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
-      if (result != VK_SUCCESS)
-         mesa_loge("ZINK: vkCreateDevice failed (%s)", vk_Result_to_str(result));
-
       struct zink_device *zdev = malloc(sizeof(struct zink_device));
-      if (!zdev) {
-         if (dev != VK_NULL_HANDLE)
-            VKSCR(DestroyDevice)(dev, NULL);
+      if (!zdev)
+         return NULL;
+
+      VkResult result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
+      if (result != VK_SUCCESS || dev == VK_NULL_HANDLE) {
+         mesa_loge("ZINK: vkCreateDevice failed (%s)", vk_Result_to_str(result));
+         free(zdev);
          return NULL;
       }
       zdev->refcount = 1;
@@ -4067,7 +4068,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    BC250_DIAG("BC250 zink init stage 1\n"); BC250_DIAG_FLUSH();
    struct zink_device *zdev = zink_create_logical_device(screen);
-   if (!zdev->dev)
+   if (!zdev || !zdev->dev)
       goto fail;
    screen->dev = zdev->dev;
    screen->queue_lock = &zdev->queue_lock;

@@ -223,6 +223,14 @@ stw_on_thread_detach(void)
 void
 stw_on_process_detach(bool process_terminating)
 {
+   if (process_terminating) {
+      /* During ExitProcess other threads may have been terminated in place while
+       * holding stw_lazy_lock; never block on the lock during process teardown. */
+      InterlockedExchange(&stw_lazy_state, STW_LAZY_TERMINATED);
+      InterlockedExchangePointer((PVOID volatile *)&stw_dev, NULL);
+      return;
+   }
+
    AcquireSRWLockExclusive(&stw_lazy_lock);
    LONG prev = InterlockedExchange(&stw_lazy_state, STW_LAZY_TERMINATED);
    ReleaseSRWLockExclusive(&stw_lazy_lock);
@@ -230,18 +238,15 @@ stw_on_process_detach(bool process_terminating)
    if (prev != STW_LAZY_READY && stw_dev == NULL)
       return;
 
-   if (!process_terminating) {
-      stw_cleanup_thread();
-      stw_cleanup();
-   } else {
-      stw_dev = NULL;
-   }
+   stw_cleanup_thread();
+   stw_cleanup();
 }
 
 bool
 stw_init(const struct stw_winsys *stw_winsys)
 {
    static struct stw_device stw_dev_storage;
+   struct stw_device *dev = &stw_dev_storage;
    bool cs_initialized = false;
 
    if (debug_get_bool_option("WGL_DISABLE_ERROR_DIALOGS", false))
@@ -252,13 +257,12 @@ stw_init(const struct stw_winsys *stw_winsys)
    if (!stw_tls_init())
       return false;
 
-   stw_dev = &stw_dev_storage;
-   memset(stw_dev, 0, sizeof(*stw_dev));
+   memset(dev, 0, sizeof(*dev));
 
-   stw_dev->stw_winsys = stw_winsys;
+   dev->stw_winsys = stw_winsys;
 
-   stw_dev->fscreen = CALLOC_STRUCT(pipe_frontend_screen);
-   if (!stw_dev->fscreen)
+   dev->fscreen = CALLOC_STRUCT(pipe_frontend_screen);
+   if (!dev->fscreen)
       goto error1;
 
    /*
@@ -268,35 +272,37 @@ stw_init(const struct stw_winsys *stw_winsys)
     * exclusively (never uses SwapBuffers), so framebuffers never get
     * resized unless we check on glViewport.
     */
-   stw_dev->fscreen->broken_invalidate = true;
-   stw_dev->fscreen->set_background_context = stw_set_background_context;
+   dev->fscreen->broken_invalidate = true;
+   dev->fscreen->set_background_context = stw_set_background_context;
 
-   InitializeCriticalSection(&stw_dev->screen_mutex);
-   InitializeCriticalSection(&stw_dev->ctx_mutex);
-   InitializeCriticalSection(&stw_dev->fb_mutex);
+   InitializeCriticalSection(&dev->screen_mutex);
+   InitializeCriticalSection(&dev->ctx_mutex);
+   InitializeCriticalSection(&dev->fb_mutex);
    cs_initialized = true;
 
-   stw_dev->ctx_table = handle_table_create();
-   if (!stw_dev->ctx_table) {
+   dev->ctx_table = handle_table_create();
+   if (!dev->ctx_table) {
       goto error1;
    }
 
-   stw_dev->refresh_rate = get_refresh_rate();
+   dev->refresh_rate = get_refresh_rate();
 
-   stw_dev->initialized = true;
+   dev->initialized = true;
+
+   /* Publish stw_dev only after all fields, critical sections, and tables are ready. */
+   InterlockedExchangePointer((PVOID volatile *)&stw_dev, dev);
 
    return true;
 
 error1:
    if (cs_initialized) {
-      DeleteCriticalSection(&stw_dev->fb_mutex);
-      DeleteCriticalSection(&stw_dev->ctx_mutex);
-      DeleteCriticalSection(&stw_dev->screen_mutex);
+      DeleteCriticalSection(&dev->fb_mutex);
+      DeleteCriticalSection(&dev->ctx_mutex);
+      DeleteCriticalSection(&dev->screen_mutex);
    }
-   FREE(stw_dev->fscreen);
+   FREE(dev->fscreen);
    stw_tls_cleanup();
 
-   stw_dev = NULL;
    return false;
 }
 

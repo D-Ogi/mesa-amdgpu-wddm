@@ -2754,7 +2754,7 @@ zink_gfx_program_queue_draw_variant(struct zink_context *ctx, struct zink_gfx_pr
    prog->draw_variant_bits = bits;
    /* the draw thread keeps changing prog->objs, so the library is built from the modules bound now */
    memcpy(prog->draw_variant_objs, prog->objs, sizeof(prog->draw_variant_objs));
-   util_queue_add_job(&screen->cache_get_thread, prog, &prog->bg_fence, gfx_draw_variant_job, NULL, 0);
+   bc250_zink_add_job(&screen->cache_get_thread, prog, &prog->bg_fence, gfx_draw_variant_job, NULL, 0);
 }
 
 bool
@@ -2788,7 +2788,7 @@ zink_gfx_program_queue_replacement(struct zink_context *ctx, struct zink_gfx_pro
    /* noopt keeps the shader-object program */
    if (zink_debug & ZINK_DEBUG_NOOPT)
       return;
-   util_queue_add_job(&screen->cache_get_thread, prog, &prog->bg_fence, create_linked_separable_job, NULL, 0);
+   bc250_zink_add_job(&screen->cache_get_thread, prog, &prog->bg_fence, create_linked_separable_job, NULL, 0);
 }
 
 static void
