@@ -163,7 +163,8 @@ radv_wddm2_parse_bc250_caps_blob(const uint8_t blob[1472], bool has_os_gtt,
    info->pcie_gen = dev->pcie_gen;
    info->pcie_num_lanes = dev->pcie_num_lanes;
    info->max_gflops = (info->gfx_level >= GFX11 ? 256 : 128) * info->num_cu * info->max_gpu_freq_mhz / 1000;
-   info->memory_bandwidth_gbps = DIV_ROUND_UP(info->memory_freq_mhz_effective * info->memory_bus_width / 8, 1000);
+   info->memory_bandwidth_gbps =
+      (uint32_t)DIV_ROUND_UP((uint64_t)info->memory_freq_mhz_effective * info->memory_bus_width / 8, 1000);
    info->instr_prefetch_distance = !info->has_graphics && info->family >= CHIP_MI200 ? 16 :
                                    info->gfx_level >= GFX10 ? 3 : 0;
    return true;

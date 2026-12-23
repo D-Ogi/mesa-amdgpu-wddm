@@ -1065,7 +1065,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
 #endif
       .EXT_primitive_restart_index = true,
       .EXT_primitive_topology_list_restart = true,
-      .EXT_primitives_generated_query = true,
+      .EXT_primitives_generated_query = radv_transform_feedback_enabled(pdev),
       .EXT_private_data = true,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
@@ -1541,9 +1541,9 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       .shaderIntegerFunctions2 = true,
 
       /* VK_EXT_primitives_generated_query */
-      .primitivesGeneratedQuery = true,
-      .primitivesGeneratedQueryWithRasterizerDiscard = true,
-      .primitivesGeneratedQueryWithNonZeroStreams = true,
+      .primitivesGeneratedQuery = has_tf,
+      .primitivesGeneratedQueryWithRasterizerDiscard = has_tf,
+      .primitivesGeneratedQueryWithNonZeroStreams = has_tf,
 
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = true,
@@ -2606,7 +2606,7 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
          VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT | dgc_taskmesh_stages | rt_stages,
       .supportedIndirectCommandsShaderStagesPipelineBinding = VK_SHADER_STAGE_COMPUTE_BIT,
       .supportedIndirectCommandsShaderStagesShaderBinding = VK_SHADER_STAGE_COMPUTE_BIT,
-      .deviceGeneratedCommandsTransformFeedback = true,
+      .deviceGeneratedCommandsTransformFeedback = has_tf,
       .deviceGeneratedCommandsMultiDrawIndirectCount = true,
 
       /* VK_KHR_maintenance9 */

@@ -93,6 +93,7 @@ struct align_mock_host {
    /* 64 KiB-aligned (non-2 MiB-aligned) cursors for ReserveGpuVirtualAddress. */
    uint64_t next_res_va_32;
    uint64_t next_res_va_64;
+   uint64_t next_res_va_replay;
 
    struct alloc_rec allocs[64];
    unsigned alloc_count;
@@ -112,6 +113,9 @@ struct align_mock_host {
 
    bool fail_next_map;
    bool fail_next_resident;
+   bool fail_next_free_va;
+   uint64_t override_next_reserve_va;
+   uint64_t override_next_map_va;
 };
 
 static struct alloc_rec *
@@ -187,11 +191,17 @@ align_mock_dispatch(void *userdata, uint32_t op, void *arg)
       if (m->reserve_count >= ARRAY_SIZE(m->reserves))
          return STATUS_NO_MEMORY;
       uint64_t va;
-      if (r->BaseAddress) {
+      if (m->override_next_reserve_va) {
+         va = m->override_next_reserve_va;
+         m->override_next_reserve_va = 0;
+      } else if (r->BaseAddress) {
          va = r->BaseAddress;
       } else if (r->MinimumAddress == RADV_WDDM2_32BIT_HEAP_START) {
          va = m->next_res_va_32;
          m->next_res_va_32 += r->Size + 0x10000ull;
+      } else if (r->MinimumAddress == RADV_WDDM2_REPLAY_HEAP_START) {
+         va = m->next_res_va_replay;
+         m->next_res_va_replay += r->Size + 0x10000ull;
       } else {
          va = m->next_res_va_64;
          m->next_res_va_64 += r->Size + 0x10000ull;
@@ -210,6 +220,10 @@ align_mock_dispatch(void *userdata, uint32_t op, void *arg)
    case BC250_HOST_FreeGpuVirtualAddress: {
       const D3DKMT_FREEGPUVIRTUALADDRESS *f = (const D3DKMT_FREEGPUVIRTUALADDRESS *)arg;
       m->free_va_calls++;
+      if (m->fail_next_free_va) {
+         m->fail_next_free_va = false;
+         return STATUS_UNSUCCESSFUL;
+      }
       m->last_free_va_base = f->BaseAddress;
       m->last_free_va_size = f->Size;
       for (unsigned i = 0; i < m->reserve_count; i++) {
@@ -243,7 +257,11 @@ align_mock_dispatch(void *userdata, uint32_t op, void *arg)
          }
          if (mv->BaseAddress < RADV_WDDM2_REPLAY_HEAP_START && !in_reserved)
             m->bad_map_bounds++;
-         mv->VirtualAddress = mv->BaseAddress;
+         if (m->override_next_map_va) {
+            mv->VirtualAddress = m->override_next_map_va;
+         } else {
+            mv->VirtualAddress = mv->BaseAddress;
+         }
       } else if (mv->MinimumAddress == RADV_WDDM2_32BIT_HEAP_START) {
          mv->VirtualAddress = m->next_map_va_32;
          m->next_map_va_32 += bytes;
@@ -291,6 +309,7 @@ init_align_ws(struct radv_wddm2_winsys *ws, struct align_mock_host *mock, enum a
    /* Place 64 KiB-aligned reservation cursors off 256 KiB / 2 MiB boundaries. */
    mock->next_res_va_32 = RADV_WDDM2_32BIT_HEAP_START + 0x10000ull;
    mock->next_res_va_64 = RADV_WDDM2_HEAP_START + 0x10000ull;
+   mock->next_res_va_replay = RADV_WDDM2_REPLAY_HEAP_START + 0x10000ull;
 
    ws->bc250 = true;
    ws->adapter_h = 0x100;
@@ -435,10 +454,14 @@ test_aligned_va_reservation(void)
    CHECK(align_live_reserves(&mock) == 0);
    CHECK(align_live_allocs(&mock) == 0);
 
-   /* 1f. BC-250 regression guards:
+   /* 1f. BC-250 / R1 fast-path regression guards:
     * - 64 KiB VRAM CS BO with caller alignment=4096 stays R1 (no reservation) and enters BO cache.
-    * - 64-bit BO with caller alignment=65536 (BC-250 vkAllocateMemory) stays R1 (no reservation).
-    * - Explicit-address REPLAYABLE BO stays untouched (no reservation). */
+    * - 64-bit BO with caller alignment=65536 (BC-250 vkAllocateMemory R1 fast path; bc250kmd honors
+    *   BC2A.phys_alignment / info->Alignment up to 1 MiB) stays R1 with no reservation.
+    * - Small 64-bit buffer (< 256 KiB) passing GFX11 max_alignment=262144 stays R1 with no reservation.
+    * - Capture-phase RADEON_FLAG_REPLAYABLE BO (address == 0, size >= 256 KiB, alignment = 256 KiB)
+    *   reserves inside the replay heap and aligns to 256 KiB.
+    * - Replay-phase RADEON_FLAG_REPLAYABLE BO (address != 0) stays untouched (no reservation). */
    const enum radeon_bo_flag cs_flags =
       RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC |
       RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_READ_ONLY;
@@ -465,19 +488,88 @@ test_aligned_va_reservation(void)
       ws.base.buffer_destroy(&ws.base, app_64k);
    }
 
+   struct radeon_winsys_bo *small_64_256k = NULL;
+   res = ws.base.buffer_create(&ws.base, 65536, 262144, RADEON_DOMAIN_VRAM, RADEON_FLAG_NO_INTERPROCESS_SHARING, 0, 0,
+                               NULL, &small_64_256k);
+   CHECK(res == VK_SUCCESS && small_64_256k != NULL);
+   CHECK(mock.reserve_calls == res_before_bc250);
+   if (small_64_256k) {
+      CHECK(radv_wddm2_bo(small_64_256k)->reserved_va == 0);
+      ws.base.buffer_destroy(&ws.base, small_64_256k);
+   }
+
+   struct radeon_winsys_bo *replay_capture = NULL;
+   res = ws.base.buffer_create(&ws.base, 262144, 262144, RADEON_DOMAIN_VRAM,
+                               RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_REPLAYABLE, 0, 0, NULL,
+                               &replay_capture);
+   CHECK(res == VK_SUCCESS && replay_capture != NULL);
+   CHECK(mock.reserve_calls == res_before_bc250 + 1);
+   if (replay_capture) {
+      CHECK(replay_capture->va >= RADV_WDDM2_REPLAY_HEAP_START &&
+            replay_capture->va < RADV_WDDM2_REPLAY_HEAP_START + (4ull << 32));
+      CHECK((replay_capture->va % 262144u) == 0);
+      CHECK(radv_wddm2_bo(replay_capture)->reserved_va != 0);
+      ws.base.buffer_destroy(&ws.base, replay_capture);
+      CHECK(align_live_reserves(&mock) == 0);
+   }
+
    struct radeon_winsys_bo *replay = NULL;
+   const unsigned res_before_replay = mock.reserve_calls;
    const uint64_t replay_va = RADV_WDDM2_REPLAY_HEAP_START + (16ull << 20);
-   res = ws.base.buffer_create(&ws.base, 65536, 262144, RADEON_DOMAIN_VRAM,
+   res = ws.base.buffer_create(&ws.base, 262144, 262144, RADEON_DOMAIN_VRAM,
                                RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_REPLAYABLE, 0, replay_va, NULL,
                                &replay);
    CHECK(res == VK_SUCCESS && replay != NULL && replay->va == replay_va);
-   CHECK(mock.reserve_calls == res_before_bc250);
+   CHECK(mock.reserve_calls == res_before_replay);
    if (replay) {
       CHECK(radv_wddm2_bo(replay)->reserved_va == 0);
       ws.base.buffer_destroy(&ws.base, replay);
    }
 
-   /* 1g. Non-power-of-two high alignment is rejected cleanly with 0 leaks. */
+   /* 1g. Edge cases: 4 KiB-aligned ReserveGpuVirtualAddress return fits cleanly with full
+    * va_alignment headroom; moved MapGpuVirtualAddress fails closed with 0 VA/alloc leaks;
+    * FreeGpuVirtualAddress refusal during error unwind keeps BO on va_refused and retries;
+    * non-power-of-two high alignment is rejected cleanly with 0 leaks. */
+   struct radeon_winsys_bo *res_4k_bo = NULL;
+   mock.override_next_reserve_va = RADV_WDDM2_32BIT_HEAP_START + 0x1000ull;
+   res = ws.base.buffer_create(&ws.base, 768u * 1024u, align_2m, RADEON_DOMAIN_VRAM,
+                               RADEON_FLAG_32BIT | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_INTERNAL,
+                               RADV_BO_PRIORITY_SCRATCH, 0, NULL, &res_4k_bo);
+   CHECK(res == VK_SUCCESS && res_4k_bo != NULL);
+   if (res_4k_bo) {
+      CHECK(res_4k_bo->va == RADV_WDDM2_32BIT_HEAP_START + align_2m);
+      CHECK((res_4k_bo->va % align_2m) == 0);
+      ws.base.buffer_destroy(&ws.base, res_4k_bo);
+      CHECK(align_live_reserves(&mock) == 0);
+   }
+
+   struct radeon_winsys_bo *moved_map_bo = NULL;
+   const unsigned free_before_moved = mock.free_va_calls;
+   mock.override_next_map_va = RADV_WDDM2_32BIT_HEAP_START + 0x3000ull;
+   res = ws.base.buffer_create(&ws.base, 768u * 1024u, align_2m, RADEON_DOMAIN_VRAM,
+                               RADEON_FLAG_32BIT | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_INTERNAL,
+                               RADV_BO_PRIORITY_SCRATCH, 0, NULL, &moved_map_bo);
+   mock.override_next_map_va = 0;
+   CHECK(res != VK_SUCCESS && moved_map_bo == NULL);
+   CHECK(mock.free_va_calls > free_before_moved);
+   CHECK(align_live_reserves(&mock) == 0);
+
+   struct radeon_winsys_bo *va_refused_bo = NULL;
+   const uint32_t cleanups_before = p_atomic_read(&ws.create_cleanup_failures);
+   mock.fail_next_map = true;
+   mock.fail_next_free_va = true;
+   res = ws.base.buffer_create(&ws.base, 768u * 1024u, align_2m, RADEON_DOMAIN_VRAM,
+                               RADEON_FLAG_32BIT | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_INTERNAL,
+                               RADV_BO_PRIORITY_SCRATCH, 0, NULL, &va_refused_bo);
+   CHECK(res != VK_SUCCESS && va_refused_bo == NULL);
+   CHECK(p_atomic_read(&ws.create_cleanup_failures) == cleanups_before + 1);
+   CHECK(p_atomic_read(&ws.deferred.va_refused_count) == 1);
+   CHECK(align_live_reserves(&mock) == 1);
+   ws.deferred.va_refused_next_ns = 0;
+   radv_wddm2_deferred_drain(&ws);
+   CHECK(p_atomic_read(&ws.deferred.va_refused_count) == 0);
+   CHECK(align_live_reserves(&mock) == 0);
+
    struct radeon_winsys_bo *bad_align = NULL;
    res = ws.base.buffer_create(&ws.base, 65536, 3u * 65536u, RADEON_DOMAIN_VRAM,
                                RADEON_FLAG_32BIT | RADEON_FLAG_NO_INTERPROCESS_SHARING, 0, 0, NULL, &bad_align);
@@ -547,14 +639,19 @@ test_transform_feedback_gating(void)
       const bool want = cases[i].expect_tf;
       CHECK(radv_supports_transform_feedback(cases[i].gfx_level, cases[i].supports_gds) == want);
       CHECK(ext.EXT_transform_feedback == want);
+      CHECK(ext.EXT_primitives_generated_query == want);
       CHECK(features.transformFeedback == want);
       CHECK(features.geometryStreams == want);
       CHECK(features.transformFeedbackPreservesProvokingVertex == want);
+      CHECK(features.primitivesGeneratedQuery == want);
+      CHECK(features.primitivesGeneratedQueryWithRasterizerDiscard == want);
+      CHECK(features.primitivesGeneratedQueryWithNonZeroStreams == want);
       CHECK((pdev->vk.properties.maxTransformFeedbackStreams != 0) == want);
       CHECK((pdev->vk.properties.maxTransformFeedbackBuffers != 0) == want);
       CHECK(pdev->vk.properties.transformFeedbackQueries == want);
       CHECK(pdev->vk.properties.transformFeedbackDraw == want);
       CHECK(pdev->vk.properties.transformFeedbackPreservesTriangleFanProvokingVertex == want);
+      CHECK(pdev->vk.properties.deviceGeneratedCommandsTransformFeedback == want);
 
       free(pdev);
       free(ws);
@@ -571,6 +668,8 @@ test_progress_gpu_default(void)
 {
    struct radv_wddm2_winsys ws;
    struct align_mock_host mock;
+
+   _putenv_s("BC250_PROGRESS_FENCE", "");
 
    /* GFX10 (BC-250): keeps default true. */
    init_align_ws(&ws, &mock, GFX10);
@@ -785,6 +884,8 @@ build_phoenix_caps_blob(uint8_t blob[1472], uint64_t virtual_address_max)
 static void
 test_phoenix_caps_parity(void)
 {
+   _putenv_s("BC250_PROGRESS_FENCE", "");
+
    struct vk_wddm2_dispatch_table *tbl = vk_wddm2_dispatch_table_get();
    const struct vk_wddm2_dispatch_table saved = *tbl;
 
