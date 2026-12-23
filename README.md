@@ -15,8 +15,8 @@ This repository builds all Mesa user-mode components from one branch and one Mes
 
 | Component | Meson Config (`mesa-configs.json`) | Target DLL(s) | Role in the Nagi Stack |
 |---|---|---|---|
-| **RADV Vulkan ICD (x64 and x86)** | `radv-mt` | `vulkan_radeon.dll` and `amdgpu_wddm_radv.dll` (one link, one `vulkan_radeon.pdb`) | Native Vulkan 1.4 ICD (`vulkan_radeon.dll`) and hosted Vulkan backend (`amdgpu_wddm_radv.dll`) for D3D12 (`vkd3d-proton`), D3D11 (`DXVK`), and Zink DWM. |
-| **Unified Zink UMD + OpenGL 4.6 ICD (x64 and x86)** | `zink-umd` | `bc250d3d_zink.dll` (x64) / `bc250d3d_zink32.dll` (x86) | Single Gallium Zink DLL serving both the hosted `d3d10umd` desktop compositor (`dwm.exe`) and the system OpenGL 4.6 ICD (`OpenGLDriverName` / `OpenGLDriverNameWow`) with lazy WGL initialization. |
+| **RADV Vulkan ICD (x64 and x86)** | `radv` | `vulkan_radeon.dll` and `amdgpu_wddm_radv.dll` (one link, one `vulkan_radeon.pdb`) | Native Vulkan 1.4 ICD (`vulkan_radeon.dll`) and hosted Vulkan backend (`amdgpu_wddm_radv.dll`) for D3D12 (`vkd3d-proton`), D3D11 (`DXVK`), and Zink DWM. |
+| **Unified Zink UMD + OpenGL 4.6 ICD (x64 and x86)** | `zink` | `bc250d3d_zink.dll` (x64) / `bc250d3d_zink32.dll` (x86) | Single Gallium Zink DLL serving both the hosted `d3d10umd` desktop compositor (`dwm.exe`) and the system OpenGL 4.6 ICD (`OpenGLDriverName` / `OpenGLDriverNameWow`) with lazy WGL initialization. |
 | **Software Fallback UMD (x64 and x86)** | `llvmpipe-umd` | `bc250d3d.dll` (x64) / `bc250d3d32.dll` (x86) | Standalone Gallium `d3d10umd` on `llvmpipe`/`softpipe` for bring-up and fallback diagnostics, with Windows-only imports. |
 
 ### Key Technical Changes Over Upstream Mesa
@@ -62,7 +62,7 @@ Example: build the release 64-bit RADV Vulkan ICD (`vulkan_radeon.dll` and `amdg
 
 ```powershell
 pwsh -NoProfile -File tools/build/build-mesa.ps1 `
-    -Config radv-mt `
+    -Config radv `
     -Source <path-to-mesa-amdgpu-wddm> `
     -Build <build-output-dir> `
     -Arch x64 `
@@ -76,7 +76,7 @@ Example: build the unified 64-bit Zink D3D10 + OpenGL 4.6 ICD (`bc250d3d_zink.dl
 
 ```powershell
 pwsh -NoProfile -File tools/build/build-mesa.ps1 `
-    -Config zink-umd `
+    -Config zink `
     -Source <path-to-mesa-amdgpu-wddm> `
     -Build <build-output-dir> `
     -Arch x64 `

@@ -92,7 +92,7 @@ if with_unified_zink_wgl_d3d10
 
   bc250_unified_zink_test = executable('bc250_unified_zink_test',
     ['zink_d3d10/bc250_unified_zink_test.c'],
-    dependencies: [cc.find_library('user32')])
+    dependencies: [cc.find_library('user32'), idep_mesautil])
 
   if with_tests
     test('bc250_unified_zink',
