@@ -26,6 +26,7 @@ radv_destroy_descriptor_pool_entries(struct radv_device *device, struct radv_des
    } else {
       list_for_each_entry_safe (struct radv_descriptor_set, set, &pool->sets, link) {
          list_del(&set->link);
+         radv_descriptor_set_finish_primaries(device, set);
          vk_descriptor_set_layout_unref(&device->vk, &set->header.layout->vk);
          vk_object_base_finish(&set->header.base);
       }

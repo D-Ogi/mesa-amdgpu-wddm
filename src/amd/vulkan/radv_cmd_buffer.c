@@ -6443,6 +6443,7 @@ radv_emit_framebuffer_state(struct radv_cmd_buffer *cmd_buffer)
       VkImageLayout layout = render->color_att[i].layout;
 
       radv_cs_add_buffer(device->ws, cs->b, iview->image->bindings[0].bo);
+      radv_cs_mark_written_bo(device->ws, cs->b, iview->image->bindings[0].bo);
 
       assert(iview->vk.aspects & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_PLANE_0_BIT |
                                   VK_IMAGE_ASPECT_PLANE_1_BIT | VK_IMAGE_ASPECT_PLANE_2_BIT));
@@ -6450,10 +6451,12 @@ radv_emit_framebuffer_state(struct radv_cmd_buffer *cmd_buffer)
       if (iview->image->disjoint && iview->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
          for (uint32_t plane_id = 0; plane_id < iview->image->plane_count; plane_id++) {
             radv_cs_add_buffer(device->ws, cs->b, iview->image->bindings[plane_id].bo);
+            radv_cs_mark_written_bo(device->ws, cs->b, iview->image->bindings[plane_id].bo);
          }
       } else {
          uint32_t plane_id = iview->image->disjoint ? iview->plane_id : 0;
          radv_cs_add_buffer(device->ws, cs->b, iview->image->bindings[plane_id].bo);
+         radv_cs_mark_written_bo(device->ws, cs->b, iview->image->bindings[plane_id].bo);
       }
 
       if (pdev->info.gfx_level >= GFX13) {
@@ -6507,6 +6510,22 @@ radv_emit_framebuffer_state(struct radv_cmd_buffer *cmd_buffer)
       const struct radv_image *image = iview->image;
 
       radv_cs_add_buffer(device->ws, cs->b, image->bindings[0].bo);
+      {
+         const bool depth_writable =
+            (render->ds_att_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+            render->ds_att.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
+            render->ds_att.layout != VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL &&
+            render->ds_att.layout != VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL &&
+            render->ds_att.layout != VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+         const bool stencil_writable =
+            (render->ds_att_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+            render->ds_att.stencil_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL &&
+            render->ds_att.stencil_layout != VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL &&
+            render->ds_att.stencil_layout != VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL &&
+            render->ds_att.stencil_layout != VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+         if (depth_writable || stencil_writable)
+            radv_cs_mark_written_bo(device->ws, cs->b, image->bindings[0].bo);
+      }
 
       uint32_t qf_mask = radv_image_queue_family_mask(image, cmd_buffer->qf);
 
@@ -10533,6 +10552,8 @@ radv_bind_descriptor_set(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint
 
    if (set->header.bo)
       radv_cs_add_buffer(ws, cs->b, set->header.bo);
+
+   radv_descriptor_set_mark_written_primaries(device, cs->b, set);
 }
 
 static void
@@ -10557,6 +10578,8 @@ radv_bind_descriptor_sets(struct radv_cmd_buffer *cmd_buffer, const VkBindDescri
        * (potentially changed) dynamic offsets. */
       if (descriptors_state->sets[set_idx] != set || !(descriptors_state->valid & (1u << set_idx))) {
          radv_bind_descriptor_set(cmd_buffer, bind_point, set, set_idx);
+      } else {
+         radv_descriptor_set_mark_written_primaries(device, cmd_buffer->cs->b, set);
       }
 
       for (unsigned j = 0; j < set->header.layout->dynamic_offset_count; ++j, ++dyn_idx) {
@@ -12580,6 +12603,7 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    bool cp_dma_realignment_busy = cmd_buffer->state.cp_dma_realignment_is_busy;
    uint32_t perfect_occlusion_queries_enabled_save = cmd_buffer->state.perfect_occlusion_queries_enabled;
    bool uses_draw_indirect = cmd_buffer->state.uses_draw_indirect;
+   bool has_draw_or_dispatch = cmd_buffer->state.has_draw_or_dispatch;
    bool rb_misaligned_dirty = cmd_buffer->state.rb_misaligned_dirty;
    bool xfer_l2_inv = cmd_buffer->state.xfer_l2_inv;
 
@@ -12605,6 +12629,7 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    cmd_buffer->state.cp_dma_realignment_is_busy = cp_dma_realignment_busy;
    cmd_buffer->state.perfect_occlusion_queries_enabled = perfect_occlusion_queries_enabled_save;
    cmd_buffer->state.uses_draw_indirect = uses_draw_indirect;
+   cmd_buffer->state.has_draw_or_dispatch = has_draw_or_dispatch;
    /* bc250: radv_barrier_track: the primary's own misaligned writes stay pending (each secondary flushes its own
     * at its end, and primary flushed xfer_l2_inv/xfer_eop_pending before entering secondaries), while secondaries
     * may have left lines in the CB or DB. */
@@ -12679,6 +12704,8 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
       primary->bc250_diag_idx_indirect += secondary->bc250_diag_idx_indirect;
       primary->bc250_diag_idx_records += secondary->bc250_diag_idx_records;
       primary->bc250_diag_task += secondary->bc250_diag_task;
+      if (secondary->state.has_draw_or_dispatch)
+         primary->state.has_draw_or_dispatch = true;
       if (unlikely(device->bc250_timer.enabled))
          radv_bc250_timer_cmd_execute(primary, secondary);
 
@@ -17400,6 +17427,9 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
    if (!radv_no16_update_draw(cmd_buffer, dgc))
       return false;
 
+   if (!cmd_buffer->state.meta.inside_meta_op)
+      cmd_buffer->state.has_draw_or_dispatch = true;
+
    /* This is the optimal packet order:
     * Set all states first, so that all SET packets are processed in parallel with previous draw
     * calls. Then flush caches and wait if needed. Then draw and prefetch at the end. It's better
@@ -17512,6 +17542,9 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
 
    if (!radv_no16_update_draw(cmd_buffer, dgc))
       return false;
+
+   if (!cmd_buffer->state.meta.inside_meta_op)
+      cmd_buffer->state.has_draw_or_dispatch = true;
 
    struct radv_cmd_stream *ace_cs = cmd_buffer->gang.cs;
    struct radv_shader *task_shader = cmd_buffer->state.shaders[MESA_SHADER_TASK];
@@ -18329,6 +18362,8 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
    radv_bc250_idx_restore(cmd_buffer);
    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
+   if (!cmd_buffer->state.meta.inside_meta_op)
+      cmd_buffer->state.has_draw_or_dispatch = true;
    if (radv_bc250_dgc_layout(device, layout)) {
       radv_bc250_dgc_execute(cmd_buffer, isPreprocessed, pGeneratedCommandsInfo);
       return;
@@ -18916,6 +18951,8 @@ radv_compute_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_disp
    struct radv_dispatch_params params;
 
    radv_get_dispatch_params(cmd_buffer, compute_shader, info, &params);
+   if (!cmd_buffer->state.meta.inside_meta_op)
+      cmd_buffer->state.has_draw_or_dispatch = true;
 
    radv_before_dispatch(cmd_buffer, compute_pipeline, info, &params);
    radv_emit_dispatch_packets(cmd_buffer, compute_shader, info, &params);
@@ -19175,6 +19212,8 @@ radv_trace_rays(struct radv_cmd_buffer *cmd_buffer, VkTraceRaysIndirectCommand2K
    struct radv_dispatch_params params;
 
    RADV_DRAW_STATS_COMMAND(cmd_buffer, dispatches, RADV_DRAW_STATS_DISPATCH);
+   if (!cmd_buffer->state.meta.inside_meta_op)
+      cmd_buffer->state.has_draw_or_dispatch = true;
 
    if (RADV_DEBUG(instance, NO_RT))
       return;
@@ -19889,6 +19928,34 @@ radv_get_barrier_info(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, co
    return info;
 }
 
+static inline bool
+radv_layout_allows_shader_storage_write(VkImageLayout layout)
+{
+   return layout == VK_IMAGE_LAYOUT_GENERAL || layout == VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR ||
+          layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+}
+
+static inline bool
+radv_access_is_shader_write(VkAccessFlags2 access, VkPipelineStageFlags2 stages)
+{
+   if (access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT))
+      return true;
+   if (access & VK_ACCESS_2_MEMORY_WRITE_BIT) {
+      const VkPipelineStageFlags2 shader_stages =
+         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+         VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+         VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+      if (stages & shader_stages)
+         return true;
+   }
+   return false;
+}
+
 static void
 radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDependencyInfo *dep_infos,
              enum rgp_barrier_reason reason)
@@ -19933,6 +20000,21 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
          const struct VkSampleLocationsInfoEXT *sample_locs_info =
             vk_find_struct_const(barrier->pNext, SAMPLE_LOCATIONS_INFO_EXT);
          const struct radv_image_barrier_layouts l = radv_get_image_barrier_layouts(barrier);
+
+         const bool dst_shader_write =
+            radv_layout_allows_shader_storage_write(l.dst_layout) &&
+            radv_access_is_shader_write(barrier->dstAccessMask, barrier->dstStageMask);
+         const bool src_shader_write =
+            radv_layout_allows_shader_storage_write(l.src_layout) &&
+            radv_access_is_shader_write(barrier->srcAccessMask, barrier->srcStageMask) &&
+            (l.dst_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || cmd_buffer->state.has_draw_or_dispatch);
+         if (dst_shader_write || src_shader_write) {
+            struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+            for (uint32_t b = 0; b < ARRAY_SIZE(image->bindings); b++) {
+               if (image->bindings[b].bo)
+                  radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b, image->bindings[b].bo);
+            }
+         }
 
          const struct radv_draw_stats_op stats_op = RADV_DRAW_STATS_TRANSFER(
             cmd_buffer, radv_draw_stats_image_range(image), radv_draw_stats_image_range(image));

@@ -638,6 +638,7 @@ test_env_init(struct test_env *e, bool witness)
    vk_device_dispatch_table_from_entrypoints(&e->device->vk.dispatch_table, &vk_common_device_entrypoints, false);
 
    simple_mtx_init(&e->device->ctx_roll_mtx, mtx_plain);
+   simple_mtx_init(&e->device->storage_primaries_lock, mtx_plain);
    simple_mtx_init(&e->device->trace_mtx, mtx_plain);
    simple_mtx_init(&e->device->rt_handles_mtx, mtx_plain);
    simple_mtx_init(&e->device->pso_cache_stats_mtx, mtx_plain);
@@ -808,7 +809,7 @@ test_env_init(struct test_env *e, bool witness)
    const VkBufferCreateInfo bci = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = 256 * 1024,
-      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
    };
    if (radv_CreateBuffer(dev, &bci, NULL, &e->buf_normal) != VK_SUCCESS)
@@ -868,6 +869,7 @@ test_env_finish(struct test_env *e)
    if (e->device->mem_cache)
       vk_pipeline_cache_destroy(e->device->mem_cache, NULL);
    radv_destroy_shader_arenas(e->device);
+   simple_mtx_destroy(&e->device->storage_primaries_lock);
 
    if (e->bo_primary_src)
       e->ws->base.buffer_destroy(&e->ws->base, e->bo_primary_src);
@@ -881,6 +883,9 @@ test_env_finish(struct test_env *e)
       e->ws->base.ctx_destroy(e->ctx);
    radv_wddm2_deferred_finish(e->ws);
    radv_wddm2_bo_pool_finish(e->ws);
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   simple_mtx_destroy(&e->ws->omitted_primaries.lock);
+#endif
 
    if (e->pdev && e->pdev->addrlib)
       ac_addrlib_destroy(e->pdev->addrlib);
@@ -1429,6 +1434,89 @@ test_B4_render_pass_color_attachment(struct test_env *e)
 }
 
 static void
+test_B4b_depth_stencil_attachment_ro_vs_rw(struct test_env *e)
+{
+   VkDevice dev = radv_device_to_handle(e->device);
+   const VkImageUsageFlags ds_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   VkImage ds_ro_img = make_bound_image(e, &e->mem_primary_src, VK_FORMAT_D32_SFLOAT, VK_IMAGE_TILING_OPTIMAL,
+                                        VK_SAMPLE_COUNT_1_BIT, ds_usage, 64, 64);
+   VkImage ds_rw_img = make_bound_image(e, &e->mem_primary_dst, VK_FORMAT_D32_SFLOAT, VK_IMAGE_TILING_OPTIMAL,
+                                        VK_SAMPLE_COUNT_1_BIT, ds_usage, 64, 64);
+   const VkImageViewCreateInfo iv_ro_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = ds_ro_img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT,
+      .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+   };
+   const VkImageViewCreateInfo iv_rw_ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = ds_rw_img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_D32_SFLOAT,
+      .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+   };
+   VkImageView iv_ro = VK_NULL_HANDLE, iv_rw = VK_NULL_HANDLE;
+   CHECK(radv_CreateImageView(dev, &iv_ro_ci, NULL, &iv_ro) == VK_SUCCESS);
+   CHECK(radv_CreateImageView(dev, &iv_rw_ci, NULL, &iv_rw) == VK_SUCCESS);
+
+   const VkRenderingEndInfoKHR end_info = {.sType = VK_STRUCTURE_TYPE_RENDERING_END_INFO_KHR};
+
+   /* Read-only depth attachment (DEPTH_STENCIL_READ_ONLY_OPTIMAL) on primary_src -> EMPTY. */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      const VkRenderingAttachmentInfo depth_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = iv_ro,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
+      };
+      const VkRenderingInfo ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.offset = {0, 0}, .extent = {64, 64}},
+         .layerCount = 1,
+         .pDepthAttachment = &depth_att,
+      };
+      radv_CmdBeginRendering(cmd, &ri);
+      radv_CmdEndRendering2KHR(cmd, &end_info);
+
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_empty("B4b-ro BeginRendering DEPTH_STENCIL_READ_ONLY_OPTIMAL primary_src", n, p);
+   }
+
+   /* Writable depth attachment (DEPTH_STENCIL_ATTACHMENT_OPTIMAL) on primary_dst -> [0xA002]. */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      const VkRenderingAttachmentInfo depth_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = iv_rw,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.offset = {0, 0}, .extent = {64, 64}},
+         .layerCount = 1,
+         .pDepthAttachment = &depth_att,
+      };
+      radv_CmdBeginRendering(cmd, &ri);
+      radv_CmdEndRendering2KHR(cmd, &end_info);
+
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_dst_only("B4b-rw BeginRendering DEPTH_STENCIL_ATTACHMENT_OPTIMAL primary_dst", n, p);
+   }
+
+   radv_DestroyImageView(dev, iv_ro, NULL);
+   radv_DestroyImageView(dev, iv_rw, NULL);
+   radv_DestroyImage(dev, ds_ro_img, NULL);
+   radv_DestroyImage(dev, ds_rw_img, NULL);
+}
+
+static void
 test_B5_blit_and_resolve_image(struct test_env *e)
 {
    /* B5a: BlitImage (scaled linear blit: primary_src -> primary_dst). */
@@ -1677,47 +1765,1007 @@ test_B6_descriptors_storage_vs_sampled(struct test_env *e)
 }
 
 static void
+test_B6c_dynamic_buffer_preserves_storage_primary(struct test_env *e)
+{
+   VkDevice dev = radv_device_to_handle(e->device);
+   /* Binding 0 (UNIFORM_BUFFER_DYNAMIC) and binding 1 (STORAGE_IMAGE) both get layout offset 0
+    * (dynamic buffers consume 0 bytes in mapped_ptr). Updating binding 0 MUST NOT erase binding 1. */
+   const VkDescriptorSetLayoutBinding bindings[2] = {
+      {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+      {
+         .binding = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      },
+   };
+   const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 2,
+      .pBindings = bindings,
+   };
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   CHECK(radv_CreateDescriptorSetLayout(dev, &dsl_ci, NULL, &dsl) == VK_SUCCESS);
+
+   const VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &dsl,
+   };
+   VkPipelineLayout pl = VK_NULL_HANDLE;
+   CHECK(radv_CreatePipelineLayout(dev, &pl_ci, NULL, &pl) == VK_SUCCESS);
+
+   const VkDescriptorPoolSize pool_sizes[2] = {
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
+   };
+   const VkDescriptorPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+      .maxSets = 2,
+      .poolSizeCount = 2,
+      .pPoolSizes = pool_sizes,
+   };
+   VkDescriptorPool dpool = VK_NULL_HANDLE;
+   CHECK(radv_CreateDescriptorPool(dev, &pool_ci, NULL, &dpool) == VK_SUCCESS);
+
+   const VkDescriptorSetAllocateInfo ds_ai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dpool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &dsl,
+   };
+   VkDescriptorSet dset = VK_NULL_HANDLE;
+   CHECK(radv_AllocateDescriptorSets(dev, &ds_ai, &dset) == VK_SUCCESS);
+
+   const VkDescriptorImageInfo dst_img_info = {
+      .imageView = e->iview_primary_dst,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkDescriptorBufferInfo dyn_buf_info = {
+      .buffer = e->buf_normal,
+      .offset = 0,
+      .range = 256,
+   };
+
+   /* (a) radv_UpdateDescriptorSets: write STORAGE_IMAGE first, then UNIFORM_BUFFER_DYNAMIC. */
+   const VkWriteDescriptorSet writes[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = dset,
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &dst_img_info,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = dset,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+         .pBufferInfo = &dyn_buf_info,
+      },
+   };
+   radv_UpdateDescriptorSets(dev, 2, writes, 0, NULL);
+
+   const uint32_t dyn_off = 0;
+   const VkBindDescriptorSetsInfo bind_info = {
+      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .layout = pl,
+      .firstSet = 0,
+      .descriptorSetCount = 1,
+      .pDescriptorSets = &dset,
+      .dynamicOffsetCount = 1,
+      .pDynamicOffsets = &dyn_off,
+   };
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      radv_CmdBindDescriptorSets2(cmd, &bind_info);
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_dst_only("B6c-update UNIFORM_BUFFER_DYNAMIC does not erase STORAGE_IMAGE primary_dst", n, p);
+   }
+
+   /* (b) radv_UpdateDescriptorSetWithTemplate: STORAGE_IMAGE then UNIFORM_BUFFER_DYNAMIC. */
+   struct b6c_templ_data {
+      VkDescriptorImageInfo img;
+      VkDescriptorBufferInfo buf;
+   } templ_data = {
+      .img = dst_img_info,
+      .buf = dyn_buf_info,
+   };
+   const VkDescriptorUpdateTemplateEntry entries[2] = {
+      {
+         .dstBinding = 1,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .offset = 0,
+         .stride = sizeof(VkDescriptorImageInfo),
+      },
+      {
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+         .offset = offsetof(struct b6c_templ_data, buf),
+         .stride = sizeof(VkDescriptorBufferInfo),
+      },
+   };
+   const VkDescriptorUpdateTemplateCreateInfo tci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+      .descriptorUpdateEntryCount = 2,
+      .pDescriptorUpdateEntries = entries,
+      .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+      .descriptorSetLayout = dsl,
+   };
+   VkDescriptorUpdateTemplate templ = VK_NULL_HANDLE;
+   CHECK(radv_CreateDescriptorUpdateTemplate(dev, &tci, NULL, &templ) == VK_SUCCESS);
+
+   VkDescriptorSet dset2 = VK_NULL_HANDLE;
+   CHECK(radv_AllocateDescriptorSets(dev, &ds_ai, &dset2) == VK_SUCCESS);
+   radv_UpdateDescriptorSetWithTemplate(dev, dset2, templ, &templ_data);
+   {
+      VkBindDescriptorSetsInfo bind2 = bind_info;
+      bind2.pDescriptorSets = &dset2;
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      radv_CmdBindDescriptorSets2(cmd, &bind2);
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_dst_only("B6c-template UNIFORM_BUFFER_DYNAMIC does not erase STORAGE_IMAGE primary_dst", n, p);
+   }
+
+   radv_DestroyDescriptorUpdateTemplate(dev, templ, NULL);
+   radv_DestroyDescriptorPool(dev, dpool, NULL);
+   radv_DestroyPipelineLayout(dev, pl, NULL);
+   vk_common_DestroyDescriptorSetLayout(dev, dsl, NULL);
+}
+
+static void
+test_B6d_templates_copy_and_mutable(struct test_env *e)
+{
+   VkDevice dev = radv_device_to_handle(e->device);
+   const VkDescriptorImageInfo dst_img_info = {
+      .imageView = e->iview_primary_dst,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkDescriptorImageInfo src_img_info = {
+      .imageView = e->iview_primary_src,
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   };
+   const VkDescriptorImageInfo normal_img_info = {
+      .imageView = e->iview_normal,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+
+   /* (a) UpdateDescriptorSetWithTemplate + CopyDescriptorSet */
+   {
+      const VkDescriptorSetLayoutBinding bindings[2] = {
+         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+         {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+      };
+      const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindings = bindings,
+      };
+      VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+      CHECK(radv_CreateDescriptorSetLayout(dev, &dsl_ci, NULL, &dsl) == VK_SUCCESS);
+
+      const VkPipelineLayoutCreateInfo pl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &dsl,
+      };
+      VkPipelineLayout pl = VK_NULL_HANDLE;
+      CHECK(radv_CreatePipelineLayout(dev, &pl_ci, NULL, &pl) == VK_SUCCESS);
+
+      const VkDescriptorPoolSize pool_sizes[2] = {
+         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
+         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4},
+      };
+      const VkDescriptorPoolCreateInfo pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 2,
+         .poolSizeCount = 2,
+         .pPoolSizes = pool_sizes,
+      };
+      VkDescriptorPool dpool = VK_NULL_HANDLE;
+      CHECK(radv_CreateDescriptorPool(dev, &pool_ci, NULL, &dpool) == VK_SUCCESS);
+
+      const VkDescriptorSetLayout layouts[2] = {dsl, dsl};
+      const VkDescriptorSetAllocateInfo ds_ai = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dpool,
+         .descriptorSetCount = 2,
+         .pSetLayouts = layouts,
+      };
+      VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+      CHECK(radv_AllocateDescriptorSets(dev, &ds_ai, sets) == VK_SUCCESS);
+
+      const VkDescriptorImageInfo imgs[2] = {dst_img_info, src_img_info};
+      const VkDescriptorUpdateTemplateEntry entries[2] = {
+         {0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 0, sizeof(VkDescriptorImageInfo)},
+         {1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sizeof(VkDescriptorImageInfo), sizeof(VkDescriptorImageInfo)},
+      };
+      const VkDescriptorUpdateTemplateCreateInfo tci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+         .descriptorUpdateEntryCount = 2,
+         .pDescriptorUpdateEntries = entries,
+         .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+         .descriptorSetLayout = dsl,
+      };
+      VkDescriptorUpdateTemplate templ = VK_NULL_HANDLE;
+      CHECK(radv_CreateDescriptorUpdateTemplate(dev, &tci, NULL, &templ) == VK_SUCCESS);
+
+      radv_UpdateDescriptorSetWithTemplate(dev, sets[0], templ, imgs);
+      {
+         VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         const VkBindDescriptorSetsInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            .layout = pl,
+            .firstSet = 0,
+            .descriptorSetCount = 1,
+            .pDescriptorSets = &sets[0],
+         };
+         radv_CmdBindDescriptorSets2(cmd, &bi);
+         uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+         submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+         check_primaries_dst_only("B6d-template UpdateDescriptorSetWithTemplate", n, p);
+      }
+
+      /* Copy binding 0 (primary_dst) and binding 1 (primary_src) from sets[0] to sets[1]. */
+      const VkCopyDescriptorSet copies[2] = {
+         {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, sets[0], 0, 0, sets[1], 0, 0, 1},
+         {VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, sets[0], 1, 0, sets[1], 1, 0, 1},
+      };
+      radv_UpdateDescriptorSets(dev, 0, NULL, 2, copies);
+      {
+         VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         const VkBindDescriptorSetsInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            .layout = pl,
+            .firstSet = 0,
+            .descriptorSetCount = 1,
+            .pDescriptorSets = &sets[1],
+         };
+         radv_CmdBindDescriptorSets2(cmd, &bi);
+         uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+         submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+         check_primaries_dst_only("B6d-copy CopyDescriptorSet propagates STORAGE primary_dst only", n, p);
+      }
+
+      /* Overwrite sets[0] binding 0 with normal image and copy again -> clears sets[1]. */
+      const VkWriteDescriptorSet w_norm = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = sets[0],
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &normal_img_info,
+      };
+      radv_UpdateDescriptorSets(dev, 1, &w_norm, 0, NULL);
+      radv_UpdateDescriptorSets(dev, 0, NULL, 1, &copies[0]);
+      {
+         VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         const VkBindDescriptorSetsInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            .layout = pl,
+            .firstSet = 0,
+            .descriptorSetCount = 1,
+            .pDescriptorSets = &sets[1],
+         };
+         radv_CmdBindDescriptorSets2(cmd, &bi);
+         uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+         submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+         check_primaries_empty("B6d-copy-clear CopyDescriptorSet clears overwritten slot", n, p);
+      }
+
+      radv_DestroyDescriptorUpdateTemplate(dev, templ, NULL);
+      radv_DestroyDescriptorPool(dev, dpool, NULL);
+      radv_DestroyPipelineLayout(dev, pl, NULL);
+      vk_common_DestroyDescriptorSetLayout(dev, dsl, NULL);
+   }
+
+   /* (b) radv_CmdPushDescriptorSetWithTemplate2 */
+   {
+      const VkDescriptorSetLayoutBinding bindings[2] = {
+         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+         {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+      };
+      const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
+         .bindingCount = 2,
+         .pBindings = bindings,
+      };
+      VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+      CHECK(radv_CreateDescriptorSetLayout(dev, &dsl_ci, NULL, &dsl) == VK_SUCCESS);
+
+      const VkPipelineLayoutCreateInfo pl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &dsl,
+      };
+      VkPipelineLayout pl = VK_NULL_HANDLE;
+      CHECK(radv_CreatePipelineLayout(dev, &pl_ci, NULL, &pl) == VK_SUCCESS);
+
+      const VkDescriptorImageInfo imgs[2] = {dst_img_info, src_img_info};
+      const VkDescriptorUpdateTemplateEntry entries[2] = {
+         {0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 0, sizeof(VkDescriptorImageInfo)},
+         {1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sizeof(VkDescriptorImageInfo), sizeof(VkDescriptorImageInfo)},
+      };
+      const VkDescriptorUpdateTemplateCreateInfo tci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+         .descriptorUpdateEntryCount = 2,
+         .pDescriptorUpdateEntries = entries,
+         .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS,
+         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_COMPUTE,
+         .pipelineLayout = pl,
+         .set = 0,
+      };
+      VkDescriptorUpdateTemplate templ = VK_NULL_HANDLE;
+      CHECK(radv_CreateDescriptorUpdateTemplate(dev, &tci, NULL, &templ) == VK_SUCCESS);
+
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      const VkPushDescriptorSetWithTemplateInfo pi = {
+         .sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE_INFO,
+         .descriptorUpdateTemplate = templ,
+         .layout = pl,
+         .set = 0,
+         .pData = imgs,
+      };
+      radv_CmdPushDescriptorSetWithTemplate2(cmd, &pi);
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_dst_only("B6d-push-template CmdPushDescriptorSetWithTemplate2", n, p);
+
+      radv_DestroyDescriptorUpdateTemplate(dev, templ, NULL);
+      radv_DestroyPipelineLayout(dev, pl, NULL);
+      vk_common_DestroyDescriptorSetLayout(dev, dsl, NULL);
+   }
+
+   /* (c) Mutable descriptor overwrite: STORAGE_IMAGE primary_dst -> SAMPLED_IMAGE primary_src. */
+   {
+      const VkDescriptorType mut_types[2] = {
+         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      };
+      const VkMutableDescriptorTypeListEXT mut_list = {
+         .descriptorTypeCount = 2,
+         .pDescriptorTypes = mut_types,
+      };
+      const VkMutableDescriptorTypeCreateInfoEXT mut_ci = {
+         .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+         .mutableDescriptorTypeListCount = 1,
+         .pMutableDescriptorTypeLists = &mut_list,
+      };
+      const VkDescriptorSetLayoutBinding binding = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      };
+      const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &mut_ci,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+      CHECK(radv_CreateDescriptorSetLayout(dev, &dsl_ci, NULL, &dsl) == VK_SUCCESS);
+
+      const VkPipelineLayoutCreateInfo pl_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &dsl,
+      };
+      VkPipelineLayout pl = VK_NULL_HANDLE;
+      CHECK(radv_CreatePipelineLayout(dev, &pl_ci, NULL, &pl) == VK_SUCCESS);
+
+      const VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_MUTABLE_EXT, 1};
+      const VkDescriptorPoolCreateInfo pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .pNext = &mut_ci,
+         .maxSets = 1,
+         .poolSizeCount = 1,
+         .pPoolSizes = &pool_size,
+      };
+      VkDescriptorPool dpool = VK_NULL_HANDLE;
+      CHECK(radv_CreateDescriptorPool(dev, &pool_ci, NULL, &dpool) == VK_SUCCESS);
+
+      const VkDescriptorSetAllocateInfo ds_ai = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dpool,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &dsl,
+      };
+      VkDescriptorSet dset = VK_NULL_HANDLE;
+      CHECK(radv_AllocateDescriptorSets(dev, &ds_ai, &dset) == VK_SUCCESS);
+
+      const VkWriteDescriptorSet w_storage = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = dset,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &dst_img_info,
+      };
+      radv_UpdateDescriptorSets(dev, 1, &w_storage, 0, NULL);
+
+      const VkBindDescriptorSetsInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         .layout = pl,
+         .firstSet = 0,
+         .descriptorSetCount = 1,
+         .pDescriptorSets = &dset,
+      };
+      {
+         VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         radv_CmdBindDescriptorSets2(cmd, &bi);
+         uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+         submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+         check_primaries_dst_only("B6d-mutable STORAGE_IMAGE primary_dst", n, p);
+      }
+
+      const VkWriteDescriptorSet w_sampled = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = dset,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &src_img_info,
+      };
+      radv_UpdateDescriptorSets(dev, 1, &w_sampled, 0, NULL);
+      {
+         VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         radv_CmdBindDescriptorSets2(cmd, &bi);
+         uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+         submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+         check_primaries_empty("B6d-mutable overwritten with SAMPLED_IMAGE clears primary_dst", n, p);
+      }
+
+      radv_DestroyDescriptorPool(dev, dpool, NULL);
+      radv_DestroyPipelineLayout(dev, pl, NULL);
+      vk_common_DestroyDescriptorSetLayout(dev, dsl, NULL);
+   }
+}
+
+static void
+test_B6e_destroyed_and_recycled_primary_no_uaf(struct test_env *e)
+{
+   VkDevice dev = radv_device_to_handle(e->device);
+   const uint32_t tmp_handle = 0xA003u;
+   const uint64_t bo_size = 4ull * 1024ull * 1024ull;
+
+   struct radeon_winsys_bo *tmp_bo_1 = NULL;
+   CHECK(e->ws->base.buffer_from_hosted(&e->ws->base, e->ws->host.identity, tmp_handle, BC250_HOST_IMPORT_PRIMARY,
+                                        0x620000000ull, bo_size, &tmp_bo_1) == VK_SUCCESS && tmp_bo_1);
+   if (!tmp_bo_1)
+      return;
+
+   struct radv_device_memory tmp_mem_1 = {0};
+   vk_object_base_init(&e->device->vk, &tmp_mem_1.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   tmp_mem_1.bo = tmp_bo_1;
+   tmp_mem_1.alloc_size = bo_size;
+
+   const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   VkImage tmp_img_1 = make_bound_image(e, &tmp_mem_1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+                                        VK_SAMPLE_COUNT_1_BIT, usage, 64, 64);
+   VkImageView tmp_iv_1 = make_iview(e, tmp_img_1, VK_FORMAT_R8G8B8A8_UNORM);
+
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   CHECK(radv_CreateDescriptorSetLayout(dev, &dsl_ci, NULL, &dsl) == VK_SUCCESS);
+
+   const VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &dsl,
+   };
+   VkPipelineLayout pl = VK_NULL_HANDLE;
+   CHECK(radv_CreatePipelineLayout(dev, &pl_ci, NULL, &pl) == VK_SUCCESS);
+
+   const VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2};
+   const VkDescriptorPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 2,
+      .poolSizeCount = 1,
+      .pPoolSizes = &pool_size,
+   };
+   VkDescriptorPool dpool = VK_NULL_HANDLE;
+   CHECK(radv_CreateDescriptorPool(dev, &pool_ci, NULL, &dpool) == VK_SUCCESS);
+
+   const VkDescriptorSetLayout layouts[2] = {dsl, dsl};
+   const VkDescriptorSetAllocateInfo ds_ai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dpool,
+      .descriptorSetCount = 2,
+      .pSetLayouts = layouts,
+   };
+   VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+   CHECK(radv_AllocateDescriptorSets(dev, &ds_ai, sets) == VK_SUCCESS);
+
+   const VkDescriptorImageInfo img_info_1 = {
+      .imageView = tmp_iv_1,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkWriteDescriptorSet w1 = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = sets[0],
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .pImageInfo = &img_info_1,
+   };
+   radv_UpdateDescriptorSets(dev, 1, &w1, 0, NULL);
+
+   /* Destroy the primary BO while sets[0] still references its unused slot (swapchain resize). */
+   radv_DestroyImageView(dev, tmp_iv_1, NULL);
+   radv_DestroyImage(dev, tmp_img_1, NULL);
+   e->ws->base.buffer_destroy(&e->ws->base, tmp_bo_1);
+
+   const VkBindDescriptorSetsInfo bind0 = {
+      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .layout = pl,
+      .firstSet = 0,
+      .descriptorSetCount = 1,
+      .pDescriptorSets = &sets[0],
+   };
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      radv_CmdBindDescriptorSets2(cmd, &bind0);
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      CHECKF(n == 0 && !has_primary(n, p, tmp_handle),
+             "B6e-dead stale destroyed primary slot must not UAF or emit handle (n=%u)", n);
+   }
+
+   /* Recycle the EXACT same handle 0xA003u as a brand new primary BO (new primary_id):
+    * old sets[0] MUST still NOT emit 0xA003u (zero ABA), while sets[1] pointing at tmp_bo_2 DOES. */
+   struct radeon_winsys_bo *tmp_bo_2 = NULL;
+   CHECK(e->ws->base.buffer_from_hosted(&e->ws->base, e->ws->host.identity, tmp_handle, BC250_HOST_IMPORT_PRIMARY,
+                                        0x621000000ull, bo_size, &tmp_bo_2) == VK_SUCCESS && tmp_bo_2);
+   if (tmp_bo_2) {
+      struct radv_device_memory tmp_mem_2 = {0};
+      vk_object_base_init(&e->device->vk, &tmp_mem_2.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+      tmp_mem_2.bo = tmp_bo_2;
+      tmp_mem_2.alloc_size = bo_size;
+      VkImage tmp_img_2 = make_bound_image(e, &tmp_mem_2, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+                                           VK_SAMPLE_COUNT_1_BIT, usage, 64, 64);
+      VkImageView tmp_iv_2 = make_iview(e, tmp_img_2, VK_FORMAT_R8G8B8A8_UNORM);
+
+      {
+         VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         radv_CmdBindDescriptorSets2(cmd, &bind0);
+         uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+         submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+         CHECKF(n == 0 && !has_primary(n, p, tmp_handle),
+                "B6e-aba stale primary_id must not match recycled handle 0x%x (n=%u)", tmp_handle, n);
+      }
+
+      const VkDescriptorImageInfo img_info_2 = {
+         .imageView = tmp_iv_2,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      const VkWriteDescriptorSet w2 = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = sets[1],
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &img_info_2,
+      };
+      radv_UpdateDescriptorSets(dev, 1, &w2, 0, NULL);
+      {
+         VkBindDescriptorSetsInfo bind1 = bind0;
+         bind1.pDescriptorSets = &sets[1];
+         VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         radv_CmdBindDescriptorSets2(cmd, &bind1);
+         uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+         submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+         CHECKF(n == 1 && p[0] == tmp_handle,
+                "B6e-live fresh primary_id emits recycled handle 0x%x (n=%u, p[0]=0x%x)", tmp_handle, n, p[0]);
+      }
+
+      radv_DestroyImageView(dev, tmp_iv_2, NULL);
+      radv_DestroyImage(dev, tmp_img_2, NULL);
+      e->ws->base.buffer_destroy(&e->ws->base, tmp_bo_2);
+   }
+
+   radv_DestroyDescriptorPool(dev, dpool, NULL);
+   radv_DestroyPipelineLayout(dev, pl, NULL);
+   vk_common_DestroyDescriptorSetLayout(dev, dsl, NULL);
+}
+
+static void
+test_B6f_large_storage_primaries_snapshot(struct test_env *e)
+{
+   VkDevice dev = radv_device_to_handle(e->device);
+   const uint32_t extra_handle = 0xA004u;
+   const uint64_t bo_size = 4ull * 1024ull * 1024ull;
+
+   struct radeon_winsys_bo *extra_bo = NULL;
+   CHECK(e->ws->base.buffer_from_hosted(&e->ws->base, e->ws->host.identity, extra_handle, BC250_HOST_IMPORT_PRIMARY,
+                                        0x622000000ull, bo_size, &extra_bo) == VK_SUCCESS && extra_bo);
+   if (!extra_bo)
+      return;
+
+   struct radv_device_memory extra_mem = {0};
+   vk_object_base_init(&e->device->vk, &extra_mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   extra_mem.bo = extra_bo;
+   extra_mem.alloc_size = bo_size;
+   VkImage extra_img = make_bound_image(e, &extra_mem, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+                                        VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_STORAGE_BIT, 64, 64);
+   VkImageView extra_iv = make_iview(e, extra_img, VK_FORMAT_R8G8B8A8_UNORM);
+
+   /* 18 STORAGE_IMAGE array elements (> 16 stack snapshot threshold):
+    * slots 0..15 -> primary_src (0xA001), slot 16 -> primary_dst (0xA002), slot 17 -> extra (0xA004). */
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .descriptorCount = 18,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo dsl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   CHECK(radv_CreateDescriptorSetLayout(dev, &dsl_ci, NULL, &dsl) == VK_SUCCESS);
+
+   const VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &dsl,
+   };
+   VkPipelineLayout pl = VK_NULL_HANDLE;
+   CHECK(radv_CreatePipelineLayout(dev, &pl_ci, NULL, &pl) == VK_SUCCESS);
+
+   const VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 18};
+   const VkDescriptorPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1,
+      .poolSizeCount = 1,
+      .pPoolSizes = &pool_size,
+   };
+   VkDescriptorPool dpool = VK_NULL_HANDLE;
+   CHECK(radv_CreateDescriptorPool(dev, &pool_ci, NULL, &dpool) == VK_SUCCESS);
+
+   const VkDescriptorSetAllocateInfo ds_ai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dpool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &dsl,
+   };
+   VkDescriptorSet dset = VK_NULL_HANDLE;
+   CHECK(radv_AllocateDescriptorSets(dev, &ds_ai, &dset) == VK_SUCCESS);
+
+   VkDescriptorImageInfo infos[18];
+   for (unsigned i = 0; i < 16; i++) {
+      infos[i] = (VkDescriptorImageInfo){
+         .imageView = e->iview_primary_src,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+   }
+   infos[16] = (VkDescriptorImageInfo){
+      .imageView = e->iview_primary_dst,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   infos[17] = (VkDescriptorImageInfo){
+      .imageView = extra_iv,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkWriteDescriptorSet w = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = dset,
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 18,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .pImageInfo = infos,
+   };
+   radv_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
+   CHECK(radv_descriptor_set_from_handle(dset)->num_storage_primaries == 18u);
+
+   VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+   const VkBindDescriptorSetsInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .layout = pl,
+      .firstSet = 0,
+      .descriptorSetCount = 1,
+      .pDescriptorSets = &dset,
+   };
+   radv_CmdBindDescriptorSets2(cmd, &bi);
+
+   uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+   submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+   CHECKF(n == 3 && has_primary(n, p, PRIMARY_SRC_HANDLE) && has_primary(n, p, PRIMARY_DST_HANDLE) &&
+             has_primary(n, p, extra_handle),
+          "B6f >16 STORAGE_IMAGE single-snapshot emits all entries including indices 16..17 (n=%u)", n);
+
+   radv_DestroyDescriptorPool(dev, dpool, NULL);
+   radv_DestroyPipelineLayout(dev, pl, NULL);
+   vk_common_DestroyDescriptorSetLayout(dev, dsl, NULL);
+   radv_DestroyImageView(dev, extra_iv, NULL);
+   radv_DestroyImage(dev, extra_img, NULL);
+   e->ws->base.buffer_destroy(&e->ws->base, extra_bo);
+}
+
+static void
 test_B7_pipeline_barrier2(struct test_env *e)
 {
-   VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
-   const VkImageMemoryBarrier2 barriers[2] = {
-      {
+   /* B7a: dstAccessMask SHADER_STORAGE_WRITE in GENERAL on primary_dst + SAMPLED_READ on primary_src -> [0xA002]. */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      const VkImageMemoryBarrier2 barriers[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            .srcAccessMask = 0,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->img_primary_dst,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->img_primary_src,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         },
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 2,
+         .pImageMemoryBarriers = barriers,
+      };
+      radv_CmdPipelineBarrier2(cmd, &dep);
+
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_dst_only("B7a PipelineBarrier2 dst=STORAGE_WRITE(primary_dst)+SAMPLED_READ(primary_src)", n, p);
+   }
+
+   /* B7b: Leading cross-submit read-only transition GENERAL (SHADER_WRITE) -> SHADER_READ_ONLY_OPTIMAL
+    * in a fresh CB with NO prior draw/dispatch -> MUST NOT mark primary_src. */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      const VkImageMemoryBarrier2 barrier = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
          .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = e->img_primary_src,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &barrier,
+      };
+      radv_CmdPipelineBarrier2(cmd, &dep);
+
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_empty("B7b PipelineBarrier2 leading GENERAL(SHADER_WRITE)->SHADER_READ_ONLY_OPTIMAL", n, p);
+   }
+
+   /* B7c: Same GENERAL (SHADER_WRITE) -> SHADER_READ_ONLY_OPTIMAL AFTER a real application dispatch -> [0xA002]. */
+   {
+      static const uint32_t noop_cs_spv[] = {
+         0x07230203u, 0x00010000u, 0x00000000u, 0x00000005u, 0x00000000u,
+         (2u << 16) | 17u, 1u,
+         (3u << 16) | 14u, 0u, 0u,
+         (5u << 16) | 15u, 5u, 4u, 0x6e69616du, 0x00000000u,
+         (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,
+         (2u << 16) | 19u, 1u,
+         (3u << 16) | 33u, 2u, 1u,
+         (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+         (2u << 16) | 248u, 3u,
+         (1u << 16) | 253u,
+         (1u << 16) | 56u,
+      };
+      VkDevice dev = radv_device_to_handle(e->device);
+      const VkShaderModuleCreateInfo sm_ci = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(noop_cs_spv),
+         .pCode = noop_cs_spv,
+      };
+      VkShaderModule sm = VK_NULL_HANDLE;
+      CHECK(vk_common_CreateShaderModule(dev, &sm_ci, NULL, &sm) == VK_SUCCESS);
+
+      const VkPipelineLayoutCreateInfo pl_ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+      VkPipelineLayout pl = VK_NULL_HANDLE;
+      CHECK(radv_CreatePipelineLayout(dev, &pl_ci, NULL, &pl) == VK_SUCCESS);
+
+      const VkComputePipelineCreateInfo cp_ci = {
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage =
+            {
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+               .module = sm,
+               .pName = "main",
+            },
+         .layout = pl,
+      };
+      VkPipeline pipe = VK_NULL_HANDLE;
+      CHECK(radv_CreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp_ci, NULL, &pipe) == VK_SUCCESS);
+
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      radv_CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+      radv_CmdDispatchBase(cmd, 0, 0, 0, 1, 1, 1);
+
+      const VkImageMemoryBarrier2 barrier = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = e->img_primary_dst,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &barrier,
+      };
+      radv_CmdPipelineBarrier2(cmd, &dep);
+
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_dst_only("B7c PipelineBarrier2 post-dispatch GENERAL(SHADER_WRITE)->SHADER_READ_ONLY", n, p);
+
+      /* B7g: secondary dispatch -> radv_CmdExecuteCommands (calls radv_invalidate_state) ->
+       * primary barrier GENERAL(SHADER_WRITE)->SHADER_READ_ONLY_OPTIMAL MUST preserve has_draw_or_dispatch. */
+      {
+         VkCommandBuffer sec = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+         radv_CmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+         radv_CmdDispatchBase(sec, 0, 0, 0, 1, 1, 1);
+         CHECK(radv_EndCommandBuffer(sec) == VK_SUCCESS);
+
+         VkCommandBuffer pri = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         radv_CmdExecuteCommands(pri, 1, &sec);
+         radv_CmdPipelineBarrier2(pri, &dep);
+         submit_and_free_cmd(e, &e->pool_gfx, pri, &n, p);
+         check_primaries_dst_only("B7g secondary dispatch -> ExecuteCommands -> primary barrier GENERAL->RO", n, p);
+
+         vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&e->pool_gfx), 1, &sec);
+      }
+
+      radv_DestroyPipeline(dev, pipe, NULL);
+      radv_DestroyPipelineLayout(dev, pl, NULL);
+      vk_common_DestroyShaderModule(dev, sm, NULL);
+   }
+
+   /* B7d: GENERAL (SHADER_WRITE) -> PRESENT_SRC_KHR -> [0xA002] even without prior dispatch in same CB. */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      const VkImageMemoryBarrier2 barrier = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+         .dstAccessMask = 0,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = e->img_primary_dst,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &barrier,
+      };
+      radv_CmdPipelineBarrier2(cmd, &dep);
+
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_dst_only("B7d PipelineBarrier2 GENERAL(SHADER_WRITE)->PRESENT_SRC_KHR", n, p);
+   }
+
+   /* B7e: dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT + COMPUTE_SHADER_BIT in GENERAL -> [0xA002]. */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      const VkImageMemoryBarrier2 barrier = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
          .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
          .newLayout = VK_IMAGE_LAYOUT_GENERAL,
          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .image = e->img_primary_dst,
          .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-      },
-      {
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &barrier,
+      };
+      radv_CmdPipelineBarrier2(cmd, &dep);
+
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_dst_only("B7e PipelineBarrier2 dst=MEMORY_WRITE+COMPUTE_SHADER in GENERAL", n, p);
+   }
+
+   /* B7f: dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT + TRANSFER_BIT (non-shader stage) -> EMPTY. */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      const VkImageMemoryBarrier2 barrier = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-         .srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+         .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+         .srcAccessMask = 0,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
          .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
          .newLayout = VK_IMAGE_LAYOUT_GENERAL,
          .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
          .image = e->img_primary_src,
          .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-      },
-   };
-   const VkDependencyInfo dep = {
-      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-      .imageMemoryBarrierCount = 2,
-      .pImageMemoryBarriers = barriers,
-   };
-   radv_CmdPipelineBarrier2(cmd, &dep);
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &barrier,
+      };
+      radv_CmdPipelineBarrier2(cmd, &dep);
 
-   uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
-   submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
-   check_primaries_dst_only("B7 radv_CmdPipelineBarrier2 STORAGE_WRITE(primary_dst)+SAMPLED_READ(primary_src)", n, p);
+      uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+      submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+      check_primaries_empty("B7f PipelineBarrier2 dst=MEMORY_WRITE+TRANSFER_BIT (non-shader)", n, p);
+   }
 }
 
 static void
@@ -1852,6 +2900,133 @@ run_B8_propagation(bool witness)
    test_env_finish(&e);
 }
 
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+static void
+touch_primary_site_1(struct test_env *e, struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
+{
+   radv_cs_add_buffer(&e->ws->base, cs, bo);
+}
+
+static void
+touch_primary_site_2(struct test_env *e, struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
+{
+   radv_cs_add_buffer(&e->ws->base, cs, bo);
+}
+
+static void
+touch_primary_site_3_written(struct test_env *e, struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
+{
+   radv_cs_add_buffer(&e->ws->base, cs, bo);
+   radv_cs_mark_written_bo(&e->ws->base, cs, bo);
+}
+
+static void
+touch_primary_site_4_secondary(struct test_env *e, struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
+{
+   radv_cs_add_buffer(&e->ws->base, cs, bo);
+}
+
+static void
+touch_primary_site_5_reset(struct test_env *e, struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
+{
+   radv_cs_add_buffer(&e->ws->base, cs, bo);
+}
+
+static void
+test_lab_omitted_primary_once_per_site(void)
+{
+   struct test_env e;
+   CHECK(test_env_init(&e, false));
+   if (!e.device)
+      return;
+
+   uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+   const uint32_t base_logged = e.ws->omitted_primaries.omitted_logged;
+
+   /* 1. First touch at site 1 without write mark -> logs once (+1). */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(&e, &e.pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      touch_primary_site_1(&e, radv_cmd_buffer_from_handle(cmd)->cs->b, e.bo_primary_src);
+      submit_and_free_cmd(&e, &e.pool_gfx, cmd, &n, p);
+      check_primaries_empty("Lab-1 site 1 omitted from WrittenPrimaries", n, p);
+      CHECKF(e.ws->omitted_primaries.omitted_logged == base_logged + 1u,
+             "Lab-1 expected omitted_logged=%u, got %u", base_logged + 1u, e.ws->omitted_primaries.omitted_logged);
+   }
+
+   /* 2. Second touch at the exact same site 1 -> deduplicated, still +1. */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(&e, &e.pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      touch_primary_site_1(&e, radv_cmd_buffer_from_handle(cmd)->cs->b, e.bo_primary_src);
+      submit_and_free_cmd(&e, &e.pool_gfx, cmd, &n, p);
+      check_primaries_empty("Lab-2 site 1 repeat omitted from WrittenPrimaries", n, p);
+      CHECKF(e.ws->omitted_primaries.omitted_logged == base_logged + 1u,
+             "Lab-2 expected omitted_logged=%u (deduped), got %u", base_logged + 1u,
+             e.ws->omitted_primaries.omitted_logged);
+   }
+
+   /* 3. Touch at a distinct site 2 -> logs again (+2). */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(&e, &e.pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      touch_primary_site_2(&e, radv_cmd_buffer_from_handle(cmd)->cs->b, e.bo_primary_src);
+      submit_and_free_cmd(&e, &e.pool_gfx, cmd, &n, p);
+      check_primaries_empty("Lab-3 site 2 omitted from WrittenPrimaries", n, p);
+      CHECKF(e.ws->omitted_primaries.omitted_logged == base_logged + 2u,
+             "Lab-3 expected omitted_logged=%u, got %u", base_logged + 2u, e.ws->omitted_primaries.omitted_logged);
+   }
+
+   /* 4. Touch at site 3 WITH write mark -> zero log (stays +2), primary_dst in WrittenPrimaries. */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(&e, &e.pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      touch_primary_site_3_written(&e, radv_cmd_buffer_from_handle(cmd)->cs->b, e.bo_primary_dst);
+      submit_and_free_cmd(&e, &e.pool_gfx, cmd, &n, p);
+      check_primaries_dst_only("Lab-4 site 3 written primary_dst", n, p);
+      CHECKF(e.ws->omitted_primaries.omitted_logged == base_logged + 2u,
+             "Lab-4 expected omitted_logged=%u (no log when written), got %u", base_logged + 2u,
+             e.ws->omitted_primaries.omitted_logged);
+   }
+
+   /* 5. Secondary CB touch at site 4 propagates to primary -> logs once (+3), second submit stays +3. */
+   {
+      VkDevice dev = radv_device_to_handle(e.device);
+      VkCommandBuffer sec = alloc_and_begin_cmd(&e, &e.pool_gfx, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+      touch_primary_site_4_secondary(&e, radv_cmd_buffer_from_handle(sec)->cs->b, e.bo_primary_src);
+      CHECK(radv_EndCommandBuffer(sec) == VK_SUCCESS);
+
+      VkCommandBuffer pri1 = alloc_and_begin_cmd(&e, &e.pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      radv_CmdExecuteCommands(pri1, 1, &sec);
+      submit_and_free_cmd(&e, &e.pool_gfx, pri1, &n, p);
+      CHECKF(e.ws->omitted_primaries.omitted_logged == base_logged + 3u,
+             "Lab-5a expected omitted_logged=%u, got %u", base_logged + 3u, e.ws->omitted_primaries.omitted_logged);
+
+      VkCommandBuffer pri2 = alloc_and_begin_cmd(&e, &e.pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      radv_CmdExecuteCommands(pri2, 1, &sec);
+      submit_and_free_cmd(&e, &e.pool_gfx, pri2, &n, p);
+      CHECKF(e.ws->omitted_primaries.omitted_logged == base_logged + 3u,
+             "Lab-5b expected omitted_logged=%u (deduped), got %u", base_logged + 3u,
+             e.ws->omitted_primaries.omitted_logged);
+
+      vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&e.pool_gfx), 1, &sec);
+   }
+
+   /* 6. cs_reset clears num_touched_primaries so a reset CS logs zero omitted sites. */
+   {
+      VkCommandBuffer cmd = alloc_and_begin_cmd(&e, &e.pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      struct ac_cmdbuf *cs = radv_cmd_buffer_from_handle(cmd)->cs->b;
+      struct radv_wddm2_cs *wcs = (struct radv_wddm2_cs *)cs;
+      touch_primary_site_5_reset(&e, cs, e.bo_primary_src);
+      CHECK(wcs->num_touched_primaries == 1);
+      e.ws->base.cs_reset(cs);
+      CHECK(wcs->num_touched_primaries == 0);
+      submit_and_free_cmd(&e, &e.pool_gfx, cmd, &n, p);
+      CHECKF(e.ws->omitted_primaries.omitted_logged == base_logged + 3u,
+             "Lab-6 expected omitted_logged=%u after cs_reset, got %u", base_logged + 3u,
+             e.ws->omitted_primaries.omitted_logged);
+   }
+
+   test_env_finish(&e);
+}
+#endif
+
 int
 main(void)
 {
@@ -1870,8 +3045,13 @@ main(void)
    test_B2_copy_buffer_to_image_dst(&e);
    test_B3_clear_color_image(&e);
    test_B4_render_pass_color_attachment(&e);
+   test_B4b_depth_stencil_attachment_ro_vs_rw(&e);
    test_B5_blit_and_resolve_image(&e);
    test_B6_descriptors_storage_vs_sampled(&e);
+   test_B6c_dynamic_buffer_preserves_storage_primary(&e);
+   test_B6d_templates_copy_and_mutable(&e);
+   test_B6e_destroyed_and_recycled_primary_no_uaf(&e);
+   test_B6f_large_storage_primaries_snapshot(&e);
    test_B7_pipeline_barrier2(&e);
 
    test_env_finish(&e);
@@ -1879,6 +3059,9 @@ main(void)
    test_A5_witness_mode_parity();
    run_B8_propagation(false);
    run_B8_propagation(true);
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   test_lab_omitted_primary_once_per_site();
+#endif
 
    if (failures) {
       fprintf(stderr, "radv_wddm2_written_primaries_test: %u/%u checks failed\n", failures, checks);

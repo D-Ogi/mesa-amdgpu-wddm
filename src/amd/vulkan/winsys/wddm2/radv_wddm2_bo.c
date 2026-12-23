@@ -163,6 +163,68 @@ radv_wddm2_bo_pool_finish(struct radv_wddm2_winsys *ws)
    list_inithead(&ws->deferred.pool);
    ws->deferred.pool_count = 0;
    simple_mtx_destroy(&ws->deferred.pool_lock);
+   free(ws->active_primaries.entries);
+   ws->active_primaries.entries = NULL;
+   ws->active_primaries.count = 0;
+   ws->active_primaries.cap = 0;
+   simple_mtx_destroy(&ws->active_primaries.lock);
+}
+
+static bool
+radv_wddm2_active_primary_add(struct radv_wddm2_winsys *ws, uint32_t handle, uint64_t *out_id)
+{
+   simple_mtx_lock(&ws->active_primaries.lock);
+   if (ws->active_primaries.count == ws->active_primaries.cap) {
+      const uint32_t new_cap = ws->active_primaries.cap ? ws->active_primaries.cap * 2u : 8u;
+      void *grown = realloc(ws->active_primaries.entries, new_cap * sizeof(*ws->active_primaries.entries));
+      if (!grown) {
+         simple_mtx_unlock(&ws->active_primaries.lock);
+         return false;
+      }
+      ws->active_primaries.entries = grown;
+      ws->active_primaries.cap = new_cap;
+   }
+   const uint64_t id = ++ws->active_primaries.next_id;
+   ws->active_primaries.entries[ws->active_primaries.count].handle = handle;
+   ws->active_primaries.entries[ws->active_primaries.count].primary_id = id;
+   ws->active_primaries.count++;
+   simple_mtx_unlock(&ws->active_primaries.lock);
+   *out_id = id;
+   return true;
+}
+
+static void
+radv_wddm2_active_primary_remove(struct radv_wddm2_winsys *ws, uint32_t handle, uint64_t primary_id)
+{
+   if (!handle || !primary_id)
+      return;
+   simple_mtx_lock(&ws->active_primaries.lock);
+   for (uint32_t i = 0; i < ws->active_primaries.count; i++) {
+      if (ws->active_primaries.entries[i].handle == handle &&
+          ws->active_primaries.entries[i].primary_id == primary_id) {
+         ws->active_primaries.entries[i] = ws->active_primaries.entries[--ws->active_primaries.count];
+         break;
+      }
+   }
+   simple_mtx_unlock(&ws->active_primaries.lock);
+}
+
+bool
+radv_wddm2_primary_is_active(struct radv_wddm2_winsys *ws, uint32_t handle, uint64_t primary_id)
+{
+   if (!handle || !primary_id || p_atomic_read(&ws->host_primary_count) == 0)
+      return false;
+   bool found = false;
+   simple_mtx_lock(&ws->active_primaries.lock);
+   for (uint32_t i = 0; i < ws->active_primaries.count; i++) {
+      if (ws->active_primaries.entries[i].handle == handle &&
+          ws->active_primaries.entries[i].primary_id == primary_id) {
+         found = true;
+         break;
+      }
+   }
+   simple_mtx_unlock(&ws->active_primaries.lock);
+   return found;
 }
 
 #pragma pack(push, 4)
@@ -1634,8 +1696,10 @@ radv_wddm2_bo_destroy_now_status(struct radv_wddm2_winsys *ws, struct radv_wddm2
    }
 
    if (bo->borrowed) {
-      if (bo->host_primary)
+      if (bo->host_primary) {
+         radv_wddm2_active_primary_remove(ws, bo->base.handle, bo->base.primary_id);
          p_atomic_dec(&ws->host_primary_count);
+      }
       radv_wddm2_bo_account(ws, bo, false);
       radv_wddm2_bo_struct_free(ws, bo);
       return true;
@@ -3866,8 +3930,16 @@ radv_wddm2_bo_from_hosted(struct radeon_winsys *rws, void *identity, uint32_t al
    if (!bo) return VK_ERROR_OUT_OF_HOST_MEMORY;
    bo->ws=ws; bo->borrowed=true; bo->host_mappable=!!(flags & BC250_HOST_IMPORT_CPU_MAP);
    bo->host_primary=!!(flags & BC250_HOST_IMPORT_PRIMARY);
-   if (bo->host_primary)
+   bo->base.is_primary=bo->host_primary;
+   if (bo->host_primary) {
+      uint64_t primary_id = 0;
+      if (!radv_wddm2_active_primary_add(ws, allocation, &primary_id)) {
+         radv_wddm2_bo_struct_free(ws, bo);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      bo->base.primary_id = primary_id;
       p_atomic_inc(&ws->host_primary_count);
+   }
    bo->base.va=va; bo->base.size=size; bo->base.handle=allocation; bo->base.obj_id=allocation;
    bo->base.initial_domain=RADEON_DOMAIN_VRAM;
    radv_wddm2_bo_account(ws, bo, true);
@@ -3944,6 +4016,7 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
 {
    simple_mtx_init(&ws->deferred.lock, mtx_plain);
    simple_mtx_init(&ws->deferred.pool_lock, mtx_plain);
+   simple_mtx_init(&ws->active_primaries.lock, mtx_plain);
    simple_mtx_init(&ws->bo_cache.lock, mtx_plain);
    ws->bo_cache.max_age_ns = RADV_WDDM2_BO_CACHE_MAX_AGE_NS;
    ws->bo_cache.trim_interval_ns = RADV_WDDM2_BO_CACHE_TRIM_INTERVAL_NS;

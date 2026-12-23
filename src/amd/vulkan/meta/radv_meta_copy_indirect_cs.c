@@ -427,6 +427,7 @@ radv_compute_copy_memory_to_image_indirect(struct radv_cmd_buffer *cmd_buffer,
       radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
 
       radv_cs_add_buffer(device->ws, cs->b, dst_image->bindings[bind_idx].bo);
+      radv_cs_mark_written_bo(device->ws, cs->b, dst_image->bindings[bind_idx].bo);
 
       struct radv_meta_blit2d_surf img_bsurf = radv_blit_surf_for_image_level_layer(
          dst_image, pCopyMemoryToImageIndirectInfo->dstImageLayout, imageSubresource);

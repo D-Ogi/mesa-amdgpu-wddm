@@ -1947,6 +1947,7 @@ radv_destroy_device(struct radv_device *device, const VkAllocationCallbacks *pAl
 
    mtx_destroy(&device->overallocation_mutex);
    simple_mtx_destroy(&device->ctx_roll_mtx);
+   simple_mtx_destroy(&device->storage_primaries_lock);
    mtx_destroy(&device->pstate_mtx);
    cnd_destroy(&device->pstate_cond);
    simple_mtx_destroy(&device->trace_mtx);
@@ -2085,6 +2086,7 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
    /* Initialize everything required for compilation, first. */
 
    simple_mtx_init(&device->ctx_roll_mtx, mtx_plain);
+   simple_mtx_init(&device->storage_primaries_lock, mtx_plain);
    simple_mtx_init(&device->trace_mtx, mtx_plain);
    mtx_init(&device->pstate_mtx, mtx_plain);
    cnd_init(&device->pstate_cond);

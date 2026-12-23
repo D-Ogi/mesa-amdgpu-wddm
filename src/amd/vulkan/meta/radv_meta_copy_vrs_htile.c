@@ -103,6 +103,8 @@ radv_copy_vrs_htile(struct radv_cmd_buffer *cmd_buffer, struct radv_image_view *
 
    radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
 
+   radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b, dst_image->bindings[0].bo);
+
    radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1,
                               (VkDescriptorGetInfoEXT[]){{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
                                                           .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,

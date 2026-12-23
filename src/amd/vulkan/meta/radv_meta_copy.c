@@ -478,6 +478,7 @@ radv_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIm
       const unsigned bind_idx = dst_image->disjoint ? radv_plane_from_aspect(aspect_mask) : 0;
 
       radv_cs_add_buffer(device->ws, cs->b, dst_image->bindings[bind_idx].bo);
+      radv_cs_mark_written_bo(device->ws, cs->b, dst_image->bindings[bind_idx].bo);
 
       const VkDeviceMemoryImageCopyKHR copy = {
          .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
@@ -559,6 +560,7 @@ radv_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMe
       const unsigned bind_idx = dst_image->disjoint ? radv_plane_from_aspect(aspect_mask) : 0;
 
       radv_cs_add_buffer(device->ws, cs->b, dst_image->bindings[bind_idx].bo);
+      radv_cs_mark_written_bo(device->ws, cs->b, dst_image->bindings[bind_idx].bo);
 
       VkAddressCopyFlagsKHR copy_flags = radv_get_copy_flags_from_command_flags(region->addressFlags);
 
@@ -807,6 +809,7 @@ transfer_copy_image(struct radv_cmd_buffer *cmd_buffer, struct radv_image *src_i
 
    radv_cs_add_buffer(device->ws, cs->b, src_image->bindings[src_bind_idx].bo);
    radv_cs_add_buffer(device->ws, cs->b, dst_image->bindings[dst_bind_idx].bo);
+   radv_cs_mark_written_bo(device->ws, cs->b, dst_image->bindings[dst_bind_idx].bo);
 
    assert(radv_sdma_supports_image(cmd_buffer, src_image, src_image_layout, &src_subresource, false) &&
           radv_sdma_supports_image(cmd_buffer, dst_image, dst_image_layout, &dst_subresource, true));

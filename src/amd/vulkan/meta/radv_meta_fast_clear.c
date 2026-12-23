@@ -536,6 +536,8 @@ radv_decompress_dcc_compute(struct radv_cmd_buffer *cmd_buffer, struct radv_imag
                               },
                               &(struct radv_image_view_extra_create_info){.disable_compression = true});
 
+         radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b, image->bindings[0].bo);
+
          radv_meta_bind_descriptors(
             cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 2,
             (VkDescriptorGetInfoEXT[]){{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,

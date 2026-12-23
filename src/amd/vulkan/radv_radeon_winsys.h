@@ -221,6 +221,8 @@ struct radeon_winsys_bo {
    bool use_global_list;
    bool gfx12_allow_dcc;
    bool is_virtual; /* sparse buffers */
+   bool is_primary; /* borrowed scan-out/primary BO (WDDM2 WrittenPrimaries) */
+   uint64_t primary_id; /* monotonic non-zero generation ID when is_primary is true */
    enum radeon_bo_domain initial_domain;
    uint64_t obj_id;
 };
@@ -554,6 +556,20 @@ struct radeon_winsys {
 
    void (*cs_add_buffer)(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo);
 
+   /* Optional (WDDM2): mark a borrowed scan-out/primary BO as written by this CS for
+    * D3DKMT_SUBMITCOMMAND::WrittenPrimaries. NULL on winsys without WrittenPrimaries. */
+   void (*cs_mark_written_primary)(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo);
+
+   /* Optional (WDDM2): mark a borrowed scan-out/primary by (handle, primary_id) only if that
+    * exact BO generation is still live in the winsys active-primary registry (BD-613). */
+   void (*cs_mark_written_primary_id)(struct ac_cmdbuf *cs, uint32_t handle, uint64_t primary_id);
+
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   /* Lab-only (BD-613): record a source site that referenced a primary BO via radv_cs_add_buffer so
+    * submission can log once per site if the primary was omitted from WrittenPrimaries. */
+   void (*cs_note_primary_touch)(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo, const char *site);
+#endif
+
    void (*cs_execute_secondary)(struct ac_cmdbuf *parent, struct ac_cmdbuf *child, bool allow_ib2);
 
    /* Add every buffer the child references to the parent's list (no commands). */
@@ -666,6 +682,41 @@ radv_buffer_is_resident(const struct radeon_winsys_bo *bo)
 }
 
 static inline void
+radv_cs_mark_written_bo(struct radeon_winsys *ws, struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
+{
+   if (unlikely(bo && bo->is_primary && ws->cs_mark_written_primary))
+      ws->cs_mark_written_primary(cs, bo);
+}
+
+static inline void
+radv_cs_mark_written_primary_id(struct radeon_winsys *ws, struct ac_cmdbuf *cs, uint32_t handle,
+                                uint64_t primary_id)
+{
+   if (unlikely(handle && primary_id && ws->cs_mark_written_primary_id))
+      ws->cs_mark_written_primary_id(cs, handle, primary_id);
+}
+
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+#define RADV_CS_STRINGIFY_IMPL(x) #x
+#define RADV_CS_STRINGIFY(x)      RADV_CS_STRINGIFY_IMPL(x)
+
+static inline void
+radv_cs_add_buffer_impl(struct radeon_winsys *ws, struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo,
+                        const char *site)
+{
+   if (unlikely(bo && bo->is_primary && ws->cs_note_primary_touch))
+      ws->cs_note_primary_touch(cs, bo, site);
+
+   if (radv_buffer_is_resident(bo))
+      return;
+
+   ws->cs_add_buffer(cs, bo);
+}
+
+#define radv_cs_add_buffer(ws, cs, bo) \
+   radv_cs_add_buffer_impl((ws), (cs), (bo), __FILE__ ":" RADV_CS_STRINGIFY(__LINE__))
+#else
+static inline void
 radv_cs_add_buffer(struct radeon_winsys *ws, struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
 {
    if (radv_buffer_is_resident(bo))
@@ -673,6 +724,7 @@ radv_cs_add_buffer(struct radeon_winsys *ws, struct ac_cmdbuf *cs, struct radeon
 
    ws->cs_add_buffer(cs, bo);
 }
+#endif
 
 static inline void *
 radv_buffer_map(struct radeon_winsys *ws, struct radeon_winsys_bo *bo)

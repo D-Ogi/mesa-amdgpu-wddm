@@ -15,6 +15,7 @@
 
 #include <vulkan/vulkan.h>
 
+struct ac_cmdbuf;
 struct radv_cmd_buffer;
 struct radv_descriptor_pool;
 struct radv_device;
@@ -93,11 +94,25 @@ struct radv_descriptor_set_header {
    struct radv_descriptor_range *dynamic_descriptors;
 };
 
+struct radv_storage_primary_entry {
+   uint32_t desc_offset; /* dword offset from set->header.mapped_ptr */
+   uint32_t primary_handle;
+   uint64_t primary_id;
+};
+
 struct radv_descriptor_set {
    struct radv_descriptor_set_header header;
 
    /* Link in radv_descriptor_pool::sets */
    struct list_head link;
+
+   /* Optional list of borrowed primary (handle, primary_id) entries currently bound as
+    * STORAGE_IMAGE in this set (BD-613). NULL and 0 for all normal sets (zero allocation
+    * overhead). Guarded by device->storage_primaries_lock; num_storage_primaries is read
+    * atomically on the fast path. */
+   struct radv_storage_primary_entry *storage_primaries;
+   uint32_t num_storage_primaries;
+   uint32_t cap_storage_primaries;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(radv_descriptor_set, header.base, VkDescriptorSet, VK_OBJECT_TYPE_DESCRIPTOR_SET)
@@ -129,5 +144,17 @@ void radv_cmd_update_descriptor_sets(struct radv_device *device, struct radv_cmd
 
 void radv_descriptor_set_destroy(struct radv_device *device, struct radv_descriptor_pool *pool,
                                  struct radv_descriptor_set *set);
+
+void radv_descriptor_set_finish_primaries(struct radv_device *device, struct radv_descriptor_set *set);
+
+void radv_descriptor_set_set_storage_primary(struct radv_device *device, struct radv_descriptor_set *set,
+                                             uint32_t desc_offset, uint32_t primary_handle, uint64_t primary_id);
+
+void radv_descriptor_set_mark_written_primaries(struct radv_device *device, struct ac_cmdbuf *cs,
+                                                struct radv_descriptor_set *set);
+
+void radv_descriptor_set_note_storage_image(struct radv_device *device, struct radv_cmd_buffer *cmd_buffer,
+                                            struct radv_descriptor_set *set, const uint32_t *ptr,
+                                            const VkDescriptorImageInfo *info);
 
 #endif /* RADV_DESCRIPTOR_SET_H */

@@ -131,6 +131,7 @@ radv_compute_retile_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *i
    const uint64_t va = image->bindings[0].addr;
 
    radv_cs_add_buffer(device->ws, cs->b, image->bindings[0].bo);
+   radv_cs_mark_written_bo(device->ws, cs->b, image->bindings[0].bo);
 
    radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 2,
                               (VkDescriptorGetInfoEXT[]){

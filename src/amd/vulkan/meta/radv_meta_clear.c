@@ -908,6 +908,7 @@ clear_htile_mask(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *im
    }
 
    radv_cs_add_buffer(device->ws, cs->b, bo);
+   radv_cs_mark_written_bo(device->ws, cs->b, bo);
 
    radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
 
@@ -1378,6 +1379,8 @@ radv_clear_dcc_comp_to_single(struct radv_cmd_buffer *cmd_buffer, struct radv_im
                                                    .layerCount = layer_count},
                            },
                            &(struct radv_image_view_extra_create_info){.disable_compression = true});
+
+      radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b, image->bindings[0].bo);
 
       radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1,
                                  (VkDescriptorGetInfoEXT[]){{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
@@ -2444,6 +2447,11 @@ radv_cmd_clear_image(VkCommandBuffer commandBuffer, VkImage image_h, VkImageLayo
    const struct radv_draw_stats_op stats_op =
       RADV_DRAW_STATS_TRANSFER(cmd_buffer, radv_draw_stats_image_range(image),
                                RADV_DRAW_STATS_NOTHING);
+
+   for (uint32_t b = 0; b < ARRAY_SIZE(image->bindings); b++) {
+      if (image->bindings[b].bo)
+         radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b, image->bindings[b].bo);
+   }
 
    unsigned num_remaining_ranges = 0;
    enum ac_barrier_flags pending_flush = 0;

@@ -347,6 +347,10 @@ struct radv_cmd_state {
    struct radv_shader *rt_prolog;
    uint32_t rt_stack_size;
 
+   /* True once an application draw, dispatch, ray-trace, DGC or secondary with one was recorded
+    * in this command buffer (BD-613: guards src-side shader-write image barriers). */
+   bool has_draw_or_dispatch;
+
    struct radv_dynamic_state dynamic;
    struct radv_streamout_state streamout;
    struct radv_vertex_buffer_state vertex_buffer;

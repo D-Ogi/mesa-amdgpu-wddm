@@ -359,6 +359,9 @@ struct radv_device {
    FILE *ctx_roll_file;
    simple_mtx_t ctx_roll_mtx;
 
+   /* Serializes radv_descriptor_set::storage_primaries mutations and snapshots (BD-613). */
+   simple_mtx_t storage_primaries_lock;
+
    /* Trap handler. */
    struct radv_shader *trap_handler_shader;
    struct radeon_winsys_bo *tma_bo; /* Trap Memory Address */

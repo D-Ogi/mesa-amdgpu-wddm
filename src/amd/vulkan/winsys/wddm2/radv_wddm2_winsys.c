@@ -675,6 +675,9 @@ radv_wddm2_winsys_destroy(struct radeon_winsys *_ws)
    simple_mtx_destroy(&ws->bo_cache.lock);
    simple_mtx_destroy(&ws->deferred.lock);
    simple_mtx_destroy(&ws->summary.lock);
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   simple_mtx_destroy(&ws->omitted_primaries.lock);
+#endif
 
    D3DDDI_DESTROYPAGINGQUEUE destroy_paging_queue = {
       .hPagingQueue = ws->paging_queue_h,

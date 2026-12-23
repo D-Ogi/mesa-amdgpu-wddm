@@ -293,6 +293,9 @@ radv_meta_copy_96bit_linear(struct radv_cmd_buffer *cmd_buffer, const struct rad
    };
    static_assert(sizeof(push_constants) == 32, "unexpected push constant padding");
 
+   if (to_image)
+      radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b, img->image->bindings[0].bo);
+
    radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
    radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants),
                             &push_constants);
@@ -525,6 +528,8 @@ radv_meta_buffer_to_image_cs(struct radv_cmd_buffer *cmd_buffer, struct radv_met
    }
 
    create_iview(cmd_buffer, dst, &dst_view, VK_FORMAT_UNDEFINED, dst->aspect_mask, VK_IMAGE_USAGE_2_STORAGE_BIT_KHR);
+   radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b,
+                           dst_view.image->bindings[dst_view.image->disjoint ? dst_view.plane_id : 0].bo);
 
    radv_meta_bind_descriptors(
       cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 2,

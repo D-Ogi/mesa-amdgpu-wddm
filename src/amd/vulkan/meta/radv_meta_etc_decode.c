@@ -32,6 +32,9 @@ decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image_view *src_iview
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    VkPipeline pipeline = radv_get_etc_decode_pipeline(cmd_buffer, false);
 
+   radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b,
+                           dst_iview->image->bindings[dst_iview->image->disjoint ? dst_iview->plane_id : 0].bo);
+
    radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, device->meta_state.etc_decode.pipeline_layout,
                               2,
                               (VkDescriptorGetInfoEXT[]){{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
@@ -214,6 +217,9 @@ radv_meta_decode_etc_indirect(struct radv_cmd_buffer *cmd_buffer,
                                  },
                            },
                            NULL);
+
+      radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b,
+                              dst_iview.image->bindings[dst_iview.image->disjoint ? dst_iview.plane_id : 0].bo);
 
       radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                  device->meta_state.etc_decode.pipeline_layout, 2,

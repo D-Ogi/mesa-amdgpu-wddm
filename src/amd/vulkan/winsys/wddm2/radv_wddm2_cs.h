@@ -43,6 +43,15 @@ struct radv_wddm2_bo;
 /* Direct-mapped BO cache in front of cs->buffers when the deferred-destruction witness is active. */
 #define RADV_WDDM2_CS_RECENT_BOS 256u
 
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+#define RADV_WDDM2_CS_MAX_TOUCHED_PRIMARIES 32u
+
+struct radv_wddm2_primary_touch {
+   uint32_t handle;
+   const char *site;
+};
+#endif
+
 #ifdef RADV_WINSYS_CS_H
 struct radv_wddm2_cs {
    struct radv_winsys_cs base;
@@ -50,6 +59,10 @@ struct radv_wddm2_cs {
    uint32_t written_primaries[RADV_WDDM2_CS_MAX_PRIMARIES];
    uint8_t num_written_primaries;
    struct radv_wddm2_bo **recent; /* RADV_WDDM2_CS_RECENT_BOS slots when buffers != NULL */
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   struct radv_wddm2_primary_touch touched_primaries[RADV_WDDM2_CS_MAX_TOUCHED_PRIMARIES];
+   uint8_t num_touched_primaries;
+#endif
 };
 #endif
 

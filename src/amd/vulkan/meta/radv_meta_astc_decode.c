@@ -28,6 +28,9 @@ decode_astc(struct radv_cmd_buffer *cmd_buffer, struct radv_image_view *src_ivie
    VK_FROM_HANDLE(radv_buffer, luts_buf, state->astc_decode->luts_buf);
    radv_cs_add_buffer(device->ws, cs->b, luts_buf->bo);
 
+   radv_cs_mark_written_bo(device->ws, cs->b,
+                           dst_iview->image->bindings[dst_iview->image->disjoint ? dst_iview->plane_id : 0].bo);
+
    radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, state->astc_decode->p_layout,
                               VK_TEXCOMPRESS_ASTC_WRITE_DESC_SET_COUNT, desc_buffer.descriptors);
 

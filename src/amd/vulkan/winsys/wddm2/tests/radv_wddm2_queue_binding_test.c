@@ -1727,8 +1727,13 @@ test_hosted_map(void)
       f.buffers = _mesa_pointer_set_create(NULL);
       _mesa_set_add(f.buffers, radv_wddm2_bo(bo));
       check(submit(ws, ctx, 1, &cs, 0, NULL, 0, NULL) == VK_SUCCESS, "submit referencing primary BO succeeds");
+      check(h.submit_num_primaries == 0,
+            "cs->buffers reference alone does not add primary to WrittenPrimaries (count=%u)",
+            h.submit_num_primaries);
+      ws->base.cs_mark_written_primary(cs, bo);
+      check(submit(ws, ctx, 1, &cs, 0, NULL, 0, NULL) == VK_SUCCESS, "submit writing primary BO succeeds");
       check(h.submit_num_primaries == 1 && h.submit_primaries[0] == primary->handle,
-            "SubmitCommand reports primary handle in WrittenPrimaries (count=%u, handle=%u vs %u)",
+            "SubmitCommand reports marked primary handle in WrittenPrimaries (count=%u, handle=%u vs %u)",
             h.submit_num_primaries, h.submit_primaries[0], primary->handle);
       _mesa_set_destroy(f.buffers, NULL);
       check(ws->base.ctx_wait_idle(ctx, AMD_IP_GFX, 0), "WrittenPrimaries queue goes idle");
@@ -7502,6 +7507,7 @@ test_split_primaries(void)
    struct ac_cmdbuf *cs[2] = {fake_cs(&fa, bo[0], bo[0]->va, half), fake_cs(&fb, bo[1], bo[1]->va, half)};
    fa.buffers = _mesa_pointer_set_create(NULL);
    _mesa_set_add(fa.buffers, radv_wddm2_bo(pbo));
+   ws->base.cs_mark_written_primary(cs[0], pbo);
    const unsigned mark = h.n_ev;
    const VkResult result = submit_ip(ws, c, AMD_IP_COMPUTE, 2, cs, 0, NULL, 0, NULL);
    int first, second;
@@ -8771,6 +8777,9 @@ test_compute_chain_witness_primaries(void)
    /* Add target_bo and scan-out primary ONLY to cb_b, NOT cb_a. */
    ws->base.cs_add_buffer(cb_b, target_bo);
    ws->base.cs_add_buffer(cb_b, pbo);
+   check(((struct radv_wddm2_cs *)cb_b)->num_written_primaries == 0,
+         "cs_add_buffer alone does not mark host_primary as written");
+   ws->base.cs_mark_written_primary(cb_b, pbo);
    check(ws->base.cs_finalize(cb_a) == VK_SUCCESS && ws->base.cs_finalize(cb_b) == VK_SUCCESS,
          "cb_a and cb_b finalized");
    check(ws->base.cs_chain(cb_a, cb_b, false), "cb_a chained to cb_b");
@@ -9361,21 +9370,29 @@ test_inline_written_primaries(void)
 
    struct radv_wddm2_bo p1 = {0}, p2 = {0}, p3 = {0};
    p1.base.handle = 0x5001u;
+   p1.base.is_primary = true;
    p1.host_primary = true;
    p2.base.handle = 0x5002u;
+   p2.base.is_primary = true;
    p2.host_primary = true;
    p3.base.handle = 0x5003u;
+   p3.base.is_primary = true;
    p3.host_primary = true;
    p_atomic_set(&ws->host_primary_count, 3);
 
    ws->base.cs_add_buffer(primary_cs, &normal_bo.base);
    ws->base.cs_add_buffer(primary_cs, &p1.base);
-   ws->base.cs_add_buffer(primary_cs, &p1.base); /* duplicate */
+   check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == 0,
+         "cs_add_buffer alone leaves inline written_primaries empty (BD-613)");
+
+   ws->base.cs_mark_written_primary(primary_cs, &normal_bo.base);
+   ws->base.cs_mark_written_primary(primary_cs, &p1.base);
+   ws->base.cs_mark_written_primary(primary_cs, &p1.base); /* duplicate */
    check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == 1 &&
             ((struct radv_wddm2_cs *)primary_cs)->written_primaries[0] == 0x5001u,
-         "direct add_buffer tracks host_primary inline and deduplicates");
+         "cs_mark_written_primary tracks host_primary inline and deduplicates");
 
-   ws->base.cs_add_buffer(secondary_cs, &p2.base);
+   ws->base.cs_mark_written_primary(secondary_cs, &p2.base);
    secondary_cs->buf[secondary_cs->cdw++] = PKT3_NOP_PAD;
    check(ws->base.cs_finalize(secondary_cs) == VK_SUCCESS, "secondary finalized");
    ws->base.cs_execute_secondary(primary_cs, secondary_cs, true);
@@ -9383,7 +9400,7 @@ test_inline_written_primaries(void)
             ((struct radv_wddm2_cs *)primary_cs)->written_primaries[1] == 0x5002u,
          "execute_secondary propagates inline written_primaries without cs->buffers");
 
-   ws->base.cs_add_buffer(merge_cs, &p3.base);
+   ws->base.cs_mark_written_primary(merge_cs, &p3.base);
    ws->base.cs_merge_buffers(primary_cs, merge_cs);
    check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == 3 &&
             ((struct radv_wddm2_cs *)primary_cs)->written_primaries[2] == 0x5003u,
@@ -9420,8 +9437,9 @@ test_inline_written_primaries(void)
    for (uint32_t k = 0; k < 20; k++) {
       struct radv_wddm2_bo pk = {0};
       pk.base.handle = 0x6000u + k;
+      pk.base.is_primary = true;
       pk.host_primary = true;
-      ws->base.cs_add_buffer(primary_cs, &pk.base);
+      ws->base.cs_mark_written_primary(primary_cs, &pk.base);
    }
    check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == RADV_WDDM2_CS_MAX_PRIMARIES,
          "inline written_primaries saturates cleanly at %u", RADV_WDDM2_CS_MAX_PRIMARIES);
@@ -9444,24 +9462,27 @@ test_inline_written_primaries(void)
 
    struct radv_wddm2_bo p_sec_ib2 = {0}, p_sec_copy = {0}, p_chain_b = {0};
    p_sec_ib2.base.handle = 0x7001u;
+   p_sec_ib2.base.is_primary = true;
    p_sec_ib2.host_primary = true;
    p_sec_copy.base.handle = 0x7002u;
+   p_sec_copy.base.is_primary = true;
    p_sec_copy.host_primary = true;
    p_chain_b.base.handle = 0x7003u;
+   p_chain_b.base.is_primary = true;
    p_chain_b.host_primary = true;
 
    /* Multi-chunk secondary with allow_ib2 == true and multi-chunk secondary with allow_ib2 == false. */
    emit_nop_pads(sec_ib2, 8);
    ws->base.cs_grow(sec_ib2, 8);
    emit_nop_pads(sec_ib2, 8);
-   ws->base.cs_add_buffer(sec_ib2, &p_sec_ib2.base);
+   ws->base.cs_mark_written_primary(sec_ib2, &p_sec_ib2.base);
    check(ws->base.cs_finalize(sec_ib2) == VK_SUCCESS && radv_winsys_cs(sec_ib2)->num_ib_buffers >= 2,
          "multi-chunk GFX CHAIN=1 secondary (allow_ib2=true) finalized");
 
    emit_nop_pads(sec_copy, 8);
    ws->base.cs_grow(sec_copy, 8);
    emit_nop_pads(sec_copy, 8);
-   ws->base.cs_add_buffer(sec_copy, &p_sec_copy.base);
+   ws->base.cs_mark_written_primary(sec_copy, &p_sec_copy.base);
    check(ws->base.cs_finalize(sec_copy) == VK_SUCCESS && radv_winsys_cs(sec_copy)->num_ib_buffers >= 2,
          "multi-chunk GFX CHAIN=1 secondary (allow_ib2=false) finalized");
 
@@ -9475,7 +9496,7 @@ test_inline_written_primaries(void)
          "multi-chunk GFX CHAIN=1 primary chains out across cs_grow");
 
    emit_nop_pads(gfx_b, 8);
-   ws->base.cs_add_buffer(gfx_b, &p_chain_b.base);
+   ws->base.cs_mark_written_primary(gfx_b, &p_chain_b.base);
    check(ws->base.cs_finalize(gfx_b) == VK_SUCCESS, "chained target gfx_b finalized");
    check(ws->base.cs_chain(gfx_a, gfx_b, false), "gfx_a chained to gfx_b");
 
@@ -9501,7 +9522,7 @@ test_inline_written_primaries(void)
       ws->base.cs_grow(sim20[s], 8);
       emit_nop_pads(sim20[s], 8);
       if (s == 19)
-         ws->base.cs_add_buffer(sim20[s], &p1.base);
+         ws->base.cs_mark_written_primary(sim20[s], &p1.base);
       check(ws->base.cs_finalize(sim20[s]) == VK_SUCCESS && radv_winsys_cs(sim20[s])->ib_buffers[0].chains_out,
             "sim20[%u] multi-chunk GFX chains_out", s);
    }

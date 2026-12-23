@@ -710,6 +710,7 @@ radv_sdma_clear_hiz(const struct radv_device *device, struct radv_cmd_stream *cs
    const uint64_t clear_end = hiz->mip_levels[last_level].offset + hiz->mip_levels[last_level].size;
 
    radv_cs_add_buffer(device->ws, cs->b, image->bindings[0].bo);
+   radv_cs_mark_written_bo(device->ws, cs->b, image->bindings[0].bo);
 
    for (uint32_t layer = 0; layer < layer_count; layer++) {
       const uint64_t va = image->bindings[0].addr + hiz->offset +
@@ -820,6 +821,7 @@ radv_sdma_clear_dcc(const struct radv_device *device, struct radv_cmd_stream *cs
    const uint32_t layer_count = vk_image_subresource_layer_count(&image->vk, range);
 
    radv_cs_add_buffer(device->ws, cs->b, image->bindings[0].bo);
+   radv_cs_mark_written_bo(device->ws, cs->b, image->bindings[0].bo);
 
    for (uint32_t l = 0; l < level_count; l++) {
       uint64_t dcc_offset, dcc_size;
@@ -850,6 +852,7 @@ radv_transfer_init_color_image_metadata(struct radv_cmd_buffer *cmd_buffer, stru
    radv_describe_layout_transition(cmd_buffer, &barrier);
 
    radv_cs_add_buffer(device->ws, cs->b, image->bindings[0].bo);
+   radv_cs_mark_written_bo(device->ws, cs->b, image->bindings[0].bo);
 
    if (radv_image_has_cmask(image)) {
       const uint32_t cmask_initial_value = radv_get_cmask_initial_value(image);
@@ -930,6 +933,7 @@ radv_transfer_clear_htile(struct radv_cmd_buffer *cmd_buffer, struct radv_image 
    }
 
    radv_cs_add_buffer(device->ws, cs->b, image->bindings[0].bo);
+   radv_cs_mark_written_bo(device->ws, cs->b, image->bindings[0].bo);
 
    if (level_count != image->vk.mip_levels) {
       for (uint32_t layer = 0; layer < layer_count; layer++) {
@@ -993,6 +997,7 @@ radv_transfer_init_depth_image_metadata(struct radv_cmd_buffer *cmd_buffer, stru
    radv_describe_layout_transition(cmd_buffer, &barrier);
 
    radv_cs_add_buffer(device->ws, cs->b, image->bindings[0].bo);
+   radv_cs_mark_written_bo(device->ws, cs->b, image->bindings[0].bo);
 
    if (pdev->info.gfx_level >= GFX12) {
       const uint32_t hiz_initial_value = radv_gfx12_get_hiz_initial_value();

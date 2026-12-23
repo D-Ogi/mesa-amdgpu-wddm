@@ -1999,6 +1999,10 @@ radv_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer, const VkVideoDecodeInfoKHR
    VK_FROM_HANDLE(radv_image_view, db, frame_info->dstPictureResource.imageViewBinding);
    uint32_t db_slice = db->vk.base_array_layer + frame_info->dstPictureResource.baseArrayLayer;
    fill_surface(cmd_buffer, db->image, db_slice, false, pdev->info.gfx_level, &cmd.decode_surface);
+   for (uint32_t b = 0; b < ARRAY_SIZE(db->image->bindings); b++) {
+      if (db->image->bindings[b].bo)
+         radv_cs_mark_written_bo(device->ws, cs->b, db->image->bindings[b].bo);
+   }
 
    if (cmd.tier >= AC_VIDEO_DEC_TIER2) {
       for (uint32_t i = 0; i < frame_info->referenceSlotCount; i++) {

@@ -203,6 +203,9 @@ radv_wddm2_summary_tick(struct radv_wddm2_winsys *ws)
       radv_wddm2_summary_write(ws, now, due, false);
 }
 
+/* Returns true iff a borrowed primary BO with exact (handle, primary_id) is still live. */
+bool radv_wddm2_primary_is_active(struct radv_wddm2_winsys *ws, uint32_t handle, uint64_t primary_id);
+
 void radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws);
 
 #endif /* RADV_WDDM2_BO_H */

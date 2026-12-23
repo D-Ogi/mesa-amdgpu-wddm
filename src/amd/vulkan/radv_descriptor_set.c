@@ -10,6 +10,8 @@
 #include "radv_descriptor_pool.h"
 #include "radv_descriptors.h"
 #include "radv_entrypoints.h"
+#include "radv_image.h"
+#include "radv_image_view.h"
 #include "radv_sampler.h"
 #include "vk_descriptors.h"
 
@@ -481,12 +483,190 @@ radv_descriptor_set_create(struct radv_device *device, struct radv_descriptor_po
 }
 
 void
+radv_descriptor_set_finish_primaries(struct radv_device *device, struct radv_descriptor_set *set)
+{
+   if (likely(!p_atomic_read(&set->num_storage_primaries) && !set->storage_primaries))
+      return;
+
+   simple_mtx_lock(&device->storage_primaries_lock);
+   free(set->storage_primaries);
+   set->storage_primaries = NULL;
+   p_atomic_set(&set->num_storage_primaries, 0);
+   set->cap_storage_primaries = 0;
+   simple_mtx_unlock(&device->storage_primaries_lock);
+}
+
+static bool
+radv_descriptor_set_lookup_storage_primary_locked(const struct radv_descriptor_set *set, uint32_t desc_offset,
+                                                  uint32_t *out_handle, uint64_t *out_id)
+{
+   for (uint32_t i = 0; i < set->num_storage_primaries; i++) {
+      if (set->storage_primaries[i].desc_offset == desc_offset) {
+         *out_handle = set->storage_primaries[i].primary_handle;
+         *out_id = set->storage_primaries[i].primary_id;
+         return true;
+      }
+   }
+   *out_handle = 0;
+   *out_id = 0;
+   return false;
+}
+
+static void
+radv_descriptor_set_set_storage_primary_locked(struct radv_descriptor_set *set, uint32_t desc_offset,
+                                               uint32_t primary_handle, uint64_t primary_id)
+{
+   const bool present = primary_handle != 0 && primary_id != 0;
+
+   for (uint32_t i = 0; i < set->num_storage_primaries; i++) {
+      if (set->storage_primaries[i].desc_offset == desc_offset) {
+         if (present) {
+            set->storage_primaries[i].primary_handle = primary_handle;
+            set->storage_primaries[i].primary_id = primary_id;
+         } else {
+            const uint32_t last = set->num_storage_primaries - 1u;
+            set->storage_primaries[i] = set->storage_primaries[last];
+            p_atomic_set(&set->num_storage_primaries, last);
+         }
+         return;
+      }
+   }
+
+   if (!present)
+      return;
+
+   if (set->num_storage_primaries == set->cap_storage_primaries) {
+      const uint32_t new_cap = set->cap_storage_primaries ? set->cap_storage_primaries * 2u : 4u;
+      struct radv_storage_primary_entry *grown =
+         realloc(set->storage_primaries, new_cap * sizeof(*grown));
+      if (!grown)
+         return;
+      set->storage_primaries = grown;
+      set->cap_storage_primaries = new_cap;
+   }
+
+   const uint32_t idx = set->num_storage_primaries;
+   set->storage_primaries[idx].desc_offset = desc_offset;
+   set->storage_primaries[idx].primary_handle = primary_handle;
+   set->storage_primaries[idx].primary_id = primary_id;
+   p_atomic_set(&set->num_storage_primaries, idx + 1u);
+}
+
+void
+radv_descriptor_set_set_storage_primary(struct radv_device *device, struct radv_descriptor_set *set,
+                                        uint32_t desc_offset, uint32_t primary_handle, uint64_t primary_id)
+{
+   simple_mtx_lock(&device->storage_primaries_lock);
+   radv_descriptor_set_set_storage_primary_locked(set, desc_offset, primary_handle, primary_id);
+   simple_mtx_unlock(&device->storage_primaries_lock);
+}
+
+void
+radv_descriptor_set_mark_written_primaries(struct radv_device *device, struct ac_cmdbuf *cs,
+                                           struct radv_descriptor_set *set)
+{
+   if (likely(!p_atomic_read(&set->num_storage_primaries)))
+      return;
+
+   /* Snapshot all entries in a single device->storage_primaries_lock hold (so concurrent
+    * swap-remove cannot skip an untouched entry) and invoke the winsys outside the lock
+    * so there is zero lock nesting with ws->active_primaries.lock. */
+   struct radv_storage_primary_entry stack_snap[16];
+   struct radv_storage_primary_entry *heap_snap = NULL;
+   uint32_t heap_cap = 0;
+   uint32_t count = 0;
+
+   simple_mtx_lock(&device->storage_primaries_lock);
+   uint32_t total = set->num_storage_primaries;
+   if (likely(total <= ARRAY_SIZE(stack_snap))) {
+      count = total;
+      if (count)
+         memcpy(stack_snap, set->storage_primaries, count * sizeof(stack_snap[0]));
+      simple_mtx_unlock(&device->storage_primaries_lock);
+
+      for (uint32_t i = 0; i < count; i++)
+         radv_cs_mark_written_primary_id(device->ws, cs, stack_snap[i].primary_handle, stack_snap[i].primary_id);
+      return;
+   }
+   simple_mtx_unlock(&device->storage_primaries_lock);
+
+   for (;;) {
+      const uint32_t need = total;
+      if (need > heap_cap) {
+         struct radv_storage_primary_entry *grown = realloc(heap_snap, need * sizeof(*grown));
+         if (!grown) {
+            /* OOM fallback: copy as many entries as fit in stack_snap under one lock hold. */
+            free(heap_snap);
+            simple_mtx_lock(&device->storage_primaries_lock);
+            count = MIN2(set->num_storage_primaries, (uint32_t)ARRAY_SIZE(stack_snap));
+            if (count)
+               memcpy(stack_snap, set->storage_primaries, count * sizeof(stack_snap[0]));
+            simple_mtx_unlock(&device->storage_primaries_lock);
+            for (uint32_t i = 0; i < count; i++)
+               radv_cs_mark_written_primary_id(device->ws, cs, stack_snap[i].primary_handle,
+                                               stack_snap[i].primary_id);
+            return;
+         }
+         heap_snap = grown;
+         heap_cap = need;
+      }
+
+      simple_mtx_lock(&device->storage_primaries_lock);
+      total = set->num_storage_primaries;
+      if (total <= heap_cap) {
+         count = total;
+         if (count)
+            memcpy(heap_snap, set->storage_primaries, count * sizeof(heap_snap[0]));
+         simple_mtx_unlock(&device->storage_primaries_lock);
+         break;
+      }
+      simple_mtx_unlock(&device->storage_primaries_lock);
+   }
+
+   for (uint32_t i = 0; i < count; i++)
+      radv_cs_mark_written_primary_id(device->ws, cs, heap_snap[i].primary_handle, heap_snap[i].primary_id);
+   free(heap_snap);
+}
+
+void
+radv_descriptor_set_note_storage_image(struct radv_device *device, struct radv_cmd_buffer *cmd_buffer,
+                                       struct radv_descriptor_set *set, const uint32_t *ptr,
+                                       const VkDescriptorImageInfo *info)
+{
+   struct radeon_winsys_bo *bo = NULL;
+   if (info && info->imageView != VK_NULL_HANDLE) {
+      const struct radv_image_view *iview = radv_image_view_from_handle(info->imageView);
+      if (iview && iview->image) {
+         const uint32_t plane_id = iview->image->disjoint ? iview->plane_id : 0;
+         struct radeon_winsys_bo *cand = iview->image->bindings[plane_id].bo;
+         if (cand && cand->is_primary)
+            bo = cand;
+      }
+   }
+
+   if (cmd_buffer) {
+      /* Push descriptors pass a radv_descriptor_set_header (not a full radv_descriptor_set). */
+      if (unlikely(bo))
+         radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b, bo);
+      return;
+   }
+
+   const uint32_t primary_handle = bo ? bo->handle : 0;
+   const uint64_t primary_id = bo ? bo->primary_id : 0;
+   if (unlikely((primary_handle && primary_id) || p_atomic_read(&set->num_storage_primaries))) {
+      const uint32_t desc_offset = (uint32_t)(ptr - set->header.mapped_ptr);
+      radv_descriptor_set_set_storage_primary(device, set, desc_offset, primary_handle, primary_id);
+   }
+}
+
+void
 radv_descriptor_set_destroy(struct radv_device *device, struct radv_descriptor_pool *pool,
                             struct radv_descriptor_set *set)
 {
    assert(!pool->host_memory_base);
 
    list_del(&set->link);
+   radv_descriptor_set_finish_primaries(device, set);
    vk_descriptor_set_layout_unref(&device->vk, &set->header.layout->vk);
 
    if (set->header.size)
@@ -607,6 +787,7 @@ radv_update_descriptor_sets_impl(struct radv_device *device, struct radv_cmd_buf
          case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
             radv_write_image_descriptor(ptr, RADV_STORAGE_IMAGE_DESC_SIZE, writeset->descriptorType,
                                         writeset->pImageInfo + j);
+            radv_descriptor_set_note_storage_image(device, cmd_buffer, set, ptr, writeset->pImageInfo + j);
             break;
          case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
          case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
@@ -648,6 +829,11 @@ radv_update_descriptor_sets_impl(struct radv_device *device, struct radv_cmd_buf
          }
          default:
             break;
+         }
+         if (!cmd_buffer && writeset->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+             !vk_descriptor_type_is_dynamic(writeset->descriptorType) &&
+             unlikely(p_atomic_read(&set->num_storage_primaries))) {
+            radv_descriptor_set_set_storage_primary(device, set, (uint32_t)(ptr - set->header.mapped_ptr), 0, 0);
          }
          ptr += binding_layout->size / 4;
       }
@@ -693,8 +879,21 @@ radv_update_descriptor_sets_impl(struct radv_device *device, struct radv_cmd_buf
             src_range = src_set->header.dynamic_descriptors + src_idx;
             dst_range = dst_set->header.dynamic_descriptors + dst_idx;
             *dst_range = *src_range;
-         } else
+         } else {
             memcpy(dst_ptr, src_ptr, copy_size);
+            if (!vk_descriptor_type_is_dynamic(dst_binding_layout->type) &&
+                unlikely(p_atomic_read(&src_set->num_storage_primaries) ||
+                         p_atomic_read(&dst_set->num_storage_primaries))) {
+               const uint32_t src_off = (uint32_t)(src_ptr - src_set->header.mapped_ptr);
+               const uint32_t dst_off = (uint32_t)(dst_ptr - dst_set->header.mapped_ptr);
+               uint32_t copied_handle = 0;
+               uint64_t copied_id = 0;
+               simple_mtx_lock(&device->storage_primaries_lock);
+               radv_descriptor_set_lookup_storage_primary_locked(src_set, src_off, &copied_handle, &copied_id);
+               radv_descriptor_set_set_storage_primary_locked(dst_set, dst_off, copied_handle, copied_id);
+               simple_mtx_unlock(&device->storage_primaries_lock);
+            }
+         }
 
          src_ptr += src_binding_layout->size / 4;
          dst_ptr += dst_binding_layout->size / 4;

@@ -175,6 +175,8 @@ radv_update_descriptor_set_with_template_impl(struct radv_device *device, struct
          case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
             radv_write_image_descriptor(pDst, RADV_STORAGE_IMAGE_DESC_SIZE, templ->entry[i].descriptor_type,
                                         (struct VkDescriptorImageInfo *)pSrc);
+            radv_descriptor_set_note_storage_image(device, cmd_buffer, set, pDst,
+                                                   (const struct VkDescriptorImageInfo *)pSrc);
             break;
          case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
          case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
@@ -213,6 +215,11 @@ radv_update_descriptor_set_with_template_impl(struct radv_device *device, struct
          }
          default:
             break;
+         }
+         if (!cmd_buffer && templ->entry[i].descriptor_type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+             !vk_descriptor_type_is_dynamic(templ->entry[i].descriptor_type) &&
+             unlikely(p_atomic_read(&set->num_storage_primaries))) {
+            radv_descriptor_set_set_storage_primary(device, set, (uint32_t)(pDst - set->header.mapped_ptr), 0, 0);
          }
          pSrc += templ->entry[i].src_stride;
          pDst += templ->entry[i].dst_stride;

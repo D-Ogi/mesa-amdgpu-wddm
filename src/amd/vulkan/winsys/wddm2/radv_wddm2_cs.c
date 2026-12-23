@@ -1042,6 +1042,34 @@ radv_wddm2_cs_merge_primaries(struct radv_wddm2_cs *dst, const struct radv_wddm2
       radv_wddm2_cs_add_primary(dst, src->written_primaries[i]);
 }
 
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+static inline void
+radv_wddm2_cs_add_touched_primary(struct radv_wddm2_cs *cs, uint32_t handle, const char *site)
+{
+   if (!handle || !site || cs->num_touched_primaries >= RADV_WDDM2_CS_MAX_TOUCHED_PRIMARIES)
+      return;
+   for (unsigned i = 0; i < cs->num_touched_primaries; i++) {
+      if (cs->touched_primaries[i].handle == handle &&
+          (cs->touched_primaries[i].site == site ||
+           strcmp(cs->touched_primaries[i].site, site) == 0))
+         return;
+   }
+   cs->touched_primaries[cs->num_touched_primaries].handle = handle;
+   cs->touched_primaries[cs->num_touched_primaries].site = site;
+   cs->num_touched_primaries++;
+}
+
+static inline void
+radv_wddm2_cs_merge_touched_primaries(struct radv_wddm2_cs *dst, const struct radv_wddm2_cs *src)
+{
+   if (!dst->base.ws || !src->base.ws)
+      return;
+   const unsigned n = MIN2((unsigned)src->num_touched_primaries, RADV_WDDM2_CS_MAX_TOUCHED_PRIMARIES);
+   for (unsigned i = 0; i < n; i++)
+      radv_wddm2_cs_add_touched_primary(dst, src->touched_primaries[i].handle, src->touched_primaries[i].site);
+}
+#endif
+
 /* BD-226: the command buffers, the command buffer upload BO and the small BOs radv_cmd_buffer.c asks for with
  * this domain are preferred in the local segment while the last budget query saw the heuristic headroom
  * (radv_wddm2_cs_placement.h: a soft preference, nothing is reserved), and go to GTT otherwise, as before. The
@@ -1165,6 +1193,9 @@ radv_wddm2_cs_reset(struct ac_cmdbuf *_cs)
 
    radv_winsys_cs_reset(&cs->base);
    cs->num_written_primaries = 0;
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   cs->num_touched_primaries = 0;
+#endif
    if (cs->buffers) {
       _mesa_set_clear(cs->buffers, NULL);
       if (cs->recent)
@@ -1173,13 +1204,45 @@ radv_wddm2_cs_reset(struct ac_cmdbuf *_cs)
 }
 
 static void
-radv_wddm2_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
+radv_wddm2_cs_mark_written_primary(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
 {
    struct radv_wddm2_cs *cs = radv_wddm2_cs(_cs);
    struct radv_wddm2_bo *bo = radv_wddm2_bo(_bo);
 
-   if (unlikely(bo->host_primary && bo->base.handle))
+   if (bo && bo->host_primary && bo->base.handle)
       radv_wddm2_cs_add_primary(cs, bo->base.handle);
+}
+
+static void
+radv_wddm2_cs_mark_written_primary_id(struct ac_cmdbuf *_cs, uint32_t handle, uint64_t primary_id)
+{
+   struct radv_wddm2_cs *cs = radv_wddm2_cs(_cs);
+
+   if (!cs->base.ws || !handle || !primary_id)
+      return;
+
+   struct radv_wddm2_winsys *ws = radv_wddm2_winsys(cs->base.ws);
+   if (radv_wddm2_primary_is_active(ws, handle, primary_id))
+      radv_wddm2_cs_add_primary(cs, handle);
+}
+
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+static void
+radv_wddm2_cs_note_primary_touch(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo, const char *site)
+{
+   struct radv_wddm2_cs *cs = radv_wddm2_cs(_cs);
+   struct radv_wddm2_bo *bo = radv_wddm2_bo(_bo);
+
+   if (cs->base.ws && bo && bo->host_primary && bo->base.handle && site)
+      radv_wddm2_cs_add_touched_primary(cs, bo->base.handle, site);
+}
+#endif
+
+static void
+radv_wddm2_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
+{
+   struct radv_wddm2_cs *cs = radv_wddm2_cs(_cs);
+   struct radv_wddm2_bo *bo = radv_wddm2_bo(_bo);
 
    if (likely(!cs->buffers))
       return;
@@ -1203,26 +1266,22 @@ radv_wddm2_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_ch
    struct radv_wddm2_cs *parent = radv_wddm2_cs(_parent), *child = radv_wddm2_cs(_child);
    radv_winsys_cs_execute_secondary(&parent->base, &child->base, allow_ib2);
 
-   /* Always propagate borrowed scan-out primary handles so WrittenPrimaries sees secondary renders
-    * without requiring a per-CS BO hash set in release builds. */
+   /* Propagate explicitly marked written primaries (BD-613). Never sweep child->buffers. */
    radv_wddm2_cs_merge_primaries(parent, child);
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   radv_wddm2_cs_merge_touched_primaries(parent, child);
+#endif
 
    /* For the deferred-destruction witness the primary's submission names the secondary's BOs, its
     * command BOs too (an IB2 call reads them), as the amdgpu winsys's BO list does. */
-   if (child->buffers) {
+   if (child->buffers && parent->buffers) {
       struct radv_wddm2_winsys *ws = radv_wddm2_winsys(parent->base.ws);
-      if (parent->buffers && ws->deferred.witness) {
+      if (ws->deferred.witness) {
          set_foreach (child->buffers, entry)
             _mesa_set_add(parent->buffers, entry->key);
          for (unsigned i = 0; i < child->base.num_ib_buffers; i++) {
             if (child->base.ib_buffers[i].bo)
                _mesa_set_add(parent->buffers, radv_wddm2_bo(child->base.ib_buffers[i].bo));
-         }
-      } else if (p_atomic_read(&ws->host_primary_count) > 0) {
-         set_foreach (child->buffers, entry) {
-            const struct radv_wddm2_bo *bo = entry->key;
-            if (bo->host_primary && bo->base.handle)
-               radv_wddm2_cs_add_primary(parent, bo->base.handle);
          }
       }
    }
@@ -1288,17 +1347,12 @@ radv_wddm2_cs_merge_buffers(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_child)
    struct radv_wddm2_cs *child = radv_wddm2_cs(_child);
 
    radv_wddm2_cs_merge_primaries(parent, child);
-   if (child->buffers) {
-      if (parent->buffers) {
-         set_foreach (child->buffers, entry)
-            _mesa_set_add(parent->buffers, entry->key);
-      } else if (parent->base.ws && p_atomic_read(&radv_wddm2_winsys(parent->base.ws)->host_primary_count) > 0) {
-         set_foreach (child->buffers, entry) {
-            const struct radv_wddm2_bo *bo = entry->key;
-            if (bo->host_primary && bo->base.handle)
-               radv_wddm2_cs_add_primary(parent, bo->base.handle);
-         }
-      }
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   radv_wddm2_cs_merge_touched_primaries(parent, child);
+#endif
+   if (child->buffers && parent->buffers) {
+      set_foreach (child->buffers, entry)
+         _mesa_set_add(parent->buffers, entry->key);
    }
 }
 
@@ -1674,19 +1728,65 @@ bc250_collect_written_primaries(const struct radv_winsys_submit_info *submit, D3
          const unsigned n_prim = MIN2((unsigned)cs->num_written_primaries, RADV_WDDM2_CS_MAX_PRIMARIES);
          for (unsigned p = 0; p < n_prim && cmd->NumPrimaries < max_primaries; p++)
             bc250_append_written_primary(cmd, cs->written_primaries[p], max_primaries);
-         if (!cs->buffers)
+      }
+   }
+}
+
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+static void
+bc250_log_omitted_primaries(struct radv_wddm2_winsys *ws, const struct radv_winsys_submit_info *submit,
+                            const D3DKMT_SUBMITCOMMAND *cmd)
+{
+   for (unsigned i = 0; i < submit->cs_count; i++) {
+      for (const struct radv_winsys_cs *cur = radv_winsys_cs(submit->cs_array[i]); cur; cur = cur->chained_to) {
+         /* Only real radv_wddm2_cs streams (cs->base.ws != NULL) carry touched_primaries[]. */
+         if (!cur->ws)
             continue;
-         set_foreach (cs->buffers, entry) {
-            const struct radv_wddm2_bo *bo = entry->key;
-            if (!bo->host_primary || !bo->base.handle)
+         const struct radv_wddm2_cs *cs = (const struct radv_wddm2_cs *)cur;
+         const unsigned n_touched =
+            MIN2((unsigned)cs->num_touched_primaries, RADV_WDDM2_CS_MAX_TOUCHED_PRIMARIES);
+         for (unsigned t = 0; t < n_touched; t++) {
+            const uint32_t handle = cs->touched_primaries[t].handle;
+            const char *site = cs->touched_primaries[t].site;
+            if (!handle || !site)
                continue;
-            bc250_append_written_primary(cmd, bo->base.handle, max_primaries);
-            if (cmd->NumPrimaries >= max_primaries)
-               return;
+            bool is_written = false;
+            for (unsigned w = 0; w < cmd->NumPrimaries && w < ARRAY_SIZE(cmd->WrittenPrimaries); w++) {
+               if (cmd->WrittenPrimaries[w] == handle) {
+                  is_written = true;
+                  break;
+               }
+            }
+            if (is_written)
+               continue;
+
+            bool should_log = false;
+            simple_mtx_lock(&ws->omitted_primaries.lock);
+            bool seen = false;
+            for (unsigned s = 0; s < ws->omitted_primaries.num_sites; s++) {
+               if (ws->omitted_primaries.sites[s] == site ||
+                   strcmp(ws->omitted_primaries.sites[s], site) == 0) {
+                  seen = true;
+                  break;
+               }
+            }
+            if (!seen && ws->omitted_primaries.num_sites < ARRAY_SIZE(ws->omitted_primaries.sites)) {
+               ws->omitted_primaries.sites[ws->omitted_primaries.num_sites++] = site;
+               ws->omitted_primaries.omitted_logged++;
+               should_log = true;
+            }
+            simple_mtx_unlock(&ws->omitted_primaries.lock);
+
+            if (should_log) {
+               amdgpu_wddm_log("radv/wddm2: primary touched without write mark at %s "
+                               "(omitted from WrittenPrimaries)\n",
+                               site);
+            }
          }
       }
    }
 }
+#endif
 
 static void
 radv_wddm2_note_markers_refused(struct radv_wddm2_winsys *ws, const char *reason)
@@ -1893,8 +1993,12 @@ bc250_submit_ibs(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
    cmd.PrivateDriverDataSize = blob.size;
    cmd.BroadcastContextCount = 1;
    cmd.BroadcastContext[0] = queue->context_h;
-   if (primaries && p_atomic_read(&ws->host_primary_count) > 0)
+   if (primaries && p_atomic_read(&ws->host_primary_count) > 0) {
       bc250_collect_written_primaries(primaries, &cmd);
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+      bc250_log_omitted_primaries(ws, primaries, &cmd);
+#endif
+   }
    /* Write-combined stores sit in the WC buffers until a fence. The syscall drains them
     * too; this one makes the order obvious.
     */
@@ -3383,6 +3487,12 @@ radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
    ws->base.cs_get_last_cp_dma_header = radv_winsys_cs_get_last_cp_dma_header;
    ws->base.cs_reset = radv_wddm2_cs_reset;
    ws->base.cs_add_buffer = radv_wddm2_cs_add_buffer;
+   ws->base.cs_mark_written_primary = radv_wddm2_cs_mark_written_primary;
+   ws->base.cs_mark_written_primary_id = radv_wddm2_cs_mark_written_primary_id;
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   simple_mtx_init(&ws->omitted_primaries.lock, mtx_plain);
+   ws->base.cs_note_primary_touch = radv_wddm2_cs_note_primary_touch;
+#endif
    ws->base.cs_submit = radv_wddm2_cs_submit;
    ws->base.wait_is_signaled = radv_wddm2_wait_is_signaled;
    ws->base.cs_execute_secondary = radv_wddm2_cs_execute_secondary;

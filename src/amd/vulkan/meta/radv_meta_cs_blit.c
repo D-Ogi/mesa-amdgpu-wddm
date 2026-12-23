@@ -987,6 +987,8 @@ execute_cs_blit(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_cs_bl
          };
 
          radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, images[i]->bindings[0].bo);
+         if (!is_src)
+            radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b, images[i]->bindings[0].bo);
       }
    } else {
       for (int i = 0; i < num_desc; i++) {
@@ -1020,6 +1022,8 @@ execute_cs_blit(struct radv_cmd_buffer *cmd_buffer, const struct radv_meta_cs_bl
                          VK_IMAGE_USAGE_2_STORAGE_BIT_KHR, is_src, flags->disable_dst_dcc, i == dst_fmask_binding,
                          dst_nbc_workaround, region->dst_offset.z, dispatches.dispatches[0].shader_key.dst_non_temporal,
                          &iviews[i]);
+            const unsigned dst_bind = iviews[i].image->disjoint ? iviews[i].plane_id : 0;
+            radv_cs_mark_written_bo(device->ws, cmd_buffer->cs->b, iviews[i].image->bindings[dst_bind].bo);
          }
 
          print_view_info(device, is_src ? "src" : "dst", info, region, &iviews[i], !is_sampler);

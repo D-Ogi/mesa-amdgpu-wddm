@@ -187,6 +187,19 @@ struct radv_wddm2_winsys {
    /* Atomic count of live borrowed scan-out/primary BOs (BC250_HOST_IMPORT_PRIMARY). */
    uint32_t host_primary_count;
 
+   /* Live borrowed scan-out/primary BOs keyed by (handle, monotonic primary_id) (BD-613).
+    * Lets descriptor sets reference primaries by value without raw BO pointers or ABA reuse. */
+   struct {
+      simple_mtx_t lock;
+      uint64_t next_id;
+      struct {
+         uint32_t handle;
+         uint64_t primary_id;
+      } *entries;
+      uint32_t count;
+      uint32_t cap;
+   } active_primaries;
+
    /* Deferred destruction (radv_wddm2_bo.c): a destroyed BO keeps its allocation, its VA and its
     * residency until every queue's work that was in flight at the destroy has retired, as the amdgpu
     * kernel keeps a freed BO until its fences signal. BC250_DEFERRED_DESTROY=0 turns it off. All
@@ -332,6 +345,16 @@ struct radv_wddm2_winsys {
       bool d3d12_tried;
       const char *d3d12_failure; /* why the D3D12 device or queue could not be made, or NULL */
    } wsi;
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   /* Lab-only (BD-613): once-per-site deduplication table for primary BOs touched via
+    * radv_cs_add_buffer without a corresponding write mark. */
+   struct {
+      simple_mtx_t lock;
+      const char *sites[64];
+      uint32_t num_sites;
+      uint32_t omitted_logged;
+   } omitted_primaries;
+#endif
 };
 
 static inline struct radv_wddm2_winsys *
