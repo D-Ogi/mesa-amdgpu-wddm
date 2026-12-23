@@ -2678,6 +2678,205 @@ test_B7_pipeline_barrier2(struct test_env *e)
          vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&e->pool_gfx), 1, &sec);
       }
 
+      /* B7h..B7n: exact vkd3d-proton D3D12 resource state masks on GENERAL-layout swapchain primaries,
+       * plus bindless Vulkan GENERAL -> PRESENT_SRC_KHR control.
+       * PRESENT (COMMON): ALL_COMMANDS / MEMORY_READ | MEMORY_WRITE
+       * COPY_SOURCE:      COPY / TRANSFER_READ
+       * PIXEL_SHADER_RES: FRAGMENT_SHADER / SHADER_READ
+       * UNORDERED_ACCESS: PRE_RASTERIZATION_SHADERS | FRAGMENT_SHADER | COMPUTE_SHADER / SHADER_READ | SHADER_WRITE */
+      {
+         const VkPipelineStageFlags2 vkd3d_uav_stages =
+            VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+         const VkImageMemoryBarrier2 present_to_copy_src = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->img_primary_src,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkImageMemoryBarrier2 copy_src_to_present = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->img_primary_src,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkImageMemoryBarrier2 present_to_psr = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->img_primary_src,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkImageMemoryBarrier2 psr_to_present = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->img_primary_src,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkImageMemoryBarrier2 uav_to_present = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = vkd3d_uav_stages,
+            .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->img_primary_dst,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkImageMemoryBarrier2 present_to_uav = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = vkd3d_uav_stages,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->img_primary_dst,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkImageMemoryBarrier2 bindless_general_to_present_src = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+            .dstAccessMask = 0,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = e->img_primary_dst,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+         };
+         const VkDependencyInfo dep_p2c = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                           .imageMemoryBarrierCount = 1,
+                                           .pImageMemoryBarriers = &present_to_copy_src};
+         const VkDependencyInfo dep_c2p = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                           .imageMemoryBarrierCount = 1,
+                                           .pImageMemoryBarriers = &copy_src_to_present};
+         const VkDependencyInfo dep_p2s = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                           .imageMemoryBarrierCount = 1,
+                                           .pImageMemoryBarriers = &present_to_psr};
+         const VkDependencyInfo dep_s2p = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                           .imageMemoryBarrierCount = 1,
+                                           .pImageMemoryBarriers = &psr_to_present};
+         const VkDependencyInfo dep_u2p = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                           .imageMemoryBarrierCount = 1,
+                                           .pImageMemoryBarriers = &uav_to_present};
+         const VkDependencyInfo dep_p2u = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                           .imageMemoryBarrierCount = 1,
+                                           .pImageMemoryBarriers = &present_to_uav};
+         const VkDependencyInfo dep_g2p = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                           .imageMemoryBarrierCount = 1,
+                                           .pImageMemoryBarriers = &bindless_general_to_present_src};
+
+         /* B7h: vkd3d PRESENT -> COPY_SOURCE -> PRESENT (no prior draw/dispatch) -> EMPTY. */
+         {
+            VkCommandBuffer c = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+            radv_CmdPipelineBarrier2(c, &dep_p2c);
+            radv_CmdPipelineBarrier2(c, &dep_c2p);
+            submit_and_free_cmd(e, &e->pool_gfx, c, &n, p);
+            check_primaries_empty("B7h vkd3d PRESENT->COPY_SOURCE->PRESENT (no draw)", n, p);
+         }
+
+         /* B7i: vkd3d PRESENT -> COPY_SOURCE -> PRESENT (with earlier draw/dispatch) -> EMPTY.
+          * Also test dispatch + PRESENT -> COPY_SOURCE alone to prove src_shader_write does not fire. */
+         {
+            VkCommandBuffer c = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+            radv_CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            radv_CmdDispatchBase(c, 0, 0, 0, 1, 1, 1);
+            radv_CmdPipelineBarrier2(c, &dep_p2c);
+            submit_and_free_cmd(e, &e->pool_gfx, c, &n, p);
+            check_primaries_empty("B7i-src vkd3d dispatch + PRESENT->COPY_SOURCE alone", n, p);
+         }
+         {
+            VkCommandBuffer c = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+            radv_CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            radv_CmdDispatchBase(c, 0, 0, 0, 1, 1, 1);
+            radv_CmdPipelineBarrier2(c, &dep_p2c);
+            radv_CmdPipelineBarrier2(c, &dep_c2p);
+            submit_and_free_cmd(e, &e->pool_gfx, c, &n, p);
+            check_primaries_empty("B7i vkd3d PRESENT->COPY_SOURCE->PRESENT (after draw/dispatch)", n, p);
+         }
+
+         /* B7j: vkd3d PRESENT -> PIXEL_SHADER_RESOURCE -> PRESENT (no prior draw/dispatch) -> EMPTY. */
+         {
+            VkCommandBuffer c = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+            radv_CmdPipelineBarrier2(c, &dep_p2s);
+            radv_CmdPipelineBarrier2(c, &dep_s2p);
+            submit_and_free_cmd(e, &e->pool_gfx, c, &n, p);
+            check_primaries_empty("B7j vkd3d PRESENT->PIXEL_SHADER_RESOURCE->PRESENT (no draw)", n, p);
+         }
+
+         /* B7k: vkd3d PRESENT -> PIXEL_SHADER_RESOURCE -> PRESENT (with earlier draw/dispatch) -> EMPTY. */
+         {
+            VkCommandBuffer c = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+            radv_CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            radv_CmdDispatchBase(c, 0, 0, 0, 1, 1, 1);
+            radv_CmdPipelineBarrier2(c, &dep_p2s);
+            radv_CmdPipelineBarrier2(c, &dep_s2p);
+            submit_and_free_cmd(e, &e->pool_gfx, c, &n, p);
+            check_primaries_empty("B7k vkd3d PRESENT->PIXEL_SHADER_RESOURCE->PRESENT (after draw/dispatch)", n, p);
+         }
+
+         /* B7l (control): vkd3d dispatch + UNORDERED_ACCESS -> PRESENT -> MUST mark primary_dst. */
+         {
+            VkCommandBuffer c = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+            radv_CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            radv_CmdDispatchBase(c, 0, 0, 0, 1, 1, 1);
+            radv_CmdPipelineBarrier2(c, &dep_u2p);
+            submit_and_free_cmd(e, &e->pool_gfx, c, &n, p);
+            check_primaries_dst_only("B7l control vkd3d dispatch + UNORDERED_ACCESS->PRESENT", n, p);
+         }
+
+         /* B7m (control): vkd3d PRESENT -> UNORDERED_ACCESS -> MUST mark primary_dst. */
+         {
+            VkCommandBuffer c = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+            radv_CmdPipelineBarrier2(c, &dep_p2u);
+            submit_and_free_cmd(e, &e->pool_gfx, c, &n, p);
+            check_primaries_dst_only("B7m control vkd3d PRESENT->UNORDERED_ACCESS", n, p);
+         }
+
+         /* B7n (control): native Vulkan bindless GENERAL(ALL_COMMANDS|MEMORY_WRITE) -> PRESENT_SRC_KHR -> MUST mark. */
+         {
+            VkCommandBuffer c = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+            radv_CmdPipelineBarrier2(c, &dep_g2p);
+            submit_and_free_cmd(e, &e->pool_gfx, c, &n, p);
+            check_primaries_dst_only("B7n control bindless GENERAL(ALL_COMMANDS|MEMORY_WRITE)->PRESENT_SRC_KHR", n, p);
+         }
+      }
+
       radv_DestroyPipeline(dev, pipe, NULL);
       radv_DestroyPipelineLayout(dev, pl, NULL);
       vk_common_DestroyShaderModule(dev, sm, NULL);
