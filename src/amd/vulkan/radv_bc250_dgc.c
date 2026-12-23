@@ -4,7 +4,8 @@
  * No private executable, grid encoding or barrier is synthesized a second time.
  */
 /* Copyright (c) 2026 D-Ogi */
-/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+/* Parts of this file come from lonewolf0622/bc250meshtaskwork, MIT, which commit 5e247e4c165d of this fork brought in. */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 #include "radv_bc250_dgc.h"
 #include "radv_bc250_dgc_query.h"

@@ -1,5 +1,4 @@
-// Copyright (c) 2026 D-Ogi
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+/* SPDX-License-Identifier: MIT */
 #include "bc250_nir_interpreter.h"
 #include "tests/nir_test.h"
 #include "radv_bc250_idx.h"

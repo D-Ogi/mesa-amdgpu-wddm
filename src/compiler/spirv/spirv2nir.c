@@ -8,7 +8,6 @@
  * dumps out the result.  This should be useful for testing the
  * spirv_to_nir code.
  */
-/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "nir.h"
 #include "nir_spirv.h"
