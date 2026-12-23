@@ -545,6 +545,7 @@ test_transform_feedback_gating(void)
       radv_physical_device_get_properties(pdev);
 
       const bool want = cases[i].expect_tf;
+      CHECK(radv_supports_transform_feedback(cases[i].gfx_level, cases[i].supports_gds) == want);
       CHECK(ext.EXT_transform_feedback == want);
       CHECK(features.transformFeedback == want);
       CHECK(features.geometryStreams == want);

@@ -286,12 +286,16 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
    ac_fill_bug_info(info);
    ac_fill_tess_info(info);
    ac_fill_compiler_info(info, dev, compiler_compat_mode);
+   ac_fill_attribute_ring_info(info);
    ac_fill_raster_config(info);
    ac_fill_scratch_info(info);
 
    /* Native paired-view controls pass (E33). Sparse remains experimental
     * until shader/image and queued PTE relocation coverage is complete. */
    info->address_prt_wa_control_bit = RADV_WDDM2_PRT_CONTROL_BIT;
+   const uint64_t prt_wa_half = 1ull << info->address_prt_wa_control_bit;
+   if (info->compiler_info.has_smem_with_null_prt_bug && info->sparse_va_size > prt_wa_half)
+      info->sparse_va_size -= prt_wa_half;
    info->has_sparse = false;
    /* WDDM2 BO creation rejects cpu_ptr userptr imports (VK_ERROR_FEATURE_NOT_PRESENT);
     * do not falsely advertise VK_EXT_external_memory_host to Vulkan/AI runtimes. */
@@ -302,6 +306,7 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
    info->pcie_gen = dev->pcie_gen;
    info->pcie_num_lanes = dev->pcie_num_lanes;
    info->max_gflops = (info->gfx_level >= GFX11 ? 256 : 128) * info->num_cu * info->max_gpu_freq_mhz / 1000;
+   info->memory_bandwidth_gbps = DIV_ROUND_UP(info->memory_freq_mhz_effective * info->memory_bus_width / 8, 1000);
    /* ac_query_gpu_info sets this outside the ac_fill_* helpers (ac_gpu_info.c). The SQ fetches up to
     * SH_MEM_CONFIG.INITIAL_INST_PREFETCH (3) cache lines past the PC, and radv_alloc_shader_memory pads
     * every shader by this distance. Left at 0, the last shader of a full arena prefetches into the next

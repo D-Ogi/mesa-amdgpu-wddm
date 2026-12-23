@@ -411,6 +411,14 @@ radv_get_combined_image_sampler_offset(const struct radv_physical_device *pdev)
 }
 
 static inline bool
+radv_supports_transform_feedback(enum amd_gfx_level gfx_level, bool supports_gds)
+{
+   /* GFX11 streamout uses NGG ds_ordered_count, which requires GDS OA VMID allocation.
+    * Without GDS support, executing ds_ordered_count hangs the GPU permanently. */
+   return !(gfx_level >= GFX11 && gfx_level < GFX12 && !supports_gds);
+}
+
+static inline bool
 radv_use_shader_query_buf(const struct radv_physical_device *pdev)
 {
    return pdev->info.gfx_level >= GFX11 || (pdev->info.gfx_level >= GFX10 && !pdev->ws->supports_gds);

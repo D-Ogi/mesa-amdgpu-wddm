@@ -330,6 +330,12 @@ radv_host_image_copy_enabled(const struct radv_physical_device *pdev)
 }
 
 static bool
+radv_transform_feedback_enabled(const struct radv_physical_device *pdev)
+{
+   return radv_supports_transform_feedback(pdev->info.gfx_level, !pdev->ws || pdev->ws->supports_gds);
+}
+
+static bool
 radv_split_barrier_enabled(const struct radv_physical_device *pdev)
 {
    return pdev->info.gfx_level >= GFX12 && !pdev->use_llvm;
@@ -1085,7 +1091,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
 #endif
       .EXT_texel_buffer_alignment = true,
       .EXT_tooling_info = true,
-      .EXT_transform_feedback = true,
+      .EXT_transform_feedback = radv_transform_feedback_enabled(pdev),
       .EXT_vertex_address_binding_unrestricted = true,
       .EXT_vertex_attribute_divisor = true,
       .EXT_vertex_input_dynamic_state = !pdev->use_llvm,
@@ -1144,6 +1150,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
                                         pdev->info.gfx_level == GFX10_3 || pdev->info.gfx_level >= GFX12;
    bool has_fragment_shader_interlock = radv_has_pops(pdev);
    const bool enable_sparse = radv_sparse_enabled(pdev);
+   const bool has_tf = radv_transform_feedback_enabled(pdev);
 
    *features = (struct vk_features){
       /* Vulkan 1.0 */
@@ -1317,8 +1324,8 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       .vertexAttributeInstanceRateZeroDivisor = true,
 
       /* VK_EXT_transform_feedback */
-      .transformFeedback = true,
-      .geometryStreams = true,
+      .transformFeedback = has_tf,
+      .geometryStreams = has_tf,
 
       /* VK_EXT_memory_priority */
       .memoryPriority = true,
@@ -1407,7 +1414,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexLast = true,
-      .transformFeedbackPreservesProvokingVertex = true,
+      .transformFeedbackPreservesProvokingVertex = has_tf,
 
       /* VK_EXT_extended_dynamic_state2 */
       .extendedDynamicState2 = true,
@@ -2000,6 +2007,7 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
 
    bool accel_dot = pdev->info.compiler_info.has_accelerated_dot_product;
    bool gfx11plus = pdev->info.gfx_level >= GFX11;
+   const bool has_tf = radv_transform_feedback_enabled(pdev);
 
    VkExtent2D vrs_texel_extent =
       radv_vrs_attachment_enabled(pdev) || pdev->bc250_vrs_noop ? (VkExtent2D){8, 8} : (VkExtent2D){0, 0};
@@ -2368,16 +2376,16 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
 #endif
 
       /* VK_EXT_transform_feedback */
-      .maxTransformFeedbackStreams = MAX_SO_STREAMS,
-      .maxTransformFeedbackBuffers = MAX_SO_BUFFERS,
-      .maxTransformFeedbackBufferSize = UINT32_MAX,
-      .maxTransformFeedbackStreamDataSize = 512,
-      .maxTransformFeedbackBufferDataSize = 512,
-      .maxTransformFeedbackBufferDataStride = 512,
-      .transformFeedbackQueries = true,
-      .transformFeedbackStreamsLinesTriangles = true,
-      .transformFeedbackRasterizationStreamSelect = pdev->info.gfx_level >= GFX10,
-      .transformFeedbackDraw = true,
+      .maxTransformFeedbackStreams = has_tf ? MAX_SO_STREAMS : 0,
+      .maxTransformFeedbackBuffers = has_tf ? MAX_SO_BUFFERS : 0,
+      .maxTransformFeedbackBufferSize = has_tf ? UINT32_MAX : 0,
+      .maxTransformFeedbackStreamDataSize = has_tf ? 512 : 0,
+      .maxTransformFeedbackBufferDataSize = has_tf ? 512 : 0,
+      .maxTransformFeedbackBufferDataStride = has_tf ? 512 : 0,
+      .transformFeedbackQueries = has_tf,
+      .transformFeedbackStreamsLinesTriangles = has_tf,
+      .transformFeedbackRasterizationStreamSelect = has_tf && pdev->info.gfx_level >= GFX10,
+      .transformFeedbackDraw = has_tf,
 
       /* VK_EXT_sample_locations */
       .sampleLocationSampleCounts = (pdev->info.gfx_level >= GFX10 ? VK_SAMPLE_COUNT_1_BIT : 0) |
@@ -2415,7 +2423,7 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,
-      .transformFeedbackPreservesTriangleFanProvokingVertex = true,
+      .transformFeedbackPreservesTriangleFanProvokingVertex = has_tf,
 
       /* VK_KHR_acceleration_structure */
       .maxGeometryCount = (1 << 24) - 1,

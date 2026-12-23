@@ -705,6 +705,8 @@ radv_wddm2_bo_account(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo, bo
 }
 
 static void radv_wddm2_bo_keep_refused(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo, NTSTATUS status);
+static void radv_wddm2_bo_keep_va_refused(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo, const char *call,
+                                          NTSTATUS status);
 
 /* outcome (may be NULL): what a failure left (struct radv_wddm2_create_outcome). */
 static bool radv_wddm2_bo_cache_try_acquire(struct radv_wddm2_winsys *ws, uint64_t phys_size, uint32_t phys_alignment,
@@ -745,6 +747,12 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
                    size > RADV_WDDM2_PRT_CONTROL_MASK - address))
       return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
 
+   const bool need_aligned_va =
+      !address && !(flags & RADEON_FLAG_REPLAYABLE) &&
+      (alignment > 65536u || ((flags & RADEON_FLAG_32BIT) && alignment > 4096u));
+   if (need_aligned_va && ((alignment & (alignment - 1u)) != 0 || size == 0))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
    uint32_t phys_alignment = MAX2(alignment, 0x1000);
    if (initial_domain & RADEON_DOMAIN_VRAM) {
       if (size >= 0x10000)
@@ -752,6 +760,8 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
       if (size >= 0x40000)
          phys_alignment = MAX2(phys_alignment, 0x40000);
    }
+   if (need_aligned_va && size > UINT64_MAX - (phys_alignment - 1u))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    const uint64_t phys_size = align64(size, phys_alignment);
 
@@ -881,11 +891,74 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
    D3DGPU_VIRTUAL_ADDRESS max = flags & RADEON_FLAG_32BIT ? RADV_WDDM2_HEAP_START : RADV_WDDM2_REPLAY_HEAP_START;
    if (flags & RADEON_FLAG_REPLAYABLE)
       max = RADV_WDDM2_REPLAY_HEAP_START + (4ull << 32);
+
+   uint64_t map_base = address;
+   uint64_t paging_fence_value = 0;
+   if (need_aligned_va) {
+      /* WDDM MapGpuVirtualAddress with BaseAddress == 0 allocates at 4 KiB granularity.
+       * Reserve a 64 KiB-multiple range via ReserveGpuVirtualAddress (d3dukmdt.md:5208-5226)
+       * with (va_alignment - 64 KiB) headroom so the aligned interior address fits
+       * [aligned_va, aligned_va + phys_size) strictly within the reservation. */
+      const uint64_t granularity = 65536ull;
+      const uint64_t va_alignment = MAX2((uint64_t)alignment, granularity);
+      if (!phys_size || (phys_size & 4095ull) != 0 || phys_size > UINT64_MAX - (granularity - 1ull)) {
+         status = STATUS_INVALID_PARAMETER;
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto error_va_alloc;
+      }
+      const uint64_t aligned_size = align64(phys_size, granularity);
+      const uint64_t extra = va_alignment - granularity;
+      if (aligned_size > UINT64_MAX - extra) {
+         status = STATUS_INVALID_PARAMETER;
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto error_va_alloc;
+      }
+      const uint64_t reserve_size = aligned_size + extra;
+      if (min >= max || reserve_size > max - min) {
+         status = STATUS_NO_MEMORY;
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto error_va_alloc;
+      }
+
+      D3DDDI_RESERVEGPUVIRTUALADDRESS reserve = {
+         .hAdapter = ws->adapter_h,
+         .BaseAddress = 0,
+         .MinimumAddress = min,
+         .MaximumAddress = max,
+         .Size = reserve_size,
+      };
+      status = BC250_WDDM_CALL(&ws->host, ReserveGpuVirtualAddress, &reserve);
+      if (!NT_SUCCESS(status)) {
+         amdgpu_wddm_log("reserving %" PRIu64 " aligned bytes failed: 0x%X\n", reserve_size, status);
+         result = radv_wddm2_allocation_error(ws, status);
+         goto error_va_alloc;
+      }
+      bo->reserved_va = reserve.VirtualAddress;
+      bo->reserved_size = reserve.Size;
+
+      if (reserve.VirtualAddress < min || reserve.VirtualAddress > max ||
+          reserve.Size > max - reserve.VirtualAddress ||
+          reserve.VirtualAddress > UINT64_MAX - (va_alignment - 1ull)) {
+         status = STATUS_INVALID_PARAMETER;
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto error_va_alloc;
+      }
+      const uint64_t aligned_va = align64(reserve.VirtualAddress, va_alignment);
+      if (aligned_va < reserve.VirtualAddress ||
+          aligned_va > reserve.VirtualAddress + reserve.Size ||
+          phys_size > (reserve.VirtualAddress + reserve.Size) - aligned_va) {
+         status = STATUS_INVALID_PARAMETER;
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto error_va_alloc;
+      }
+      map_base = aligned_va;
+   }
+
    D3DDDI_MAPGPUVIRTUALADDRESS map = {
       .hPagingQueue = ws->paging_queue_h,
-      .BaseAddress = address, //0, //bo->base.va == 0x100002000 ? 0 : bo->base.va,
-      .MinimumAddress = min,
-      .MaximumAddress = max,
+      .BaseAddress = map_base,
+      .MinimumAddress = need_aligned_va ? 0 : min,
+      .MaximumAddress = need_aligned_va ? 0 : max,
       .hAllocation = bo->base.handle,
       .SizeInPages = phys_size / 4096,
       .Protection = {
@@ -894,13 +967,13 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
    };
    status = BC250_WDDM_CALL(&ws->host, MapGpuVirtualAddress, &map);
    if (!NT_SUCCESS(status)) {
-      amdgpu_wddm_log("mapping 0x%" PRIx64 " failed: 0x%X\n", bo->base.va, status);
+      amdgpu_wddm_log("mapping 0x%" PRIx64 " failed: 0x%X\n", map_base, status);
       result = radv_wddm2_allocation_error(ws, status);
       goto error_va_alloc;
    }
    bo->base.va = map.VirtualAddress;
 
-   uint64_t paging_fence_value = map.PagingFenceValue;
+   paging_fence_value = map.PagingFenceValue;
 
    if (all_resident) {
       /* BD-096: the memory overflow policy, never MustSucceed by default (radv_wddm2_mem_overflow.h).
@@ -944,6 +1017,35 @@ error_va_alloc:
    /* status is the refused call's: every jump here follows one. */
    if (outcome)
       outcome->status = status;
+   if (bo->reserved_va) {
+      if (paging_fence_value)
+         (void)radv_wddm2_wait_paging_fence_cpu(ws, paging_fence_value);
+      const D3DKMT_FREEGPUVIRTUALADDRESS release = {
+         .hAdapter = ws->adapter_h,
+         .BaseAddress = bo->reserved_va,
+         .Size = bo->reserved_size,
+      };
+      const NTSTATUS free_status = BC250_WDDM_CALL(&ws->host, FreeGpuVirtualAddress, &release);
+      if (NT_SUCCESS(free_status)) {
+         bo->reserved_va = 0;
+         bo->reserved_size = 0;
+      } else if (free_status == STATUS_DEVICE_REMOVED) {
+         result = radv_wddm2_allocation_error(ws, free_status);
+         if (outcome)
+            outcome->status = free_status;
+      } else {
+         p_atomic_inc(&ws->create_cleanup_failures);
+         if (outcome)
+            outcome->cleanup_refused = true;
+         radv_wddm2_bo_account(ws, bo, true);
+         if (ws->debug_all_bos)
+            radv_winsys_bo_list_add(&ws->global_bo_list, &bo->base);
+         if (ws->debug_log_bos)
+            radv_winsys_log_bo(&ws->bo_log, &bo->base, false);
+         radv_wddm2_bo_keep_va_refused(ws, bo, "FreeGpuVirtualAddress after failed create", free_status);
+         return result;
+      }
+   }
    amdgpu_wddm_log("destroy allocation\n");
    status = BC250_WDDM_CALL(&ws->host, DestroyAllocation2, &destroy);
    if (status == STATUS_DEVICE_REMOVED) {
@@ -1581,7 +1683,7 @@ radv_wddm2_bo_keep_va_refused(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo
 static inline bool
 radv_wddm2_bo_owns_va(const struct radv_wddm2_bo *bo)
 {
-   return bo->base.is_virtual || (bo->flags & RADEON_FLAG_REPLAYABLE);
+   return bo->base.is_virtual || (bo->flags & RADEON_FLAG_REPLAYABLE) || bo->reserved_va != 0;
 }
 
 /* R1 (BD-201, DESIGN.md 6.1): release one BO, now. The unlock comes first, because a BO the host keeps
@@ -4070,17 +4172,20 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
       else
          slots_from = "invalid, default";
    }
-   /* BC250_PROGRESS_FENCE: "gpu" (the default) has each queue's IB1 end with the GPU's write of its
-    * progress value (radv_wddm2_cs.c, bc250_emit_progress_write), so that fence takes no kernel signal;
-    * "kernel" signals it through SignalSynchronizationObjectFromGpu2, as version 2 did. */
-   ws->bc250_progress_gpu = true;
+   /* BC250_PROGRESS_FENCE: "gpu" (the default on GFX10/GFX10_3) has each queue's IB1 end with the
+    * GPU's write of its progress value (radv_wddm2_cs.c, bc250_emit_progress_write), so that fence
+    * takes no kernel signal; "kernel" (the default on GFX11+) signals it through
+    * SignalSynchronizationObjectFromGpu2, avoiding an extra EOP drain and gather slot per submit. */
+   ws->bc250_progress_gpu = ws->gpu_info.gfx_level < GFX11;
    if (bc250_host_policy_has(policy, BC250_HOST_POLICY_HAS_PROGRESS_GPU)) {
       ws->bc250_progress_gpu = policy->progress_gpu != 0;
       progress_from = "host";
    } else if (progress) {
       if (!strcmp(progress, "kernel"))
          ws->bc250_progress_gpu = false;
-      else if (strcmp(progress, "gpu"))
+      else if (!strcmp(progress, "gpu"))
+         ws->bc250_progress_gpu = true;
+      else
          progress_from = "invalid, default";
    }
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
