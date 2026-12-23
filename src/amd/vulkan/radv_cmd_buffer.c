@@ -19936,22 +19936,24 @@ radv_layout_allows_shader_storage_write(VkImageLayout layout)
 }
 
 static inline bool
-radv_access_is_shader_write(VkAccessFlags2 access, VkPipelineStageFlags2 stages)
+radv_access_is_shader_write(VkAccessFlags2 access, VkPipelineStageFlags2 stages, bool allow_generic_memory_write)
 {
    if (access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT))
       return true;
    if (access & VK_ACCESS_2_MEMORY_WRITE_BIT) {
-      const VkPipelineStageFlags2 shader_stages =
-         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
-         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
-         VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      const VkPipelineStageFlags2 explicit_shader_stages =
+         VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
          VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
-         VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
-         VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
-         VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
-      if (stages & shader_stages)
+         VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+         VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+      if (allow_generic_memory_write) {
+         if (stages & (explicit_shader_stages | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+            return true;
+      } else if (!(access & VK_ACCESS_2_MEMORY_READ_BIT) && (stages & explicit_shader_stages)) {
          return true;
+      }
    }
    return false;
 }
@@ -20003,10 +20005,11 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
 
          const bool dst_shader_write =
             radv_layout_allows_shader_storage_write(l.dst_layout) &&
-            radv_access_is_shader_write(barrier->dstAccessMask, barrier->dstStageMask);
+            radv_access_is_shader_write(barrier->dstAccessMask, barrier->dstStageMask, false);
          const bool src_shader_write =
             radv_layout_allows_shader_storage_write(l.src_layout) &&
-            radv_access_is_shader_write(barrier->srcAccessMask, barrier->srcStageMask) &&
+            radv_access_is_shader_write(barrier->srcAccessMask, barrier->srcStageMask,
+                                        l.dst_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) &&
             (l.dst_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR || cmd_buffer->state.has_draw_or_dispatch);
          if (dst_shader_write || src_shader_write) {
             struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
