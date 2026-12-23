@@ -26,6 +26,7 @@
 #
 # The Intrinsic class corresponds one-to-one with nir_intrinsic_info
 # structure.
+# Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE.
 
 src0 = ('src', 0)
 src1 = ('src', 1)

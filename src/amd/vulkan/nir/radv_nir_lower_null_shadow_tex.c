@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Lower shadow texture sampling (sample_c / gather4_c) so that a NULL image descriptor
  * evaluates SQ_IMG_SAMP_WORD0.DEPTH_COMPARE_FUNC(dref, 0.0f) instead of returning raw 0.0f.
  *

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Private hosted-driver contract (BD-430): the address equations of a device and the layout of an image.
  *
  * This is not a Vulkan extension. The D3D12 driver of this project keeps a texture that the CPU can see in the

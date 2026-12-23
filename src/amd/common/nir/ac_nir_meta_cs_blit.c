@@ -160,6 +160,7 @@
  *   - last_src_channel:            0: 57%; 1: 19%; 2: 8.1%; 3: 16%
  *   - last_dst_channel:            0: 26%; 1: 24%; 2: 11%; 3: 39%
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "ac_nir_meta.h"
 #include "ac_nir_helpers.h"

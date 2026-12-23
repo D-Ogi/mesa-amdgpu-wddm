@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host tests of the refusal of shaders that name a descriptor which the layout does not have
  * (radv_nir_check_descriptor_bindings, called by radv_shader_spirv_to_nir before any pass reads a set layout):
  * 1. A buffer length query (OpArrayLength) on a storage buffer that a push address maps on a descriptor heap

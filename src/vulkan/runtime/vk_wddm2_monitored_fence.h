@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /*
  * Copyright © 2021 Intel Corporation
  *
@@ -20,6 +21,7 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+
 #ifndef VK_DXGI_FENCE_H
 #define VK_DXGI_FENCE_H
 

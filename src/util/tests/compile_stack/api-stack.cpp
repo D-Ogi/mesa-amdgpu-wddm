@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Public API regression. A single API case per process; no registry or deployment changes.
 #define WIN32_LEAN_AND_MEAN
 #define VK_NO_PROTOTYPES

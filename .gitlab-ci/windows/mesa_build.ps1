@@ -1,5 +1,7 @@
 # Clear CI_COMMIT_MESSAGE and CI_COMMIT_DESCRIPTION for please meson
 # when the commit message is complicated
+# Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE.
+
 $env:CI_COMMIT_MESSAGE=""
 $env:CI_COMMIT_DESCRIPTION=""
 

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for BD-483: multi-stream GSOut128 (up to 4 streams x 128 components)
  * across NIR generic passes, legacy GS + GS copy shader (GFX10-GFX10.3), and NGG GS
  * (GFX11-GFX12) with arbitrary rasterized_stream (0..3).

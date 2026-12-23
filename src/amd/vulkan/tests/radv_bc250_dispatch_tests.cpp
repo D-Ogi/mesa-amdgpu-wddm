@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 #include "bc250_nir_interpreter.h"
 #include "tests/nir_test.h"
 #include "radv_bc250_dispatch.h"

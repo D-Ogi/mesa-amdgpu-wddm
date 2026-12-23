@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Test replacement of the generated vk_wddm2_dispatch_table.h for
  * dx_adapters_test.c (BD-331). The same NTSTATUS prelude as the generated

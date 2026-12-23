@@ -2,6 +2,7 @@
  * Copyright © 2023 Valve Corporation
  * SPDX-License-Identifier: MIT
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "lvp_acceleration_structure.h"
 #include "lvp_entrypoints.h"

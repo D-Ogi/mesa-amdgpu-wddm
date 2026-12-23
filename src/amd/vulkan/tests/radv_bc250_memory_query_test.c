@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * BD-309: the instance-level part of bc250GetMemoryAllocation (radv_bc250_memory.h), as shipped in
  * radv_instance.c. The query is reached as the D3D11 shell reaches it: vk_icdGetInstanceProcAddr with a

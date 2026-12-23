@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* The custom border color on the BC-250 compute node (WDDM node 2, one MEC queue).
  *
  * 1. radv_custom_border_on_compute_queue: the BC-250 compute node keeps the custom border color in compute

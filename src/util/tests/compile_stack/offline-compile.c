@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Real SPIR-V -> NIR -> ACO compilation, no GPU, no winsys/device emulation.
  * The public Vulkan/D3D integration tests are separate.
  */

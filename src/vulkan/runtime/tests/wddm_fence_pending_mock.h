@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Inert kernel boundary for wddm_fence_pending_test.c (BD-200). Included
  * twice by the generated unit: stage 1 before the production fence structure

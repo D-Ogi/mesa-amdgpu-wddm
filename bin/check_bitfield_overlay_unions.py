@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright The Mesa 3D Graphics Library contributors
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0
+
 """Build gate for unions that overlay a scalar integer on bit-fields.
 
 A union of this shape

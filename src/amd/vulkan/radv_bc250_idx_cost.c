@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 #include "radv_bc250_idx_cost.h"
 #include "nir/nir_builder.h"
 #include "nir/nir_deref.h"

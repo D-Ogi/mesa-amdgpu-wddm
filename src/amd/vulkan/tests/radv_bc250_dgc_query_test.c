@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * BD-288: the query sites of the BC-250 mesh DGC route (radv_bc250_dgc_query.h), run as shipped.
  *

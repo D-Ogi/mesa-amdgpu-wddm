@@ -4,6 +4,8 @@
 # inc_util only depends inc_include, this folder and nothing else under src
 # so we use include_directories('..') instead of inc_src to tell the fact
 # util is self contained.
+# Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE.
+
 inc_util = [inc_include, include_directories('..')]
 
 if with_platform_android

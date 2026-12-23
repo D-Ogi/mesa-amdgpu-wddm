@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Private hosted-driver contract (BD-488): DXR acceleration structure TOOLS_VISUALIZATION
  * postbuild size and VISUALIZATION_DECODE_FOR_TOOLS decode across GFX10-GFX12 (BVH4 and BVH8).
  */

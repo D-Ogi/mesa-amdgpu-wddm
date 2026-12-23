@@ -2,6 +2,7 @@
  * Copyright © 2014 Connor Abbott
  * SPDX-License-Identifier: MIT
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #ifndef NIR_SHADER_COMPILER_OPTIONS_H
 #define NIR_SHADER_COMPILER_OPTIONS_H

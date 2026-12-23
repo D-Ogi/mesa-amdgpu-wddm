@@ -22,6 +22,7 @@
  * For each basic block, the time complexity is O(n*log(n)) where n is
  * the number of IO instructions within that block.
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "util/u_dynarray.h"
 #include "nir.h"

@@ -1,7 +1,7 @@
 /*
  * Copyright © 2026 Valve Corporation
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0
  */
 
 /* Deliberately small CPU interpreter for the DGC prepare shader (the BC250

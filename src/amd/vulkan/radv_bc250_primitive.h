@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 #ifndef RADV_BC250_PRIMITIVE_H
 #define RADV_BC250_PRIMITIVE_H
 

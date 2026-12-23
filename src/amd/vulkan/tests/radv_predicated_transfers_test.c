@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Host unit tests (including negative controls) for BD-456 predicated transfer and resolve
  * contract helpers (radv_predicated_transfers.h).

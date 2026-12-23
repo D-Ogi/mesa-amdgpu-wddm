@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * BD-430: bc250GetSurfaceEquations and bc250GetImageSurface (radv_bc250_surface.h), reached as the vkd3d-proton
  * engine reaches them: vk_icdGetInstanceProcAddr with a NULL instance. The physical device, the device and the

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
+
 #ifndef RADV_WINSYS_CS_H
 #define RADV_WINSYS_CS_H
 

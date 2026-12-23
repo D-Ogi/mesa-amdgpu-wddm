@@ -23,6 +23,7 @@
  * Authors:
  *    Rob Clark <robclark@freedesktop.org>
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #ifndef _NIR_SEARCH_HELPERS_
 #define _NIR_SEARCH_HELPERS_

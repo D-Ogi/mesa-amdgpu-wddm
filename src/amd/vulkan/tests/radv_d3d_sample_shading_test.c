@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Unit test for D3D11/D3D12 sample-frequency fragment shader semantics (BD-472):
  *
  * 1. ac_nir_lower_ps_early:

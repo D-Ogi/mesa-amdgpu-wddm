@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """BD-167: the amdgpu-wddm release flavour of Mesa compiles no lookup of a forbidden override variable.
 
     python src/util/amdgpu_wddm_release_test.py [--root <mesa source tree>]

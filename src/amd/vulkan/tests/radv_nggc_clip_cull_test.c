@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Host unit test for NGG culling clip/cull settings, pipeline-statistics
  * query gating (BD-459) and hosted bound queue limits (BD-458).

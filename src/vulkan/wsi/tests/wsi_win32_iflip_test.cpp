@@ -1,6 +1,7 @@
 /*
  * Copyright 2026 the amdgpu-wddm authors
- * SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * The host gate of M15.14 for the Vulkan WSI DXGI route. It drives the production rules of
  * wsi_win32_iflip.h, never a copy of them, and it needs no Vulkan, no DXGI and no lab.

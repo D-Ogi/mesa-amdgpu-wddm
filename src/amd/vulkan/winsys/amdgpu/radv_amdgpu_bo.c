@@ -8,6 +8,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include <stdio.h>
 

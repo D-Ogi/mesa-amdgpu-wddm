@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Host checks of the D3DKMT call timing (BD-226).
 
   python run_wddm_call_timing.py --compiler <clang.exe> --python-path <dir with mako> --out <dir>

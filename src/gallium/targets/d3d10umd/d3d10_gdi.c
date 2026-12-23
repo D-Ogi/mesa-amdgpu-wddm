@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /**************************************************************************
  *
  * Copyright 2012-2021 VMware, Inc.

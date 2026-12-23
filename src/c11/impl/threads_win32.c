@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: BSL-1.0
  * Copyright yohhoy 2012.
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
+
 #include <assert.h>
 #include <limits.h>
 #include <errno.h>

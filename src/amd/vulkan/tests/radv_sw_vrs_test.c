@@ -1,7 +1,7 @@
 /*
  * Copyright © 2026 D-Ogi
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Host unit tests for BC-250 / GFX10.1 Software VRS Tier 1 (Layers A1-A4):
  * 1. bc250QueryVrsProvenance across GFX10/10.3/11/11.5/12, bc250_sw_vrs, bc250_vrs_noop.

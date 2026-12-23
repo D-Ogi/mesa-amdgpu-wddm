@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * VK_EXT_opacity_micromap on top of VK_KHR_opacity_micromap.
  *
  * A VkMicromapEXT is a KHR micromap: an acceleration structure of type

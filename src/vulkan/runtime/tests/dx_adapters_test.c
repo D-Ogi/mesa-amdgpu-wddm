@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Host test of vk_dx_adapters.c (BD-331): the adapters a Vulkan instance
  * enumerates when its embedder bound it to one adapter LUID, and when not.

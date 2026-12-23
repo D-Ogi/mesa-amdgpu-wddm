@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Tests of runtime-bound queue contexts in the hosted BC250 winsys
  * (radv_wddm2_cs.c and radv_wddm2_bo.c, linked as compiled for

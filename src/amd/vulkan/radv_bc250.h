@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
+
 #ifndef RADV_BC250_H
 #define RADV_BC250_H
 #include "vulkan/vulkan_core.h"

@@ -2,6 +2,7 @@
  * Copyright © 2014 Intel Corporation
  * SPDX-License-Identifier: MIT
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "brw_eu.h"
 #include "brw_nir.h"

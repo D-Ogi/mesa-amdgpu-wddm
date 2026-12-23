@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Colour exports to UNORM targets with narrow R, G and B channels: at most 10 bits, but not 8. The
  * FP16_ABGR export packs with round-toward-zero and the CB converts the half floats with ROUND_BY_HALF.

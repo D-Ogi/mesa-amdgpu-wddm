@@ -1,6 +1,7 @@
 /*
  * Copyright 2026 the amdgpu-wddm authors
- * SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * The host gate of the Win32 WSI surface format list (wsi_win32_formats.h). It drives the
  * production table and rule, never a copy of them; it needs the Vulkan core header and

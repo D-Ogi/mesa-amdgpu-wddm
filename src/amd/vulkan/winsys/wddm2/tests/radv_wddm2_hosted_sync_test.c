@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * BD-038: the semaphore side of a hosted device. A hosted device's fences have no NT handle (the host
  * creates none and opens none), so the winsys gives them vk_wddm2_monitored_fence_hosted_type, which has

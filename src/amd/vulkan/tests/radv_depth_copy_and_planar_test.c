@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for BD-487:
  * 1. Bit-exact depth compute copy predicates (radv_copy_needs_bit_exact_depth_compute and
  *    radv_meta_cs_blit_needs_bit_exact_depth_copy) across D32_SFLOAT, D32_SFLOAT_S8_UINT,

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """amdgpu-wddm: write or check bc250_env_sites.h, the table of every read of the BC-250 environment helper.
 
     python3 bc250_env_sites.py <mesa source root> [--check]

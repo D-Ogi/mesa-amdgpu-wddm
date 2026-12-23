@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+// Copyright (c) 2026 D-Ogi
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #include "../radv_nir_ray_query_cull_mask.h"
 #include "nir/nir_builder.h"
 #include <cstdio>

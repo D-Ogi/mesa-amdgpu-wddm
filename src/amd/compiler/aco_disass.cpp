@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0
+
 #include "llvm/ac_llvm_util.h"
 
 #include "llvm-c/Disassembler.h"

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Standalone Windows regression: cl /O2 /W4 /WX compile_stack_win32.c
  * The real helper is included to inject Win32 allocation failure without a
  * production environment switch or a second implementation of its logic.

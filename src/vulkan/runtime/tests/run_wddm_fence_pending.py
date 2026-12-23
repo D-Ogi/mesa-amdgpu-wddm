@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Run the production CPU wait of the WDDM monitored fence against an inert
 kernel boundary (BD-200, VK_SYNC_WAIT_PENDING).
 

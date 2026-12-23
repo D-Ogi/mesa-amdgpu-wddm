@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
 /* amdgpu-wddm: forced into every C and C++ file of an MSVC build (meson.build, /FI), so that a driver DLL built
  * from this tree never writes to the application's stdio unless asked. The ICD runs inside someone else's process;

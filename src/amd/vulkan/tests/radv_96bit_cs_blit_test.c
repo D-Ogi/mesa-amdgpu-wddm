@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for 96-bit compute blit/clear addressing and per-level stride:
  * 1. radv_meta_get_96bit_slice_va across GFX8, GFX10, GFX10.3, GFX11, GFX12 for
  *    non-zero surf_offset, mip levels, and array/3D layers (copy and clear paths).

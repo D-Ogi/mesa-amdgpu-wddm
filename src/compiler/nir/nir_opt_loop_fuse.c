@@ -1,6 +1,6 @@
 /*
  * Copyright © 2026 Intel Corporation
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0
  */
 
 #include "nir.h"

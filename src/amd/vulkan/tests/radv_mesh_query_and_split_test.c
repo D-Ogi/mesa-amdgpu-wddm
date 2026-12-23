@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for BD-501:
  * 1. radv_use_shader_query_buf() capability matrix across GFX9/GFX10/GFX10.3/GFX11/GFX11.5/GFX12
  *    with and without winsys GDS support.

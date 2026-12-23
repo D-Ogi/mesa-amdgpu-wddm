@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host test for BD-480: spirv_to_nir failure handling and error callback delivery in NDEBUG builds.
  *
  * Verifies that malformed SPIR-V inputs return NULL cleanly from spirv_to_nir() without crashing,

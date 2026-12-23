@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Private, version-negotiated hosted dynamic view-instancing contract. */
 #ifndef BC250_PGP_VIEW_CONTRACT_H
 #define BC250_PGP_VIEW_CONTRACT_H

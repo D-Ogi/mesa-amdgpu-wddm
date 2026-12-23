@@ -29,6 +29,7 @@
  * a zlib implementation for compression of data entries, we use zstd for
  * compression.
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #ifndef FOSSILIZE_DB_H
 #define FOSSILIZE_DB_H

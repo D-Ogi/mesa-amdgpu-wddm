@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Exercise the generated RADV parser and actual device-default call site with
  * Mesa's Windows runtime profile reader. No GPU or Vulkan loader is involved.
  */
