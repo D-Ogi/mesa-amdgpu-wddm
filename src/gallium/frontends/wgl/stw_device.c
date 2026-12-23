@@ -144,17 +144,113 @@ stw_get_config_xml(void)
    return driGetOptionsXml(gallium_driconf, ARRAY_SIZE(gallium_driconf));
 }
 
+enum stw_lazy_state {
+   STW_LAZY_UNINIT = 0,
+   STW_LAZY_READY = 1,
+   STW_LAZY_FAILED = 2,
+   STW_LAZY_TERMINATED = 3,
+};
+
+static SRWLOCK stw_lazy_lock = SRWLOCK_INIT;
+static volatile LONG stw_lazy_state = STW_LAZY_UNINIT;
+static const struct stw_winsys *stw_registered_winsys = NULL;
+
+void
+stw_register_winsys(const struct stw_winsys *stw_winsys)
+{
+   AcquireSRWLockExclusive(&stw_lazy_lock);
+   stw_registered_winsys = stw_winsys;
+   if (stw_lazy_state == STW_LAZY_TERMINATED || stw_lazy_state == STW_LAZY_FAILED) {
+      InterlockedExchange(&stw_lazy_state, STW_LAZY_UNINIT);
+   }
+   ReleaseSRWLockExclusive(&stw_lazy_lock);
+}
+
+bool
+stw_ensure_init(void)
+{
+   LONG st = InterlockedCompareExchange(&stw_lazy_state, STW_LAZY_UNINIT, STW_LAZY_UNINIT);
+   if (st == STW_LAZY_READY)
+      return stw_dev != NULL;
+   if (st == STW_LAZY_TERMINATED || st == STW_LAZY_FAILED)
+      return false;
+
+   AcquireSRWLockExclusive(&stw_lazy_lock);
+   st = InterlockedCompareExchange(&stw_lazy_state, STW_LAZY_UNINIT, STW_LAZY_UNINIT);
+   if (st == STW_LAZY_READY) {
+      ReleaseSRWLockExclusive(&stw_lazy_lock);
+      return stw_dev != NULL;
+   }
+   if (st == STW_LAZY_TERMINATED || st == STW_LAZY_FAILED) {
+      ReleaseSRWLockExclusive(&stw_lazy_lock);
+      return false;
+   }
+   if (stw_dev != NULL) {
+      InterlockedExchange(&stw_lazy_state, STW_LAZY_READY);
+      ReleaseSRWLockExclusive(&stw_lazy_lock);
+      return true;
+   }
+   if (!stw_registered_winsys) {
+      InterlockedExchange(&stw_lazy_state, STW_LAZY_FAILED);
+      ReleaseSRWLockExclusive(&stw_lazy_lock);
+      return false;
+   }
+   if (!stw_init(stw_registered_winsys)) {
+      InterlockedExchange(&stw_lazy_state, STW_LAZY_FAILED);
+      ReleaseSRWLockExclusive(&stw_lazy_lock);
+      return false;
+   }
+   stw_init_thread();
+   InterlockedExchange(&stw_lazy_state, STW_LAZY_READY);
+   ReleaseSRWLockExclusive(&stw_lazy_lock);
+   return true;
+}
+
+void
+stw_on_thread_attach(void)
+{
+   if (InterlockedCompareExchange(&stw_lazy_state, STW_LAZY_UNINIT, STW_LAZY_UNINIT) == STW_LAZY_READY)
+      stw_init_thread();
+}
+
+void
+stw_on_thread_detach(void)
+{
+   if (InterlockedCompareExchange(&stw_lazy_state, STW_LAZY_UNINIT, STW_LAZY_UNINIT) == STW_LAZY_READY)
+      stw_cleanup_thread();
+}
+
+void
+stw_on_process_detach(bool process_terminating)
+{
+   AcquireSRWLockExclusive(&stw_lazy_lock);
+   LONG prev = InterlockedExchange(&stw_lazy_state, STW_LAZY_TERMINATED);
+   ReleaseSRWLockExclusive(&stw_lazy_lock);
+
+   if (prev != STW_LAZY_READY && stw_dev == NULL)
+      return;
+
+   if (!process_terminating) {
+      stw_cleanup_thread();
+      stw_cleanup();
+   } else {
+      stw_dev = NULL;
+   }
+}
+
 bool
 stw_init(const struct stw_winsys *stw_winsys)
 {
    static struct stw_device stw_dev_storage;
+   bool cs_initialized = false;
 
    if (debug_get_bool_option("WGL_DISABLE_ERROR_DIALOGS", false))
       debug_disable_win32_error_dialogs();
 
    assert(!stw_dev);
 
-   stw_tls_init();
+   if (!stw_tls_init())
+      return false;
 
    stw_dev = &stw_dev_storage;
    memset(stw_dev, 0, sizeof(*stw_dev));
@@ -178,6 +274,7 @@ stw_init(const struct stw_winsys *stw_winsys)
    InitializeCriticalSection(&stw_dev->screen_mutex);
    InitializeCriticalSection(&stw_dev->ctx_mutex);
    InitializeCriticalSection(&stw_dev->fb_mutex);
+   cs_initialized = true;
 
    stw_dev->ctx_table = handle_table_create();
    if (!stw_dev->ctx_table) {
@@ -191,7 +288,13 @@ stw_init(const struct stw_winsys *stw_winsys)
    return true;
 
 error1:
+   if (cs_initialized) {
+      DeleteCriticalSection(&stw_dev->fb_mutex);
+      DeleteCriticalSection(&stw_dev->ctx_mutex);
+      DeleteCriticalSection(&stw_dev->screen_mutex);
+   }
    FREE(stw_dev->fscreen);
+   stw_tls_cleanup();
 
    stw_dev = NULL;
    return false;
@@ -200,6 +303,9 @@ error1:
 bool
 stw_init_screen(HDC hdc)
 {
+   if (!stw_ensure_init())
+      return false;
+
    EnterCriticalSection(&stw_dev->screen_mutex);
 
    if (!stw_dev->screen_initialized) {
@@ -293,10 +399,13 @@ DrvSetCallbackProcs(INT nProcs, PROC *pProcs)
 {
    size_t size;
 
-   if (stw_dev == NULL)
+   if (!stw_ensure_init())
       return;
 
-   size = MIN2(nProcs * sizeof *pProcs, sizeof stw_dev->callbacks);
+   if (nProcs <= 0 || pProcs == NULL)
+      return;
+
+   size = MIN2((size_t)nProcs * sizeof *pProcs, sizeof stw_dev->callbacks);
    memcpy(&stw_dev->callbacks, pProcs, size);
 
    return;

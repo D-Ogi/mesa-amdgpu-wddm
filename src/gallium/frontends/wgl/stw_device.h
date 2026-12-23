@@ -98,6 +98,9 @@ struct stw_device
 extern struct stw_device *stw_dev;
 
 bool
+stw_ensure_init(void);
+
+bool
 stw_init_screen(HDC hdc);
 
 struct stw_device *

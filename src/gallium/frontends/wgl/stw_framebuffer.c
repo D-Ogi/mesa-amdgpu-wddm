@@ -330,6 +330,9 @@ stw_framebuffer_create(HDC hdc, HWND hWnd, const struct stw_pixelformat_info *pf
 {
    struct stw_framebuffer *fb;
 
+   if (!stw_ensure_init())
+      return NULL;
+
    fb = CALLOC_STRUCT( stw_framebuffer );
    if (fb == NULL)
       return NULL;
@@ -540,7 +543,7 @@ DrvSetPixelFormat(HDC hdc, LONG iPixelFormat)
    uint index;
    struct stw_framebuffer *fb;
 
-   if (!stw_dev)
+   if (!stw_ensure_init())
       return false;
 
    index = (uint) iPixelFormat - 1;

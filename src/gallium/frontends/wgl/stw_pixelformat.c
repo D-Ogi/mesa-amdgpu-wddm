@@ -401,6 +401,9 @@ stw_pixelformat_get_info(int iPixelFormat)
 {
    unsigned index;
 
+   if (!stw_ensure_init())
+      return NULL;
+
    if (iPixelFormat <= 0) {
       return NULL;
    }
@@ -470,7 +473,7 @@ DrvDescribePixelFormat(HDC hdc, INT iPixelFormat, ULONG cjpfd,
    uint count;
    const struct stw_pixelformat_info *pfi;
 
-   if (!stw_dev)
+   if (!stw_ensure_init())
       return 0;
 
    count = stw_pixelformat_get_count(hdc);
@@ -537,6 +540,9 @@ stw_pixelformat_choose(HDC hdc, CONST PIXELFORMATDESCRIPTOR *ppfd)
    uint index;
    uint bestindex;
    uint bestdelta;
+
+   if (!stw_ensure_init())
+      return 0;
 
    count = stw_pixelformat_get_extended_count(hdc);
    bestindex = 0;

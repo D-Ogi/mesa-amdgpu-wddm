@@ -243,9 +243,16 @@ endif
 if with_platform_haiku
   subdir('frontends/hgl')
 endif
-if with_gallium_st_d3d10umd
+with_unified_zink_wgl_d3d10 = with_platform_windows and with_gallium_zink and with_gallium_st_d3d10umd and with_opengl
+if with_gallium_st_d3d10umd and with_gallium_zink and not with_opengl
+  error('Zink d3d10umd builds use the unified WGL+D3D10 target and require -Dopengl=true.')
+endif
+if with_gallium_st_d3d10umd and not with_unified_zink_wgl_d3d10
   subdir('frontends/d3d10umd')
   subdir('targets/d3d10umd')
+endif
+if with_unified_zink_wgl_d3d10
+  subdir('frontends/d3d10umd_zink')
 endif
 if with_platform_windows
   if with_opengl

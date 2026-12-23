@@ -146,6 +146,21 @@ struct stw_winsys
    (*get_driconf)(unsigned *count);
 };
 
+void
+stw_register_winsys(const struct stw_winsys *stw_winsys);
+
+bool
+stw_ensure_init(void);
+
+void
+stw_on_thread_attach(void);
+
+void
+stw_on_thread_detach(void);
+
+void
+stw_on_process_detach(bool process_terminating);
+
 bool
 stw_init(const struct stw_winsys *stw_winsys);
 

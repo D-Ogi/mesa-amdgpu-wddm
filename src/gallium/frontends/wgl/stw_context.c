@@ -153,7 +153,7 @@ DrvCreateContext(HDC hdc)
 HGLRC WINAPI
 stw_wglCreateLayerContext(HDC hdc, int iLayerPlane)
 {
-   if (!stw_dev)
+   if (!stw_ensure_init())
       return NULL;
 
    const struct stw_pixelformat_info *pfi = stw_pixelformat_get_info_from_hdc(hdc);
@@ -196,7 +196,7 @@ stw_create_context_attribs(HDC hdc, INT iLayerPlane, struct stw_context *shareCt
    struct stw_context *ctx = NULL;
    enum st_context_error ctx_err = 0;
 
-   if (!stw_dev)
+   if (!stw_ensure_init())
       return 0;
 
    if (iLayerPlane != 0)
@@ -631,7 +631,7 @@ fail:
 static struct stw_framebuffer *
 get_unlocked_refd_framebuffer_from_dc(HDC hDC)
 {
-   if (!hDC)
+   if (!hDC || !stw_dev)
       return NULL;
 
    /* This call locks fb's mutex */
@@ -657,6 +657,9 @@ get_unlocked_refd_framebuffer_from_dc(HDC hDC)
 BOOL
 stw_make_current_by_handles(HDC hDrawDC, HDC hReadDC, DHGLRC dhglrc)
 {
+   if (!stw_dev)
+      return false;
+
    struct stw_context *ctx = stw_lookup_context(dhglrc);
    if (dhglrc && !ctx) {
       stw_make_current_by_handles(NULL, NULL, 0);
@@ -1078,6 +1081,10 @@ PGLCLTPROCTABLE APIENTRY
 DrvSetContext(HDC hdc, DHGLRC dhglrc, PFN_SETPROCTABLE pfnSetProcTable)
 {
    PGLCLTPROCTABLE r = (PGLCLTPROCTABLE)&cpt;
+
+   /* Do not lazily initialize WGL on an unbind (dhglrc == 0) during teardown. */
+   if (dhglrc != 0 && !stw_ensure_init())
+      return NULL;
 
    if (!STW_WGL(wglMakeCurrent)(hdc, (HGLRC)(UINT_PTR)dhglrc))
       r = NULL;

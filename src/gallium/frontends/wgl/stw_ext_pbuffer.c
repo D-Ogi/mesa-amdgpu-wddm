@@ -72,6 +72,9 @@ stw_pbuffer_create(const struct stw_pixelformat_info *pfi, int iWidth, int iHeig
 {
    static bool first = true;
 
+   if (!stw_ensure_init())
+      return NULL;
+
    /*
     * Implement pbuffers through invisible windows
     */

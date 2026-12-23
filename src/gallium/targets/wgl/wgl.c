@@ -295,38 +295,25 @@ DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved);
 BOOL WINAPI
 DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
 {
+   (void)hinstDLL;
    switch (fdwReason) {
    case DLL_PROCESS_ATTACH:
-      stw_init(&stw_winsys);
-      stw_init_thread();
+      /* Defer WGL initialization (TLS, thread snapshot, window hooks) until
+       * the first state-dependent WGL entry point so D3D10/DWM hosts that
+       * never invoke OpenGL pay zero WGL startup or teardown cost. */
+      stw_register_winsys(&stw_winsys);
       break;
 
    case DLL_THREAD_ATTACH:
-      stw_init_thread();
+      stw_on_thread_attach();
       break;
 
    case DLL_THREAD_DETACH:
-      stw_cleanup_thread();
+      stw_on_thread_detach();
       break;
 
    case DLL_PROCESS_DETACH:
-      if (lpvReserved == NULL) {
-         // We're being unloaded from the process.
-         stw_cleanup_thread();
-         stw_cleanup();
-      } else {
-         // Process itself is terminating, and all threads and modules are
-         // being detached.
-         //
-         // The order threads (including llvmpipe rasterizer threads) are
-         // destroyed can not be relied up, so it's not safe to cleanup.
-         //
-         // However global destructors (e.g., LLVM's) will still be called, and
-         // if Microsoft OPENGL32.DLL's DllMain is called after us, it will
-         // still try to invoke DrvDeleteContext to destroys all outstanding,
-         // so set stw_dev to NULL to return immediately if that happens.
-         stw_dev = NULL;
-      }
+      stw_on_process_detach(lpvReserved != NULL);
       break;
    }
    return true;

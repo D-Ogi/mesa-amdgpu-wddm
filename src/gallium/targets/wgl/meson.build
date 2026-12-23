@@ -3,29 +3,57 @@
 
 gallium_wgl_link_args = []
 
-wgl_def = custom_target(
-  'gallium_wgl.def',
-  input: 'gallium_wgl.def.in',
-  output : 'gallium_wgl.def',
-  command : gen_vs_module_defs_normal_command,
-)
+if with_unified_zink_wgl_d3d10
+  wgl_def = custom_target(
+    'gallium_wgl_d3d10.def',
+    input: 'gallium_wgl_d3d10.def.in',
+    output : 'gallium_wgl_d3d10.def',
+    command : gen_vs_module_defs_normal_command,
+  )
+  gallium_wgl_sources = ['wgl.c', 'zink_d3d10/d3d10_gdi.c']
+  gallium_wgl_includes = [
+    inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_wgl,
+    inc_d3d10umd_zink, inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers, inc_winddk,
+  ]
+  gallium_wgl_link_whole = [libwgl, libd3d10umd_zink]
+  gallium_wgl_deps = [
+    dep_ws2_32, idep_nir, idep_vtn, idep_xmlconfig, idep_mesautil, driver_swrast,
+    driver_d3d12, driver_zink, winsys_d3d12_wgl,
+  ]
+else
+  wgl_def = custom_target(
+    'gallium_wgl.def',
+    input: 'gallium_wgl.def.in',
+    output : 'gallium_wgl.def',
+    command : gen_vs_module_defs_normal_command,
+  )
+  gallium_wgl_sources = ['wgl.c']
+  gallium_wgl_includes = [
+    inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_wgl,
+    inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers,
+  ]
+  gallium_wgl_link_whole = [libwgl]
+  gallium_wgl_deps = [
+    dep_ws2_32, idep_nir, idep_mesautil, driver_swrast,
+    driver_d3d12, driver_zink, winsys_d3d12_wgl,
+  ]
+endif
 
 gallium_wgl_name = get_option('gallium-wgl-dll-name')
+if with_unified_zink_wgl_d3d10 and gallium_wgl_name == 'libgallium_wgl' and get_option('gallium-d3d10-dll-name') != 'libgallium_d3d10'
+  gallium_wgl_name = get_option('gallium-d3d10-dll-name')
+endif
+
 libgallium_wgl = shared_library(
   gallium_wgl_name,
-  ['wgl.c'],
+  gallium_wgl_sources,
   vs_module_defs : wgl_def,
-  include_directories : [
-    inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_wgl, inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers,
-  ],
-  link_whole : [libwgl],
+  include_directories : gallium_wgl_includes,
+  link_whole : gallium_wgl_link_whole,
   link_with : [
     libgallium, libglsl, libmesa, libwsgdi, libglapi_bridge, libglapi, libgalliumvl_stub,
   ],
-  dependencies : [
-    dep_ws2_32, idep_nir, idep_mesautil, driver_swrast,
-    driver_d3d12, driver_zink, winsys_d3d12_wgl
-  ],
+  dependencies : gallium_wgl_deps,
   link_args : gallium_wgl_link_args,
   name_prefix : '',
   install : true,
@@ -33,3 +61,32 @@ libgallium_wgl = shared_library(
 libgallium_wgl_build_dir = meson.current_build_dir()
 
 shared_glapi_lib = libgallium_wgl
+
+if with_unified_zink_wgl_d3d10
+  zink_d3d10_test_includes = [
+    inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_d3d10umd_zink,
+    inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers, inc_winddk,
+  ]
+  zink_d3d10_test_link_with = [libd3d10umd_zink, libgallium, libwsgdi, libgalliumvl_stub]
+  zink_d3d10_test_deps = [
+    dep_ws2_32, idep_nir, idep_vtn, idep_xmlconfig, driver_swrast, driver_zink, idep_mesautil,
+  ]
+
+  executable('bc250_open_resource_test',
+    ['zink_d3d10/bc250_open_resource_test.cpp', 'zink_d3d10/d3d10_gdi.c'],
+    include_directories: zink_d3d10_test_includes,
+    link_with: zink_d3d10_test_link_with,
+    dependencies: zink_d3d10_test_deps)
+
+  executable('bc250_ensure_surface_test',
+    ['zink_d3d10/bc250_ensure_surface_test.cpp', 'zink_d3d10/d3d10_gdi.c'],
+    include_directories: zink_d3d10_test_includes,
+    link_with: zink_d3d10_test_link_with,
+    dependencies: zink_d3d10_test_deps)
+
+  executable('bc250_present_mpo_test',
+    ['zink_d3d10/bc250_present_mpo_test.cpp', 'zink_d3d10/d3d10_gdi.c'],
+    include_directories: zink_d3d10_test_includes,
+    link_with: zink_d3d10_test_link_with,
+    dependencies: zink_d3d10_test_deps)
+endif

@@ -286,13 +286,9 @@ stw_tls_get_data(void)
 
       if (!data) {
          /*
-          * This should be impossible now.
-          */
-	 assert(!"Failed to find thread data for thread id");
-
-         /*
-          * DllMain is called with DLL_THREAD_ATTACH only by threads created
-          * after the DLL is loaded by the process
+          * With lazy WGL initialization a thread created concurrently with
+          * first-use stw_ensure_init() may not be in g_pendingTlsData yet.
+          * Allocate its hook/TLS slot on demand.
           */
          data = stw_tls_data_create(dwCurrentThreadId);
          if (!data) {

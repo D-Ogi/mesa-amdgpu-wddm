@@ -99,7 +99,7 @@ stw_wglGetProcAddress(LPCSTR lpszProc)
    const struct stw_extension_entry *entry;
    PROC p;
 
-   if (!stw_dev)
+   if (!stw_ensure_init())
       return NULL;
 
    if (lpszProc[0] == 'w' && lpszProc[1] == 'g' && lpszProc[2] == 'l')

@@ -11,69 +11,54 @@ Its per-IP architecture extends to PlayStation 5 (AMD Oberon) and newer AMD GPUs
 ## What This Fork Provides
 
 The kernel-mode driver (`bc250kmd.sys`), D3D12/D3D11 user-mode shells, installer, control app, facts, and gates live in [D-Ogi/amdgpu-wddm](https://github.com/D-Ogi/amdgpu-wddm).
-This repository carries the Mesa components that sit behind the Windows Vulkan, Direct3D, and OpenGL runtimes:
+This repository builds all Mesa user-mode components from one branch and one Mesa commit (`27.0.0-devel`, upstream `3be3a5b074d`) using one unified Meson option set with `zstd` enabled:
 
-| Component | Target DLL | Role in the Nagi Stack |
-|---|---|---|
-| **Hosted RADV (WDDM2, x64 and x86)** | `amdgpu_wddm_radv.dll` | Vulkan 1.4 backend loaded by the Nagi D3D12 (`vkd3d-proton`) and D3D11 (`DXVK`) user-mode shells. |
-| **System RADV ICD (x64)** | `vulkan_radeon.dll` | Native 64-bit Windows Vulkan 1.4 ICD for games, compute, and AI workloads (`llama.cpp` and ComfyUI). |
-| **System RADV ICD (WoW64 x86)** | `vulkan_radeon.dll` (32-bit) | 32-bit Windows Vulkan ICD for WoW64 applications. |
-| **Zink Desktop UMD** | `bc250d3d_zink.dll` | Gallium `d3d10umd` user-mode driver over Vulkan for the Windows Desktop Window Manager (`dwm.exe`). |
-| **OpenGL ICD (Zink / WGL)** | `amdgpu_wddm_gl.dll` | System OpenGL 4.6 installable client driver registered through `OpenGLDriverName`. |
-| **Software Fallback UMD (x64 and x86)** | `bc250d3d.dll` | Gallium `d3d10umd` on `llvmpipe`/`softpipe` for bring-up and fallback diagnostics. |
+| Component | Meson Config (`mesa-configs.json`) | Target DLL(s) | Role in the Nagi Stack |
+|---|---|---|---|
+| **RADV Vulkan ICD (x64 and x86)** | `radv-mt` | `vulkan_radeon.dll` and `amdgpu_wddm_radv.dll` (one link, one `vulkan_radeon.pdb`) | Native Vulkan 1.4 ICD (`vulkan_radeon.dll`) and hosted Vulkan backend (`amdgpu_wddm_radv.dll`) for D3D12 (`vkd3d-proton`), D3D11 (`DXVK`), and Zink DWM. |
+| **Unified Zink UMD + OpenGL 4.6 ICD (x64 and x86)** | `zink-umd` | `bc250d3d_zink.dll` (x64) / `bc250d3d_zink32.dll` (x86) | Single Gallium Zink DLL serving both the hosted `d3d10umd` desktop compositor (`dwm.exe`) and the system OpenGL 4.6 ICD (`OpenGLDriverName` / `OpenGLDriverNameWow`) with lazy WGL initialization. |
+| **Software Fallback UMD (x64 and x86)** | `llvmpipe-umd` | `bc250d3d.dll` (x64) / `bc250d3d32.dll` (x86) | Standalone Gallium `d3d10umd` on `llvmpipe`/`softpipe` for bring-up and fallback diagnostics, with Windows-only imports. |
 
 ### Key Technical Changes Over Upstream Mesa
 
 - **WDDM2 Winsys for RADV (`src/amd/vulkan/winsys/wddm2/`):**
   - Maps RADV buffer objects, GPU virtual addresses, residency, and command streams onto Windows WDDM2.
-  - Supports both `D3DKMT` in standalone ICD mode and D3D runtime callbacks in hosted shell mode.
+  - Supports both `D3DKMT` in standalone ICD mode and D3D runtime callbacks in hosted shell mode, plus dynamic `win32u.dll` dispatch for WinPE environments.
   - Native multi-IB (`BC2S`) submission on graphics and compute queues with oversized command-stream splitting and compute indirect-dispatch chaining.
   - GPU-side paging fence waits, bounded BO reuse caching with budgeted drains, lockless fence fast paths, and release-mode deferred-witness removal.
   - `VK_EXT_memory_budget` backed by atomic `D3DKMT_QUERYVIDEOMEMORYINFO` (`LOCAL` + `NON_LOCAL`) queries with saturating arithmetic and honest over-budget pressure reporting across unified APUs, split APUs, and discrete GPUs.
   - Win32 and DXGI WSI presentation (`wsi_common_win32.cpp`, `radv_wddm2_wsi.c`) for native Vulkan applications.
+  - Phoenix (`gfx1103`) `ac_gpu_info` and WDDM2 capability parsing alongside Cyan Skillfish (`gfx1013`).
+- **Unified Zink Desktop UMD and OpenGL 4.6 ICD (`src/gallium/drivers/zink/`, `src/gallium/frontends/d3d10umd_zink/`, `src/gallium/frontends/wgl/`):**
+  - Unifies the D3D10 desktop Zink fixes (36 non-merge commits across 22 files in `src/gallium/drivers/zink/`, `+1,548/-116` lines, plus `d3d10umd_zink`) onto one commit.
+  - Also includes the OpenGL Zink ICD fixes (12 non-merge commits across 8 files, `+104/-10` lines), including the null displaytarget guard in `zink_kopper_acquire_readback`.
+  - Exports all 51 WGL/OpenGL ICD entry points and all 53 hosted D3D10/DWM UMD entry points from one `bc250d3d_zink.dll` binary (`gallium_wgl_d3d10.def.in`).
+  - Isolates hosted D3D10 Vulkan instances (`owned_zdev`) from WGL OpenGL screens so the two frontends never share device state.
+  - Defers WGL initialization (`TlsAlloc`, thread snapshots, `SetWindowsHookEx`) until the first state-dependent WGL call (`stw_ensure_init`).
+  - Pure D3D10/DWM hosts and `DrvValidateVersion` probes pay zero WGL startup or teardown cost and never late-initialize during detach.
+- **Standalone Software Fallback UMD (`src/gallium/frontends/d3d10umd/`, `src/gallium/targets/d3d10umd/`):**
+  - Keeps `llvmpipe`/`softpipe` separated from the hosted Zink frontend, preserving streaming shadow buffers, shared surface opening, and `llvmpipe` screen-destroy mutex cleanup with zero OpenGL/Vulkan dependencies.
 - **Shader Compiler and Hardware Support:**
-  - ACO-only RADV builds (`-Dllvm=disabled -Damd-options=[]`, with `build-mesa.ps1` translating legacy `-Damd-use-llvm=false` on older lines).
+  - ACO-only RADV builds (`-Dllvm=disabled -Damd-options=[]`, with `build-mesa.ps1` translating legacy `-Damd-use-llvm=false` on older trees).
   - Compiled with `clang-cl` targeting `x86-64-v3` and static C runtime (`-Db_vscrt=mt`) so shipped DLLs carry no external VC++ runtime dependency.
   - D3D12/D3D11 HLK conformance fixes across ACO, NIR, `ac/surface`, and RADV.
-  - Covers 1D and 2D sparse depth/stencil, non-L2 CP-write barrier tracking, narrow UNORM export rounding, and IEEE-754 64-bit `fdiv`/`frcp`.
-  - Geometry multi-stream and mesh shader pipeline statistics fixes, plus 32B VRAM DCC and NGG culling on 32B-VRAM APUs.
+  - Covers 1D/2D sparse depth/stencil, non-L2 CP-write barrier tracking, narrow UNORM export rounding, and IEEE-754 64-bit `fdiv`/`frcp`.
+  - Also covers geometry multi-stream, mesh shader pipeline statistics, and 32B VRAM DCC / NGG culling on 32B-VRAM APUs.
 - **Release vs Lab Flavour Separation:**
   - Release builds compile out diagnostic environment-variable overrides and raw kernel escapes, verified by `tools/quality/flavour_gate.py` in `D-Ogi/amdgpu-wddm`.
 
-## Component Lines and Branches
+## Single Integration Line
 
-Exact release commit pins for every shipped binary live in [tools/release/release-sources.json](https://github.com/D-Ogi/amdgpu-wddm/blob/main/tools/release/release-sources.json) in the main repository.
-
-| Component Line | Upstream Mesa Base | Meson Config (`mesa-configs.json`) | Purpose |
-|---|---|---|---|
-| `amdgpu-wddm/main` | `27.0.0-devel` (`972981f9e36`, 2026-12-08) | `radv-mt` (x64 and x86) | Default integration branch for hosted RADV (`amdgpu_wddm_radv.dll`, D3D12/D3D11 stack). |
-| `t39/fork-sync-20261209-system` | `27.0.0-devel` (`972981f9e36`, 2026-12-08) | `radv-system` (x64) | 64-bit system Vulkan ICD (`vulkan_radeon.dll`) with Win32/DXGI WSI. |
-| `t39/fork-sync-20261209-wow64` | `27.0.0-devel` (`972981f9e36`, 2026-12-08) | `radv-mt` (x86) | 32-bit WoW64 Vulkan ICD (`vulkan_radeon.dll`). |
-| `t39/zink-dwm-shadow` | `27.0.0-devel` (`a0ef4c88056`, 2026-10-23) | `zink-umd` (x64) | Native Zink `d3d10umd` desktop compositor driver (`bc250d3d_zink.dll`). |
-| OpenGL ICD line (pinned in `release-sources.json`) | `27.0.0-devel` (`a0ef4c88056`, 2026-10-23) | `zink-gl-icd` (x64) | System OpenGL 4.6 ICD (`amdgpu_wddm_gl.dll`). |
-| Software fallback UMD line (pinned in `release-sources.json`) | `27.0.0-devel` (`a0ef4c88056`, 2026-10-23) | `llvmpipe-umd` (x64 and x86) | Software `llvmpipe`/`softpipe` D3D10 fallback UMD (`bc250d3d.dll`). |
-| Desktop RADV ICD line (pinned in `release-sources.json`) | `27.0.0-devel` (`a0ef4c88056`, 2026-10-23) | `radv` (x64) | Dedicated desktop RADV ICD loaded inside `dwm.exe` (`payload/desktop/amdgpu_wddm_radv.dll`). |
+All Mesa binaries in a Nagi release come from one commit on `amdgpu-wddm/main`.
+Exact release commit pins live in [tools/release/release-sources.json](https://github.com/D-Ogi/amdgpu-wddm/blob/main/tools/release/release-sources.json) in the main repository.
+The release gate refuses any release manifest that mixes Mesa commits or duplicates identical build option rows.
 
 ## Building and Testing
 
 Builds are driven from [D-Ogi/amdgpu-wddm](https://github.com/D-Ogi/amdgpu-wddm) using `tools/build/build-mesa.ps1` and the Meson option sets recorded in [tools/build/mesa-configs.json](https://github.com/D-Ogi/amdgpu-wddm/blob/main/tools/build/mesa-configs.json).
 Full prerequisites (Visual Studio Build Tools, LLVM `clang-cl`, Meson, Ninja, `glslangValidator`, Python) live in [docs/build.md](https://github.com/D-Ogi/amdgpu-wddm/blob/main/docs/build.md).
 
-Example: build the release 64-bit system Vulkan ICD (`vulkan_radeon.dll`):
-
-```powershell
-pwsh -NoProfile -File tools/build/build-mesa.ps1 `
-    -Config radv-system `
-    -Source <path-to-mesa-amdgpu-wddm> `
-    -Build <build-output-dir> `
-    -Arch x64 `
-    -Compiler clang-cl `
-    -ClangToolchain <path-to-llvm-win64> `
-    -Flavour release `
-    -Variant release,isa
-```
-
-Example: build the hosted RADV backend (`amdgpu_wddm_radv.dll`) from `amdgpu-wddm/main`:
+Example: build the release 64-bit RADV Vulkan ICD (`vulkan_radeon.dll` and `amdgpu_wddm_radv.dll` from one link):
 
 ```powershell
 pwsh -NoProfile -File tools/build/build-mesa.ps1 `
@@ -87,10 +72,25 @@ pwsh -NoProfile -File tools/build/build-mesa.ps1 `
     -Variant release,isa
 ```
 
+Example: build the unified 64-bit Zink D3D10 + OpenGL 4.6 ICD (`bc250d3d_zink.dll`):
+
+```powershell
+pwsh -NoProfile -File tools/build/build-mesa.ps1 `
+    -Config zink-umd `
+    -Source <path-to-mesa-amdgpu-wddm> `
+    -Build <build-output-dir> `
+    -Arch x64 `
+    -Compiler clang-cl `
+    -ClangToolchain <path-to-llvm-win64> `
+    -Flavour release `
+    -Variant release,isa
+```
+
 Host unit tests run directly on the build host without GPU hardware:
 
-- **Meson test suites** (`-Dbuild-tests=true`, `meson test -C <build-dir> --suite amd`, or `build-mesa.ps1 -BuildTests amd`): run Meson-registered unit tests such as `radv_wddm2_budget_test`, `radv_wddm2_history_buffer_test`, `radv_ps_front_face_test`, and `radv_compute_border_color_test`.
-- **Standalone winsys mock harnesses** (`src/amd/vulkan/winsys/wddm2/tests/`): compile and run directly against the winsys sources (`radv_wddm2_bo_lifetime_test.c`, `radv_wddm2_queue_binding_test.c`, and `radv_wddm2_winsys_cache_test.c`).
+- **Meson test suites** (`-Dbuild-tests=true`, `meson test -C <build-dir> --suite amd`, or `build-mesa.ps1 -BuildTests amd`): run Meson-registered unit tests such as `radv_wddm2_budget_test`, `radv_wddm2_phoenix_caps_test`, `radv_wddm2_history_buffer_test`, `radv_bc250_refusal_test`, `radv_ps_front_face_test`, and `radv_compute_border_color_test`.
+- **Standalone winsys and Zink harnesses** (`src/amd/vulkan/winsys/wddm2/tests/`, `src/gallium/drivers/zink/tests/`, and `src/gallium/targets/wgl/zink_d3d10/`): verify WDDM2 BO lifetime, queue binding, and hosted Zink surface/MPO/present paths.
+  They also verify unified Zink DLL exports and lazy WGL initialization.
 
 ## Reporting Issues and Contributing
 
