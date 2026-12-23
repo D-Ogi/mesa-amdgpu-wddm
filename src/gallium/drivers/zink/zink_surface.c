@@ -110,7 +110,8 @@ apply_view_usage_for_format(struct zink_screen *screen, struct pipe_resource *pr
 {
    struct zink_resource *res = zink_resource(pres);
    /* if this is a renderpass with no draws (i.e., clear-only), allow rendering to emulated alpha */
-   if (!rp_draw && zink_format_is_emulated_alpha(format))
+   if (!rp_draw && zink_format_is_emulated_alpha(format) &&
+       (format != PIPE_FORMAT_A8_UNORM || screen->driver_workarounds.missing_a8_unorm))
       format = zink_format_get_emulated_alpha(format);
    VkFormatFeatureFlags feats = res->linear ?
                                 zink_get_format_props(screen, format)->linearTilingFeatures :

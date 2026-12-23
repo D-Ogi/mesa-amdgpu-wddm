@@ -38,6 +38,7 @@
 #include "zink_video.h"
 #include "nir_to_spirv/nir_to_spirv.h" // for SPIRV_VERSION
 
+#include "util/bc250_diag.h"
 #include "util/u_debug.h"
 #include "util/u_dl.h"
 #include "util/os_file.h"
@@ -1741,29 +1742,47 @@ zink_destroy_screen(struct pipe_screen *pscreen)
       VKSCR(DestroyDescriptorSetLayout)(screen->dev, screen->bindless_layout, NULL);
 
    if (screen->dev) {
-      simple_mtx_lock(&device_lock);
-      set_foreach(&device_table, entry) {
-         struct zink_device *zdev = (void*)entry->key;
-         if (zdev->pdev == screen->pdev) {
-            zdev->refcount--;
-            if (!zdev->refcount) {
-               VKSCR(DestroyDevice)(zdev->dev, NULL);
-               _mesa_set_remove(&device_table, entry);
-               free(zdev);
-               break;
+      if (screen->owned_instance) {
+         VKSCR(DestroyDevice)(screen->dev, NULL);
+         if (screen->owned_zdev) {
+            simple_mtx_destroy(&screen->owned_zdev->queue_lock);
+            free(screen->owned_zdev);
+            screen->owned_zdev = NULL;
+         }
+      } else {
+         simple_mtx_lock(&device_lock);
+         set_foreach(&device_table, entry) {
+            struct zink_device *zdev = (void*)entry->key;
+            if (zdev->pdev == screen->pdev) {
+               zdev->refcount--;
+               if (!zdev->refcount) {
+                  VKSCR(DestroyDevice)(zdev->dev, NULL);
+                  _mesa_set_remove(&device_table, entry);
+                  free(zdev);
+                  break;
+               }
             }
          }
+         if (!device_table.entries) {
+            _mesa_set_fini(&device_table, NULL);
+         }
+         simple_mtx_unlock(&device_lock);
       }
-      if (!device_table.entries) {
-         _mesa_set_fini(&device_table, NULL);
-      }
-      simple_mtx_unlock(&device_lock);
    }
 
-   simple_mtx_lock(&instance_lock);
-   if (screen->instance && --instance_refcount == 0)
-      VKSCR(DestroyInstance)(instance, NULL);
-   simple_mtx_unlock(&instance_lock);
+   if (screen->owned_instance) {
+      if (screen->instance) {
+         BC250_DIAG("BC250 destroy private Vulkan instance=%p\n", (void *)screen->instance);
+         PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)
+            screen->vk_GetInstanceProcAddr(screen->instance, "vkDestroyInstance");
+         destroy(screen->instance, NULL);
+      }
+   } else {
+      simple_mtx_lock(&instance_lock);
+      if (screen->instance && --instance_refcount == 0)
+         VKSCR(DestroyInstance)(instance, NULL);
+      simple_mtx_unlock(&instance_lock);
+   }
 
    util_idalloc_mt_fini(&screen->buffer_ids);
 
@@ -2385,7 +2404,8 @@ retry:
          goto retry;
       }
    }
-   if (zink_format_is_emulated_alpha(pformat)) {
+   if (zink_format_is_emulated_alpha(pformat) &&
+       (pformat != PIPE_FORMAT_A8_UNORM || screen->driver_workarounds.missing_a8_unorm)) {
       VkFormatFeatureFlags2 blocked = VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
       screen->format_props[pformat].linearTilingFeatures &= ~blocked;
       screen->format_props[pformat].optimalTilingFeatures &= ~blocked;
@@ -2931,6 +2951,27 @@ static struct zink_device*
 get_device(struct zink_screen *screen, VkDeviceCreateInfo *dci)
 {
    VkDevice dev = VK_NULL_HANDLE;
+
+   if (screen->owned_instance) {
+      /* Hosted D3D10 devices own their private Vulkan instance and must not
+       * share logical devices with WGL or other hosted instances via device_table. */
+      VkResult result = VKSCR(CreateDevice)(screen->pdev, dci, NULL, &dev);
+      if (result != VK_SUCCESS)
+         mesa_loge("ZINK: vkCreateDevice failed (%s)", vk_Result_to_str(result));
+
+      struct zink_device *zdev = malloc(sizeof(struct zink_device));
+      if (!zdev) {
+         if (dev != VK_NULL_HANDLE)
+            VKSCR(DestroyDevice)(dev, NULL);
+         return NULL;
+      }
+      zdev->refcount = 1;
+      zdev->pdev = screen->pdev;
+      zdev->dev = dev;
+      simple_mtx_init(&zdev->queue_lock, mtx_plain);
+      screen->owned_zdev = zdev;
+      return zdev;
+   }
 
    simple_mtx_lock(&device_lock);
 
@@ -3776,7 +3817,7 @@ sort_mem_types(struct zink_screen *screen, enum zink_heap heap)
 }
 
 static struct zink_screen *
-zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev_major, int64_t dev_minor, uint64_t adapter_luid)
+zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev_major, int64_t dev_minor, uint64_t adapter_luid, bool owned_instance, const struct bc250_host *host, const char *loader_path)
 {
    if (os_get_option("ZINK_USE_LAVAPIPE")) {
 #ifdef AMDGPU_WDDM_LAB_FLAVOUR
@@ -3797,6 +3838,8 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    screen->driver_name_is_inferred = config && config->driver_name_is_inferred;
    screen->drm_fd = -1;
+   screen->owned_instance = owned_instance;
+   if (host) screen->bc250_host=*host;
    simple_mtx_init(&screen->ralloc_lock, mtx_plain);
 
    glsl_type_singleton_init_or_ref();
@@ -3809,22 +3852,26 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       screen->threaded_submit = false;
    else
       screen->threaded_submit = screen->threaded;
+   if (host) { screen->threaded=false; screen->threaded_submit=false; }
    screen->abort_on_hang = debug_get_bool_option("ZINK_HANG_ABORT", false);
 
 
    u_trace_state_init();
 
-   screen->loader_lib = util_dl_open(VK_LIBNAME);
+   /* bc250: the hosted screen loads the ICD its caller names (the registered UMD resolves it without the environment). */
+   screen->loader_lib = util_dl_open(loader_path ? loader_path : VK_LIBNAME);
    if (!screen->loader_lib) {
       if (!screen->driver_name_is_inferred)
          mesa_loge("ZINK: failed to load "VK_LIBNAME);
       goto fail;
    }
 
-   screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetInstanceProcAddr");
+   screen->vk_GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)util_dl_get_proc_address(screen->loader_lib, host ? "vk_icdGetInstanceProcAddr" : "vkGetInstanceProcAddr");
    screen->vk_GetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)util_dl_get_proc_address(screen->loader_lib, "vkGetDeviceProcAddr");
+   if (host && screen->vk_GetInstanceProcAddr)
+      screen->vk_GetDeviceProcAddr=(PFN_vkGetDeviceProcAddr)screen->vk_GetInstanceProcAddr(NULL,"vkGetDeviceProcAddr");
    if (!screen->vk_GetInstanceProcAddr ||
-       !screen->vk_GetDeviceProcAddr) {
+       (!host && !screen->vk_GetDeviceProcAddr)) {
       if (!screen->driver_name_is_inferred)
          mesa_loge("ZINK: failed to get proc address");
       goto fail;
@@ -3837,24 +3884,41 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       //screen->driconf.inline_uniforms = driQueryOptionb(config->options, "radeonsi_inline_uniforms");
       screen->driconf.emulate_point_smooth = driQueryOptionb(config->options, "zink_emulate_point_smooth");
       screen->driconf.zink_shader_object_enable = driQueryOptionb(config->options, "zink_shader_object_enable");
+   } else if (host) {
+      /* Hosted D3D10/DWM frontend emits dual-source color outputs as
+       * TGSI_SEMANTIC_COLOR index 0 and 1 (location 0 and 1 in tgsi_to_nir). */
+      screen->driconf.dual_color_blend_by_location = true;
    }
 
-   simple_mtx_lock(&instance_lock);
-   if (++instance_refcount == 1) {
-      instance_info.loader_version = zink_get_loader_version(screen);
-      instance_info.no_device_select = zink_picks_device(dev_major, adapter_luid);
-      instance = zink_create_instance(screen, &instance_info);
-   }
-   if (!instance) {
-      /* We don't decrement instance_refcount here. This prevents us from trying
-       * to create another instance on subsequent calls.
-       */
+   if (screen->owned_instance) {
+      struct zink_instance_info *info = rzalloc(screen, struct zink_instance_info);
+      if (!info)
+         goto fail;
+      info->loader_version = zink_get_loader_version(screen);
+      info->no_device_select = zink_picks_device(dev_major, adapter_luid);
+      screen->instance_info = info;
+      screen->instance = zink_create_instance(screen, info);
+      if (!screen->instance)
+         goto fail;
+      BC250_DIAG("BC250 private Vulkan instance=%p screen=%p\n", (void *)screen->instance, (void *)screen);
+   } else {
+      simple_mtx_lock(&instance_lock);
+      if (++instance_refcount == 1) {
+         instance_info.loader_version = zink_get_loader_version(screen);
+         instance_info.no_device_select = zink_picks_device(dev_major, adapter_luid);
+         instance = zink_create_instance(screen, &instance_info);
+      }
+      if (!instance) {
+         /* We don't decrement instance_refcount here. This prevents us from trying
+          * to create another instance on subsequent calls.
+          */
+         simple_mtx_unlock(&instance_lock);
+         goto fail;
+      }
+      screen->instance = instance;
+      screen->instance_info = &instance_info;
       simple_mtx_unlock(&instance_lock);
-      goto fail;
    }
-   screen->instance = instance;
-   screen->instance_info = &instance_info;
-   simple_mtx_unlock(&instance_lock);
 
    if (zink_debug & ZINK_DEBUG_VALIDATION) {
       if (!screen->instance_info->have_layer_KHRONOS_validation &&
@@ -3865,6 +3929,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       }
    }
 
+   if (host) screen->vk_GetDeviceProcAddr=(PFN_vkGetDeviceProcAddr)screen->vk_GetInstanceProcAddr(screen->instance,"vkGetDeviceProcAddr");
    vk_instance_uncompacted_dispatch_table_load(&screen->vk.instance,
                                                 screen->vk_GetInstanceProcAddr,
                                                 screen->instance);
@@ -3880,6 +3945,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
          debug_printf("ZINK: failed to setup debug utils\n");
    }
 
+   BC250_DIAG("BC250 zink init stage 0\n"); BC250_DIAG_FLUSH();
    choose_pdev(screen, dev_major, dev_minor, adapter_luid);
    if (screen->pdev == VK_NULL_HANDLE) {
       if (!screen->driver_name_is_inferred)
@@ -3999,6 +4065,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    init_driver_workarounds(screen);
    disable_features(screen);
 
+   BC250_DIAG("BC250 zink init stage 1\n"); BC250_DIAG_FLUSH();
    struct zink_device *zdev = zink_create_logical_device(screen);
    if (!zdev->dev)
       goto fail;
@@ -4009,8 +4076,10 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
                                              screen->vk_GetDeviceProcAddr,
                                              screen->dev);
 
+   BC250_DIAG("BC250 zink init stage 2\n"); BC250_DIAG_FLUSH();
    init_queue(screen);
 
+   BC250_DIAG("BC250 zink init stage 3\n"); BC250_DIAG_FLUSH();
    zink_verify_device_extensions(screen);
 
    /* descriptor set indexing is determined by 'compact' descriptor mode:
@@ -4035,9 +4104,11 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       screen->desc_set_id[ZINK_DESCRIPTOR_BINDLESS] = 5;
    }
 
+   BC250_DIAG("BC250 zink init stage 4\n"); BC250_DIAG_FLUSH();
    if (screen->info.have_EXT_calibrated_timestamps && !check_have_device_time(screen))
       goto fail;
 
+   BC250_DIAG("BC250 zink init stage 5\n"); BC250_DIAG_FLUSH();
    check_base_requirements(screen);
    util_live_shader_cache_init(&screen->shaders, zink_create_gfx_shader_state, zink_delete_shader_state);
 
@@ -4104,6 +4175,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       }
    }
 
+   BC250_DIAG("BC250 zink init stage 6\n"); BC250_DIAG_FLUSH();
    if (!zink_screen_resource_init(&screen->base))
       goto fail;
    if (!zink_bo_init(screen)) {
@@ -4113,6 +4185,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    }
    zink_screen_fence_init(&screen->base);
 
+   BC250_DIAG("BC250 zink init stage 7\n"); BC250_DIAG_FLUSH();
    zink_screen_init_compiler(screen);
    if (!disk_cache_init(screen)) {
       if (!screen->driver_name_is_inferred)
@@ -4122,6 +4195,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    if (!util_queue_init(&screen->cache_get_thread, "zcfq", 8, 4,
                         UTIL_QUEUE_INIT_RESIZE_IF_FULL | UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY, screen))
       goto fail;
+   BC250_DIAG("BC250 zink init stage 8\n"); BC250_DIAG_FLUSH();
    populate_format_props(screen);
 
    if (check_video_requirements(screen)) {
@@ -4134,6 +4208,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    screen->driconf.inline_uniforms = debug_get_bool_option("ZINK_INLINE_UNIFORMS", screen->is_cpu);
 
+   BC250_DIAG("BC250 zink init stage 9\n"); BC250_DIAG_FLUSH();
    if (!zink_screen_init_semaphore(screen)) {
       if (!screen->driver_name_is_inferred)
          mesa_loge("zink: failed to create timeline semaphore");
@@ -4236,16 +4311,20 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    screen->base.create_vertex_state = zink_cache_create_vertex_state;
    screen->base.vertex_state_destroy = zink_cache_vertex_state_destroy;
 
+   BC250_DIAG("BC250 zink init stage 10\n"); BC250_DIAG_FLUSH();
    zink_synchronization_init(screen);
 
+   BC250_DIAG("BC250 zink init stage 11\n"); BC250_DIAG_FLUSH();
    zink_init_screen_pipeline_libs(screen);
 
+   BC250_DIAG("BC250 zink init stage 12\n"); BC250_DIAG_FLUSH();
    if (!init_layouts(screen)) {
       if (!screen->driver_name_is_inferred)
          mesa_loge("ZINK: failed to initialize layouts");
       goto fail;
    }
 
+   BC250_DIAG("BC250 zink init stage 13\n"); BC250_DIAG_FLUSH();
    if (!zink_descriptor_layouts_init(screen)) {
       if (!screen->driver_name_is_inferred)
          mesa_loge("ZINK: failed to initialize descriptor layouts");
@@ -4256,6 +4335,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
 
    init_optimal_keys(screen);
 
+   BC250_DIAG("BC250 zink init stage 14\n"); BC250_DIAG_FLUSH();
    zink_init_shader_caps(screen);
    zink_init_compute_caps(screen);
    zink_init_screen_caps(screen);
@@ -4268,6 +4348,7 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
    screen->frame_marker_emitted = zink_screen_debug_marker_begin(screen, "frame");
    simple_mtx_unlock(screen->queue_lock);
 
+   BC250_DIAG("BC250 zink init stage 15\n"); BC250_DIAG_FLUSH();
    return screen;
 
 fail:
@@ -4278,7 +4359,7 @@ fail:
 struct pipe_screen *
 zink_create_screen(struct sw_winsys *winsys, const struct pipe_screen_config *config)
 {
-   struct zink_screen *ret = zink_internal_create_screen(config, -1, -1, 0);
+   struct zink_screen *ret = zink_internal_create_screen(config, -1, -1, 0, false, NULL, NULL);
    if (ret) {
       ret->drm_fd = -1;
    }
@@ -4330,7 +4411,7 @@ zink_drm_create_screen(int fd, const struct pipe_screen_config *config, struct r
    if (zink_render_rdev(fd, &dev_major, &dev_minor))
       return NULL;
 
-   ret = zink_internal_create_screen(config, dev_major, dev_minor, 0);
+   ret = zink_internal_create_screen(config, dev_major, dev_minor, 0, false, NULL, NULL);
    if (!ret)
       return NULL;
 
@@ -4365,7 +4446,7 @@ fail:
 struct pipe_screen *
 zink_win32_create_screen(uint64_t adapter_luid)
 {
-   struct zink_screen *ret = zink_internal_create_screen(NULL, -1, -1, adapter_luid);
+   struct zink_screen *ret = zink_internal_create_screen(NULL, -1, -1, adapter_luid, true, NULL, NULL);
    return ret ? &ret->base : NULL;
 }
 
@@ -4412,4 +4493,12 @@ zink_screen_debug_marker_end(struct zink_screen *screen, bool emitted)
 
    if (emitted)
       VKSCR(QueueEndDebugUtilsLabelEXT)(screen->queue);
+}
+
+struct pipe_screen *
+zink_win32_create_hosted_screen(uint64_t adapter_luid, const struct bc250_host *host, const char *icd_path)
+{
+   if (!host || !icd_path || !*icd_path) return NULL;
+   struct zink_screen *ret=zink_internal_create_screen(NULL,-1,-1,adapter_luid,true,host,icd_path);
+   return ret ? &ret->base : NULL;
 }

@@ -202,7 +202,7 @@ zink_batch_resource_usage_set(struct zink_batch_state *bs, struct zink_resource 
          VkSemaphore acquire = zink_kopper_acquire_submit(zink_screen(bs->ctx->base.screen), res);
          if (acquire)
             util_dynarray_append(&bs->acquires, acquire);
-      } else if (res->obj->exportable) {
+      } else if (res->obj->exportable || res->obj->bc250_runtime) {
          struct pipe_resource *pres = NULL;
          simple_mtx_lock(&bs->exportable_lock);
          struct hash_entry *he = _mesa_hash_table_search(&bs->exports, res);
@@ -224,6 +224,17 @@ zink_batch_resource_usage_set(struct zink_batch_state *bs, struct zink_resource 
    }
    zink_resource_usage_set(res, bs, write);
 }
+
+bool
+zink_bc250_audit_map_checkpoint(bool sampled, const struct bc250_host *host);
+
+uint64_t
+zink_bc250_audit_store_begin(struct pipe_transfer *transfer, const void *dst,
+                             size_t bytes, const char *writer, const char *kind);
+
+void
+zink_bc250_audit_store_end(uint64_t store);
+
 
 void
 zink_debug_mem_print_stats(struct zink_screen *screen);

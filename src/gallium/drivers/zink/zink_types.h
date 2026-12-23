@@ -1,3 +1,4 @@
+#include "util/bc250_host_bootstrap.h"
 /*
  * Copyright © 2022 Valve Corporation
  *
@@ -67,6 +68,7 @@
 
 #include "vk_util.h"
 
+#include "zink_bc250_map_audit.h"
 #include "zink_device_info.h"
 #include "zink_instance.h"
 #include "zink_shader_keys.h"
@@ -92,7 +94,7 @@
 
 /* enum zink_descriptor_type */
 #define ZINK_MAX_DESCRIPTOR_SETS 6
-#define ZINK_MAX_DESCRIPTORS_PER_TYPE (32 * ZINK_GFX_SHADER_COUNT)
+#define ZINK_MAX_DESCRIPTORS_PER_TYPE (96 * ZINK_GFX_SHADER_COUNT)
 /* Descriptor size reported by lavapipe. */
 #define ZINK_FBFETCH_DESCRIPTOR_SIZE 280
 
@@ -1297,6 +1299,7 @@ struct zink_rt_attrib {
 /** resource types */
 struct zink_resource_object {
    struct pipe_reference reference;
+   uint64_t bc250_audit_id;
 
    VkPipelineStageFlags access_stage;
    VkAccessFlags access;
@@ -1338,6 +1341,7 @@ struct zink_resource_object {
    bool render_target;
    bool is_buffer;
    bool exportable;
+   bool bc250_runtime;
    bool exportable_dmabuf;
 
    /* TODO: this should be a union */
@@ -1384,6 +1388,7 @@ struct zink_resource_object {
 /* "gfx" includes mesh here */
 struct zink_resource {
    struct threaded_resource base;
+   uint64_t bc250_audit_id;
 
    enum pipe_format internal_format:16;
    bool is_sparse;
@@ -1470,6 +1475,8 @@ zink_resource(struct pipe_resource *r)
 
 struct zink_transfer {
    struct threaded_transfer base;
+   uint64_t bc250_audit_map_id;
+   uintptr_t bc250_audit_map_ptr;
    struct pipe_resource *staging_res;
    unsigned offset;
    unsigned depthPitch;
@@ -1628,6 +1635,9 @@ struct zink_screen {
    uint64_t mapped_vram;
 
    VkInstance instance;
+   struct bc250_host bc250_host;
+   bool owned_instance; /* Native D3D devices must not share callback ownership. */
+   struct zink_device *owned_zdev; /* Private logical device when owned_instance is true. */
    const struct zink_instance_info *instance_info;
 
    struct hash_table *debug_mem_sizes;
@@ -2008,6 +2018,13 @@ struct zink_list_restart {
  */
 struct zink_context {
    struct pipe_context base;
+   bool bc250_audit;
+   struct zink_bc250_map_bucket *bc250_map_buckets;
+   unsigned bc250_map_bucket_count, bc250_map_bucket_capacity;
+   simple_mtx_t bc250_audit_lock;
+   uint64_t bc250_map_overflow;
+   uint64_t bc250_audit_flushes, bc250_image_maps, bc250_image_map_bytes;
+   uint64_t bc250_buffer_maps, bc250_buffer_map_bytes, bc250_persistent_maps;
    struct threaded_context *tc;
    struct slab_child_pool transfer_pool;
    struct slab_child_pool transfer_pool_unsync; //app thread: unsynchronized maps

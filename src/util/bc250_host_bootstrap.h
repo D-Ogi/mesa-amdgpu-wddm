@@ -238,6 +238,12 @@ struct bc250_host_queue_funcs {
  * enters the cache; ACQUIRE attaches the calling thread's current owner_tag/capture on reuse. Older
  * hosts return STATUS_NOT_IMPLEMENTED. */
 #define BC250_HOST_RETAG_ALLOCATION 8u
+#define BC250_HOST_AUDIT_PRESENT 9u
+struct bc250_host_present_audit {
+   uint32_t size, version;
+   uint64_t completed, signaled;
+   uint32_t sync, reserved;
+};
 #define BC250_HOST_RETAG_STYPE 0x42434839u
 #define BC250_HOST_RETAG_RELEASE 1u
 #define BC250_HOST_RETAG_ACQUIRE 2u

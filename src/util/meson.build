@@ -165,6 +165,8 @@ files_mesa_util = files(
   'u_compile_stack.c',
   'u_compile_stack.h',
   'u_debug.c',
+  'bc250_diag.c',
+  'bc250_diag.h',
   'bc250_env.c',
   'bc250_env.h',
   'u_debug.h',

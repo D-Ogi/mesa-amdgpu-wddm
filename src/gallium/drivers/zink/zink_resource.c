@@ -22,6 +22,7 @@
  */
 
 #include "zink_resource.h"
+#include "util/bc250_diag.h"
 
 #include "zink_batch.h"
 #include "zink_clear.h"
@@ -29,6 +30,7 @@
 #include "zink_fence.h"
 #include "zink_format.h"
 #include "zink_program.h"
+#include "zink_public.h"
 #include "zink_screen.h"
 #include "zink_surface.h"
 #include "zink_kopper.h"
@@ -40,6 +42,8 @@
 
 #include "vk_format.h"
 #include "util/u_blitter.h"
+#include "util/os_time.h"
+#include <errno.h>
 #include "util/u_debug.h"
 #include "util/format/u_format.h"
 #include "util/u_transfer_helper.h"
@@ -55,6 +59,8 @@
 
 #if defined(ZINK_USE_DMABUF) && !defined(_WIN32)
 #include "drm-uapi/drm_fourcc.h"
+#elif defined(_WIN32)
+#include "amd/common/ac_drm_fourcc.h"
 #else
 /* these won't actually be used */
 #define DRM_FORMAT_MOD_INVALID 0
@@ -72,6 +78,36 @@
 #if !DETECT_OS_WINDOWS
 #include <sys/mman.h>
 #endif
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+DEBUG_GET_ONCE_BOOL_OPTION(bc250_map_lifetime, "BC250_HOST_AUDIT", false)
+DEBUG_GET_ONCE_OPTION(bc250_audit_marker, "BC250_AUDIT_MARKER", NULL)
+#else
+/* The audit and its marker file are a lab build's (BD-167): off, as with the variables unset. */
+static bool debug_get_option_bc250_map_lifetime(void) { return false; }
+static const char *debug_get_option_bc250_audit_marker(void) { return NULL; }
+#endif
+static uint64_t bc250_audit_next_id;
+static simple_mtx_t bc250_audit_lifetime_lock = SIMPLE_MTX_INITIALIZER;
+static uint64_t bc250_audit_event_sequence;
+static uint64_t bc250_audit_requests, bc250_audit_successful, bc250_audit_failed;
+static uint64_t bc250_audit_ended, bc250_audit_last_marker;
+static uint64_t bc250_audit_stores_begun, bc250_audit_stores_ended;
+static uint64_t bc250_audit_runtime_sequence;
+
+
+static uint64_t
+bc250_audit_id(void)
+{
+   if (!debug_get_option_bc250_map_lifetime())
+      return 0;
+   uint64_t id = p_atomic_inc_return(&bc250_audit_next_id);
+   if (!id) {
+      fprintf(stderr, "BC250 audit lifetime event=invalid reason=id_wrap\n");
+      abort();
+   }
+   return id;
+}
+
 
 
 
@@ -459,11 +495,32 @@ zink_destroy_resource_object(struct zink_screen *screen, struct zink_resource_ob
 }
 
 static void
+bc250_audit_runtime(const char *event, struct pipe_resource *pres,
+                    const struct winsys_handle *handle)
+{
+   if (!debug_get_option_bc250_map_lifetime()) return;
+   struct zink_resource *res = zink_resource(pres);
+   if (!res->obj || !res->obj->bc250_runtime) return;
+   simple_mtx_lock(&bc250_audit_lifetime_lock);
+   fprintf(stderr, "BC250 audit runtime event=%s seq=%llu time_ns=%llu resource=%p resource_id=%llu object_id=%llu allocation=%p identity=%p va=%llu width=%u height=%u format=%u bind=%x\n",
+           event, (unsigned long long)++bc250_audit_runtime_sequence,
+           (unsigned long long)os_time_get_nano(), (void *)pres,
+           (unsigned long long)res->bc250_audit_id,
+           (unsigned long long)res->obj->bc250_audit_id,
+           handle ? (void *)(uintptr_t)handle->handle : NULL,
+           handle ? handle->bc250_identity : NULL,
+           (unsigned long long)(handle ? handle->bc250_va : 0),
+           pres->width0, pres->height0, pres->format, pres->bind);
+   simple_mtx_unlock(&bc250_audit_lifetime_lock);
+}
+
+static void
 zink_resource_destroy(struct pipe_screen *pscreen,
                       struct pipe_resource *pres)
 {
    struct zink_screen *screen = zink_screen(pscreen);
    struct zink_resource *res = zink_resource(pres);
+   bc250_audit_runtime("destroy", pres, NULL);
    /* prevent double-free when unrefing internal surfaces */
    res->base.b.reference.count = 999;
 
@@ -1349,6 +1406,10 @@ struct mem_alloc_info {
 static inline bool
 get_export_flags(struct zink_screen *screen, const struct pipe_resource *templ, struct mem_alloc_info *alloc_info)
 {
+   if (alloc_info->whandle && alloc_info->whandle->bc250_identity) {
+      alloc_info->external=0; alloc_info->export_types=0; alloc_info->shared=false;
+      return screen->bc250_host.dispatch!=NULL;
+   }
    bool is_video_image = (templ->bind & ZINK_BIND_VIDEO) && templ->target != PIPE_BUFFER;
    bool needs_export = templ->flags & ZINK_RESOURCE_FLAG_INTERNAL_ONLY ? false : is_video_image || (templ->bind & ZINK_BIND_DMABUF);
    if (alloc_info->whandle) {
@@ -1458,12 +1519,24 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
       mai.pNext = &imfi;
    }
 #else
+   struct bc250_host_import host_import={0};
    VkImportMemoryWin32HandleInfoKHR imfi = {
       VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
       NULL,
    };
 
-   if (alloc_info->whandle) {
+   if (alloc_info->whandle && alloc_info->whandle->bc250_identity) {
+      if (!screen->bc250_host.dispatch || alloc_info->whandle->bc250_identity!=screen->bc250_host.identity)
+         return roc_fail_and_cleanup_object;
+      obj->bc250_runtime=true;
+      host_import.sType=BC250_HOST_IMPORT_STYPE;
+      host_import.pNext=mai.pNext;
+      host_import.identity=alloc_info->whandle->bc250_identity;
+      host_import.allocation=(uint32_t)(uintptr_t)alloc_info->whandle->handle;
+      host_import.va=alloc_info->whandle->bc250_va;
+      host_import.size=alloc_info->whandle->size;
+      mai.pNext=&host_import;
+   } else if (alloc_info->whandle) {
       HANDLE source_target = GetCurrentProcess();
       HANDLE out_handle;
 
@@ -1556,6 +1629,12 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
           heap = ZINK_HEAP_DEVICE_LOCAL;
       host_fallback = indirect_dynamic;
    };
+
+#if defined(ZINK_USE_DMABUF) && defined(_WIN32)
+   /* Win32 memory import retains caller ownership, unlike an imported fd. */
+   if (imfi.handle)
+      CloseHandle(imfi.handle);
+#endif
 
    return obj->bo ? roc_success : roc_fail_and_cleanup_object;
 }
@@ -1867,13 +1946,17 @@ setup_image_pnext(struct zink_screen *screen, const struct pipe_resource *templ,
    filter_external_image_export_types(screen, ici, mod, alloc_info);
 
    if (alloc_info->shared || alloc_info->external ||
-       ((templ->bind & ZINK_BIND_VIDEO) && alloc_info->export_types)) {
+       ((templ->bind & ZINK_BIND_VIDEO) && alloc_info->export_types) ||
+       (alloc_info->whandle && alloc_info->whandle->bc250_identity)) {
+      if (alloc_info->shared || alloc_info->external ||
+          ((templ->bind & ZINK_BIND_VIDEO) && alloc_info->export_types)) {
       s->emici.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
       s->emici.pNext = ici->pNext;
       s->emici.handleTypes = alloc_info->export_types;
       assert(!(s->emici.handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) ||
              ici->tiling != VK_IMAGE_TILING_OPTIMAL);
       ici->pNext = &s->emici;
+      }
 
       assert(ici->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT || mod != DRM_FORMAT_MOD_INVALID);
       if (alloc_info->whandle && ici->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
@@ -2152,6 +2235,7 @@ resource_object_create(struct zink_screen *screen, const struct pipe_resource *t
    unsigned max_level = 0;
    if (!obj)
       return NULL;
+   obj->bc250_audit_id = bc250_audit_id();
    u_rwlock_init(&obj->copy_lock);
    /* here rather than in resource_create so cached objects aren't initialized again */
    simple_mtx_init(&obj->surface_mtx, mtx_plain);
@@ -2254,6 +2338,8 @@ resource_create(struct pipe_screen *pscreen,
 {
    struct zink_screen *screen = zink_screen(pscreen);
    struct zink_resource *res = struct_pool_alloc(&screen->resource_structs);
+
+   res->bc250_audit_id = bc250_audit_id();
 
    if (modifiers_count > 0 && screen->info.have_EXT_image_drm_format_modifier) {
       /* for rebinds */
@@ -2810,6 +2896,7 @@ zink_resource_from_handle(struct pipe_screen *pscreen,
 #ifdef ZINK_USE_DMABUF
    struct zink_screen *screen = zink_screen(pscreen);
 
+   BC250_DIAG("BC250 zink import type=%u modifier=%llu identity=%p va=%llu\n",whandle->type,(unsigned long long)whandle->modifier,whandle->bc250_identity,(unsigned long long)whandle->bc250_va);
    if (whandle->modifier != DRM_FORMAT_MOD_INVALID &&
        !screen->info.have_EXT_image_drm_format_modifier)
       return NULL;
@@ -2833,7 +2920,7 @@ zink_resource_from_handle(struct pipe_screen *pscreen,
          whandle->modifier = modifier;
       }
    }
-   templ2.bind |= ZINK_BIND_DMABUF;
+   if (!whandle->bc250_identity) templ2.bind |= ZINK_BIND_DMABUF;
    struct pipe_resource *pres = resource_create(pscreen, &templ2, whandle, usage, &modifier, modifier_count, NULL, NULL);
    if (!pres)
       return NULL;
@@ -2845,6 +2932,7 @@ zink_resource_from_handle(struct pipe_screen *pscreen,
       tc_buffer_disable_cpu_storage(pres);
    res->obj->immutable_handle = true;
    res->internal_format = whandle->format;
+   bc250_audit_runtime("import", pres, whandle);
 
 #ifdef HAVE_LIBDRM
    if (screen->ro) {
@@ -2970,7 +3058,7 @@ invalidate_buffer(struct zink_context *ctx, struct zink_resource *res)
 
    util_range_set_empty(&res->valid_buffer_range);
    if (!zink_resource_has_usage(res))
-      return false;
+      return true;
 
    struct zink_resource_object *new_obj = resource_object_create(screen, &res->base.b, NULL, NULL, NULL, 0, NULL, 0);
    if (!new_obj) {
@@ -2981,6 +3069,9 @@ invalidate_buffer(struct zink_context *ctx, struct zink_resource *res)
    /* this ref must be transferred before rebind or else BOOM */
    zink_batch_reference_resource_move(ctx, res);
    res->obj = new_obj;
+   /* The cached resource identity survives DISCARD, but its VkBuffer does not. */
+   if (ctx->index_buffer == &res->base.b)
+      ctx->index_buffer = NULL;
    res->queue = VK_QUEUE_FAMILY_IGNORED;
    if (needs_bda)
       zink_resource_get_address(screen, res);
@@ -3111,6 +3202,211 @@ destroy_transfer(struct zink_context *ctx, struct zink_transfer *trans)
    }
 }
 
+static uint64_t
+bc250_audit_map_begin(struct zink_context *ctx, struct pipe_resource *pres,
+                      unsigned level, unsigned usage, const struct pipe_box *box)
+{
+   if (!ctx->bc250_audit)
+      return 0;
+   struct zink_resource *res = zink_resource(pres);
+   uint64_t id = bc250_audit_id();
+   simple_mtx_lock(&bc250_audit_lifetime_lock);
+   bc250_audit_requests++;
+   unsigned long audit_tid = 0;
+#ifdef _WIN32
+   audit_tid = GetCurrentThreadId();
+#endif
+   fprintf(stderr, "BC250 audit lifetime event=begin seq=%llu map=%llu tid=%lu time_ns=%llu ctx=%p resource=%p resource_id=%llu object_id=%llu target=%u width=%u height=%u depth=%u format=%u bind=%x level=%u usage=%x user_ptr=%u runtime=%u x=%d y=%d z=%d box_width=%d box_height=%d box_depth=%d\n",
+           (unsigned long long)++bc250_audit_event_sequence,
+           (unsigned long long)id, audit_tid, (unsigned long long)os_time_get_nano(), (void *)ctx, (void *)pres,
+           (unsigned long long)res->bc250_audit_id, (unsigned long long)res->obj->bc250_audit_id,
+           pres->target, pres->width0, pres->height0, pres->depth0, pres->format, pres->bind,
+           level, usage, res->base.is_user_ptr, res->obj->bc250_runtime,
+           box->x, box->y, box->z, box->width, box->height, box->depth);
+   simple_mtx_unlock(&bc250_audit_lifetime_lock);
+   return id;
+}
+
+static void
+bc250_audit_map_result(uint64_t id, struct zink_transfer *trans,
+                       struct zink_resource *mapped, void *ptr, unsigned usage)
+{
+   if (!id)
+      return;
+   if (ptr) {
+      trans->bc250_audit_map_id = id;
+      trans->bc250_audit_map_ptr = (uintptr_t)ptr;
+   }
+   simple_mtx_lock(&bc250_audit_lifetime_lock);
+   if (ptr)
+      bc250_audit_successful++;
+   else
+      bc250_audit_failed++;
+   fprintf(stderr, "BC250 audit lifetime event=result seq=%llu map=%llu time_ns=%llu success=%u resource=%p resource_id=%llu object_id=%llu usage=%x staging=%u stride=%u layer_stride=%llu\n",
+           (unsigned long long)++bc250_audit_event_sequence,
+           (unsigned long long)id, (unsigned long long)os_time_get_nano(), ptr != NULL,
+           ptr ? (void *)&mapped->base.b : NULL,
+           (unsigned long long)(ptr ? mapped->bc250_audit_id : 0),
+           (unsigned long long)(ptr ? mapped->obj->bc250_audit_id : 0), usage,
+           trans && trans->staging_res != NULL,
+           trans ? trans->base.b.stride : 0,
+           (unsigned long long)(trans ? trans->base.b.layer_stride : 0));
+   simple_mtx_unlock(&bc250_audit_lifetime_lock);
+}
+
+uint64_t
+zink_bc250_audit_store_begin(struct pipe_transfer *transfer, const void *dst,
+                             size_t bytes, const char *writer, const char *kind)
+{
+   if (!debug_get_option_bc250_map_lifetime())
+      return 0;
+   struct zink_transfer *trans = (struct zink_transfer *)transfer;
+   uintptr_t address = (uintptr_t)dst;
+   uintptr_t base = trans ? trans->bc250_audit_map_ptr : 0;
+   uint64_t map = trans ? trans->bc250_audit_map_id : 0;
+   uint64_t capacity = transfer && transfer->box.width > 0 ? transfer->box.width : 0;
+   uint64_t offset = address >= base ? address - base : UINT64_MAX;
+   bool valid = map && base && (transfer->usage & PIPE_MAP_WRITE) &&
+                transfer->resource->target == PIPE_BUFFER &&
+                offset <= capacity && bytes <= capacity - offset;
+   uint64_t mapped_offset = trans && trans->staging_res ? trans->offset :
+                            transfer && transfer->box.x >= 0 ? transfer->box.x : 0;
+   uint64_t store = bc250_audit_id();
+   simple_mtx_lock(&bc250_audit_lifetime_lock);
+   bc250_audit_stores_begun++;
+   fprintf(stderr, "BC250 audit store event=begin seq=%llu store=%llu map=%llu time_ns=%llu writer=%s kind=%s offset=%llu bytes=%llu capacity=%llu mapped_offset=%llu valid=%u\n",
+           (unsigned long long)++bc250_audit_event_sequence,
+           (unsigned long long)store, (unsigned long long)map,
+           (unsigned long long)os_time_get_nano(), writer, kind,
+           (unsigned long long)offset, (unsigned long long)bytes,
+           (unsigned long long)capacity, (unsigned long long)mapped_offset, valid);
+   simple_mtx_unlock(&bc250_audit_lifetime_lock);
+   return store;
+}
+
+void
+zink_bc250_audit_store_end(uint64_t store)
+{
+   if (!store)
+      return;
+   simple_mtx_lock(&bc250_audit_lifetime_lock);
+   bc250_audit_stores_ended++;
+   fprintf(stderr, "BC250 audit store event=end seq=%llu store=%llu time_ns=%llu\n",
+           (unsigned long long)++bc250_audit_event_sequence,
+           (unsigned long long)store, (unsigned long long)os_time_get_nano());
+   simple_mtx_unlock(&bc250_audit_lifetime_lock);
+}
+
+static void
+bc250_audit_map_end(struct zink_transfer *trans)
+{
+   if (!trans->bc250_audit_map_id)
+      return;
+   simple_mtx_lock(&bc250_audit_lifetime_lock);
+   bc250_audit_ended++;
+   fprintf(stderr, "BC250 audit lifetime event=end seq=%llu map=%llu time_ns=%llu\n",
+           (unsigned long long)++bc250_audit_event_sequence,
+           (unsigned long long)trans->bc250_audit_map_id,
+           (unsigned long long)os_time_get_nano());
+   simple_mtx_unlock(&bc250_audit_lifetime_lock);
+}
+
+static uint64_t
+bc250_audit_read_marker(void)
+{
+   const char *path = debug_get_option_bc250_audit_marker();
+   if (!path || !*path)
+      return 0;
+   FILE *file = fopen(path, "rb");
+   if (!file)
+      return 0;
+   char buffer[32];
+   size_t count = fread(buffer, 1, sizeof(buffer) - 1, file);
+   bool complete = !ferror(file) && feof(file);
+   fclose(file);
+   if (!complete || !count)
+      return 0;
+   buffer[count] = 0;
+   if (buffer[0] < '0' || buffer[0] > '9')
+      return 0;
+   errno = 0;
+   char *end;
+   uint64_t marker = strtoull(buffer, &end, 10);
+   if (errno == ERANGE || end == buffer)
+      return 0;
+   while (*end == '\r' || *end == '\n' || *end == ' ' || *end == '\t')
+      end++;
+   return end == buffer + count ? marker : 0;
+}
+
+bool
+zink_bc250_audit_map_checkpoint(bool sampled, const struct bc250_host *host)
+{
+   if (!debug_get_option_bc250_map_lifetime())
+      return false;
+   uint64_t marker = bc250_audit_read_marker();
+   simple_mtx_lock(&bc250_audit_lifetime_lock);
+   bool requested = marker > bc250_audit_last_marker;
+   if (sampled || requested) {
+      if (requested)
+         bc250_audit_last_marker = marker;
+      struct bc250_host_present_audit present = {0};
+      present.size=sizeof(present); present.version=1;
+      int32_t status=host && host->dispatch ?
+         host->dispatch(host->userdata, BC250_HOST_AUDIT_PRESENT, &present) : -1;
+      fprintf(stderr, "BC250 audit present event=snapshot device=%p checkpoint_seq=%llu marker=%llu status=%x completed=%llu signaled=%llu sync=%x\n",
+              host ? host->identity : NULL,
+              (unsigned long long)(bc250_audit_event_sequence+1),
+              (unsigned long long)(requested ? marker : 0), (unsigned)status,
+              (unsigned long long)present.completed, (unsigned long long)present.signaled,
+              present.sync);
+      fprintf(stderr, "BC250 audit lifetime event=checkpoint seq=%llu time_ns=%llu marker=%llu requests=%llu successful=%llu failed=%llu ended=%llu pending=%llu live=%llu stores_begun=%llu stores_ended=%llu runtime_events=%llu\n",
+              (unsigned long long)++bc250_audit_event_sequence,
+              (unsigned long long)os_time_get_nano(),
+              (unsigned long long)(requested ? marker : 0),
+              (unsigned long long)bc250_audit_requests,
+              (unsigned long long)bc250_audit_successful,
+              (unsigned long long)bc250_audit_failed,
+              (unsigned long long)bc250_audit_ended,
+              (unsigned long long)(bc250_audit_requests - bc250_audit_successful - bc250_audit_failed),
+              (unsigned long long)(bc250_audit_successful - bc250_audit_ended),
+              (unsigned long long)bc250_audit_stores_begun,
+              (unsigned long long)bc250_audit_stores_ended,
+              (unsigned long long)bc250_audit_runtime_sequence);
+      fflush(stderr);
+   }
+   simple_mtx_unlock(&bc250_audit_lifetime_lock);
+   return requested;
+}
+
+static void
+bc250_audit_map_bucket(struct zink_context *ctx, struct pipe_resource *pres,
+                       unsigned usage, const struct pipe_box *box, uint64_t bytes)
+{
+   struct zink_resource *res = zink_resource(pres);
+   struct zink_bc250_map_bucket key = {0};
+   key.target=pres->target; key.width=pres->width0; key.height=pres->height0;
+   key.depth=pres->depth0; key.format=pres->format; key.bind=pres->bind;
+   key.usage=usage | (res->base.is_user_ptr ? PIPE_MAP_PERSISTENT : 0);
+   key.box_width=box->width; key.box_height=box->height; key.box_depth=box->depth;
+   key.runtime=res->obj->bc250_runtime; key.user_ptr=res->base.is_user_ptr;
+   simple_mtx_lock(&ctx->bc250_audit_lock);
+   if (pres->target == PIPE_BUFFER) {
+      ctx->bc250_buffer_maps++;
+      ctx->bc250_buffer_map_bytes += bytes;
+   } else {
+      ctx->bc250_image_maps++;
+      ctx->bc250_image_map_bytes += bytes;
+   }
+   if ((usage & PIPE_MAP_PERSISTENT) || res->base.is_user_ptr)
+      ctx->bc250_persistent_maps++;
+   if (!zink_bc250_map_record(&ctx->bc250_map_buckets,
+                             &ctx->bc250_map_bucket_count,
+                             &ctx->bc250_map_bucket_capacity, &key, bytes, realloc))
+      ctx->bc250_map_overflow++;
+   simple_mtx_unlock(&ctx->bc250_audit_lock);
+}
+
 static void *
 zink_buffer_map(struct pipe_context *pctx,
                     struct pipe_resource *pres,
@@ -3121,13 +3417,19 @@ zink_buffer_map(struct pipe_context *pctx,
 {
    MESA_TRACE_FUNC();
    struct zink_context *ctx = zink_context(pctx);
+   uint64_t audit_id = bc250_audit_map_begin(ctx, pres, level, usage, box);
+   if (ctx->bc250_audit) {
+      bc250_audit_map_bucket(ctx, pres, usage, box, (uint64_t)box->width);
+   }
    struct zink_screen *screen = zink_screen(pctx->screen);
    struct zink_resource *res = zink_resource(pres);
    struct zink_transfer *trans = create_transfer(ctx, pres, usage, box);
    struct zink_clientptr_heap *clientptr_heap = zink_clientptr_heap(res->base.b.clientptr_heap);
 
-   if (!trans)
+   if (!trans) {
+      bc250_audit_map_result(audit_id, NULL, NULL, NULL, usage);
       return NULL;
+   }
 
    void *ptr = NULL;
 
@@ -3360,6 +3662,7 @@ success:
    /* ensure the copy context gets unlocked */
    if (ctx == screen->copy_context)
       zink_screen_unlock_context(screen);
+   bc250_audit_map_result(audit_id, trans, res, ptr, usage);
    *transfer = &trans->base.b;
    return ptr;
 
@@ -3368,6 +3671,7 @@ fail:
       u_rwlock_rdunlock(&clientptr_heap->short_lived_lock);
    if (ctx == screen->copy_context)
       zink_screen_unlock_context(screen);
+   bc250_audit_map_result(audit_id, trans, NULL, NULL, usage);
    destroy_transfer(ctx, trans);
    return NULL;
 }
@@ -3382,13 +3686,19 @@ zink_image_map(struct pipe_context *pctx,
 {
    MESA_TRACE_FUNC();
    struct zink_context *ctx = zink_context(pctx);
+   uint64_t audit_id = bc250_audit_map_begin(ctx, pres, level, usage, box);
+   if (ctx->bc250_audit) {
+      bc250_audit_map_bucket(ctx, pres, usage, box, (uint64_t)util_format_get_2d_size(pres->format, util_format_get_stride(pres->format, box->width), box->height) * box->depth);
+   }
    struct zink_screen *screen = zink_screen(pctx->screen);
    struct zink_resource *res = zink_resource(pres);
    if (res->unflushed_transient)
       res = res->transient;
    struct zink_transfer *trans = create_transfer(ctx, pres, usage, box);
-   if (!trans)
+   if (!trans) {
+      bc250_audit_map_result(audit_id, NULL, NULL, NULL, usage);
       return NULL;
+   }
 
    trans->base.b.level = level;
    /* only a front buffer reads the window's last present */
@@ -3405,7 +3715,11 @@ zink_image_map(struct pipe_context *pctx,
          /* if the map region intersects with any clears then we have to apply them */
          zink_fb_clears_apply_region(ctx, pres, zink_rect_from_box(box),box->z, box->depth);
    }
-   if (!res->linear || !res->obj->host_visible) {
+   /* A hosted runtime import can use a HOST_VISIBLE memory type without
+    * granting CPU access to its borrowed allocation. Honor the resource's
+    * explicit mapping restriction for images as well as buffers. */
+   if (!res->linear || !res->obj->host_visible ||
+       (pres->flags & PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY)) {
       enum pipe_format format = pres->format;
       if (usage & PIPE_MAP_DEPTH_ONLY)
          format = util_format_get_depth_only(pres->format);
@@ -3498,10 +3812,12 @@ zink_image_map(struct pipe_context *pctx,
    if (sizeof(void*) == 4)
       trans->base.b.usage |= ZINK_MAP_TEMPORARY;
 
+   bc250_audit_map_result(audit_id, trans, trans->staging_res ? zink_resource(trans->staging_res) : res, ptr, usage);
    *transfer = &trans->base.b;
    return ptr;
 
 fail:
+   bc250_audit_map_result(audit_id, trans, NULL, NULL, usage);
    destroy_transfer(ctx, trans);
    return NULL;
 }
@@ -3905,6 +4221,7 @@ transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *ptrans)
       unmap_resource(screen, res);
       u_rwlock_rdunlock(&clientptr_heap->short_lived_lock);
    }
+   bc250_audit_map_end(trans);
 
    if (trans->staging_res)
       pipe_resource_reference(&trans->staging_res, NULL);
@@ -3977,7 +4294,9 @@ zink_buffer_subdata(struct pipe_context *ctx, struct pipe_resource *buffer,
    u_box_1d(offset, size, &box);
    map = zink_buffer_map(ctx, buffer, 0, usage, &box, &transfer);
    if (map) {
+      uint64_t store = zink_bc250_audit_store_begin(transfer, map, size, __func__, "buffer_subdata");
       memcpy(map, data, size);
+      zink_bc250_audit_store_end(store);
       zink_buffer_unmap(ctx, transfer);
    }
    res->subdata = false;
@@ -4363,4 +4682,27 @@ zink_context_resource_init(struct pipe_context *pctx)
 
    pctx->transfer_map_clientptr_range = zink_transfer_map_clientptr_range;
    pctx->transfer_unmap_clientptr_range = zink_transfer_unmap_clientptr_range;
+}
+
+int
+zink_bc250_release_runtime_resource(struct pipe_context *pctx, struct pipe_resource **pres)
+{
+   struct zink_context *ctx=zink_context(pctx);
+   struct zink_screen *screen=zink_screen(pctx->screen);
+   if (!pres || !*pres || !screen->bc250_host.dispatch || screen->threaded_submit) return 0;
+   struct zink_resource *res=zink_resource(*pres);
+   if (!res->obj->bc250_runtime) return 0;
+   struct pipe_fence_handle *fence=NULL;
+   pctx->flush(pctx,&fence,0);
+   bool done=!fence || pctx->screen->fence_finish(pctx->screen,pctx,fence,10000000000ull);
+   pctx->screen->fence_reference(pctx->screen,&fence,NULL);
+   if (!done || screen->device_lost || bc250_host_check_status(&screen->bc250_host)<0) return 0;
+   zink_batch_reset_all(ctx);
+   zink_batch_reclaim_completed(screen);
+   unsigned resource_refs=p_atomic_read(&res->base.b.reference.count);
+   unsigned object_refs=p_atomic_read(&res->obj->reference.count);
+   BC250_DIAG("BC250 release runtime resource refs=%u object_refs=%u\n",resource_refs,object_refs);
+   if (resource_refs!=1 || object_refs!=1) return 0;
+   pipe_resource_reference(pres,NULL);
+   return 1;
 }
