@@ -25,6 +25,7 @@
  *
  **************************************************************************/
 
+#include <stdint.h>
 #include <windows.h>
 
 #define WGL_WGLEXT_PROTOTYPES
@@ -49,6 +50,14 @@ struct stw_extension_entry
 };
 
 #define STW_EXTENSION_ENTRY(P) { #P, (PROC) P }
+/*
+ * mesa_glinterop.h declares wglMesaGLInterop* and their PFNWGLMESAGLINTEROP*PROC
+ * typedefs without WINAPI (cdecl on x86). wglGetProcAddress returns generic PROC
+ * (stdcall on x86), which callers cast back to PFNWGLMESAGLINTEROP*PROC. Keep
+ * STW_EXTENSION_ENTRY strict for WINAPI WGL extensions and route only the three
+ * cdecl interop entries through uintptr_t for clang-cl -Werror=cast-calling-convention.
+ */
+#define STW_CDECL_EXTENSION_ENTRY(P) { #P, (PROC)(uintptr_t)(P) }
 
 static const struct stw_extension_entry stw_extension_entries[] = {
 
@@ -87,9 +96,9 @@ static const struct stw_extension_entry stw_extension_entries[] = {
    STW_EXTENSION_ENTRY( wglGetCurrentReadDCARB ),
 
    /* Unnamed */
-   STW_EXTENSION_ENTRY( wglMesaGLInteropQueryDeviceInfo ),
-   STW_EXTENSION_ENTRY( wglMesaGLInteropExportObject ),
-   STW_EXTENSION_ENTRY( wglMesaGLInteropFlushObjects ),
+   STW_CDECL_EXTENSION_ENTRY( wglMesaGLInteropQueryDeviceInfo ),
+   STW_CDECL_EXTENSION_ENTRY( wglMesaGLInteropExportObject ),
+   STW_CDECL_EXTENSION_ENTRY( wglMesaGLInteropFlushObjects ),
    { NULL, NULL }
 };
 

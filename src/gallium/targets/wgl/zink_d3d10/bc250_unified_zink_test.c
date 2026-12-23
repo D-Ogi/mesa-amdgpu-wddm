@@ -14,7 +14,9 @@
  *     initializes WGL once (stw_get_device() != NULL) and DrvGetProcAddress resolves WGL procs.
  *  6. FreeLibrary after lazy initialization cleans up without error.
  */
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
