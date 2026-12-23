@@ -1,6 +1,13 @@
-/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /*
- * Copyright © FIXME
+ * The bookkeeping fields of a buffer object come from the RADV winsys of Mesa,
+ * src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h, and that file carries this notice:
+ *
+ * Copyright © 2016 Red Hat.
+ * Copyright © 2016 Bas Nieuwenhuizen
+ *
+ * based on amdgpu winsys.
+ * Copyright © 2011 Marek Olšák <maraeo@gmail.com>
+ * Copyright © 2015 Advanced Micro Devices, Inc.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -21,6 +28,8 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 #ifndef RADV_WINSYS_BO_H
 #define RADV_WINSYS_BO_H

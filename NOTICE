@@ -19,3 +19,23 @@ changes of D-Ogi. That covers every release up to and including tester.39v10. Th
 that adds this file.
 
 Patches that another person sent to this fork and that Mesa already has keep their MIT terms.
+
+Additional permission of the licensor
+
+You may show this software in a video, a stream, a review or a benchmark, and you may earn money with that work. This
+permission covers the pictures of the running software and its name in such a work.
+
+A paid license is needed for the sale of devices or of system images with this software, for paid support of it, and
+for the use of it by a company for its own business. The section "Noncommercial Organizations" of the license keeps
+what it gives: a school, a university, a charity or a government institution uses this software free of charge for its
+own purpose, and this paragraph takes nothing of that away.
+
+Write to the GitHub profile of the author, https://github.com/D-Ogi, about a paid license.
+
+Name, logo and mascot
+
+The license covers the code of this project. It does not give a right to the name "Nagi", the name "amdgpu-wddm", the
+logo (docs/media/nagi-*) or the pictures of the mascot (docs/media/nagi-* and tools/win/amdgpu_wddm_control/art). An
+unchanged copy of the project may carry them. A changed version says who changed it, for example "Nagi, changed by
+<name>", and does not use the logo or the mascot as the mark of that version. SECURITY.md, "Use of the project name",
+has the rule for the name.

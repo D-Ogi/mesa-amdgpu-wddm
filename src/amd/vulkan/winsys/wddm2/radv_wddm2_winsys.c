@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 #include <stdlib.h>
 /*
@@ -28,6 +29,7 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 /* Windows headers conflict with Wayland and XLib headers */
 #undef VK_USE_PLATFORM_WAYLAND_KHR

@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /**************************************************************************
  *
  * Copyright 2012-2021 VMware, Inc.
@@ -26,6 +25,8 @@
  *
  *
  **************************************************************************/
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 
 #include "util/u_debug.h"

@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /*
  * Copyright © 2020 Valve Corporation
  *
@@ -25,6 +24,8 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 #include "radv_winsys_cs.h"
 #include "radv_wddm2_cs.h"

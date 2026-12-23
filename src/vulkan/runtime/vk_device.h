@@ -1,5 +1,3 @@
-/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
-
 #include "util/bc250_host_bootstrap.h"
 /*
  * Copyright © 2020 Intel Corporation
@@ -23,6 +21,8 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
+
 #ifndef VK_DEVICE_H
 #define VK_DEVICE_H
 

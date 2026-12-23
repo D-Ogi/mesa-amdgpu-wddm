@@ -1,7 +1,6 @@
 /*
  * Copyright © 2026 Valve Corporation
  *
- * SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0
  */
 
 /* Deliberately small CPU interpreter for the DGC prepare shader (the BC250
@@ -10,6 +9,8 @@
  * token stream, params upload). Unimplemented instructions, unmapped
  * addresses and excessive execution are hard test errors, never approximated.
  * The shader must have had its variables lowered to SSA. */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 #pragma once
 
 #include "nir.h"

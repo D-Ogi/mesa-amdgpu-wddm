@@ -1,3 +1,11 @@
+/*
+ * Copyright © 2016 Red Hat.
+ * Copyright © 2016 Bas Nieuwenhuizen
+ *
+ * The command stream chain of this file comes from the RADV winsys of Mesa,
+ * src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c, which carries the notice above.
+ */
+/* Copyright (c) 2026 D-Ogi */
 /* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 #ifndef RADV_WINSYS_CS_H

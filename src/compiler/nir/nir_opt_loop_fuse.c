@@ -1,7 +1,8 @@
 /*
  * Copyright © 2026 Intel Corporation
- * SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0
  */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 #include "nir.h"
 #include "nir_control_flow.h"

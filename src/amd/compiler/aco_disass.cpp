@@ -1,3 +1,8 @@
+// Copyright © 2018 Valve Corporation
+//
+// The disassembler call of this file comes from the ACO printer of Mesa,
+// src/amd/compiler/aco_print_asm.cpp, which carries the notice above.
+// Copyright (c) 2026 D-Ogi
 // SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0
 
 #include "llvm/ac_llvm_util.h"

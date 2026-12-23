@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /*
  * Copyright © Microsoft Corporation
  *
@@ -21,6 +20,8 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 #ifndef VK_DX_ADAPTER_INFO_H
 #define VK_DX_ADAPTER_INFO_H

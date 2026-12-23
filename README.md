@@ -117,6 +117,10 @@ A file that holds content of Mesa and changes of this fork keeps the notice of i
 A file that holds no content of this fork is unchanged.
 [NOTICE](NOTICE) and [REUSE.toml](REUSE.toml) hold the complete statement.
 
+Write to the GitHub profile of the author, https://github.com/D-Ogi, about a paid license.
+The project has no mail address.
+[NOTICE](NOTICE) also holds the permission for videos, streams, reviews and benchmarks, and the rule for the name, the logo and the mascot.
+
 If the Mesa project wants a change of this fork, ask D-Ogi: a part of it can be given to Mesa under MIT.
 
 Not affiliated with or endorsed by AMD, ASRock, Sony, or Microsoft.

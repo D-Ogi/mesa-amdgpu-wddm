@@ -1,6 +1,9 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 /*
  * Copyright © Microsoft Corporation
+ *
+ * The surface and present path of this file comes from the window system
+ * integration of Mesa, src/vulkan/wsi/wsi_common_win32.cpp, which carries
+ * "Copyright © 2015 Intel Corporation" and the same permission notice.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -21,6 +24,8 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0
 
 #include "vk_dxgi.h"
 

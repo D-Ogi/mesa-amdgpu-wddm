@@ -1,7 +1,8 @@
-/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0
  * Experimental BC250 TASK scheduling on the graphics queue.
  * No ACE queue, task rings, native TASK packets, or device-generation spoofing.
  */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 #include "radv_bc250.h"
 #include "radv_directmesh.h"

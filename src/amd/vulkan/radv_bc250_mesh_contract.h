@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 D-Ogi */
 /* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 #ifndef RADV_BC250_MESH_CONTRACT_H
 #define RADV_BC250_MESH_CONTRACT_H
