@@ -4682,7 +4682,7 @@ radv_bc250_prepare_direct_split(struct radv_device *device, struct radv_graphics
  * radv_descriptor_get_va (descriptor_buffers[] for sets bound by offset), and
  * the hybrid producer receives the graphics descriptor state, descriptor
  * buffer addresses and push descriptors included, as a whole-struct copy
- * (bc250_draw_task). The split argument/batch/merge helpers bind no
+ * (radv_bc250_draw_task_impl). The split argument/batch/merge helpers bind no
  * descriptors at all. */
 static VkPipelineCreateFlags2
 bc250_refused_create_flags(const struct radv_device *device)
@@ -6906,7 +6906,7 @@ bc250_emit_chunks(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipel
  * setup shader's sub-record k (zero for inactive chunks, which makes both the
  * dispatch and the count-0 mesh draw no-ops). */
 static void
-bc250_emit_indirect_chunk(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeline *pipeline,
+radv_bc250_emit_indirect_chunk(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeline *pipeline,
                           const struct bc250_constants *constants, uint64_t address, unsigned k, bool skip_suffix)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
@@ -6987,7 +6987,7 @@ bc250_emit_indirect_chunk(struct radv_cmd_buffer *cmd_buffer, struct radv_graphi
 /* Task payload scratch lives until command-buffer reset, but must not grow
  * the persistent general upload cache. Keep it on the existing transient list. */
 static bool
-bc250_alloc_scratch(struct radv_cmd_buffer *cmd_buffer, unsigned bytes,
+radv_bc250_alloc_scratch(struct radv_cmd_buffer *cmd_buffer, unsigned bytes,
                     uint64_t *address, void **mapped)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
@@ -7064,7 +7064,7 @@ bc250_alloc_scratch(struct radv_cmd_buffer *cmd_buffer, unsigned bytes,
 /* Small per-draw records a helper dispatch rewrites in every execution
  * (split indirect outputs, split batch lists). RADV_BC250_SCRATCH_REUSE=1:
  * from the command buffer's upload buffer (same heap and flags as
- * bc250_alloc_scratch's BOs, kept across resets, so no buffer object is
+ * radv_bc250_alloc_scratch's BOs, kept across resets, so no buffer object is
  * created per draw); each allocation is a distinct range that lives until the
  * command buffer is reset, exactly as a dedicated BO. Chain tracing keeps the
  * dedicated BOs (its output sampling looks them up on the upload list). */
@@ -7073,7 +7073,7 @@ bc250_alloc_records(struct radv_cmd_buffer *cmd_buffer, unsigned bytes, uint64_t
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    if (!device->bc250_env.scratch_reuse || radv_bc250_chain_enabled(device))
-      return bc250_alloc_scratch(cmd_buffer, bytes, address, mapped);
+      return radv_bc250_alloc_scratch(cmd_buffer, bytes, address, mapped);
    return radv_cmd_buffer_upload_alloc(cmd_buffer, bytes, 256, address, mapped);
 }
 
@@ -7131,7 +7131,7 @@ bc250_record_task_tail(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_
    const enum ac_barrier_flags saved_flush = cmd_buffer->state.flush_bits;
    cmd_buffer->cs = tail;
    for (unsigned k = 1; k < BC250_INDIRECT_CHUNKS && !vk_command_buffer_has_error(&cmd_buffer->vk); k++)
-      bc250_emit_indirect_chunk(cmd_buffer, pipeline, constants, address, k, true);
+      radv_bc250_emit_indirect_chunk(cmd_buffer, pipeline, constants, address, k, true);
    /* The tail returns past everything the inline path would still flush. */
    cmd_buffer->state.flush_bits |= saved_flush | AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
    radv_emit_cache_flush(cmd_buffer, false);
@@ -7382,7 +7382,7 @@ radv_bc250_task_witness_device_finish(struct radv_device *device)
 }
 
 static void
-bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint32_t z,
+radv_bc250_draw_task_impl(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint32_t z,
                 uint64_t indirect_va, uint64_t count_va, uint32_t draw_id, uint64_t *shared_address,
                 struct radv_cmd_stream **task_tail)
 {
@@ -7433,7 +7433,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
        * sequential producer/mesh sequences that share bounded scratch. */
       if (total > BC250_MAX_TASK_TOTAL) {
          radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
-                               "direct task draw over BC250_MAX_TASK_TOTAL workgroups");
+                               "direct task draw over max task workgroups");
          return;
       }
       if (total > BC250_TASK_CHUNK)
@@ -7459,7 +7459,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
                                      AC_BARRIER_SYNC_CS;
       if (cmd_buffer->bc250_ordered_arena_size < payload_bytes) {
          void *unused;
-         if (!bc250_alloc_scratch(cmd_buffer, payload_bytes, &cmd_buffer->bc250_ordered_arena, &unused))
+         if (!radv_bc250_alloc_scratch(cmd_buffer, payload_bytes, &cmd_buffer->bc250_ordered_arena, &unused))
             return;
          cmd_buffer->bc250_ordered_arena_size = payload_bytes;
       }
@@ -7474,7 +7474,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
    uint64_t address = shared_address ? *shared_address : 0;
    void *mapped = NULL;
    if (!address) {
-      if (!bc250_alloc_scratch(cmd_buffer, bytes, &address, &mapped))
+      if (!radv_bc250_alloc_scratch(cmd_buffer, bytes, &address, &mapped))
          return;
       memset(mapped, 0, bytes);
       memcpy((char *)mapped + app_offset, cmd_buffer->push_constants, BC250_APPLICATION_CONSTANT_BYTES);
@@ -7534,7 +7534,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
                                       AC_BARRIER_INV_SMEM | AC_BARRIER_INV_L2 | bc250_cp_read_barrier(cmd_buffer);
       struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
       const bool skip_suffix = device->bc250_env.skip_inactive_chunks;
-      bc250_emit_indirect_chunk(cmd_buffer, pipeline, &constants, address, 0, skip_suffix);
+      radv_bc250_emit_indirect_chunk(cmd_buffer, pipeline, &constants, address, 0, skip_suffix);
       if (vk_command_buffer_has_error(&cmd_buffer->vk))
          return;
       /* RADV_BC250_TASK_TAIL: one conditional IB2 call per record replaces the inline slots
@@ -7588,7 +7588,7 @@ bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint
          bc250_invalidate_after_task_tail(cmd_buffer);
       } else {
          for (unsigned k = 1; k < BC250_INDIRECT_CHUNKS; k++) {
-            bc250_emit_indirect_chunk(cmd_buffer, pipeline, &constants, address, k, skip_suffix);
+            radv_bc250_emit_indirect_chunk(cmd_buffer, pipeline, &constants, address, k, skip_suffix);
             if (vk_command_buffer_has_error(&cmd_buffer->vk))
                return;
          }
@@ -7669,13 +7669,13 @@ radv_bc250_draw_task_dgc(struct radv_cmd_buffer *cmd_buffer, uint64_t input,
                           uint64_t count, uint32_t draw_id, uint64_t *scratch)
 {
    struct radv_cmd_stream *tail = NULL;
-   bc250_draw_task(cmd_buffer, 0, 0, 0, input, count, draw_id, scratch, cmd_buffer->bc250_dgc_tail_va ? &tail : NULL);
+   radv_bc250_draw_task_impl(cmd_buffer, 0, 0, 0, input, count, draw_id, scratch, cmd_buffer->bc250_dgc_tail_va ? &tail : NULL);
 }
 
 void
 radv_bc250_draw_task(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint32_t y, uint32_t z)
 {
-   bc250_draw_task(cmd_buffer, x, y, z, 0, 0, 0, NULL, NULL);
+   radv_bc250_draw_task_impl(cmd_buffer, x, y, z, 0, 0, 0, NULL, NULL);
 }
 
 void
@@ -7692,7 +7692,7 @@ radv_bc250_draw_task_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_t addre
    uint64_t scratch_address = 0;
    struct radv_cmd_stream *task_tail = NULL;
    for (uint32_t i = 0; i < draw_count; i++) {
-      bc250_draw_task(cmd_buffer, 0, 0, 0, address + (uint64_t)i * stride, count_address, i, &scratch_address,
+      radv_bc250_draw_task_impl(cmd_buffer, 0, 0, 0, address + (uint64_t)i * stride, count_address, i, &scratch_address,
                       &task_tail);
       if (vk_command_buffer_has_error(&cmd_buffer->vk))
          return;
@@ -7743,7 +7743,7 @@ radv_bc250_draw_task_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_t addre
  * BC250_SPLIT_BATCH_CHUNKS chunks) opens a new batch at its own position.
  *
  * The list is CPU-written at record time into memory that stays mapped and
- * allocated until the command buffer is reset (bc250_alloc_scratch never
+ * allocated until the command buffer is reset (radv_bc250_alloc_scratch never
  * moves an allocation), so every entry, the chunk table and the final group
  * count are in memory before the command buffer can be submitted, and the
  * queue preamble invalidates the GPU caches at every submission. The
@@ -7868,7 +7868,7 @@ bc250_split_batch_eligible(struct radv_cmd_buffer *cmd_buffer)
  * emitting its setup dispatch at the current position) when none is open or
  * the draw does not fit the open one. */
 static bool
-bc250_split_batch_append(struct radv_cmd_buffer *cmd_buffer, const struct bc250_split_args *args)
+radv_bc250_split_batch_append(struct radv_cmd_buffer *cmd_buffer, const struct bc250_split_args *args)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const uint32_t chunks = DIV_ROUND_UP(args->records, 64); /* the per-draw dispatch's workgroups */
@@ -8099,8 +8099,8 @@ radv_bc250_draw_split_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_t inpu
    if (bc250_split_batch_eligible(cmd_buffer)) {
       /* RADV_BC250_SPLIT_BATCH_PREP: the batch's setup dispatch (emitted at
        * the first split draw of the render pass instance) writes this draw's
-       * records; see bc250_split_batch_append. */
-      if (!bc250_split_batch_append(cmd_buffer, &args))
+       * records; see radv_bc250_split_batch_append. */
+      if (!radv_bc250_split_batch_append(cmd_buffer, &args))
          return;
    } else {
       bc250_split_setup_dispatch(cmd_buffer, pipeline, &args);
@@ -8987,7 +8987,7 @@ bc250_idx_nop_fill(uint32_t *p, uint32_t n)
 /* Reserve the batch call at the current position: the commands recorded into the side stream until the batch
  * closes run here, before every draw recorded after this point. */
 static bool
-bc250_idx_batch_open(struct radv_cmd_buffer *cmd_buffer)
+radv_bc250_idx_batch_open(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    if (cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd_buffer->gang.cs ||
@@ -9132,7 +9132,7 @@ bc250_idx_batch_begin(struct radv_cmd_buffer *cmd_buffer, struct radv_cmd_stream
    if (cmd_buffer->bc250_idx_batch &&
        cmd_buffer->bc250_idx_batch->b->cdw + BC250_IDX_PASS_DW > cmd_buffer->bc250_idx_batch_capacity)
       radv_bc250_idx_batch_close(cmd_buffer, false);
-   if (!cmd_buffer->bc250_idx_batch && !bc250_idx_batch_open(cmd_buffer))
+   if (!cmd_buffer->bc250_idx_batch && !radv_bc250_idx_batch_open(cmd_buffer))
       return false;
    *main_cs = cmd_buffer->cs;
    *saved_flush = cmd_buffer->state.flush_bits;
@@ -9173,7 +9173,7 @@ bc250_idx_batch_add(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pip
  * there while replacing that setup and its wait. No command has been submitted.
  * Direct producers before or after the first setup retain their order. */
 static bool
-bc250_idx_setup_promote(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeline *pipeline)
+radv_bc250_idx_setup_promote(struct radv_cmd_buffer *cmd_buffer, struct radv_graphics_pipeline *pipeline)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *side = cmd_buffer->cs;
@@ -9445,7 +9445,7 @@ radv_bc250_draw_idx_indirect(struct radv_cmd_buffer *cmd_buffer, struct radv_gra
           * the measured overhead of scanning a one-entry list. */
          cmd_buffer->bc250_idx_setup_begin_dw = setup_begin_dw;
          bc250_idx_emit_compute(cmd_buffer, pipeline->bc250_idx_setup, &args, sizeof(args), &one, false);
-      } else if (n == 1 && !bc250_idx_setup_promote(cmd_buffer, pipeline)) {
+      } else if (n == 1 && !radv_bc250_idx_setup_promote(cmd_buffer, pipeline)) {
          bc250_idx_batch_end(cmd_buffer, main_cs, saved_flush);
          return true;
       }

@@ -17942,7 +17942,7 @@ radv_bc250_mesh_draw_direct(struct radv_cmd_buffer *cmd_buffer, uint32_t x, uint
       /* Native execution remains an explicit development opt-in. */
       if (!device->bc250_env.native_task_direct) {
          radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
-                               "native task direct draw without BC250_NATIVE_TASK_DIRECT");
+                               "native task direct draw is disabled");
          return;
       }
    }
@@ -18070,7 +18070,7 @@ radv_bc250_mesh_draw_indirect(struct radv_cmd_buffer *cmd_buffer, const VkDrawIn
        radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK)) {
       if (!device->bc250_env.native_task_indirect) {
          radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
-                               "native task indirect draw without BC250_NATIVE_TASK_INDIRECT");
+                               "native task indirect draw is disabled");
          return;
       }
    }
@@ -18189,7 +18189,7 @@ radv_bc250_mesh_draw_indirect_count(struct radv_cmd_buffer *cmd_buffer, const Vk
        radv_cmdbuf_has_stage(cmd_buffer, MESA_SHADER_TASK)) {
       if (!device->bc250_env.native_task_indirect) {
          radv_bc250_cmd_refuse(cmd_buffer, RADV_BC250_CMD_REFUSED,
-                               "native task indirect draw without BC250_NATIVE_TASK_INDIRECT");
+                               "native task indirect draw is disabled");
          return;
       }
    }
