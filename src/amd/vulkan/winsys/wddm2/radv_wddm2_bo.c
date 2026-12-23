@@ -747,9 +747,22 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
                    size > RADV_WDDM2_PRT_CONTROL_MASK - address))
       return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
 
+   /* Request explicit VA reservation when MapGpuVirtualAddress(.BaseAddress = 0) cannot be
+    * relied on to satisfy the caller's alignment:
+    * - Any 32-bit BO requesting > 4 KiB alignment (e.g. GFX11 ge_rings_bo at 2 MiB, where
+    *   SPI_ATTRIBUTE_RING_BASE truncates bits [15:0] and 4 KiB BOs share the 32-bit heap).
+    * - Any 64-bit BO with size >= alignment requesting > 64 KiB alignment (e.g. GFX11
+    *   SW_256KB_* vkAllocateMemory at 256 KiB, while keeping small < 256 KiB buffer
+    *   allocations on R1).
+    * 64-bit 64 KiB allocations (BC-250 vkAllocateMemory where max_alignment == 64 KiB) stay
+    * on the R1 fast path because bc250kmd honors BC2A.phys_alignment / info->Alignment up to
+    * 1 MiB and BC-250 keeps ordinary device memory out of R2 deferred holds.
+    * Replay-phase BOs (address != 0) already pass their exact BaseAddress; capture-phase
+    * RADEON_FLAG_REPLAYABLE BOs (address == 0) take aligned reservation here as well. */
    const bool need_aligned_va =
-      !address && !(flags & RADEON_FLAG_REPLAYABLE) &&
-      (alignment > 65536u || ((flags & RADEON_FLAG_32BIT) && alignment > 4096u));
+      !address &&
+      (((flags & RADEON_FLAG_32BIT) && alignment > 4096u) ||
+       (alignment > 65536u && size >= alignment));
    if (need_aligned_va && ((alignment & (alignment - 1u)) != 0 || size == 0))
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -897,8 +910,9 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
    if (need_aligned_va) {
       /* WDDM MapGpuVirtualAddress with BaseAddress == 0 allocates at 4 KiB granularity.
        * Reserve a 64 KiB-multiple range via ReserveGpuVirtualAddress (d3dukmdt.md:5208-5226)
-       * with (va_alignment - 64 KiB) headroom so the aligned interior address fits
-       * [aligned_va, aligned_va + phys_size) strictly within the reservation. */
+       * with full va_alignment headroom (matching d3d12/paging.h) so even a 4 KiB-aligned
+       * VirtualAddress return guarantees [aligned_va, aligned_va + phys_size) fits inside
+       * the reservation. */
       const uint64_t granularity = 65536ull;
       const uint64_t va_alignment = MAX2((uint64_t)alignment, granularity);
       if (!phys_size || (phys_size & 4095ull) != 0 || phys_size > UINT64_MAX - (granularity - 1ull)) {
@@ -907,13 +921,12 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
          goto error_va_alloc;
       }
       const uint64_t aligned_size = align64(phys_size, granularity);
-      const uint64_t extra = va_alignment - granularity;
-      if (aligned_size > UINT64_MAX - extra) {
+      if (aligned_size > UINT64_MAX - va_alignment) {
          status = STATUS_INVALID_PARAMETER;
          result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
          goto error_va_alloc;
       }
-      const uint64_t reserve_size = aligned_size + extra;
+      const uint64_t reserve_size = aligned_size + va_alignment;
       if (min >= max || reserve_size > max - min) {
          status = STATUS_NO_MEMORY;
          result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -933,10 +946,13 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
          result = radv_wddm2_allocation_error(ws, status);
          goto error_va_alloc;
       }
-      bo->reserved_va = reserve.VirtualAddress;
-      bo->reserved_size = reserve.Size;
+      if (reserve.VirtualAddress) {
+         bo->reserved_va = reserve.VirtualAddress;
+         bo->reserved_size = reserve.Size;
+      }
 
-      if (reserve.VirtualAddress < min || reserve.VirtualAddress > max ||
+      if (!reserve.VirtualAddress || reserve.Size < reserve_size ||
+          reserve.VirtualAddress < min || reserve.VirtualAddress > max ||
           reserve.Size > max - reserve.VirtualAddress ||
           reserve.VirtualAddress > UINT64_MAX - (va_alignment - 1ull)) {
          status = STATUS_INVALID_PARAMETER;
@@ -971,9 +987,14 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
       result = radv_wddm2_allocation_error(ws, status);
       goto error_va_alloc;
    }
-   bo->base.va = map.VirtualAddress;
-
    paging_fence_value = map.PagingFenceValue;
+   if (need_aligned_va && map.VirtualAddress != map_base) {
+      amdgpu_wddm_log("mapping moved from 0x%" PRIx64 " to 0x%" PRIx64 "\n", map_base, map.VirtualAddress);
+      status = STATUS_INVALID_PARAMETER;
+      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      goto error_va_alloc;
+   }
+   bo->base.va = map.VirtualAddress;
 
    if (all_resident) {
       /* BD-096: the memory overflow policy, never MustSucceed by default (radv_wddm2_mem_overflow.h).

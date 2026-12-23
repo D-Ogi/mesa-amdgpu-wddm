@@ -280,7 +280,7 @@ def print_packet_definitions():
     assert num_gfx_versions > 0
 
     for i in range(1, len(sys.argv)):
-        assert 'gfx' in sys.argv[i]
+        assert 'gfx' in os.path.basename(sys.argv[i])
 
     gfx_version_param = sys.argv[-1]
     gfx_versions = {}
