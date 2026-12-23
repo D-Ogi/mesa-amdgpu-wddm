@@ -1,6 +1,3 @@
-/* Copyright (c) 2026 D-Ogi */
-/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
-
 #include <stdlib.h>
 /*
  * Copyright © 2020 Valve Corporation
@@ -29,6 +26,7 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
  */
+/* Copyright (c) 2026 D-Ogi */
 /* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 /* Windows headers conflict with Wayland and XLib headers */
