@@ -647,6 +647,11 @@ struct radeon_winsys {
    /* True when this winsys is a hosted WDDM2 winsys speaking the BC250 KMD contract and able to
     * allocate WDDM2 HistoryBuffer memory and submit via BC250_HOST_SubmitCommandEx (BD-506). */
    bool supports_wddm2_history_buffer;
+
+   /* True when the winsys cannot create paired ACE gang queues for GFX+COMPUTE gang submission
+    * (e.g. single-IP BC2S WDDM2 submits before WDDM HwQueues). Prevents GFX11 Task+Mesh from
+    * advertising gang submit and failing with VK_ERROR_DEVICE_LOST on first draw. */
+   bool no_gang_submit;
 };
 
 static inline uint64_t
