@@ -2,6 +2,7 @@
 #
 # Copyright 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
+# Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE.
 
 """
 The last parameter determines which files is generated.
@@ -31,7 +32,7 @@ If the last parameter is 'print_h' or 'print_c':
         print_h OR print_c
 """
 
-import sys, json, re
+import os, sys, json, re
 
 # The printer doesn't print certain variable-length packets, register-setting packets, and packets
 # requiring custom printing code.
@@ -280,7 +281,7 @@ def print_packet_definitions():
     assert num_gfx_versions > 0
 
     for i in range(1, len(sys.argv)):
-        assert 'gfx' in sys.argv[i]
+        assert 'gfx' in os.path.basename(sys.argv[i])
 
     gfx_version_param = sys.argv[-1]
     gfx_versions = {}
@@ -290,9 +291,9 @@ def print_packet_definitions():
         packet_filename = sys.argv[1 + i * 2]
         opcode_filename = sys.argv[1 + i * 2 + 1]
 
-        assert (gfx_version_param in packet_filename) == (gfx_version_param in opcode_filename)
+        assert (gfx_version_param in os.path.basename(packet_filename)) == (gfx_version_param in os.path.basename(opcode_filename))
 
-        file_gfx_version = 'gfx' + re_gfx_number.search(packet_filename).group(1)
+        file_gfx_version = 'gfx' + re_gfx_number.search(os.path.basename(packet_filename)).group(1)
 
         # Load the packet file
         engines = json.load(open(packet_filename, 'r', encoding='utf-8'))['pm4_packets']
@@ -659,7 +660,7 @@ def get_packet_dict(engines, packet_name):
 
 
 def print_packet_parser(is_header):
-    gfx_version = 'gfx' + re_gfx_number.search(sys.argv[1]).group(1)
+    gfx_version = 'gfx' + re_gfx_number.search(os.path.basename(sys.argv[1])).group(1)
 
     # Load the packet file
     engines = json.load(open(sys.argv[1], 'r', encoding='utf-8'))['pm4_packets']
