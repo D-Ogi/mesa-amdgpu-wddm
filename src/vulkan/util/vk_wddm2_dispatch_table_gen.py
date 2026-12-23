@@ -136,6 +136,11 @@ struct vk_wddm2_dispatch_table {
 struct vk_wddm2_dispatch_table *
 vk_wddm2_dispatch_table_get(void);
 
+/* One-shot loader used by vk_wddm2_dispatch_table_get() and host tests.
+ * Retains the opened system library handles so returned function pointers stay valid. */
+void
+vk_wddm2_dispatch_table_load(struct vk_wddm2_dispatch_table *dst);
+
 #define WDDM2_DISPATCH(FUNC) vk_wddm2_dispatch_table_get()->FUNC
 
 void
@@ -159,10 +164,12 @@ TEMPLATE_C = Template(COPYRIGHT + """\
 #include "util/u_call_once.h"
 #include "util/u_dl.h"
 
+#include <stdbool.h>
 #include "string.h"
 
  #ifdef _WIN32
  #define DXCORE_LIBNAME "gdi32"
+ #define WIN32U_LIBNAME "win32u"
  #else
  #define DXCORE_LIBNAME "dxcore"
  #endif
@@ -212,27 +219,54 @@ timed_${e[0]}(${arg(e)})
 % endfor
  #endif
 
-static void
-initialize_dispatch_table(void)
+void
+vk_wddm2_dispatch_table_load(struct vk_wddm2_dispatch_table *dst)
 {
+   if (!dst)
+      return;
+
    struct util_dl_library *dxcore = util_dl_open(UTIL_DL_PREFIX DXCORE_LIBNAME UTIL_DL_EXT);
    if (!dxcore)
       amdgpu_wddm_log("Failed to load DXCore\\n");
  #ifdef _WIN32
-   const bool timed = vk_wddm2_call_timing_enabled();
+   struct util_dl_library *win32u = NULL;
+   bool win32u_tried = false;
  #endif
 
    % for e in entrypoints:
-   table.${e[0]} = dxcore ? (PFND3DKMT_${e[0].upper()})util_dl_get_proc_address(dxcore, "D3DKMT${e[0]}") : NULL;
-   if (table.${e[0]} == NULL)
-      table.${e[0]} = ${e[0]}_not_supported;
+   dst->${e[0]} = dxcore ? (PFND3DKMT_${e[0].upper()})util_dl_get_proc_address(dxcore, "D3DKMT${e[0]}") : NULL;
+   % if e[0] in win32u_fallback:
  #ifdef _WIN32
+   if (dst->${e[0]} == NULL) {
+      if (!win32u_tried) {
+         win32u_tried = true;
+         win32u = util_dl_open(UTIL_DL_PREFIX WIN32U_LIBNAME UTIL_DL_EXT);
+         if (!win32u)
+            amdgpu_wddm_log("Failed to load win32u\\n");
+      }
+      if (win32u)
+         dst->${e[0]} = (PFND3DKMT_${e[0].upper()})util_dl_get_proc_address(win32u, "NtGdiDdDDI${e[0]}");
+   }
+ #endif
+   % endif
+   if (dst->${e[0]} == NULL)
+      dst->${e[0]} = ${e[0]}_not_supported;
+   % endfor
+}
+
+static void
+initialize_dispatch_table(void)
+{
+   vk_wddm2_dispatch_table_load(&table);
+ #ifdef _WIN32
+   const bool timed = vk_wddm2_call_timing_enabled();
+   % for e in entrypoints:
    if (timed) {
       real_${e[0]} = table.${e[0]};
       table.${e[0]} = timed_${e[0]};
    }
- #endif
    % endfor
+ #endif
 }
 
 struct vk_wddm2_dispatch_table *
@@ -275,6 +309,7 @@ def main():
       ('OpenAdapterFromLuid', 'D3DKMT_OPENADAPTERFROMLUID *arg', 'adapter'),
       ('EnumAdapters2', None, 'adapter'),
       ('CloseAdapter', None, 'adapter'),
+      ('Escape', None, 'query'),
       ('CreateDevice', 'D3DKMT_CREATEDEVICE *arg', 'adapter'),
       ('DestroyDevice', None, 'adapter'),
       ('GetDeviceState', 'D3DKMT_GETDEVICESTATE *arg', 'query'),
@@ -312,6 +347,14 @@ def main():
       ('SignalSynchronizationObjectFromGpu2', None, 'sync'),
     ]
 
+    # Restrict win32u.dll NtGdiDdDDI* fallback strictly to entrypoints verified on WinPE.
+    win32u_fallback = frozenset({
+        'EnumAdapters2',
+        'CloseAdapter',
+        'QueryAdapterInfo',
+        'Escape',
+    })
+
     # For outputting entrypoints.h we generate a anv_EntryPoint() prototype
     # per entry point.
     try:
@@ -322,6 +365,7 @@ def main():
         if args.out_c:
             with open(args.out_c, 'w', encoding='utf-8') as f:
                 f.write(TEMPLATE_C.render(entrypoints=entrypoints,
+                                          win32u_fallback=win32u_fallback,
                                           filename=os.path.basename(__file__)))
     except Exception:
         # In the event there's an error, this imports some helpers from mako
