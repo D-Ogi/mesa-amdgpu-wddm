@@ -221,8 +221,8 @@ else
   files_mesa_util += files('cache_ops_null.c')
 endif
 
-# amdgpu-wddm: the streams behind amdgpu_wddm_stdio.h, which meson.build forces into every file of an MSVC build.
-if host_machine.system() == 'windows' and cc.get_argument_syntax() == 'msvc'
+# amdgpu-wddm: the streams behind amdgpu_wddm_stdio.h, which meson.build forces into non-llvmpipe MSVC builds.
+if host_machine.system() == 'windows' and cc.get_argument_syntax() == 'msvc' and not with_gallium_llvmpipe
   files_mesa_util += files('u_amdgpu_wddm_stdio.c', 'amdgpu_wddm_stdio.h')
 endif
 

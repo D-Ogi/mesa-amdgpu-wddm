@@ -2777,8 +2777,9 @@ else
 endif
 
 # amdgpu-wddm: a driver DLL built here prints nothing on the application's stdio unless AMDGPU_WDDM_LOG asks
-# (src/util/amdgpu_wddm_stdio.h).
-if host_machine.system() == 'windows' and cc.get_argument_syntax() == 'msvc'
+# (src/util/amdgpu_wddm_stdio.h). Skip for llvmpipe-umd (with_gallium_llvmpipe): it links static LLVM
+# (LLVMTransformUtils.lib contains C libcall name "stderr") and does not read AMDGPU_WDDM_LOG.
+if host_machine.system() == 'windows' and cc.get_argument_syntax() == 'msvc' and not with_gallium_llvmpipe
   add_project_arguments('/FI' + (meson.project_source_root() / 'src' / 'util' / 'amdgpu_wddm_stdio.h'),
                         language : ['c', 'cpp'])
 endif

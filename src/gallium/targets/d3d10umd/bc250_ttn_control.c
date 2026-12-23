@@ -23,7 +23,12 @@ int main(void) {
   snprintf(text,sizeof text,"FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[1], 2D, FLOAT\nIMM[0] FLT32 {0.25,0.25,0.0,0.0}\nIMM[1] UINT32 {0,0,0,0}\n%s OUT[0], %s\nEND\n",ops[i],args[i]);
   if(!tgsi_text_translate(text,tokens,512)){printf("parse fail %s\n",ops[i]);failed++;continue;}
   nir_shader_compiler_options options={0};
-  nir_shader *s=tgsi_to_nir_noscreen(tokens,&options);
+  struct pipe_screen screen={
+   .caps={.nir_samplers_as_deref=true},
+   .shader_caps={[MESA_SHADER_FRAGMENT]={.integers=true}},
+   .nir_options={[MESA_SHADER_FRAGMENT]=&options},
+  };
+  nir_shader *s=tgsi_to_nir(tokens,&screen,false);
   nir_validate_shader(s,"BC250 separate bindings control");
   unsigned texcount=0;bool okay=true;
   nir_foreach_function_impl(impl,s) nir_foreach_block(block,impl) nir_foreach_instr(ins,block) {
