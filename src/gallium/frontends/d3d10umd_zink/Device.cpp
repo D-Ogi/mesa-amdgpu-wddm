@@ -242,7 +242,15 @@ static HRESULT Bc250HostOperation(Bc250HostProbeState *s, uint32_t op, void *arg
    }
    case BC250_HOST_DestroyAllocation2: {
       auto *a=(D3DKMT_DESTROYALLOCATION2 *)argument;
-      if (a->hResource || a->Flags.Value) return E_NOTIMPL;
+      // RADV sets one flag here: AssumeNotInUse, for a buffer whose last work is proved done (radv_wddm2_bo.c).
+      // Deallocate2 carries it. Without the flag the release can wait for the work that is queued at that moment.
+      D3DDDICB_DESTROYALLOCATION2FLAGS idle = {}; idle.AssumeNotInUse=1;
+      if (a->hResource || (a->Flags.Value & ~idle.Value)) return E_NOTIMPL;
+      if (a->Flags.AssumeNotInUse) {
+         D3DDDICB_DEALLOCATE2 b = {};
+         b.NumAllocations=a->AllocationCount; b.HandleList=a->phAllocationList; b.Flags=idle;
+         return HOST_CALL(Deallocate2, &b);
+      }
       D3DDDICB_DEALLOCATE b = {};
       b.NumAllocations=a->AllocationCount; b.HandleList=a->phAllocationList;
       return HOST_CALL(Deallocate, &b);
@@ -323,6 +331,16 @@ static HRESULT Bc250HostOperation(Bc250HostProbeState *s, uint32_t op, void *arg
    }
    case BC250_HOST_SignalSynchronizationObjectFromCpu: {
       auto *a=(D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU *)argument;
+      // D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU has no Flags field, so AllowFenceRewind cannot be forwarded.
+      // Vulkan allows a host signal below pending GPU signals (VUID-VkSemaphoreSignalInfo-value-03259), which is
+      // the rewind case the flag requests; report the drop once so a runtime or kernel refusal is visible in logs.
+      D3DDDICB_SIGNALFLAGS rewind = {}; rewind.AllowFenceRewind=1;
+      if (a->Flags.Value & ~rewind.Value) return E_NOTIMPL;
+      if (a->Flags.AllowFenceRewind) {
+         static LONG cpuRewindDropped;
+         if (InterlockedIncrement(&cpuRewindDropped) == 1)
+            BC250_REPORT(false, "BC250 CPU signal drops AllowFenceRewind: the runtime callback has no flags\n");
+      }
       D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU b = {};
       b.ObjectCount=a->ObjectCount; b.ObjectHandleArray=a->ObjectHandleArray; b.FenceValueArray=a->FenceValueArray;
       return HOST_CALL(SignalSynchronizationObjectFromCpu, &b);
@@ -337,7 +355,10 @@ static HRESULT Bc250HostOperation(Bc250HostProbeState *s, uint32_t op, void *arg
    }
    case BC250_HOST_SignalSynchronizationObjectFromGpu2: {
       auto *a=(D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *)argument;
-      if (a->BroadcastContextCount > D3DDDI_MAX_BROADCAST_CONTEXT || a->Flags.Value) return E_NOTIMPL;
+      // RADV sets AllowFenceRewind on the signals of a submission (radv_wddm2_cs.c): a timeline can get a smaller
+      // value behind a larger one that is queued already. RADV loses the device when a signal is refused.
+      D3DDDICB_SIGNALFLAGS rewind = {}; rewind.AllowFenceRewind=1;
+      if (a->BroadcastContextCount > D3DDDI_MAX_BROADCAST_CONTEXT || (a->Flags.Value & ~rewind.Value)) return E_NOTIMPL;
       HANDLE contexts[D3DDDI_MAX_BROADCAST_CONTEXT] = {};
       for (UINT i=0;i<a->BroadcastContextCount;++i) {
          contexts[i]=Bc250HostContext(s,a->BroadcastContextArray[i]); if (!contexts[i]) return E_INVALIDARG;
@@ -345,7 +366,7 @@ static HRESULT Bc250HostOperation(Bc250HostProbeState *s, uint32_t op, void *arg
       D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 b = {};
       b.ObjectCount=a->ObjectCount; b.ObjectHandleArray=a->ObjectHandleArray;
       b.BroadcastContextCount=a->BroadcastContextCount; b.BroadcastContextArray=contexts;
-      b.MonitoredFenceValueArray=a->MonitoredFenceValueArray;
+      b.MonitoredFenceValueArray=a->MonitoredFenceValueArray; b.Flags=a->Flags;
       return HOST_CALL(SignalSynchronizationObjectFromGpu2, &b);
    }
    case BC250_HOST_SubmitCommand: {

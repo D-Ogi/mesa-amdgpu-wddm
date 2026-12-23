@@ -90,6 +90,13 @@ if with_unified_zink_wgl_d3d10
     link_with: zink_d3d10_test_link_with,
     dependencies: zink_d3d10_test_deps)
 
+  # The test has its own screen constructor (the target's d3d10_gdi.c makes a Zink screen), so it links no Zink.
+  executable('bc250_host_calls_test',
+    ['zink_d3d10/bc250_host_calls_test.cpp'],
+    include_directories: zink_d3d10_test_includes,
+    link_with: zink_d3d10_test_link_with,
+    dependencies: zink_d3d10_test_deps)
+
   bc250_unified_zink_test = executable('bc250_unified_zink_test',
     ['zink_d3d10/bc250_unified_zink_test.c'],
     dependencies: [cc.find_library('user32'), idep_mesautil])

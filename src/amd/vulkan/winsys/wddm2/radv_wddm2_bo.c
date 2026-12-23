@@ -1884,7 +1884,7 @@ radv_wddm2_bo_destroy_now_status(struct radv_wddm2_winsys *ws, struct radv_wddm2
       };
       status = BC250_WDDM_CALL(&ws->host, DestroyAllocation2, &destroy);
       if (!NT_SUCCESS(status) && bo->assume_not_in_use) {
-         /* A host that takes flags 0 only (the dispatch of the D3D12 and D3D11 shells) refuses the flag.
+         /* A host whose D3DDDI_DEVICECALLBACKS has no pfnDeallocate2Cb reports STATUS_NOT_SUPPORTED.
           * The destroy then goes with flags 0, which the OS defers behind the work queued now and which
           * can wait for that work (BD-200); the hold has already kept it out of the submit that replaced
           * the BO. */
