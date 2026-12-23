@@ -4,6 +4,7 @@
  */
 
 #include <stdlib.h>
+int bc250_upstream_main(int argc, char **argv);
 #define main bc250_upstream_main
 #include "../../drivers/llvmpipe/lp_test_main.c"
 #undef main
