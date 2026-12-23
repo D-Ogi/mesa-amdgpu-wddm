@@ -41,3 +41,23 @@ if with_tests
     suite : ['d3d10'],
   )
 endif
+
+executable('bc250_ttn_control', 'bc250_ttn_control.c',
+ include_directories: [inc_include, inc_src, inc_gallium, inc_gallium_aux],
+ link_with: [libgallium],
+ dependencies: [dep_ws2_32, idep_nir, driver_swrast, idep_mesautil])
+
+executable('bc250_lp_test_arit',
+ ['../../drivers/llvmpipe/lp_test_arit.c', 'bc250_lp_test_main.c', sha1_h],
+ c_args: [c_msvc_compat_args],
+ dependencies: [dep_llvm, dep_dl, dep_clock, idep_mesautil],
+ include_directories: [inc_gallium, inc_gallium_aux, inc_include, inc_src],
+ link_with: [libllvmpipe, libgallium])
+
+executable('bc250_surface_format_test',
+ ['bc250_surface_format_test.cpp', 'd3d10_gdi.c'],
+ include_directories: [
+   inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_d3d10umd, inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers, inc_winddk
+ ],
+ link_with: [libd3d10umd, libgallium, libwsgdi],
+ dependencies: [dep_ws2_32, idep_nir, driver_swrast, idep_mesautil])

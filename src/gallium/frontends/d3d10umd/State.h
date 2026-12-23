@@ -34,6 +34,7 @@
 #include "DriverIncludes.h"
 #include "util/u_hash_table.h"
 #include "cso_cache/cso_context.h"
+#include "SurfaceOpen.h"
 
 #define SUPPORT_MSAA 0
 #define SUPPORT_D3D10_1 0
@@ -59,13 +60,51 @@ struct Shader
    struct pipe_shader_state state;
    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
    bool output_resolved;
+   // Shader resource view slots the TGSI may read, as SAMPLER_VIEW or (old texture ops) SAMPLER
+   // declarations (bit i: slot i < 32; slots from 32 up to viewsMax count as declared), filled on
+   // first use by Bc250ShadowPrepareDraw.
+   bool viewsScanned;
+   uint32_t viewsDeclared;
+   int viewsMax;
 };
 
 struct Query;
 struct ElementLayout;
 
+struct RenderTargetView;
+struct ShaderResourceView;
+struct Resource;
+
+// Opened surfaces whose CPU mapping is write-combined or uncached get a cached
+// shadow texture that llvmpipe samples instead (DxgiFns.cpp, Bc250Shadow*).
+#define BC250_MAX_SHADOWS 16
+#define BC250_MAX_SHADOW_BYTES (128ull << 20)
+
+// What a 4-byte shadow is charged against that budget: at least its backing,
+// which llvmpipe rounds to its 4-pixel raster block in both directions and,
+// per row, to a cache line (at most 128 bytes), then pages.
+static inline UINT64
+Bc250ShadowCharge(UINT width, UINT height)
+{
+   const UINT64 row = ((UINT64)((width + 3u) & ~3u) * 4 + 127) & ~127ull;
+   return (row * ((height + 3u) & ~3u) + 4095) & ~4095ull;
+}
+
+class Bc250CompileDispatch;
+
 struct Device
 {
+   Bc250CompileDispatch *compile_dispatch;
+   UINT64 profileDrawTicks, profileDrawMax, profileDrawCalls, profileLastPresent;
+   UINT profilePresents;
+   UINT64 profileShadowTicks, profileShadowBytes, profileShadowRefreshes;
+   Resource *shadowed[BC250_MAX_SHADOWS];
+   UINT shadowedCount;
+   UINT64 shadowBytes;
+   Resource *shadowSlots[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
+   Shader *shadowShaders[MESA_SHADER_STAGES];   // bound VS/GS/PS, for their declared views
+   RenderTargetView *renderTargetViews;
+   ShaderResourceView *shaderResourceViews;
    struct pipe_context *pipe;
 
    struct cso_context *cso;
@@ -95,6 +134,8 @@ struct Device
 
    HANDLE hDevice;
    HANDLE hContext;
+   D3DKMT_HANDLE pagingQueue;
+   volatile UINT64 *pagingFence;
 
    D3DDDI_DEVICECALLBACKS KTCallbacks;
    D3D10DDI_CORELAYER_DEVICECALLBACKS UMCallbacks;
@@ -142,27 +183,74 @@ CastPipeDevice(DXGI_DDI_HDEVICE hDevice)
 }
 
 
+// The runtime removes the device for most error codes of a void DDI function,
+// so the retained line names the function and line that set it (BD-292).
 static inline void
-SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
+Bc250SetErrorAt(D3D10DDI_HDEVICE hDevice, HRESULT hr, const char *function, unsigned line)
 {
    if (FAILED(hr)) {
+      DebugPrintf("BC250 SetError %08lx %s:%u\n", hr, function, line);
       Device *pDevice = CastDevice(hDevice);
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
+}
+#define SetError(hDevice, hr) Bc250SetErrorAt((hDevice), (hr), __func__, __LINE__)
+
+// A failed step of a surface helper whose HRESULT a caller passes on: the
+// retained line names the step before the caller reports the code (BD-292).
+static inline HRESULT
+Bc250Fail(const char *step, HRESULT hr)
+{
+   DebugPrintf("BC250 Fail %s %08lx\n", step, hr);
+   return hr;
 }
 
 
 struct Resource
 {
+   HANDLE hRTResource;
+   D3DKMT_HANDLE allocation;
+   UINT64 gpuVa, gpuBytes;
+   UINT surfacePitch;
+   UINT64 surfaceBytes;
+   BOOL presentReady;
+   void *cpuMapping;
+   // Bc250EnsureSurface steps kept across a failed call: MakeResident done,
+   // and the paging fence value the map and MakeResident complete at.
+   BOOL surfaceResident;
+   UINT64 surfaceFence;
+   // The Bc250SurfaceStep of the last failure of Bc250EnsureSurface, and
+   // whether OpenResource kept this opened resource with no content because
+   // Lock2 refused its allocation (SurfaceOpen.h, BD-296).
+   UINT failedStep;
+   BOOL noContent;
+   // TRUE only while OpenResource runs Bc250EnsureSurface for this resource:
+   // a refused Lock2 is then logged by OpenResource, under its budget
+   // (Bc250SurfaceFailLogged, SurfaceOpen.h).
+   BOOL opening;
+   BOOL primary, shared;
+   UINT vidpn;
    DXGI_FORMAT Format;
    UINT MipLevels;
    UINT NumSubResources;
    bool buffer;
    struct pipe_resource *resource;
+   // Cached copy of an opened write-combined surface, its bytes charged to
+   // the device's shadow budget, and how many bound shader resource slots
+   // sample it.
+   struct pipe_resource *shadow;
+   UINT64 shadowBytes;
+   UINT shadowBindings;
    struct pipe_transfer **transfers;
    struct pipe_stream_output_target *so_target;
 };
 
+
+HRESULT Bc250EnsureSurface(Device *device, Resource *resource);
+void Bc250ShadowCreate(Device *device, Resource *resource);
+void Bc250ShadowRelease(Device *device, Resource *resource);
+void Bc250ShadowBind(Device *device, UINT stage, UINT slot, ShaderResourceView *view);
+bool Bc250ShadowPrepareDraw(Device *device);
 
 static inline Resource *
 CastResource(D3D10DDI_HRESOURCE hResource)
@@ -207,6 +295,7 @@ CastPipeBuffer(D3D10DDI_HRESOURCE hResource)
 
 struct RenderTargetView
 {
+   RenderTargetView *next;
    struct pipe_surface surface;
    D3D10DDI_HRTRENDERTARGETVIEW hRTRenderTargetView;
 };
@@ -362,7 +451,9 @@ CastPipeSamplerState(D3D10DDI_HSAMPLER hSampler)
 
 struct ShaderResourceView
 {
+   ShaderResourceView *next;
    struct pipe_sampler_view *handle;
+   Resource *shadowOf;   // the opened resource whose shadow this view samples
 };
 
 

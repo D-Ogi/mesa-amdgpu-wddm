@@ -75,8 +75,10 @@ CreateEmptyShader(Device *pDevice,
    ureg_END(ureg);
 
    tokens = ureg_get_tokens(ureg, &nr_tokens);
-   if (!tokens)
+   if (!tokens) {
+      ureg_destroy(ureg);
       return NULL;
+   }
 
    ureg_destroy(ureg);
 
@@ -99,8 +101,6 @@ CreateEmptyShader(Device *pDevice,
       handle = NULL;
       assert(0);
    }
-   assert(handle);
-
    ureg_free_tokens(tokens);
 
    return handle;
@@ -237,6 +237,8 @@ SetShaderResources(mesa_shader_stage shader_type,                  // IN
             CastPipeShaderResourceView(phShaderResourceViews[i]);
       if (Offset + i < PIPE_MAX_SHADER_SAMPLER_VIEWS) {
          sampler_views[Offset + i] = sampler_view;
+         Bc250ShadowBind(pDevice, shader_type, Offset + i,
+                         CastShaderResourceView(phShaderResourceViews[i]));
       } else {
          if (sampler_view) {
             LOG_UNSUPPORTED(true);
@@ -296,6 +298,10 @@ DestroyShader(D3D10DDI_HDEVICE hDevice,   // IN
 
    struct pipe_context *pipe = CastPipeContext(hDevice);
    Shader *pShader = CastShader(hShader);
+   Device *pDevice = CastDevice(hDevice);
+
+   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; ++stage)
+      if (pDevice->shadowShaders[stage] == pShader) pDevice->shadowShaders[stage] = NULL;
 
    if (pShader->handle) {
       switch (pShader->type) {
@@ -544,6 +550,7 @@ CreateVertexShader(D3D10DDI_HDEVICE hDevice,                                  //
    Shader *pShader = CastShader(hShader);
 
    pShader->type = MESA_SHADER_VERTEX;
+   pShader->viewsScanned = false;
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
@@ -577,6 +584,7 @@ VsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    void *state = CastPipeShader(hShader);
 
    pDevice->bound_vs = pShader;
+   pDevice->shadowShaders[MESA_SHADER_VERTEX] = pShader;
    if (!state) {
       state = pDevice->empty_vs;
    }
@@ -680,6 +688,7 @@ CreateGeometryShader(D3D10DDI_HDEVICE hDevice,                                //
    Shader *pShader = CastShader(hShader);
 
    pShader->type = MESA_SHADER_GEOMETRY;
+   pShader->viewsScanned = false;
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
@@ -713,6 +722,7 @@ GsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
 
    assert(pipe->bind_gs_state);
 
+   pDevice->shadowShaders[MESA_SHADER_GEOMETRY] = pShader;
    if (pShader && !pShader->state.tokens) {
       pDevice->bound_empty_gs = pShader;
    } else {
@@ -844,6 +854,7 @@ CreateGeometryShaderWithStreamOutput(
    bool all_slot_zero = true;
 
    pShader->type = MESA_SHADER_GEOMETRY;
+   pShader->viewsScanned = false;
 
    memset(&pShader->state, 0, sizeof pShader->state);
    if (pData->pShaderCode) {
@@ -996,6 +1007,7 @@ CreatePixelShader(D3D10DDI_HDEVICE hDevice,                                // IN
    Shader *pShader = CastShader(hShader);
 
    pShader->type = MESA_SHADER_FRAGMENT;
+   pShader->viewsScanned = false;
    pShader->output_resolved = true;
 
    memset(&pShader->state, 0, sizeof pShader->state);
@@ -1028,6 +1040,7 @@ PsSetShader(D3D10DDI_HDEVICE hDevice,  // IN
    struct pipe_context *pipe = pDevice->pipe;
    void *state = CastPipeShader(hShader);
 
+   pDevice->shadowShaders[MESA_SHADER_FRAGMENT] = CastShader(hShader);
    if (!state) {
       state = pDevice->empty_fs;
    }
@@ -1175,6 +1188,19 @@ CalcPrivateShaderResourceViewSize1(
 
 
 /*
+ * A view of an opened write-combined surface samples its cached shadow
+ * (DxgiFns.cpp); every other view samples the resource itself.
+ */
+static struct pipe_resource *
+SampledResource(D3D10DDI_HRESOURCE hResource, ShaderResourceView *pSRView)
+{
+   Resource *owner = CastResource(hResource);
+   pSRView->shadowOf = owner && owner->shadow ? owner : NULL;
+   return pSRView->shadowOf ? owner->shadow : owner ? owner->resource : NULL;
+}
+
+
+/*
  * ----------------------------------------------------------------------
  *
  * CreateShaderResourceView --
@@ -1201,7 +1227,7 @@ CreateShaderResourceView(
 
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
-   resource = CastPipeResource(pCreateSRView->hDrvResource);
+   resource = SampledResource(pCreateSRView->hDrvResource, pSRView);
    format = FormatTranslate(pCreateSRView->Format, false);
 
    u_sampler_view_default_template(&desc,
@@ -1251,6 +1277,9 @@ CreateShaderResourceView(
    }
 
    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
+   Device *device = CastDevice(hDevice);
+   pSRView->next = device->shaderResourceViews;
+   device->shaderResourceViews = pSRView;
 }
 
 
@@ -1281,7 +1310,7 @@ CreateShaderResourceView1(
 
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
-   resource = CastPipeResource(pCreateSRView->hDrvResource);
+   resource = SampledResource(pCreateSRView->hDrvResource, pSRView);
    format = FormatTranslate(pCreateSRView->Format, false);
 
    u_sampler_view_default_template(&desc,
@@ -1333,6 +1362,9 @@ CreateShaderResourceView1(
    }
 
    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
+   Device *device = CastDevice(hDevice);
+   pSRView->next = device->shaderResourceViews;
+   device->shaderResourceViews = pSRView;
 }
 
 
@@ -1360,6 +1392,9 @@ DestroyShaderResourceView(D3D10DDI_HDEVICE hDevice,                           //
    Device *pDevice = CastDevice(hDevice);
    struct pipe_context *pipe = pDevice->pipe;
 
+   ShaderResourceView **link = &pDevice->shaderResourceViews;
+   while (*link && *link != pSRView) link = &(*link)->next;
+   if (*link) *link = pSRView->next;
    pipe->sampler_view_release(pipe, pSRView->handle);
    pSRView->handle = NULL;
 }

@@ -40,6 +40,16 @@
 #include "util/u_draw.h"
 #include "util/u_memory.h"
 
+// Diagnostic wall-clock accounting around native draw entry points.
+struct Bc250DrawTimer {
+   Device *device; LARGE_INTEGER start;
+   Bc250DrawTimer(Device *d):device(d){QueryPerformanceCounter(&start);}
+   ~Bc250DrawTimer(){LARGE_INTEGER end;QueryPerformanceCounter(&end);
+      UINT64 ticks=end.QuadPart-start.QuadPart;
+      device->profileDrawTicks+=ticks;device->profileDrawCalls++;
+      if(ticks>device->profileDrawMax)device->profileDrawMax=ticks;}
+};
+
 static unsigned
 ClampedUAdd(unsigned a,
             unsigned b)
@@ -76,7 +86,7 @@ update_velems(Device *pDevice)
  * state are incorrect and we need to remap them back to the correct
  * state.
  */
-static void
+static bool
 ResolveState(Device *pDevice)
 {
    if (pDevice->bound_empty_gs && pDevice->bound_vs &&
@@ -108,6 +118,9 @@ ResolveState(Device *pDevice)
       cso_set_vertex_buffers(pDevice->cso, PIPE_MAX_ATTRIBS, pDevice->vertex_buffers);
       pDevice->vbuffers_changed = false;
    }
+
+   // False: a shadow copy failed and the draw must not run.
+   return Bc250ShadowPrepareDraw(pDevice);
 }
 
 
@@ -153,8 +166,9 @@ Draw(D3D10DDI_HDEVICE hDevice,   // IN
    LOG_ENTRYPOINT();
 
    Device *pDevice = CastDevice(hDevice);
+   Bc250DrawTimer timer(pDevice);
 
-   ResolveState(pDevice);
+   if (!ResolveState(pDevice)) return;
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
    util_draw_arrays(pDevice->pipe,
@@ -183,6 +197,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
    LOG_ENTRYPOINT();
 
    Device *pDevice = CastDevice(hDevice);
+   Bc250DrawTimer timer(pDevice);
    struct pipe_draw_info info;
    struct pipe_draw_start_count_bias draw;
    struct pipe_resource *null_ib = NULL;
@@ -200,7 +215,7 @@ DrawIndexed(D3D10DDI_HDEVICE hDevice,  // IN
                                   &restart_index, &index_size, &ib_offset);
    }
 
-   ResolveState(pDevice);
+   if (!ResolveState(pDevice)) return;
 
    util_draw_init_info(&info);
    info.index_size = index_size;
@@ -241,12 +256,13 @@ DrawInstanced(D3D10DDI_HDEVICE hDevice,      // IN
    LOG_ENTRYPOINT();
 
    Device *pDevice = CastDevice(hDevice);
+   Bc250DrawTimer timer(pDevice);
 
    if (!InstanceCount) {
       return;
    }
 
-   ResolveState(pDevice);
+   if (!ResolveState(pDevice)) return;
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
    util_draw_arrays_instanced(pDevice->pipe,
@@ -280,6 +296,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
    LOG_ENTRYPOINT();
 
    Device *pDevice = CastDevice(hDevice);
+   Bc250DrawTimer timer(pDevice);
    struct pipe_draw_info info;
    struct pipe_draw_start_count_bias draw;
    struct pipe_resource *null_ib = NULL;
@@ -301,7 +318,7 @@ DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice,   // IN
                                   &restart_index, &index_size, &ib_offset);
    }
 
-   ResolveState(pDevice);
+   if (!ResolveState(pDevice)) return;
 
    util_draw_init_info(&info);
    info.index_size = index_size;
@@ -344,6 +361,7 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
    LOG_ENTRYPOINT();
 
    Device *pDevice = CastDevice(hDevice);
+   Bc250DrawTimer timer(pDevice);
    struct pipe_draw_info info;
    struct pipe_draw_indirect_info indirect;
 
@@ -355,7 +373,7 @@ DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
 
    assert(pDevice->primitive < MESA_PRIM_COUNT);
 
-   ResolveState(pDevice);
+   if (!ResolveState(pDevice)) return;
 
    util_draw_init_info(&info);
    info.mode = pDevice->primitive;

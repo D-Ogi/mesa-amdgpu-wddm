@@ -48,7 +48,39 @@
 #include "util/u_framebuffer.h"
 
 
+#include "CompileDispatch.h"
+#include <tuple>
+#include <type_traits>
+static Device *Bc250CompilerEntryDevice(D3D10DDI_HDEVICE h) { return CastDevice(h); }
+template <typename A> static Device *Bc250CompilerEntryDevice(A *a) { return CastDevice(a->hDevice); }
 static void APIENTRY DestroyDevice(D3D10DDI_HDEVICE hDevice);
+struct Bc250CompilerTraits {
+   template<typename A> static Device *device(A a) { return Bc250CompilerEntryDevice(a); }
+   struct Scope { explicit Scope(Device *) {} };
+};
+template<auto F, bool Compiler = true>
+using Bc250CompilerEntry = Bc250DdiEntry<F, Bc250CompilerTraits, Compiler,
+   std::is_same_v<std::integral_constant<decltype(F), F>,
+                  std::integral_constant<decltype(&DestroyDevice), &DestroyDevice>>>;
+
+static void APIENTRY DestroyDevice(D3D10DDI_HDEVICE hDevice);
+
+static HRESULT
+Bc250DxgiResult(const char *entry, HRESULT hr)
+{
+   if (FAILED(hr) && hr != DXGI_DDI_ERR_WASSTILLDRAWING)
+      DebugPrintf("BC250 Fail %s %08lx\n", entry, hr);
+   return hr;
+}
+#define BC250_DXGI_LOGGED(name, entry, type) \
+   static HRESULT APIENTRY name(type *args) { return Bc250DxgiResult(#entry, entry(args)); }
+BC250_DXGI_LOGGED(Bc250DxgiPresent, _Present, DXGI_DDI_ARG_PRESENT)
+BC250_DXGI_LOGGED(Bc250DxgiSetDisplayMode, _SetDisplayMode, DXGI_DDI_ARG_SETDISPLAYMODE)
+BC250_DXGI_LOGGED(Bc250DxgiRotateResourceIdentities, _RotateResourceIdentities,
+                  DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES)
+BC250_DXGI_LOGGED(Bc250DxgiBlt, _Blt, DXGI_DDI_ARG_BLT)
+#undef BC250_DXGI_LOGGED
+
 static void APIENTRY RelocateDeviceFuncs(D3D10DDI_HDEVICE hDevice,
                                 __in struct D3D10DDI_DEVICEFUNCS *pDeviceFunctions);
 static void APIENTRY RelocateDeviceFuncs1(D3D10DDI_HDEVICE hDevice,
@@ -93,8 +125,34 @@ CalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter,                          // IN
  * ----------------------------------------------------------------------
  */
 
-HRESULT APIENTRY
-CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
+struct Bc250CreateGuard {
+   Device *device;
+   bool complete = false;
+   explicit Bc250CreateGuard(Device *value) : device(value) {}
+   ~Bc250CreateGuard() {
+      if (complete) return;
+      auto *pipe = device->pipe;
+      if (pipe) {
+         pipe->bind_fs_state(pipe, NULL);
+         pipe->bind_vs_state(pipe, NULL);
+         if (device->cso) {
+            cso_unbind_context(device->cso);
+            cso_destroy_context(device->cso);
+         }
+         if (device->empty_fs) DeleteEmptyShader(device, MESA_SHADER_FRAGMENT, device->empty_fs);
+         if (device->empty_vs) DeleteEmptyShader(device, MESA_SHADER_VERTEX, device->empty_vs);
+         pipe->destroy(pipe);
+      }
+      if (device->hContext) {
+         D3DDDICB_DESTROYCONTEXT destroy = {};
+         destroy.hContext = device->hContext;
+         device->KTCallbacks.pfnDestroyContextCb(device->hDevice, &destroy);
+      }
+   }
+};
+
+static ATTRIBUTE_NOINLINE HRESULT APIENTRY
+CreateDeviceOnCompilerStack(D3D10DDI_HADAPTER hAdapter,                 // IN
              __in D3D10DDIARG_CREATEDEVICE *pCreateData) // IN
 {
    LOG_ENTRYPOINT();
@@ -129,26 +187,44 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
 
    Device *pDevice = CastDevice(pCreateData->hDrvDevice);
    memset(pDevice, 0, sizeof *pDevice);
+   pDevice->compile_dispatch = Bc250CompileDispatch::active;
+   pDevice->hRTCoreLayer = pCreateData->hRTCoreLayer;
+   pDevice->hDevice = (HANDLE)pCreateData->hRTDevice.handle;
+   pDevice->KTCallbacks = *pCreateData->pKTCallbacks;
+   pDevice->UMCallbacks = *pCreateData->pUMCallbacks;
+   pDevice->pDXGIBaseCallbacks = pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks;
+   Bc250CreateGuard createGuard(pDevice);
+
+   // E26: DWM requests runtime synchronization while creating its primary,
+   // before the first Present. Register a virtual context at device creation
+   // so the runtime has a context for its broadcast synchronization callbacks.
+   if (!pCreateData->pKTCallbacks->pfnCreateContextVirtualCb) return E_NOTIMPL;
+   D3DDDICB_CREATECONTEXTVIRTUAL context = {};
+   context.EngineAffinity = 1;
+   HRESULT contextResult = pCreateData->pKTCallbacks->pfnCreateContextVirtualCb(
+       (HANDLE)pCreateData->hRTDevice.handle, &context);
+   DebugPrintf("BC250 initial CreateContextVirtual %08lx\n", contextResult);
+   if (FAILED(contextResult)) return contextResult;
+   pDevice->hContext = context.hContext;
 
    struct pipe_screen *screen = pAdapter->screen;
+   DebugPrintf("BC250 Renderer: %s\n", screen->get_name(screen));
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
+   if (!pipe) return E_OUTOFMEMORY;
    pDevice->pipe = pipe;
    pDevice->cso = cso_create_context(pipe, CSO_NO_VBUF);
+   if (!pDevice->cso) return E_OUTOFMEMORY;
 
    pDevice->empty_vs = CreateEmptyShader(pDevice, MESA_SHADER_VERTEX);
+   if (!pDevice->empty_vs) return E_OUTOFMEMORY;
    pDevice->empty_fs = CreateEmptyShader(pDevice, MESA_SHADER_FRAGMENT);
+   if (!pDevice->empty_fs) return E_OUTOFMEMORY;
 
    pipe->bind_vs_state(pipe, pDevice->empty_vs);
    pipe->bind_fs_state(pipe, pDevice->empty_fs);
 
    pDevice->max_dual_source_render_targets =
          screen->caps.max_dual_source_render_targets;
-
-   pDevice->hRTCoreLayer = pCreateData->hRTCoreLayer;
-   pDevice->hDevice = (HANDLE)pCreateData->hRTDevice.handle;
-   pDevice->KTCallbacks = *pCreateData->pKTCallbacks;
-   pDevice->UMCallbacks = *pCreateData->pUMCallbacks;
-   pDevice->pDXGIBaseCallbacks = pCreateData->DXGIBaseDDI.pDXGIBaseCallbacks;
 
    pDevice->draw_so_target = NULL;
 
@@ -162,146 +238,143 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
     * Fill in the D3D10 DDI functions
     */
    D3D10DDI_DEVICEFUNCS *pDeviceFuncs = pCreateData->pDeviceFuncs;
-   pDeviceFuncs->pfnDefaultConstantBufferUpdateSubresourceUP = ResourceUpdateSubResourceUP;
-   pDeviceFuncs->pfnVsSetConstantBuffers = VsSetConstantBuffers;
-   pDeviceFuncs->pfnPsSetShaderResources = PsSetShaderResources;
-   pDeviceFuncs->pfnPsSetShader = PsSetShader;
-   pDeviceFuncs->pfnPsSetSamplers = PsSetSamplers;
-   pDeviceFuncs->pfnVsSetShader = VsSetShader;
-   pDeviceFuncs->pfnDrawIndexed = DrawIndexed;
-   pDeviceFuncs->pfnDraw = Draw;
-   pDeviceFuncs->pfnDynamicIABufferMapNoOverwrite = ResourceMap;
-   pDeviceFuncs->pfnDynamicIABufferUnmap = ResourceUnmap;
-   pDeviceFuncs->pfnDynamicConstantBufferMapDiscard = ResourceMap;
-   pDeviceFuncs->pfnDynamicIABufferMapDiscard = ResourceMap;
-   pDeviceFuncs->pfnDynamicConstantBufferUnmap = ResourceUnmap;
-   pDeviceFuncs->pfnPsSetConstantBuffers = PsSetConstantBuffers;
-   pDeviceFuncs->pfnIaSetInputLayout = IaSetInputLayout;
-   pDeviceFuncs->pfnIaSetVertexBuffers = IaSetVertexBuffers;
-   pDeviceFuncs->pfnIaSetIndexBuffer = IaSetIndexBuffer;
-   pDeviceFuncs->pfnDrawIndexedInstanced = DrawIndexedInstanced;
-   pDeviceFuncs->pfnDrawInstanced = DrawInstanced;
-   pDeviceFuncs->pfnDynamicResourceMapDiscard = ResourceMap;
-   pDeviceFuncs->pfnDynamicResourceUnmap = ResourceUnmap;
-   pDeviceFuncs->pfnGsSetConstantBuffers = GsSetConstantBuffers;
-   pDeviceFuncs->pfnGsSetShader = GsSetShader;
-   pDeviceFuncs->pfnIaSetTopology = IaSetTopology;
-   pDeviceFuncs->pfnStagingResourceMap = ResourceMap;
-   pDeviceFuncs->pfnStagingResourceUnmap = ResourceUnmap;
-   pDeviceFuncs->pfnVsSetShaderResources = VsSetShaderResources;
-   pDeviceFuncs->pfnVsSetSamplers = VsSetSamplers;
-   pDeviceFuncs->pfnGsSetShaderResources = GsSetShaderResources;
-   pDeviceFuncs->pfnGsSetSamplers = GsSetSamplers;
-   pDeviceFuncs->pfnSetRenderTargets = SetRenderTargets;
-   pDeviceFuncs->pfnShaderResourceViewReadAfterWriteHazard = ShaderResourceViewReadAfterWriteHazard;
-   pDeviceFuncs->pfnResourceReadAfterWriteHazard = ResourceReadAfterWriteHazard;
-   pDeviceFuncs->pfnSetBlendState = SetBlendState;
-   pDeviceFuncs->pfnSetDepthStencilState = SetDepthStencilState;
-   pDeviceFuncs->pfnSetRasterizerState = SetRasterizerState;
-   pDeviceFuncs->pfnQueryEnd = QueryEnd;
-   pDeviceFuncs->pfnQueryBegin = QueryBegin;
-   pDeviceFuncs->pfnResourceCopyRegion = ResourceCopyRegion;
-   pDeviceFuncs->pfnResourceUpdateSubresourceUP = ResourceUpdateSubResourceUP;
-   pDeviceFuncs->pfnSoSetTargets = SoSetTargets;
-   pDeviceFuncs->pfnDrawAuto = DrawAuto;
-   pDeviceFuncs->pfnSetViewports = SetViewports;
-   pDeviceFuncs->pfnSetScissorRects = SetScissorRects;
-   pDeviceFuncs->pfnClearRenderTargetView = ClearRenderTargetView;
-   pDeviceFuncs->pfnClearDepthStencilView = ClearDepthStencilView;
-   pDeviceFuncs->pfnSetPredication = SetPredication;
-   pDeviceFuncs->pfnQueryGetData = QueryGetData;
-   pDeviceFuncs->pfnFlush = Flush;
-   pDeviceFuncs->pfnGenMips = GenMips;
-   pDeviceFuncs->pfnResourceCopy = ResourceCopy;
-   pDeviceFuncs->pfnResourceResolveSubresource = ResourceResolveSubResource;
-   pDeviceFuncs->pfnResourceMap = ResourceMap;
-   pDeviceFuncs->pfnResourceUnmap = ResourceUnmap;
-   pDeviceFuncs->pfnResourceIsStagingBusy = ResourceIsStagingBusy;
-   pDeviceFuncs->pfnRelocateDeviceFuncs = RelocateDeviceFuncs;
-   pDeviceFuncs->pfnCalcPrivateResourceSize = CalcPrivateResourceSize;
-   pDeviceFuncs->pfnCalcPrivateOpenedResourceSize = CalcPrivateOpenedResourceSize;
-   pDeviceFuncs->pfnCreateResource = CreateResource;
-   pDeviceFuncs->pfnOpenResource = OpenResource;
-   pDeviceFuncs->pfnDestroyResource = DestroyResource;
-   pDeviceFuncs->pfnCalcPrivateShaderResourceViewSize = CalcPrivateShaderResourceViewSize;
-   pDeviceFuncs->pfnCreateShaderResourceView = CreateShaderResourceView;
-   pDeviceFuncs->pfnDestroyShaderResourceView = DestroyShaderResourceView;
-   pDeviceFuncs->pfnCalcPrivateRenderTargetViewSize = CalcPrivateRenderTargetViewSize;
-   pDeviceFuncs->pfnCreateRenderTargetView = CreateRenderTargetView;
-   pDeviceFuncs->pfnDestroyRenderTargetView = DestroyRenderTargetView;
-   pDeviceFuncs->pfnCalcPrivateDepthStencilViewSize = CalcPrivateDepthStencilViewSize;
-   pDeviceFuncs->pfnCreateDepthStencilView = CreateDepthStencilView;
-   pDeviceFuncs->pfnDestroyDepthStencilView = DestroyDepthStencilView;
-   pDeviceFuncs->pfnCalcPrivateElementLayoutSize = CalcPrivateElementLayoutSize;
-   pDeviceFuncs->pfnCreateElementLayout = CreateElementLayout;
-   pDeviceFuncs->pfnDestroyElementLayout = DestroyElementLayout;
-   pDeviceFuncs->pfnCalcPrivateBlendStateSize = CalcPrivateBlendStateSize;
-   pDeviceFuncs->pfnCreateBlendState = CreateBlendState;
-   pDeviceFuncs->pfnDestroyBlendState = DestroyBlendState;
-   pDeviceFuncs->pfnCalcPrivateDepthStencilStateSize = CalcPrivateDepthStencilStateSize;
-   pDeviceFuncs->pfnCreateDepthStencilState = CreateDepthStencilState;
-   pDeviceFuncs->pfnDestroyDepthStencilState = DestroyDepthStencilState;
-   pDeviceFuncs->pfnCalcPrivateRasterizerStateSize = CalcPrivateRasterizerStateSize;
-   pDeviceFuncs->pfnCreateRasterizerState = CreateRasterizerState;
-   pDeviceFuncs->pfnDestroyRasterizerState = DestroyRasterizerState;
-   pDeviceFuncs->pfnCalcPrivateShaderSize = CalcPrivateShaderSize;
-   pDeviceFuncs->pfnCreateVertexShader = CreateVertexShader;
-   pDeviceFuncs->pfnCreateGeometryShader = CreateGeometryShader;
-   pDeviceFuncs->pfnCreatePixelShader = CreatePixelShader;
-   pDeviceFuncs->pfnCalcPrivateGeometryShaderWithStreamOutput = CalcPrivateGeometryShaderWithStreamOutput;
-   pDeviceFuncs->pfnCreateGeometryShaderWithStreamOutput = CreateGeometryShaderWithStreamOutput;
-   pDeviceFuncs->pfnDestroyShader = DestroyShader;
-   pDeviceFuncs->pfnCalcPrivateSamplerSize = CalcPrivateSamplerSize;
-   pDeviceFuncs->pfnCreateSampler = CreateSampler;
-   pDeviceFuncs->pfnDestroySampler = DestroySampler;
-   pDeviceFuncs->pfnCalcPrivateQuerySize = CalcPrivateQuerySize;
-   pDeviceFuncs->pfnCreateQuery = CreateQuery;
-   pDeviceFuncs->pfnDestroyQuery = DestroyQuery;
-   pDeviceFuncs->pfnCheckFormatSupport = CheckFormatSupport;
-   pDeviceFuncs->pfnCheckMultisampleQualityLevels = CheckMultisampleQualityLevels;
-   pDeviceFuncs->pfnCheckCounterInfo = CheckCounterInfo;
-   pDeviceFuncs->pfnCheckCounter = CheckCounter;
-   pDeviceFuncs->pfnDestroyDevice = DestroyDevice;
-   pDeviceFuncs->pfnSetTextFilterSize = SetTextFilterSize;
+   pDeviceFuncs->pfnDefaultConstantBufferUpdateSubresourceUP = Bc250CompilerEntry<ResourceUpdateSubResourceUP>::Call;
+   pDeviceFuncs->pfnVsSetConstantBuffers = Bc250CompilerEntry<VsSetConstantBuffers, false>::Call;
+   pDeviceFuncs->pfnPsSetShaderResources = Bc250CompilerEntry<PsSetShaderResources, false>::Call;
+   pDeviceFuncs->pfnPsSetShader = Bc250CompilerEntry<PsSetShader>::Call;
+   pDeviceFuncs->pfnPsSetSamplers = Bc250CompilerEntry<PsSetSamplers, false>::Call;
+   pDeviceFuncs->pfnVsSetShader = Bc250CompilerEntry<VsSetShader>::Call;
+   pDeviceFuncs->pfnDrawIndexed = Bc250CompilerEntry<DrawIndexed>::Call;
+   pDeviceFuncs->pfnDraw = Bc250CompilerEntry<Draw>::Call;
+   pDeviceFuncs->pfnDynamicIABufferMapNoOverwrite = Bc250CompilerEntry<ResourceMap>::Call;
+   pDeviceFuncs->pfnDynamicIABufferUnmap = Bc250CompilerEntry<ResourceUnmap>::Call;
+   pDeviceFuncs->pfnDynamicConstantBufferMapDiscard = Bc250CompilerEntry<ResourceMap>::Call;
+   pDeviceFuncs->pfnDynamicIABufferMapDiscard = Bc250CompilerEntry<ResourceMap>::Call;
+   pDeviceFuncs->pfnDynamicConstantBufferUnmap = Bc250CompilerEntry<ResourceUnmap>::Call;
+   pDeviceFuncs->pfnPsSetConstantBuffers = Bc250CompilerEntry<PsSetConstantBuffers, false>::Call;
+   pDeviceFuncs->pfnIaSetInputLayout = Bc250CompilerEntry<IaSetInputLayout, false>::Call;
+   pDeviceFuncs->pfnIaSetVertexBuffers = Bc250CompilerEntry<IaSetVertexBuffers, false>::Call;
+   pDeviceFuncs->pfnIaSetIndexBuffer = Bc250CompilerEntry<IaSetIndexBuffer, false>::Call;
+   pDeviceFuncs->pfnDrawIndexedInstanced = Bc250CompilerEntry<DrawIndexedInstanced>::Call;
+   pDeviceFuncs->pfnDrawInstanced = Bc250CompilerEntry<DrawInstanced>::Call;
+   pDeviceFuncs->pfnDynamicResourceMapDiscard = Bc250CompilerEntry<ResourceMap>::Call;
+   pDeviceFuncs->pfnDynamicResourceUnmap = Bc250CompilerEntry<ResourceUnmap>::Call;
+   pDeviceFuncs->pfnGsSetConstantBuffers = Bc250CompilerEntry<GsSetConstantBuffers, false>::Call;
+   pDeviceFuncs->pfnGsSetShader = Bc250CompilerEntry<GsSetShader>::Call;
+   pDeviceFuncs->pfnIaSetTopology = Bc250CompilerEntry<IaSetTopology, false>::Call;
+   pDeviceFuncs->pfnStagingResourceMap = Bc250CompilerEntry<ResourceMap>::Call;
+   pDeviceFuncs->pfnStagingResourceUnmap = Bc250CompilerEntry<ResourceUnmap>::Call;
+   pDeviceFuncs->pfnVsSetShaderResources = Bc250CompilerEntry<VsSetShaderResources, false>::Call;
+   pDeviceFuncs->pfnVsSetSamplers = Bc250CompilerEntry<VsSetSamplers, false>::Call;
+   pDeviceFuncs->pfnGsSetShaderResources = Bc250CompilerEntry<GsSetShaderResources, false>::Call;
+   pDeviceFuncs->pfnGsSetSamplers = Bc250CompilerEntry<GsSetSamplers, false>::Call;
+   pDeviceFuncs->pfnSetRenderTargets = Bc250CompilerEntry<SetRenderTargets, false>::Call;
+   pDeviceFuncs->pfnShaderResourceViewReadAfterWriteHazard = Bc250CompilerEntry<ShaderResourceViewReadAfterWriteHazard, false>::Call;
+   pDeviceFuncs->pfnResourceReadAfterWriteHazard = Bc250CompilerEntry<ResourceReadAfterWriteHazard, false>::Call;
+   pDeviceFuncs->pfnSetBlendState = Bc250CompilerEntry<SetBlendState, false>::Call;
+   pDeviceFuncs->pfnSetDepthStencilState = Bc250CompilerEntry<SetDepthStencilState, false>::Call;
+   pDeviceFuncs->pfnSetRasterizerState = Bc250CompilerEntry<SetRasterizerState, false>::Call;
+   pDeviceFuncs->pfnQueryEnd = Bc250CompilerEntry<QueryEnd, false>::Call;
+   pDeviceFuncs->pfnQueryBegin = Bc250CompilerEntry<QueryBegin, false>::Call;
+   pDeviceFuncs->pfnResourceCopyRegion = Bc250CompilerEntry<ResourceCopyRegion>::Call;
+   pDeviceFuncs->pfnResourceUpdateSubresourceUP = Bc250CompilerEntry<ResourceUpdateSubResourceUP>::Call;
+   pDeviceFuncs->pfnSoSetTargets = Bc250CompilerEntry<SoSetTargets, false>::Call;
+   pDeviceFuncs->pfnDrawAuto = Bc250CompilerEntry<DrawAuto>::Call;
+   pDeviceFuncs->pfnSetViewports = Bc250CompilerEntry<SetViewports, false>::Call;
+   pDeviceFuncs->pfnSetScissorRects = Bc250CompilerEntry<SetScissorRects, false>::Call;
+   pDeviceFuncs->pfnClearRenderTargetView = Bc250CompilerEntry<ClearRenderTargetView>::Call;
+   pDeviceFuncs->pfnClearDepthStencilView = Bc250CompilerEntry<ClearDepthStencilView>::Call;
+   pDeviceFuncs->pfnSetPredication = Bc250CompilerEntry<SetPredication, false>::Call;
+   pDeviceFuncs->pfnQueryGetData = Bc250CompilerEntry<QueryGetData>::Call;
+   pDeviceFuncs->pfnFlush = Bc250CompilerEntry<Flush>::Call;
+   pDeviceFuncs->pfnGenMips = Bc250CompilerEntry<GenMips>::Call;
+   pDeviceFuncs->pfnResourceCopy = Bc250CompilerEntry<ResourceCopy>::Call;
+   pDeviceFuncs->pfnResourceResolveSubresource = Bc250CompilerEntry<ResourceResolveSubResource>::Call;
+   pDeviceFuncs->pfnResourceMap = Bc250CompilerEntry<ResourceMap>::Call;
+   pDeviceFuncs->pfnResourceUnmap = Bc250CompilerEntry<ResourceUnmap>::Call;
+   pDeviceFuncs->pfnResourceIsStagingBusy = Bc250CompilerEntry<ResourceIsStagingBusy, false>::Call;
+   pDeviceFuncs->pfnRelocateDeviceFuncs = Bc250CompilerEntry<RelocateDeviceFuncs, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateResourceSize = Bc250CompilerEntry<CalcPrivateResourceSize, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateOpenedResourceSize = Bc250CompilerEntry<CalcPrivateOpenedResourceSize, false>::Call;
+   pDeviceFuncs->pfnCreateResource = Bc250CompilerEntry<CreateResource>::Call;
+   pDeviceFuncs->pfnOpenResource = Bc250CompilerEntry<OpenResource>::Call;
+   pDeviceFuncs->pfnDestroyResource = Bc250CompilerEntry<DestroyResource, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateShaderResourceViewSize = Bc250CompilerEntry<CalcPrivateShaderResourceViewSize, false>::Call;
+   pDeviceFuncs->pfnCreateShaderResourceView = Bc250CompilerEntry<CreateShaderResourceView, false>::Call;
+   pDeviceFuncs->pfnDestroyShaderResourceView = Bc250CompilerEntry<DestroyShaderResourceView, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateRenderTargetViewSize = Bc250CompilerEntry<CalcPrivateRenderTargetViewSize, false>::Call;
+   pDeviceFuncs->pfnCreateRenderTargetView = Bc250CompilerEntry<CreateRenderTargetView, false>::Call;
+   pDeviceFuncs->pfnDestroyRenderTargetView = Bc250CompilerEntry<DestroyRenderTargetView, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateDepthStencilViewSize = Bc250CompilerEntry<CalcPrivateDepthStencilViewSize, false>::Call;
+   pDeviceFuncs->pfnCreateDepthStencilView = Bc250CompilerEntry<CreateDepthStencilView, false>::Call;
+   pDeviceFuncs->pfnDestroyDepthStencilView = Bc250CompilerEntry<DestroyDepthStencilView, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateElementLayoutSize = Bc250CompilerEntry<CalcPrivateElementLayoutSize, false>::Call;
+   pDeviceFuncs->pfnCreateElementLayout = Bc250CompilerEntry<CreateElementLayout, false>::Call;
+   pDeviceFuncs->pfnDestroyElementLayout = Bc250CompilerEntry<DestroyElementLayout, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateBlendStateSize = Bc250CompilerEntry<CalcPrivateBlendStateSize, false>::Call;
+   pDeviceFuncs->pfnCreateBlendState = Bc250CompilerEntry<CreateBlendState, false>::Call;
+   pDeviceFuncs->pfnDestroyBlendState = Bc250CompilerEntry<DestroyBlendState, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateDepthStencilStateSize = Bc250CompilerEntry<CalcPrivateDepthStencilStateSize, false>::Call;
+   pDeviceFuncs->pfnCreateDepthStencilState = Bc250CompilerEntry<CreateDepthStencilState, false>::Call;
+   pDeviceFuncs->pfnDestroyDepthStencilState = Bc250CompilerEntry<DestroyDepthStencilState, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateRasterizerStateSize = Bc250CompilerEntry<CalcPrivateRasterizerStateSize, false>::Call;
+   pDeviceFuncs->pfnCreateRasterizerState = Bc250CompilerEntry<CreateRasterizerState, false>::Call;
+   pDeviceFuncs->pfnDestroyRasterizerState = Bc250CompilerEntry<DestroyRasterizerState, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateShaderSize = Bc250CompilerEntry<CalcPrivateShaderSize, false>::Call;
+   pDeviceFuncs->pfnCreateVertexShader = Bc250CompilerEntry<CreateVertexShader>::Call;
+   pDeviceFuncs->pfnCreateGeometryShader = Bc250CompilerEntry<CreateGeometryShader>::Call;
+   pDeviceFuncs->pfnCreatePixelShader = Bc250CompilerEntry<CreatePixelShader>::Call;
+   pDeviceFuncs->pfnCalcPrivateGeometryShaderWithStreamOutput = Bc250CompilerEntry<CalcPrivateGeometryShaderWithStreamOutput, false>::Call;
+   pDeviceFuncs->pfnCreateGeometryShaderWithStreamOutput = Bc250CompilerEntry<CreateGeometryShaderWithStreamOutput>::Call;
+   pDeviceFuncs->pfnDestroyShader = Bc250CompilerEntry<DestroyShader, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateSamplerSize = Bc250CompilerEntry<CalcPrivateSamplerSize, false>::Call;
+   pDeviceFuncs->pfnCreateSampler = Bc250CompilerEntry<CreateSampler, false>::Call;
+   pDeviceFuncs->pfnDestroySampler = Bc250CompilerEntry<DestroySampler, false>::Call;
+   pDeviceFuncs->pfnCalcPrivateQuerySize = Bc250CompilerEntry<CalcPrivateQuerySize, false>::Call;
+   pDeviceFuncs->pfnCreateQuery = Bc250CompilerEntry<CreateQuery, false>::Call;
+   pDeviceFuncs->pfnDestroyQuery = Bc250CompilerEntry<DestroyQuery, false>::Call;
+   pDeviceFuncs->pfnCheckFormatSupport = Bc250CompilerEntry<CheckFormatSupport, false>::Call;
+   pDeviceFuncs->pfnCheckMultisampleQualityLevels = Bc250CompilerEntry<CheckMultisampleQualityLevels, false>::Call;
+   pDeviceFuncs->pfnCheckCounterInfo = Bc250CompilerEntry<CheckCounterInfo, false>::Call;
+   pDeviceFuncs->pfnCheckCounter = Bc250CompilerEntry<CheckCounter, false>::Call;
+   pDeviceFuncs->pfnDestroyDevice = Bc250CompilerEntry<DestroyDevice>::Call;
+   pDeviceFuncs->pfnSetTextFilterSize = Bc250CompilerEntry<SetTextFilterSize, false>::Call;
    if (pCreateData->Interface == D3D10_1_DDI_INTERFACE_VERSION ||
        pCreateData->Interface == D3D10_1_x_DDI_INTERFACE_VERSION ||
        pCreateData->Interface == D3D10_1_7_DDI_INTERFACE_VERSION) {
       D3D10_1DDI_DEVICEFUNCS *p10_1DeviceFuncs = pCreateData->p10_1DeviceFuncs;
-      p10_1DeviceFuncs->pfnRelocateDeviceFuncs = RelocateDeviceFuncs1;
-      p10_1DeviceFuncs->pfnCalcPrivateShaderResourceViewSize = CalcPrivateShaderResourceViewSize1;
-      p10_1DeviceFuncs->pfnCreateShaderResourceView = CreateShaderResourceView1;
-      p10_1DeviceFuncs->pfnCalcPrivateBlendStateSize = CalcPrivateBlendStateSize1;
-      p10_1DeviceFuncs->pfnCreateBlendState = CreateBlendState1;
-      p10_1DeviceFuncs->pfnResourceConvert = ResourceCopy;
-      p10_1DeviceFuncs->pfnResourceConvertRegion = ResourceCopyRegion;
+      p10_1DeviceFuncs->pfnRelocateDeviceFuncs = Bc250CompilerEntry<RelocateDeviceFuncs1, false>::Call;
+      p10_1DeviceFuncs->pfnCalcPrivateShaderResourceViewSize = Bc250CompilerEntry<CalcPrivateShaderResourceViewSize1, false>::Call;
+      p10_1DeviceFuncs->pfnCreateShaderResourceView = Bc250CompilerEntry<CreateShaderResourceView1, false>::Call;
+      p10_1DeviceFuncs->pfnCalcPrivateBlendStateSize = Bc250CompilerEntry<CalcPrivateBlendStateSize1, false>::Call;
+      p10_1DeviceFuncs->pfnCreateBlendState = Bc250CompilerEntry<CreateBlendState1, false>::Call;
+      p10_1DeviceFuncs->pfnResourceConvert = Bc250CompilerEntry<ResourceCopy>::Call;
+      p10_1DeviceFuncs->pfnResourceConvertRegion = Bc250CompilerEntry<ResourceCopyRegion>::Call;
    }
 
    /*
-    * Fill in DXGI DDI functions
+    * Fill in DXGI DDI functions. A failed Present, SetDisplayMode,
+    * RotateResourceIdentities or Blt goes back to DXGI as its return value,
+    * so the retained line names the entry point (BD-292).
     */
    pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnPresent =
-      _Present;
+      Bc250CompilerEntry<Bc250DxgiPresent>::Call;
    pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnGetGammaCaps =
-      _GetGammaCaps;
+      Bc250CompilerEntry<_GetGammaCaps, false>::Call;
    pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnSetDisplayMode =
-      _SetDisplayMode;
+      Bc250CompilerEntry<Bc250DxgiSetDisplayMode, false>::Call;
    pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnSetResourcePriority =
-      _SetResourcePriority;
+      Bc250CompilerEntry<_SetResourcePriority, false>::Call;
    pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnQueryResourceResidency =
-      _QueryResourceResidency;
+      Bc250CompilerEntry<_QueryResourceResidency, false>::Call;
    pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnRotateResourceIdentities =
-      _RotateResourceIdentities;
+      Bc250CompilerEntry<Bc250DxgiRotateResourceIdentities, false>::Call;
    pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnBlt =
-      _Blt;
+      Bc250CompilerEntry<Bc250DxgiBlt>::Call;
 
-   if (0) {
-      return S_OK;
-   } else {
-      // Tell DXGI to not use the shared resource presentation path when
-      // communicating with DWM:
-      // http://msdn.microsoft.com/en-us/library/windows/hardware/ff569887(v=vs.85).aspx
-      return DXGI_STATUS_NO_REDIRECTION;
-   }
+   // E26: the linear shared-resource path is implemented for the tested formats.
+   createGuard.complete = true;
+   return S_OK;
 }
 
 
@@ -361,6 +434,16 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
    pipe->set_sampler_views(pipe, MESA_SHADER_GEOMETRY, 0,
                            PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, sampler_views);
 
+   if (pDevice->hContext) {
+      D3DDDICB_DESTROYCONTEXT destroy = {};
+      destroy.hContext = pDevice->hContext;
+      pDevice->KTCallbacks.pfnDestroyContextCb(pDevice->hDevice, &destroy);
+   }
+   if (pDevice->pagingQueue) {
+      D3DDDI_DESTROYPAGINGQUEUE destroy = {};
+      destroy.hPagingQueue = pDevice->pagingQueue;
+      pDevice->KTCallbacks.pfnDestroyPagingQueueCb(pDevice->hDevice, &destroy);
+   }
    pipe->destroy(pipe);
 }
 
@@ -541,4 +624,10 @@ SetTextFilterSize(D3D10DDI_HDEVICE hDevice,  // IN
    LOG_ENTRYPOINT();
 
    LOG_UNSUPPORTED(Width != 1 || Height != 1);
+}
+
+HRESULT APIENTRY
+CreateDevice(D3D10DDI_HADAPTER adapter, D3D10DDIARG_CREATEDEVICE *info)
+{
+   return Bc250CreateDeviceEntry<CreateDeviceOnCompilerStack>::Call(adapter, info);
 }

@@ -41,6 +41,25 @@
 #include "util/u_math.h"
 #include "util/u_rect.h"
 #include "util/u_surface.h"
+#include "util/box.h"
+#include "util/format/u_format.h"
+
+// Byte-identical copy of bc250-win driver/contract/amdgpu_wddm_surface_format.h.
+#include "amdgpu_wddm_surface_format.h"
+
+static_assert(AMDGPU_WDDM_D3DDDI_A8R8G8B8 == D3DDDIFMT_A8R8G8B8 &&
+              AMDGPU_WDDM_D3DDDI_X8R8G8B8 == D3DDDIFMT_X8R8G8B8 &&
+              AMDGPU_WDDM_D3DDDI_A2B10G10R10 == D3DDDIFMT_A2B10G10R10 &&
+              AMDGPU_WDDM_D3DDDI_A8B8G8R8 == D3DDDIFMT_A8B8G8R8 &&
+              AMDGPU_WDDM_D3DDDI_A16B16G16R16F == D3DDDIFMT_A16B16G16R16F,
+              "surface format table: D3DDDIFORMAT values");
+static_assert(AMDGPU_WDDM_DXGI_R16G16B16A16_FLOAT == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+              AMDGPU_WDDM_DXGI_R10G10B10A2_UNORM == DXGI_FORMAT_R10G10B10A2_UNORM &&
+              AMDGPU_WDDM_DXGI_R8G8B8A8_UNORM == DXGI_FORMAT_R8G8B8A8_UNORM &&
+              AMDGPU_WDDM_DXGI_R8G8B8A8_UNORM_SRGB == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+              AMDGPU_WDDM_DXGI_B8G8R8A8_UNORM == DXGI_FORMAT_B8G8R8A8_UNORM &&
+              AMDGPU_WDDM_DXGI_B8G8R8A8_UNORM_SRGB == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+              "surface format table: DXGI_FORMAT values");
 
 
 /*
@@ -252,6 +271,10 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    Resource *pResource = CastResource(hResource);
 
    memset(pResource, 0, sizeof *pResource);
+   pResource->hRTResource = (HANDLE)hRTResource.handle;
+   pResource->primary = pCreateResource->pPrimaryDesc != NULL;
+   pResource->shared = (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) != 0;
+   pResource->vidpn = pCreateResource->pPrimaryDesc ? pCreateResource->pPrimaryDesc->VidPnSourceId : 0;
 
 #if 0
    if (pCreateResource->pPrimaryDesc) {
@@ -308,7 +331,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    }
 
    pResource->resource = screen->resource_create(screen, &templat);
-   if (!pResource) {
+   if (!pResource->resource) {
       DebugPrintf("%s: failed to create resource\n", __func__);
       SetError(hDevice, E_OUTOFMEMORY);
       return;
@@ -317,6 +340,12 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    pResource->NumSubResources = pCreateResource->MipLevels * pCreateResource->ArraySize;
    pResource->transfers = (struct pipe_transfer **)calloc(pResource->NumSubResources,
                                                           sizeof *pResource->transfers);
+
+   if (pResource->primary || (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) ||
+       (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED)) {
+      HRESULT hr = Bc250EnsureSurface(CastDevice(hDevice), pResource);
+      if (FAILED(hr)) { SetError(hDevice, hr); return; }
+   }
 
    if (pCreateResource->pInitialDataUP) {
       if (pResource->buffer) {
@@ -412,14 +441,105 @@ CalcPrivateOpenedResourceSize(D3D10DDI_HDEVICE hDevice,                         
  * ----------------------------------------------------------------------
  */
 
+// The texture of an open without content (BD-296): zero, which the
+// compositor shows as transparent black, never the bytes of an old texture.
+static void
+Bc250ClearOpenedTexture(struct pipe_context *pipe, Resource *resource)
+{
+   struct pipe_resource *r = resource->resource;
+   struct pipe_box box;
+   struct pipe_transfer *transfer = NULL;
+   u_box_2d(0, 0, r->width0, r->height0, &box);
+   uint8_t *map = (uint8_t *)pipe->texture_map(pipe, r, 0, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+                                               &box, &transfer);
+   if (!map) {
+      DebugPrintf("BC250 OpenResource handle %x: clear map failed\n", resource->allocation);
+      return;
+   }
+   const size_t row = util_format_get_stride(r->format, r->width0);
+   const unsigned rows = util_format_get_nblocksy(r->format, r->height0);
+   for (unsigned y = 0; y < rows; ++y) memset(map + (size_t)y * transfer->stride, 0, row);
+   pipe->texture_unmap(pipe, transfer);
+}
+
+
 void APIENTRY
 OpenResource(D3D10DDI_HDEVICE hDevice,                            // IN
              __in const D3D10DDIARG_OPENRESOURCE *pOpenResource,  // IN
              D3D10DDI_HRESOURCE hResource,                        // IN
              D3D10DDI_HRTRESOURCE hRTResource)                    // IN
 {
-   LOG_UNSUPPORTED_ENTRYPOINT();
-   SetError(hDevice, E_OUTOFMEMORY);
+   LOG_ENTRYPOINT();
+   struct SurfacePrivate { UINT magic, version, width, height, pitch, format; UINT64 size; };
+   if (pOpenResource->NumAllocations != 1 || !pOpenResource->pOpenAllocationInfo2) {
+      SetError(hDevice, E_NOTIMPL); return;
+   }
+   const D3DDDI_OPENALLOCATIONINFO2 *info = pOpenResource->pOpenAllocationInfo2;
+   if (!info->pPrivateDriverData || info->PrivateDriverDataSize < sizeof(SurfacePrivate)) {
+      DebugPrintf("BC250 Fail OpenResource private %u bytes\n", info->PrivateDriverDataSize);
+      SetError(hDevice, E_INVALIDARG); return;
+   }
+   SurfacePrivate data;
+   memcpy(&data, info->pPrivateDriverData, sizeof(data));
+   // The compositor opens and samples the formats the shared table marks
+   // COMPOSED. X8R8G8B8 is a kernel/GDI row there; this UMD has always
+   // opened it as B8G8R8X8. A refused format keeps the 4-byte geometry check,
+   // so its error codes are the ones it had before the table.
+   const AMDGPU_WDDM_SURFACE_FORMAT *row = amdgpu_wddm_surface_admit(
+      amdgpu_wddm_surface_format_by_d3dddi(data.format), AMDGPU_WDDM_SURFACE_COMPOSED);
+   const DXGI_FORMAT format = row ? (DXGI_FORMAT)row->dxgi :
+      data.format == D3DDDIFMT_X8R8G8B8 ? DXGI_FORMAT_B8G8R8X8_UNORM : DXGI_FORMAT_UNKNOWN;
+   const UINT bpp = row ? row->bytes_per_pixel : 4;
+   if (data.magic != 0x4137424c || data.version != 1 || !data.width || !data.height ||
+       data.width > 8192 || data.height > 8192 || (data.pitch & 15u) ||
+       data.pitch < ((data.width + 3u) & ~3u) * bpp ||
+       data.size < UINT64(data.pitch) * ((data.height + 3u) & ~3u)) {
+      DebugPrintf("BC250 Fail OpenResource layout magic %08x version %u %ux%u pitch %u format %u size %llu private %u\n",
+                  data.magic, data.version, data.width, data.height, data.pitch, data.format, data.size,
+                  info->PrivateDriverDataSize);
+      SetError(hDevice, E_INVALIDARG); return;
+   }
+   if (format == DXGI_FORMAT_UNKNOWN) { SetError(hDevice, E_NOTIMPL); return; }
+   D3D10DDI_MIPINFO mip = {};
+   mip.TexelWidth = mip.PhysicalWidth = data.width;
+   mip.TexelHeight = mip.PhysicalHeight = data.height;
+   mip.TexelDepth = mip.PhysicalDepth = 1;
+   D3D10DDIARG_CREATERESOURCE create = {};
+   create.pMipInfoList = &mip; create.ResourceDimension = D3D10DDIRESOURCE_TEXTURE2D;
+   create.Usage = D3D10_DDI_USAGE_DEFAULT;
+   create.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET;
+   create.Format = format; create.SampleDesc.Count = 1;
+   create.MipLevels = 1; create.ArraySize = 1;
+   CreateResource(hDevice, &create, hResource, hRTResource);
+   Resource *resource = CastResource(hResource);
+   if (!resource->resource) return;
+   resource->allocation = info->hAllocation;
+   resource->surfacePitch = data.pitch;
+   resource->surfaceBytes = data.size;
+   resource->opening = TRUE;
+   HRESULT hr = Bc250EnsureSurface(CastDevice(hDevice), resource);
+   resource->opening = FALSE;
+   if (SUCCEEDED(hr)) Bc250ShadowCreate(CastDevice(hDevice), resource);
+   if (Bc250OpenWithoutContent(true, resource->failedStep, hr)) {
+      // BD-296 (SurfaceOpen.h): an allocation with no CPU view, such as a
+      // standard GDI texture in local memory. Keep the llvmpipe texture that
+      // CreateResource made, cleared to zero, so that the compositor keeps
+      // its device. The texture is not the allocation: the window shows no
+      // content until the next open of a readable surface.
+      Bc250ClearOpenedTexture(CastPipeContext(hDevice), resource);
+      resource->noContent = TRUE;
+      // Retained in both flavours (Debug.cpp), bounded: the first 64 opens of the process, then every 1000th
+      // (Bc250NoContentLogged). This is the only line of such an open: Bc250EnsureSurface wrote none for its Lock2.
+      static volatile LONG opens = 0;
+      const LONG n = InterlockedIncrement(&opens);
+      if (Bc250NoContentLogged(n))
+         DebugPrintf("BC250 NoContent open %ld handle %x %ux%u format %u: Lock2 %08lx, no CPU view\n",
+                     n, resource->allocation, data.width, data.height, data.format, hr);
+      return;
+   }
+   DebugPrintf("BC250 OpenResource %08lx handle %x shadow %u\n", hr, resource->allocation,
+               resource->shadow != NULL);
+   SetError(hDevice, hr);
 }
 
 
@@ -460,8 +580,28 @@ DestroyResource(D3D10DDI_HDEVICE hDevice,       // IN
          pResource->transfers[SubResource] = NULL;
       }
    }
+   if (pResource->allocation) {
+      Device *device = CastDevice(hDevice);
+      if (pResource->cpuMapping) {
+         D3DDDICB_UNLOCK2 unlock = {};
+         unlock.hAllocation = pResource->allocation;
+         device->KTCallbacks.pfnUnlock2Cb(device->hDevice, &unlock);
+      }
+      D3DDDICB_DEALLOCATE2 free = {};
+      // Shared resources must be closed atomically by their runtime resource
+      // handle (D3DDDICB_DEALLOCATE2 / pfnDeallocateCb). Closing only the
+      // allocation leaves the resource and its device bindings alive.
+      if (pResource->hRTResource) {
+         free.hResource = pResource->hRTResource;
+      } else {
+         free.NumAllocations = 1; free.HandleList = &pResource->allocation;
+      }
+      HRESULT hr = device->KTCallbacks.pfnDeallocate2Cb(device->hDevice, &free);
+      DebugPrintf("BC250 Deallocate %08lx\n", hr);
+   }
    free(pResource->transfers);
 
+   Bc250ShadowRelease(CastDevice(hDevice), pResource);
    pipe_resource_reference(&pResource->resource, NULL);
 }
 
