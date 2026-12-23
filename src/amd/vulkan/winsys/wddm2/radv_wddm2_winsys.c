@@ -709,8 +709,11 @@ radv_wddm2_query_allocated(struct radeon_winsys *base, uint64_t *vram,
    struct radv_wddm2_winsys *source = radv_wddm2_winsys(base);
    *vram = *vram_vis = *gtt = 0;
    simple_mtx_lock(&winsys_creation_mutex);
-   if (winsyses) {
-      hash_table_foreach(winsyses, entry) {
+   struct hash_table *caches[2] = { winsyses, standalone_winsyses };
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!caches[i])
+         continue;
+      hash_table_foreach(caches[i], entry) {
          struct radv_wddm2_winsys *ws = entry->data;
          if (memcmp(&ws->adapter_luid, &source->adapter_luid, sizeof(LUID)))
             continue;
