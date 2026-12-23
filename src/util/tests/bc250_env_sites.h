@@ -153,7 +153,7 @@ BC250_SITE(BC250_GETENV, BC250_TRACE_MERGE_NIR, _, "src/amd/vulkan/radv_bc250.c:
 BC250_SITE(BC250_GETENV, BC250_TRACE_NATIVE_TASK, _, "src/amd/vulkan/radv_bc250.c:6176", 1)
 BC250_SITE(BC250_GETENV, BC250_TRACE_REGS, _, "src/amd/vulkan/radv_bc250.c:134", 2)
 BC250_SITE(BC250_GETENV, BC250_TRACE_STAGING, _, "src/amd/vulkan/radv_bc250.c:2691", 1)
-BC250_SITE(BC250_GETENV, BC250_TRACE_SUBMITS, _, "src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c:831", 1)
+BC250_SITE(BC250_GETENV, BC250_TRACE_SUBMITS, _, "src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c:600", 1)
 BC250_SITE(BC250_GETENV, BC250_TRACE_USAGE, _, "src/amd/vulkan/radv_bc250.c:135", 1)
 BC250_SITE(BC250_GETENV, RADV_BC250_IDX_DEBUG, _, "src/amd/vulkan/radv_bc250.c:8878", 3)
 BC250_SITE(BC250_GETENV, RADV_BC250_MESH_DEALLOC_DIST, _, "src/amd/vulkan/radv_device.c:1975", 1)

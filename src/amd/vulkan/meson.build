@@ -630,6 +630,24 @@ if with_tests
       suite : ['amd'],
       timeout : 3,
     )
+    test(
+      'radv_wddm2_open_refusal_test',
+      executable(
+        'radv_wddm2_open_refusal_test',
+        [files('winsys/wddm2/tests/radv_wddm2_open_refusal_test.c', 'winsys/wddm2/radv_wddm2_winsys.c'), radv_drirc[1], radv_entrypoints[0]],
+        c_args : [c_msvc_compat_args],
+        include_directories : [
+          include_directories('winsys/wddm2/tests/open_refusal_mock', '.', 'winsys/wddm2', 'nir', '../compiler'),
+          inc_include, inc_src, inc_amd, inc_amd_common, inc_radv_winsys_common,
+          inc_compiler, inc_util,
+        ],
+        link_with : [libamd_common],
+        dependencies : [dep_dxheaders, idep_mesautil, idep_amd_generated_headers, idep_vulkan_util,
+                        idep_vulkan_runtime_headers, idep_vulkan_wsi_headers, idep_nir_headers],
+      ),
+      suite : ['amd'],
+      timeout : 5,
+    )
   endif
   test(
     'radv_compute_border_color_test',
