@@ -16572,7 +16572,10 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
     */
    const bool gfx11_emit_null_ds =
       pdev->info.gfx_level >= GFX11 && pdev->info.gfx_level < GFX12 && render->ds_att.format == VK_FORMAT_UNDEFINED;
-   const uint32_t gfx11_null_db_z_info = S_028040_FORMAT(V_028040_Z_INVALID) | S_028040_NUM_SAMPLES(log_samples);
+   /* GFX11.x DB_Z_INFO.NUM_SAMPLES is a 2-bit field (max 3 = 8 samples); clamp NATIVE16 (log_samples=4)
+    * to 3 instead of wrapping 4 & 3 == 0 (1 sample). */
+   const uint32_t gfx11_null_db_z_info =
+      S_028040_FORMAT(V_028040_Z_INVALID) | S_028040_NUM_SAMPLES(MIN2(log_samples, 3));
 
    radeon_begin(cmd_buffer->cs);
    if (pdev->info.gfx_level >= GFX12) {
@@ -17293,7 +17296,9 @@ radv_no16_update_draw_slow(struct radv_cmd_buffer *cmd_buffer, bool dgc)
    const struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
    const struct radv_no16_draw_inputs in = {
       .mode = mode,
-      .gfx_level_ok = radv_no16_gfx_level_ok(pdev->info.gfx_level == GFX10, pdev->info.gfx_level == GFX10_3),
+      .gfx_level_ok = radv_no16_gfx_level_ok(pdev->info.gfx_level == GFX10,
+                                             pdev->info.gfx_level == GFX10_3,
+                                             pdev->info.gfx_level == GFX11 || pdev->info.gfx_level == GFX11_5),
       /* Without a fragment shader, 16 samples only give coverage: NATIVE16. */
       .marker = ps ? (enum radv_no16_draw)ps->info.ps.no16 : RADV_NO16_DRAW_NATIVE16,
       .state_samples = d->vk.ms.rasterization_samples,

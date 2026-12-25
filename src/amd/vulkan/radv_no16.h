@@ -84,11 +84,11 @@ radv_no16_auto_mode(void)
 }
 #endif
 
-/* The two GFX levels whose scan converter and EQAA state this file programs. */
+/* The GFX levels whose scan converter and EQAA state (PA_SC_AA_CONFIG/DB_EQAA) this file programs. */
 static inline bool
-radv_no16_gfx_level_ok(bool gfx10, bool gfx10_3)
+radv_no16_gfx_level_ok(bool gfx10, bool gfx10_3, bool gfx11)
 {
-   return gfx10 || gfx10_3;
+   return gfx10 || gfx10_3 || gfx11;
 }
 
 /* Shader marker (radv_shader_info.ps.no16) and command state of a draw. */

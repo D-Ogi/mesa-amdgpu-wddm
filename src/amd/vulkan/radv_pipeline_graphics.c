@@ -1441,7 +1441,9 @@ radv_no16_pipeline_candidate(const struct radv_device *device, VkPipelineCreateF
    (void)libs_info;
    const struct radv_no16_pipeline_inputs in = {
       .mode = radv_no16_auto_mode(),
-      .gfx_level_ok = radv_no16_gfx_level_ok(pdev->info.gfx_level == GFX10, pdev->info.gfx_level == GFX10_3),
+      .gfx_level_ok = radv_no16_gfx_level_ok(pdev->info.gfx_level == GFX10,
+                                             pdev->info.gfx_level == GFX10_3,
+                                             pdev->info.gfx_level == GFX11 || pdev->info.gfx_level == GFX11_5),
       .samples = samples,
       .dynamic_samples = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES),
       .sample_locations = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE) ||

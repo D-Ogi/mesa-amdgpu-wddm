@@ -2138,7 +2138,9 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
       /* radv_no16.h: 16 samples without attachments (NATIVE16 and SPLIT16 routes). */
       .framebufferNoAttachmentsSampleCounts =
          sample_counts | (radv_no16_auto_mode() != RADV_NO16_AUTO_OFF &&
-                                radv_no16_gfx_level_ok(pdev->info.gfx_level == GFX10, pdev->info.gfx_level == GFX10_3)
+                                radv_no16_gfx_level_ok(pdev->info.gfx_level == GFX10,
+                                                       pdev->info.gfx_level == GFX10_3,
+                                                       pdev->info.gfx_level == GFX11 || pdev->info.gfx_level == GFX11_5)
                              ? VK_SAMPLE_COUNT_16_BIT
                              : 0),
       .maxColorAttachments = MAX_RTS,
