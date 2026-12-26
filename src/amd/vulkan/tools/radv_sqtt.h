@@ -11,9 +11,9 @@
 #ifndef RADV_SQTT_H
 #define RADV_SQTT_H
 
+#include "radv_cmd_buffer.h"
 #include "radv_device.h"
 
-struct radv_cmd_buffer;
 struct radv_dispatch_info;
 struct radv_draw_info;
 struct radv_graphics_pipeline;
@@ -106,15 +106,37 @@ VkResult radv_sqtt_register_shader_part(struct radv_device *device, struct radv_
 
 void radv_sqtt_unregister_shader_part(struct radv_device *device, struct radv_shader_part *shader_part);
 
-void radv_describe_begin_cmd_buffer(struct radv_cmd_buffer *cmd_buffer);
+void radv_describe_begin_cmd_buffer_slow(struct radv_cmd_buffer *cmd_buffer);
 
-void radv_describe_end_cmd_buffer(struct radv_cmd_buffer *cmd_buffer);
+static inline void
+radv_describe_begin_cmd_buffer(struct radv_cmd_buffer *cmd_buffer)
+{
+   cmd_buffer->sqtt_gfx_api_hash = 0;
+   if (unlikely(radv_cmd_buffer_device(cmd_buffer)->sqtt.bo))
+      radv_describe_begin_cmd_buffer_slow(cmd_buffer);
+}
+
+void radv_describe_end_cmd_buffer_slow(struct radv_cmd_buffer *cmd_buffer);
+
+static inline void
+radv_describe_end_cmd_buffer(struct radv_cmd_buffer *cmd_buffer)
+{
+   if (unlikely(radv_cmd_buffer_device(cmd_buffer)->sqtt.bo))
+      radv_describe_end_cmd_buffer_slow(cmd_buffer);
+}
 
 void radv_describe_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info draw_info, bool use_gang_cs);
 
 void radv_describe_bind_shader_part(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader_part *shader_part);
 
-void radv_describe_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_dispatch_info *info);
+void radv_describe_dispatch_slow(struct radv_cmd_buffer *cmd_buffer, const struct radv_dispatch_info *info);
+
+static inline void
+radv_describe_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_dispatch_info *info)
+{
+   if (unlikely(radv_cmd_buffer_device(cmd_buffer)->sqtt.bo))
+      radv_describe_dispatch_slow(cmd_buffer, info);
+}
 
 void radv_describe_begin_render_pass_clear(struct radv_cmd_buffer *cmd_buffer, VkImageAspectFlagBits aspects);
 
@@ -124,13 +146,41 @@ void radv_describe_begin_render_pass_resolve(struct radv_cmd_buffer *cmd_buffer)
 
 void radv_describe_end_render_pass_resolve(struct radv_cmd_buffer *cmd_buffer);
 
-void radv_describe_barrier_end_delayed(struct radv_cmd_buffer *cmd_buffer);
+void radv_describe_barrier_end_delayed_slow(struct radv_cmd_buffer *cmd_buffer);
 
-void radv_describe_barrier_start(struct radv_cmd_buffer *cmd_buffer, enum rgp_barrier_reason reason);
+static inline void
+radv_describe_barrier_end_delayed(struct radv_cmd_buffer *cmd_buffer)
+{
+   if (unlikely(radv_cmd_buffer_device(cmd_buffer)->sqtt.bo && cmd_buffer->state.pending_sqtt_barrier_end))
+      radv_describe_barrier_end_delayed_slow(cmd_buffer);
+}
 
-void radv_describe_barrier_end(struct radv_cmd_buffer *cmd_buffer);
+void radv_describe_barrier_start_slow(struct radv_cmd_buffer *cmd_buffer, enum rgp_barrier_reason reason);
 
-void radv_describe_layout_transition(struct radv_cmd_buffer *cmd_buffer, const struct radv_barrier_data *barrier);
+static inline void
+radv_describe_barrier_start(struct radv_cmd_buffer *cmd_buffer, enum rgp_barrier_reason reason)
+{
+   if (unlikely(radv_cmd_buffer_device(cmd_buffer)->sqtt.bo))
+      radv_describe_barrier_start_slow(cmd_buffer, reason);
+}
+
+static inline void
+radv_describe_barrier_end(struct radv_cmd_buffer *cmd_buffer)
+{
+   if (unlikely(radv_cmd_buffer_device(cmd_buffer)->sqtt.bo)) {
+      cmd_buffer->state.in_barrier = false;
+      cmd_buffer->state.pending_sqtt_barrier_end = true;
+   }
+}
+
+void radv_describe_layout_transition_slow(struct radv_cmd_buffer *cmd_buffer, const struct radv_barrier_data *barrier);
+
+static inline void
+radv_describe_layout_transition(struct radv_cmd_buffer *cmd_buffer, const struct radv_barrier_data *barrier)
+{
+   if (unlikely(radv_cmd_buffer_device(cmd_buffer)->sqtt.bo))
+      radv_describe_layout_transition_slow(cmd_buffer, barrier);
+}
 
 void radv_describe_begin_accel_struct_build(struct radv_cmd_buffer *cmd_buffer, uint32_t count);
 

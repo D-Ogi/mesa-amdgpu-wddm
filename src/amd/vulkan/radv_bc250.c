@@ -225,16 +225,10 @@ radv_bc250_report_mesh_route(const struct radv_device *device, const struct radv
            pieces, task || info->ms.has_task, info->ms.needs_ms_scratch_ring, shader_hash);
 }
 
-bool
-radv_bc250_chain_enabled(const struct radv_device *device)
-{
-   return device->bc250_env.chain_trace;
-}
-
 uint64_t
-radv_bc250_chain_event(const struct radv_device *device, const char *event, const char *format, ...)
+radv_bc250_chain_event_slow(const struct radv_device *device, const char *event, const char *format, ...)
 {
-   if (!radv_bc250_chain_enabled(device))
+   if (!device->bc250_env.chain_trace)
       return 0;
    /* Allocation-only diagnostic: no command/descriptor/packet history.
     * Filter before IDs and budgets so shader lifetime records remain complete. */
@@ -7078,7 +7072,7 @@ bc250_alloc_records(struct radv_cmd_buffer *cmd_buffer, unsigned bytes, uint64_t
 }
 
 void
-radv_bc250_task_tails_free(struct radv_cmd_buffer *cmd_buffer)
+radv_bc250_task_tails_free_slow(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    /* RADV_BC250_IDX_DEBUG: the GPU-written setup tables of this command buffer's first indirect calls. */
@@ -7343,7 +7337,7 @@ bc250_task_witness_resolve(struct radv_device *device, const char *where)
 }
 
 void
-radv_bc250_task_witness_after_submit(struct radv_device *device, bool carried_witness)
+radv_bc250_task_witness_after_submit_slow(struct radv_device *device, bool carried_witness)
 {
    if (carried_witness && device->bc250_task_witness_map) {
       simple_mtx_lock(&device->bc250_task_witness_mtx);
@@ -7764,7 +7758,7 @@ static_assert(sizeof(struct bc250_split_batch_entry) == 48, "entry layout used b
 #define BC250_SPLIT_BATCH_BYTES (BC250_SPLIT_BATCH_TABLE_OFFSET + BC250_SPLIT_BATCH_CHUNKS * 4u)
 
 void
-radv_bc250_split_batch_close(struct radv_cmd_buffer *cmd_buffer)
+radv_bc250_split_batch_close_slow(struct radv_cmd_buffer *cmd_buffer)
 {
    cmd_buffer->bc250_split_batch = NULL;
    cmd_buffer->bc250_split_batch_va = 0;
@@ -8869,7 +8863,7 @@ bc250_idx_alloc(struct radv_cmd_buffer *cmd_buffer, uint64_t bytes, uint64_t *ad
 /* Reset or destroy (the command buffer is not pending): pages and pool go to the device spare list; destroy also
  * frees the side stream. */
 void
-radv_bc250_idx_storage_reset(struct radv_cmd_buffer *cmd_buffer, bool destroy)
+radv_bc250_idx_storage_reset_slow(struct radv_cmd_buffer *cmd_buffer, bool destroy)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    if (destroy) {
@@ -9040,7 +9034,7 @@ radv_bc250_idx_batch_open(struct radv_cmd_buffer *cmd_buffer)
 }
 
 void
-radv_bc250_idx_batch_close(struct radv_cmd_buffer *cmd_buffer, bool discard)
+radv_bc250_idx_batch_close_slow(struct radv_cmd_buffer *cmd_buffer, bool discard)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *side = cmd_buffer->bc250_idx_batch;
@@ -9223,7 +9217,7 @@ radv_bc250_idx_setup_promote(struct radv_cmd_buffer *cmd_buffer, struct radv_gra
 
 /* Rebind the application pipeline the index route stands in for. */
 void
-radv_bc250_idx_restore(struct radv_cmd_buffer *cmd_buffer)
+radv_bc250_idx_restore_slow(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_graphics_pipeline *app = cmd_buffer->bc250_idx_restore;
    /* Meta operations (clears, resolves, ...) save the route's pipeline and rebind it when they end; the binding hook

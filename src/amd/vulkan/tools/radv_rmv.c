@@ -470,8 +470,8 @@ log_resource_bind_locked(struct radv_device *device, uint64_t resource, enum rad
 }
 
 void
-radv_rmv_log_heap_create(struct radv_device *device, VkDeviceMemory heap, bool is_internal,
-                         VkMemoryAllocateFlags alloc_flags)
+radv_rmv_log_heap_create_slow(struct radv_device *device, VkDeviceMemory heap, bool is_internal,
+                              VkMemoryAllocateFlags alloc_flags)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
@@ -502,7 +502,7 @@ radv_rmv_log_heap_create(struct radv_device *device, VkDeviceMemory heap, bool i
 }
 
 void
-radv_rmv_log_bo_allocate(struct radv_device *device, struct radeon_winsys_bo *bo, bool is_internal)
+radv_rmv_log_bo_allocate_slow(struct radv_device *device, struct radeon_winsys_bo *bo, bool is_internal)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
@@ -528,7 +528,7 @@ radv_rmv_log_bo_allocate(struct radv_device *device, struct radeon_winsys_bo *bo
 }
 
 void
-radv_rmv_log_bo_destroy(struct radv_device *device, struct radeon_winsys_bo *bo)
+radv_rmv_log_bo_destroy_slow(struct radv_device *device, struct radeon_winsys_bo *bo)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -547,7 +547,7 @@ radv_rmv_log_bo_destroy(struct radv_device *device, struct radeon_winsys_bo *bo)
 }
 
 void
-radv_rmv_log_buffer_bind(struct radv_device *device, VkBuffer _buffer)
+radv_rmv_log_buffer_bind_slow(struct radv_device *device, VkBuffer _buffer)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -560,8 +560,8 @@ radv_rmv_log_buffer_bind(struct radv_device *device, VkBuffer _buffer)
 }
 
 void
-radv_rmv_log_image_create(struct radv_device *device, const VkImageCreateInfo *create_info, bool is_internal,
-                          VkImage _image)
+radv_rmv_log_image_create_slow(struct radv_device *device, const VkImageCreateInfo *create_info, bool is_internal,
+                               VkImage _image)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -598,7 +598,7 @@ radv_rmv_log_image_create(struct radv_device *device, const VkImageCreateInfo *c
 }
 
 void
-radv_rmv_log_image_bind(struct radv_device *device, uint32_t bind_idx, VkImage _image)
+radv_rmv_log_image_bind_slow(struct radv_device *device, uint32_t bind_idx, VkImage _image)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -613,7 +613,7 @@ radv_rmv_log_image_bind(struct radv_device *device, uint32_t bind_idx, VkImage _
 }
 
 void
-radv_rmv_log_query_pool_create(struct radv_device *device, VkQueryPool _pool)
+radv_rmv_log_query_pool_create_slow(struct radv_device *device, VkQueryPool _pool)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -638,8 +638,8 @@ radv_rmv_log_query_pool_create(struct radv_device *device, VkQueryPool _pool)
 }
 
 void
-radv_rmv_log_command_buffer_bo_create(struct radv_device *device, struct radeon_winsys_bo *bo, uint32_t executable_size,
-                                      uint32_t data_size, uint32_t scratch_size)
+radv_rmv_log_command_buffer_bo_create_slow(struct radv_device *device, struct radeon_winsys_bo *bo,
+                                           uint32_t executable_size, uint32_t data_size, uint32_t scratch_size)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -666,14 +666,14 @@ radv_rmv_log_command_buffer_bo_create(struct radv_device *device, struct radeon_
 }
 
 void
-radv_rmv_log_command_buffer_bo_destroy(struct radv_device *device, struct radeon_winsys_bo *bo)
+radv_rmv_log_command_buffer_bo_destroy_slow(struct radv_device *device, struct radeon_winsys_bo *bo)
 {
    radv_rmv_log_resource_destroy(device, (uint64_t)(uintptr_t)bo);
    vk_rmv_log_cpu_map(&device->vk, radv_buffer_get_va(bo), true);
 }
 
 void
-radv_rmv_log_border_color_palette_create(struct radv_device *device, struct radeon_winsys_bo *bo)
+radv_rmv_log_border_color_palette_create_slow(struct radv_device *device, struct radeon_winsys_bo *bo)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -703,14 +703,14 @@ radv_rmv_log_border_color_palette_create(struct radv_device *device, struct rade
 }
 
 void
-radv_rmv_log_border_color_palette_destroy(struct radv_device *device, struct radeon_winsys_bo *bo)
+radv_rmv_log_border_color_palette_destroy_slow(struct radv_device *device, struct radeon_winsys_bo *bo)
 {
    radv_rmv_log_resource_destroy(device, (uint64_t)(uintptr_t)bo);
    vk_rmv_log_cpu_map(&device->vk, radv_buffer_get_va(bo), true);
 }
 
 void
-radv_rmv_log_sparse_add_residency(struct radv_device *device, struct radeon_winsys_bo *src_bo, uint64_t offset)
+radv_rmv_log_sparse_add_residency_slow(struct radv_device *device, struct radeon_winsys_bo *src_bo, uint64_t offset)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -726,7 +726,7 @@ radv_rmv_log_sparse_add_residency(struct radv_device *device, struct radeon_wins
 }
 
 void
-radv_rmv_log_sparse_remove_residency(struct radv_device *device, struct radeon_winsys_bo *src_bo, uint64_t offset)
+radv_rmv_log_sparse_remove_residency_slow(struct radv_device *device, struct radeon_winsys_bo *src_bo, uint64_t offset)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -742,8 +742,8 @@ radv_rmv_log_sparse_remove_residency(struct radv_device *device, struct radeon_w
 }
 
 void
-radv_rmv_log_descriptor_pool_create(struct radv_device *device, const VkDescriptorPoolCreateInfo *create_info,
-                                    VkDescriptorPool _pool)
+radv_rmv_log_descriptor_pool_create_slow(struct radv_device *device, const VkDescriptorPoolCreateInfo *create_info,
+                                         VkDescriptorPool _pool)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -785,7 +785,7 @@ radv_rmv_log_descriptor_pool_create(struct radv_device *device, const VkDescript
 }
 
 void
-radv_rmv_log_graphics_pipeline_create(struct radv_device *device, struct radv_pipeline *pipeline, bool is_internal)
+radv_rmv_log_graphics_pipeline_create_slow(struct radv_device *device, struct radv_pipeline *pipeline, bool is_internal)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -818,7 +818,7 @@ radv_rmv_log_graphics_pipeline_create(struct radv_device *device, struct radv_pi
 }
 
 void
-radv_rmv_log_compute_pipeline_create(struct radv_device *device, struct radv_pipeline *pipeline, bool is_internal)
+radv_rmv_log_compute_pipeline_create_slow(struct radv_device *device, struct radv_pipeline *pipeline, bool is_internal)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -843,7 +843,7 @@ radv_rmv_log_compute_pipeline_create(struct radv_device *device, struct radv_pip
 }
 
 void
-radv_rmv_log_rt_pipeline_create(struct radv_device *device, struct radv_ray_tracing_pipeline *pipeline)
+radv_rmv_log_rt_pipeline_create_slow(struct radv_device *device, struct radv_ray_tracing_pipeline *pipeline)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -890,7 +890,7 @@ radv_rmv_log_rt_pipeline_create(struct radv_device *device, struct radv_ray_trac
 }
 
 void
-radv_rmv_log_event_create(struct radv_device *device, VkEvent _event, VkEventCreateFlags flags, bool is_internal)
+radv_rmv_log_event_create_slow(struct radv_device *device, VkEvent _event, VkEventCreateFlags flags, bool is_internal)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -913,7 +913,7 @@ radv_rmv_log_event_create(struct radv_device *device, VkEvent _event, VkEventCre
 }
 
 void
-radv_rmv_log_submit(struct radv_device *device, enum amd_ip_type type)
+radv_rmv_log_submit_slow(struct radv_device *device, enum amd_ip_type type)
 {
    if (!device->vk.memory_trace_data.is_enabled)
       return;
@@ -934,7 +934,7 @@ radv_rmv_log_submit(struct radv_device *device, enum amd_ip_type type)
 }
 
 void
-radv_rmv_log_resource_destroy(struct radv_device *device, uint64_t handle)
+radv_rmv_log_resource_destroy_slow(struct radv_device *device, uint64_t handle)
 {
    if (!device->vk.memory_trace_data.is_enabled || handle == 0)
       return;

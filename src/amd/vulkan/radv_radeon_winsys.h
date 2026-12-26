@@ -717,7 +717,7 @@ radv_cs_add_buffer_impl(struct radeon_winsys *ws, struct ac_cmdbuf *cs, struct r
    if (unlikely(bo && bo->is_primary && ws->cs_note_primary_touch))
       ws->cs_note_primary_touch(cs, bo, site);
 
-   if (radv_buffer_is_resident(bo))
+   if (!ws->cs_add_buffer || radv_buffer_is_resident(bo))
       return;
 
    ws->cs_add_buffer(cs, bo);
@@ -729,7 +729,7 @@ radv_cs_add_buffer_impl(struct radeon_winsys *ws, struct ac_cmdbuf *cs, struct r
 static inline void
 radv_cs_add_buffer(struct radeon_winsys *ws, struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
 {
-   if (radv_buffer_is_resident(bo))
+   if (!ws->cs_add_buffer || radv_buffer_is_resident(bo))
       return;
 
    ws->cs_add_buffer(cs, bo);

@@ -3,6 +3,8 @@
 #define RADV_BC250_H
 #include "vulkan/vulkan_core.h"
 #include <stdbool.h>
+#include "util/macros.h"
+#include "util/u_atomic.h"
 #include "amd_family.h"
 #include "radv_bc250_route.h"
 #include "radv_bc250_pipeline_plan.h"
@@ -53,12 +55,51 @@ void radv_bc250_draw_split_indirect(struct radv_cmd_buffer *cmd_buffer, uint64_t
 /* RADV_BC250_SPLIT_BATCH_PREP: ends the open split-argument batch. Called at
  * every rendering begin/end, barrier, conditional rendering begin/end,
  * vkCmdExecuteCommands and command buffer begin/reset. */
-void radv_bc250_split_batch_close(struct radv_cmd_buffer *cmd_buffer);
-void radv_bc250_idx_batch_close(struct radv_cmd_buffer *cmd_buffer, bool discard);
-void radv_bc250_idx_restore(struct radv_cmd_buffer *cmd_buffer);
-void radv_bc250_idx_storage_reset(struct radv_cmd_buffer *cmd_buffer, bool destroy);
+void radv_bc250_split_batch_close_slow(struct radv_cmd_buffer *cmd_buffer);
+#define radv_bc250_split_batch_close(cmd_buffer)                                                                      \
+   do {                                                                                                               \
+      struct radv_cmd_buffer *const _bc250_cmd = (cmd_buffer);                                                        \
+      if (unlikely(_bc250_cmd->bc250_split_batch))                                                                    \
+         radv_bc250_split_batch_close_slow(_bc250_cmd);                                                               \
+   } while (0)
+
+void radv_bc250_idx_batch_close_slow(struct radv_cmd_buffer *cmd_buffer, bool discard);
+#define radv_bc250_idx_batch_close(cmd_buffer, discard)                                                               \
+   do {                                                                                                               \
+      struct radv_cmd_buffer *const _bc250_cmd = (cmd_buffer);                                                        \
+      const bool _bc250_discard = (discard);                                                                          \
+      if (unlikely(_bc250_cmd->bc250_idx_batch))                                                                      \
+         radv_bc250_idx_batch_close_slow(_bc250_cmd, _bc250_discard);                                                 \
+   } while (0)
+
+void radv_bc250_idx_restore_slow(struct radv_cmd_buffer *cmd_buffer);
+#define radv_bc250_idx_restore(cmd_buffer)                                                                            \
+   do {                                                                                                               \
+      struct radv_cmd_buffer *const _bc250_cmd = (cmd_buffer);                                                        \
+      if (unlikely(_bc250_cmd->bc250_idx_restore))                                                                    \
+         radv_bc250_idx_restore_slow(_bc250_cmd);                                                                     \
+   } while (0)
+
+void radv_bc250_idx_storage_reset_slow(struct radv_cmd_buffer *cmd_buffer, bool destroy);
+#define radv_bc250_idx_storage_reset(cmd_buffer, destroy)                                                             \
+   do {                                                                                                               \
+      struct radv_cmd_buffer *const _bc250_cmd = (cmd_buffer);                                                        \
+      const bool _bc250_destroy = (destroy);                                                                          \
+      if (unlikely((_bc250_destroy && _bc250_cmd->bc250_idx_side) || _bc250_cmd->bc250_idx_npages ||                  \
+                   _bc250_cmd->bc250_idx_pool_bo || _bc250_cmd->bc250_idx_batch_upload_bytes))                        \
+         radv_bc250_idx_storage_reset_slow(_bc250_cmd, _bc250_destroy);                                               \
+   } while (0)
+
 void radv_bc250_idx_device_finish(struct radv_device *device);
-void radv_bc250_task_tails_free(struct radv_cmd_buffer *cmd_buffer);
+
+void radv_bc250_task_tails_free_slow(struct radv_cmd_buffer *cmd_buffer);
+#define radv_bc250_task_tails_free(cmd_buffer)                                                                        \
+   do {                                                                                                               \
+      struct radv_cmd_buffer *const _bc250_cmd = (cmd_buffer);                                                        \
+      if (unlikely(_bc250_cmd->bc250_idx_dbg_n || _bc250_cmd->bc250_idx_dbg_pool ||                                   \
+                   _bc250_cmd->bc250_task_tails.data))                                                                \
+         radv_bc250_task_tails_free_slow(_bc250_cmd);                                                                 \
+   } while (0)
 /* RADV_BC250_TASK_TAIL in DGC: the slots after the first start this far into the 1 MiB program. */
 #define BC250_DGC_TAIL_OFFSET 65536u
 #define BC250_DGC_TAIL_BYTES (1048576u - BC250_DGC_TAIL_OFFSET)
@@ -311,8 +352,14 @@ struct radv_graphics_pipeline *radv_bc250_mesh_pipeline(const struct radv_cmd_bu
 
 /* Reads the BC250 hot-path switches into device->bc250_env (radv_device.h). */
 void radv_bc250_device_env_init(struct radv_device *device, const struct radv_physical_device *pdev);
-bool radv_bc250_chain_enabled(const struct radv_device *device);
-uint64_t radv_bc250_chain_event(const struct radv_device *device, const char *event, const char *format, ...);
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR)
+#define radv_bc250_chain_enabled(device) unlikely((device)->bc250_env.chain_trace)
+#else
+#define radv_bc250_chain_enabled(device) (((void)(device)), false)
+#endif
+uint64_t radv_bc250_chain_event_slow(const struct radv_device *device, const char *event, const char *format, ...);
+#define radv_bc250_chain_event(device, event, ...)                                                                    \
+   (radv_bc250_chain_enabled(device) ? radv_bc250_chain_event_slow((device), (event), __VA_ARGS__) : (uint64_t)0)
 void radv_bc250_chain_state(struct radv_cmd_buffer *cmd, const char *event, const struct radv_shader *shader);
 void radv_bc250_chain_packets(struct radv_cmd_buffer *cmd);
 VkResult radv_bc250_prepare_direct_split(struct radv_device *device, struct radv_graphics_pipeline *pipeline);
@@ -349,7 +396,14 @@ void radv_bc250_report_mesh_route(const struct radv_device *device, const struct
  * radv_bc250_task_witness_device_finish: resolves a last time and releases the witness buffer. */
 bool radv_bc250_gds_available(const struct radv_device *device);
 bool radv_bc250_task_latched_off(void);
-void radv_bc250_task_witness_after_submit(struct radv_device *device, bool carried_witness);
+void radv_bc250_task_witness_after_submit_slow(struct radv_device *device, bool carried_witness);
+#define radv_bc250_task_witness_after_submit(device, carried_witness)                                                 \
+   do {                                                                                                               \
+      struct radv_device *const _bc250_dev = (device);                                                                \
+      const bool _bc250_carried = (carried_witness);                                                                  \
+      if (unlikely(_bc250_carried || p_atomic_read(&_bc250_dev->bc250_task_witness_pending)))                         \
+         radv_bc250_task_witness_after_submit_slow(_bc250_dev, _bc250_carried);                                       \
+   } while (0)
 void radv_bc250_task_witness_poll(struct radv_device *device, const char *where);
 void radv_bc250_task_witness_device_finish(struct radv_device *device);
 

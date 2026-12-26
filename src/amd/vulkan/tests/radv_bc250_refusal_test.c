@@ -47,6 +47,8 @@
 #include "radv_device.h"
 #include "radv_entrypoints.h"
 #include "radv_physical_device.h"
+#include "tools/radv_rmv.h"
+#include "tools/radv_sqtt.h"
 
 static unsigned checks, failures;
 
@@ -435,6 +437,81 @@ test_end_budget(void)
    free(site);
 }
 
+static void
+test_hotpath_wrappers(void)
+{
+   struct radv_cmd_buffer *cmd = fake_cmd_buffer();
+   uint32_t dummy_word = 0;
+   unsigned eval_count = 0;
+   struct radv_dispatch_info dispatch_info;
+   struct radv_barrier_data barrier_data;
+   struct radeon_winsys_bo dummy_bo;
+
+   memset(&dispatch_info, 0, sizeof(dispatch_info));
+   memset(&barrier_data, 0, sizeof(barrier_data));
+   memset(&dummy_bo, 0, sizeof(dummy_bo));
+
+   /* Idle RADV-2 wrappers are safe no-ops and leave state untouched. */
+   radv_bc250_split_batch_close(cmd);
+   radv_bc250_idx_batch_close(cmd, false);
+   radv_bc250_idx_restore(cmd);
+   radv_bc250_idx_storage_reset(cmd, false);
+   radv_bc250_task_tails_free(cmd);
+   CHECK(cmd->bc250_split_batch == NULL && cmd->bc250_idx_batch == NULL && cmd->bc250_idx_restore == NULL);
+
+   /* Active RADV-2 wrappers dispatch to _slow and clear the active fields. */
+   cmd->bc250_split_batch = &dummy_word;
+   cmd->bc250_split_batch_va = 0x1000u;
+   cmd->bc250_split_batch_used = 3u;
+   radv_bc250_split_batch_close(cmd);
+   CHECK(cmd->bc250_split_batch == NULL && cmd->bc250_split_batch_va == 0 && cmd->bc250_split_batch_used == 0);
+
+   cmd->bc250_idx_batch_upload_bytes = 256u;
+   radv_bc250_idx_storage_reset(cmd, false);
+   CHECK(cmd->bc250_idx_batch_upload_bytes == 0);
+
+   cmd->bc250_idx_dbg_pool = &dummy_word;
+   radv_bc250_task_tails_free(cmd);
+   CHECK(cmd->bc250_idx_dbg_pool == NULL);
+
+   /* RADV-3: disabled chain_trace short-circuits radv_bc250_chain_event without evaluating args. */
+   device->bc250_env.chain_trace = false;
+   CHECK(!radv_bc250_chain_enabled(device));
+   CHECK(radv_bc250_chain_event(device, "TEST_EVENT", "n=%u", ++eval_count) == 0);
+   CHECK(eval_count == 0);
+
+   /* RADV-4: task_witness_after_submit skips _slow when carried_witness=false and pending=0. */
+   p_atomic_set(&device->bc250_task_witness_pending, 0u);
+   radv_bc250_task_witness_after_submit(device, false);
+   CHECK(p_atomic_read(&device->bc250_task_witness_pending) == 0u);
+
+   /* SQTT fast-check wrappers: when sqtt.bo is NULL, begin clears hash and others skip _slow. */
+   device->sqtt.bo = NULL;
+   cmd->sqtt_gfx_api_hash = 0x12345678ull;
+   cmd->state.in_barrier = false;
+   cmd->state.pending_sqtt_barrier_end = false;
+   radv_describe_begin_cmd_buffer(cmd);
+   CHECK(cmd->sqtt_gfx_api_hash == 0);
+   radv_describe_dispatch(cmd, &dispatch_info);
+   radv_describe_barrier_start(cmd, RGP_BARRIER_UNKNOWN_REASON);
+   radv_describe_layout_transition(cmd, &barrier_data);
+   radv_describe_barrier_end(cmd);
+   CHECK(!cmd->state.pending_sqtt_barrier_end);
+   radv_describe_barrier_end_delayed(cmd);
+   radv_describe_end_cmd_buffer(cmd);
+
+   /* RMV fast-check wrappers: when memory_trace_data.is_enabled is false, all skip _slow cleanly. */
+   device->vk.memory_trace_data.is_enabled = false;
+   radv_rmv_log_bo_allocate(device, &dummy_bo, false);
+   radv_rmv_log_bo_destroy(device, &dummy_bo);
+   radv_rmv_log_submit(device, AMD_IP_GFX);
+   radv_rmv_log_resource_destroy(device, 0x1234u);
+   radv_rmv_log_command_buffer_bo_create(device, &dummy_bo, 64, 0, 0);
+   radv_rmv_log_command_buffer_bo_destroy(device, &dummy_bo);
+
+   free(cmd);
+}
+
 int
 main(void)
 {
@@ -460,6 +537,7 @@ main(void)
    test_end_no_stream();
    test_other_device();
    test_end_budget();
+   test_hotpath_wrappers();
 
    if (failures) {
       fprintf(stderr, "radv_bc250_refusal_test: %u/%u checks failed\n", failures, checks);

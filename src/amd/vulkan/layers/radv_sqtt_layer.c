@@ -131,7 +131,7 @@ radv_write_user_event_marker(struct radv_cmd_buffer *cmd_buffer, enum rgp_sqtt_m
 }
 
 void
-radv_describe_begin_cmd_buffer(struct radv_cmd_buffer *cmd_buffer)
+radv_describe_begin_cmd_buffer_slow(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    uint64_t device_id = (uintptr_t)device;
@@ -165,7 +165,7 @@ radv_describe_begin_cmd_buffer(struct radv_cmd_buffer *cmd_buffer)
 }
 
 void
-radv_describe_end_cmd_buffer(struct radv_cmd_buffer *cmd_buffer)
+radv_describe_end_cmd_buffer_slow(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    uint64_t device_id = (uintptr_t)device;
@@ -223,7 +223,7 @@ radv_describe_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_in
 }
 
 void
-radv_describe_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_dispatch_info *info)
+radv_describe_dispatch_slow(struct radv_cmd_buffer *cmd_buffer, const struct radv_dispatch_info *info)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
 
@@ -265,7 +265,7 @@ radv_describe_end_render_pass_resolve(struct radv_cmd_buffer *cmd_buffer)
 }
 
 void
-radv_describe_barrier_end_delayed(struct radv_cmd_buffer *cmd_buffer)
+radv_describe_barrier_end_delayed_slow(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct rgp_sqtt_marker_barrier_end marker = {0};
@@ -288,7 +288,7 @@ radv_describe_barrier_end_delayed(struct radv_cmd_buffer *cmd_buffer)
 }
 
 void
-radv_describe_barrier_start(struct radv_cmd_buffer *cmd_buffer, enum rgp_barrier_reason reason)
+radv_describe_barrier_start_slow(struct radv_cmd_buffer *cmd_buffer, enum rgp_barrier_reason reason)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct rgp_sqtt_marker_barrier_start marker = {0};
@@ -313,14 +313,7 @@ radv_describe_barrier_start(struct radv_cmd_buffer *cmd_buffer, enum rgp_barrier
 }
 
 void
-radv_describe_barrier_end(struct radv_cmd_buffer *cmd_buffer)
-{
-   cmd_buffer->state.in_barrier = false;
-   cmd_buffer->state.pending_sqtt_barrier_end = true;
-}
-
-void
-radv_describe_layout_transition(struct radv_cmd_buffer *cmd_buffer, const struct radv_barrier_data *barrier)
+radv_describe_layout_transition_slow(struct radv_cmd_buffer *cmd_buffer, const struct radv_barrier_data *barrier)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct rgp_sqtt_marker_layout_transition marker = {0};

@@ -581,9 +581,9 @@ test_env_init(struct test_env *e, bool witness)
 
    radv_winsys_bo_list_init(&ws->global_bo_list);
    radv_wddm2_bo_init_functions(ws);
-   radv_wddm2_cs_init_functions(ws);
-   /* Override witness deterministically after radv_wddm2_bo_init_functions(). */
+   /* Override witness deterministically before radv_wddm2_cs_init_functions() wires cs_add_buffer. */
    ws->deferred.witness = witness;
+   radv_wddm2_cs_init_functions(ws);
 
    if (ws->base.ctx_create(&ws->base, RADEON_CTX_PRIORITY_MEDIUM, &e->ctx) != VK_SUCCESS)
       return false;
@@ -3337,7 +3337,7 @@ test_B10_split_primaries_part0_and_final(struct test_env *e)
          cs34[i]->reserved_dw = cs34[i]->cdw + 8u;
          for (unsigned d = 0; d < 8; d++)
             cs34[i]->buf[cs34[i]->cdw++] = 0xffff1000u;
-         ws->base.cs_add_buffer(cs34[i], e->bo_primary_src);
+         radv_cs_add_buffer(&ws->base, cs34[i], e->bo_primary_src);
          CHECK(ws->base.cs_finalize(cs34[i]) == VK_SUCCESS);
       }
 

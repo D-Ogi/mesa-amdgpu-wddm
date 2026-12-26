@@ -2593,113 +2593,6 @@ radv_wddm2_bo_cache_purge(struct radv_wddm2_winsys *ws, bool all)
    return radv_wddm2_bo_cache_purge_budgeted(ws, all, 0u, NULL);
 }
 
-/* Coarse GetTickCount64() pre-gate for periodic nanosecond deadlines (bo_cache age-trim and
- * periodic summary). Avoids per-submit / per-destroy QueryPerformanceCounter calls while the
- * deadline is well in the future, yet preserves exact QPC expiry (conservative 20 ms margin)
- * and immediately bypasses the gate whenever a test mutates the underlying *_next_ns deadline.
- *
- * Require 64-bit atomic load/store support: active on all x64 builds and all clang/GCC builds
- * (including x86-32 via USE_GCC_ATOMIC_BUILTINS); MSVC x86-32 falls back directly to QPC to
- * avoid torn 64-bit loads/stores. */
-#if defined(_WIN32) && (defined(_WIN64) || defined(USE_GCC_ATOMIC_BUILTINS))
-#define RADV_WDDM2_HAS_COARSE_GATE 1
-#else
-#define RADV_WDDM2_HAS_COARSE_GATE 0
-#endif
-#define RADV_WDDM2_COARSE_GATE_MARGIN_MS 20ull
-
-static inline uint64_t
-radv_wddm2_coarse_tick_ms(void)
-{
-#if RADV_WDDM2_HAS_COARSE_GATE
-   return (uint64_t)GetTickCount64();
-#else
-   return 0;
-#endif
-}
-
-static inline uint64_t
-radv_wddm2_coarse_gate_deadline_ms(uint64_t base_tick_ms, uint64_t interval_ns)
-{
-#if RADV_WDDM2_HAS_COARSE_GATE
-   const uint64_t interval_ms = interval_ns / 1000000ull;
-   if (interval_ms <= RADV_WDDM2_COARSE_GATE_MARGIN_MS)
-      return 0;
-   return base_tick_ms + (interval_ms - RADV_WDDM2_COARSE_GATE_MARGIN_MS);
-#else
-   (void)base_tick_ms;
-   (void)interval_ns;
-   return 0;
-#endif
-}
-
-/* Caller must hold the owning mutex (ws->bo_cache.lock or ws->summary.lock) so concurrent writers
- * never interleave gate updates. Re-checks *next_ns_ptr == expected_next under the lock so a stale
- * writer never overwrites a newer deadline or a test mutation. base_tick_ms must be sampled at or
- * before the QPC timestamp used to compute expected_next so gate_ms never overshoots expected_next. */
-static inline void
-radv_wddm2_coarse_gate_arm_locked(uint64_t *next_ns_ptr, uint64_t expected_next, uint64_t base_tick_ms,
-                                  uint64_t interval_ns, uint64_t *gate_for_next_ns, uint64_t *gate_tick_ms)
-{
-#if RADV_WDDM2_HAS_COARSE_GATE
-   if (p_atomic_read(next_ns_ptr) != expected_next)
-      return;
-   const uint64_t gate_ms = radv_wddm2_coarse_gate_deadline_ms(base_tick_ms, interval_ns);
-   if (!expected_next || !gate_ms) {
-      p_atomic_set(gate_for_next_ns, 0);
-      MemoryBarrier();
-      p_atomic_set(gate_tick_ms, 0);
-      return;
-   }
-   /* Disarm token before updating gate_tick_ms so a concurrent reader never pairs an old token
-    * with a new deadline (or vice versa). */
-   p_atomic_set(gate_for_next_ns, 0);
-   MemoryBarrier();
-   p_atomic_set(gate_tick_ms, gate_ms);
-   MemoryBarrier();
-   p_atomic_set(gate_for_next_ns, expected_next);
-#else
-   (void)next_ns_ptr;
-   (void)expected_next;
-   (void)base_tick_ms;
-   (void)interval_ns;
-   (void)gate_for_next_ns;
-   (void)gate_tick_ms;
-#endif
-}
-
-static inline bool
-radv_wddm2_coarse_gate_skip(uint64_t next, uint64_t *gate_for_next_ns, uint64_t *gate_tick_ms)
-{
-#if RADV_WDDM2_HAS_COARSE_GATE
-   if (!next)
-      return false;
-   /* Seqlock-style before/after token check prevents TOCTOU pairing of an old token with a
-    * concurrently updated gate_tick_ms. On x86/x64 TSO, load-load ordering is hardware-guaranteed
-    * and p_atomic_read() (acquire under GCC/clang atomics) prevents compiler reordering without
-    * paying two LOCK-prefixed full fences on every hot submit / BO destroy. */
-   if (p_atomic_read(gate_for_next_ns) != next)
-      return false;
-#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
-   _ReadBarrier();
-   const uint64_t gate_ms = p_atomic_read(gate_tick_ms);
-   _ReadBarrier();
-#else
-   MemoryBarrier();
-   const uint64_t gate_ms = p_atomic_read(gate_tick_ms);
-   MemoryBarrier();
-#endif
-   if (p_atomic_read(gate_for_next_ns) != next)
-      return false;
-   return (uint64_t)GetTickCount64() < gate_ms;
-#else
-   (void)next;
-   (void)gate_for_next_ns;
-   (void)gate_tick_ms;
-   return false;
-#endif
-}
-
 static bool
 radv_wddm2_bo_cache_try_insert(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo)
 {
@@ -3075,7 +2968,8 @@ radv_wddm2_bo_cache_maybe_trim(struct radv_wddm2_winsys *ws, unsigned max_purges
 }
 
 void
-radv_wddm2_deferred_drain_budgeted(struct radv_wddm2_winsys *ws, unsigned max_bo_destroys, unsigned max_cache_purges)
+radv_wddm2_deferred_drain_budgeted_slow(struct radv_wddm2_winsys *ws, unsigned max_bo_destroys,
+                                        unsigned max_cache_purges)
 {
    /* In the order of a destroy: the unlock, the range frees, the allocation destroy. A retry that gets
     * further and is refused there puts the BO on the next list. */

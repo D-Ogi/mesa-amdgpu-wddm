@@ -4028,7 +4028,7 @@ test_deferred_witness(void)
    child->reserved_dw = 16;
    for (unsigned i = 0; i < 3; i++)
       child->buf[child->cdw++] = NOP_1DW;
-   ws->base.cs_add_buffer(child, sec);
+   radv_cs_add_buffer(&ws->base, child, sec);
    ws->base.cs_finalize(child);
    ws->base.cs_execute_secondary(parent, child, true);
    ws->base.cs_finalize(parent);
@@ -4231,7 +4231,7 @@ test_deferred_cost(void)
    for (unsigned s = 0; s < 3; s++) {
       struct ac_cmdbuf *cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
       for (unsigned i = 0; i < sizes[s]; i++)
-         ws->base.cs_add_buffer(cs, &bos[i].base);
+         radv_cs_add_buffer(&ws->base, cs, &bos[i].base);
       const unsigned named = sizes[s] + 1;
       const unsigned passes = 4000000 / named;
       uint32_t stale = 0;
@@ -5910,22 +5910,23 @@ test_cs_add_buffer(void)
    /* Every BO twice, then every eighth BO again after BOs that share its cache slot (4096 BOs, 256 slots). */
    for (unsigned pass = 0; pass < 2; pass++)
       for (unsigned i = 0; i < NB; i++)
-         ws->base.cs_add_buffer(cs, &bos[i].base);
+         radv_cs_add_buffer(&ws->base, cs, &bos[i].base);
    for (unsigned i = 0; i < NB; i += 8)
-      ws->base.cs_add_buffer(cs, &bos[i].base);
+      radv_cs_add_buffer(&ws->base, cs, &bos[i].base);
    radv_wddm2_witness_cs(cs, 1, 5, &stale, &first);
    unsigned stamped = 0;
    for (unsigned i = 0; i < NB; i++)
       stamped += bos[i].last_use_serial == 1 && bos[i].last_use_value == 5;
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
-   check(stamped == NB && !stale, "%u of %u BOs added, repeated and colliding are stamped", stamped, NB);
+   check(ws->base.cs_add_buffer != NULL && stamped == NB && !stale,
+         "%u of %u BOs added, repeated and colliding are stamped", stamped, NB);
 
    /* A reset empties the set and the cache: only the BOs added after it are named. The first eight were in the
     * cache before the reset; a cache that survived it would skip their insert. */
    ws->base.cs_reset(cs);
    for (unsigned i = 0; i < 8; i++)
-      ws->base.cs_add_buffer(cs, &bos[i].base);
-   ws->base.cs_add_buffer(cs, &bos[NB - 1].base);
+      radv_cs_add_buffer(&ws->base, cs, &bos[i].base);
+   radv_cs_add_buffer(&ws->base, cs, &bos[NB - 1].base);
    radv_wddm2_witness_cs(cs, 1, 6, &stale, &first);
    unsigned renamed = 0, kept = 0;
    for (unsigned i = 0; i < NB; i++) {
@@ -5937,9 +5938,9 @@ test_cs_add_buffer(void)
    check(renamed == 9 && kept == NB - 9, "after a reset: the %u BOs added again are stamped, %u others keep "
                                          "their value (expected 9 and %u)", renamed, kept, NB - 9);
 #else
-   check(!ws->deferred.witness && !((struct radv_wddm2_cs *)cs)->buffers && !((struct radv_wddm2_cs *)cs)->recent &&
-            stamped == 0 && !stale,
-         "release flavour skips per-CS BO set and recent cache (%u stamped)", stamped);
+   check(!ws->deferred.witness && !ws->base.cs_add_buffer && !((struct radv_wddm2_cs *)cs)->buffers &&
+            !((struct radv_wddm2_cs *)cs)->recent && stamped == 0 && !stale,
+         "release flavour leaves cs_add_buffer NULL and skips per-CS BO set and recent cache (%u stamped)", stamped);
    ws->base.cs_reset(cs);
 #endif
 
@@ -5949,7 +5950,7 @@ test_cs_add_buffer(void)
    enum { N = 4000000 };
    QueryPerformanceCounter(&t0);
    for (unsigned i = 0; i < N; i++)
-      ws->base.cs_add_buffer(cs, &bos[i & 7].base);
+      radv_cs_add_buffer(&ws->base, cs, &bos[i & 7].base);
    QueryPerformanceCounter(&t1);
    const double hit_ns = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)frequency.QuadPart / N;
    /* What each of those adds was before the cache: the set insert of a BO the set holds, in a set of NB BOs. */
@@ -7875,7 +7876,7 @@ test_preamble_destroy_defers(void)
       preamble->reserved_dw = 16;
       for (unsigned i = 0; i < 3; i++)
          preamble->buf[preamble->cdw++] = NOP_1DW;
-      ws->base.cs_add_buffer(preamble, scratch);
+      radv_cs_add_buffer(&ws->base, preamble, scratch);
       ws->base.cs_finalize(preamble);
       const struct radv_winsys_cs *pcs = radv_winsys_cs(preamble);
       uint32_t ib_h[4];
@@ -8827,8 +8828,8 @@ test_compute_chain_witness_primaries(void)
    emit_nop_pads(cb_a, 8);
    emit_nop_pads(cb_b, 8);
    /* Add target_bo and scan-out primary ONLY to cb_b, NOT cb_a. */
-   ws->base.cs_add_buffer(cb_b, target_bo);
-   ws->base.cs_add_buffer(cb_b, pbo);
+   radv_cs_add_buffer(&ws->base, cb_b, target_bo);
+   radv_cs_add_buffer(&ws->base, cb_b, pbo);
    check(((struct radv_wddm2_cs *)cb_b)->num_written_primaries == 0,
          "cs_add_buffer alone does not mark host_primary as written");
    ws->base.cs_mark_written_primary(cb_b, pbo);
@@ -9407,6 +9408,7 @@ test_inline_written_primaries(void)
    clear_deferred_env();
    struct radv_wddm2_winsys *ws = make_ib_ws();
    ws->deferred.witness = false;
+   ws->base.cs_add_buffer = NULL;
    ws->bc250_multi_ib_submit = true;
 
    struct ac_cmdbuf *primary_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
@@ -9433,8 +9435,8 @@ test_inline_written_primaries(void)
    p3.host_primary = true;
    p_atomic_set(&ws->host_primary_count, 3);
 
-   ws->base.cs_add_buffer(primary_cs, &normal_bo.base);
-   ws->base.cs_add_buffer(primary_cs, &p1.base);
+   radv_cs_add_buffer(&ws->base, primary_cs, &normal_bo.base);
+   radv_cs_add_buffer(&ws->base, primary_cs, &p1.base);
    check(((struct radv_wddm2_cs *)primary_cs)->num_written_primaries == 0,
          "cs_add_buffer alone leaves inline written_primaries empty (BD-613)");
 

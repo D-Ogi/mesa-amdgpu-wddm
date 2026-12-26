@@ -3929,7 +3929,7 @@ radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
    ws->base.cs_set_last_cp_dma_header = radv_winsys_cs_set_last_cp_dma_header;
    ws->base.cs_get_last_cp_dma_header = radv_winsys_cs_get_last_cp_dma_header;
    ws->base.cs_reset = radv_wddm2_cs_reset;
-   ws->base.cs_add_buffer = radv_wddm2_cs_add_buffer;
+   ws->base.cs_add_buffer = ws->deferred.witness ? radv_wddm2_cs_add_buffer : NULL;
    ws->base.cs_mark_written_primary = radv_wddm2_cs_mark_written_primary;
    ws->base.cs_mark_written_primary_id = radv_wddm2_cs_mark_written_primary_id;
 #ifdef AMDGPU_WDDM_LAB_FLAVOUR

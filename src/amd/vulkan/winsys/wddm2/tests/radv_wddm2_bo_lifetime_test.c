@@ -115,6 +115,7 @@
 #include "vk_wddm2_monitored_fence.h"
 #include "util/bc250_host_bootstrap.h"
 #include "util/macros.h"
+#include "util/set.h"
 #include "util/u_math.h"
 
 #ifdef Status
@@ -3652,6 +3653,103 @@ test_bo_cache(void)
    free(ws2);
 }
 
+static unsigned test_cs_add_buffer_calls;
+
+static void
+counting_cs_add_buffer(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
+{
+   (void)cs;
+   (void)bo;
+   test_cs_add_buffer_calls++;
+}
+
+static void
+test_cs_add_buffer_and_drain_fastpath(void)
+{
+   struct radv_wddm2_winsys *ws;
+   struct radv_wddm2_cs cs;
+   struct radv_wddm2_bo bo;
+   struct radeon_winsys mock_ws;
+   struct radeon_winsys_bo *cached_bo = NULL;
+   const enum radeon_bo_flag cs_flags =
+      RADEON_FLAG_GTT_WC | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_INTERNAL;
+   uint64_t future_ns;
+   uint64_t future_tick_ms;
+
+   ws = make_ws();
+   memset(&cs, 0, sizeof(cs));
+   memset(&bo, 0, sizeof(bo));
+   cs.buffers = _mesa_pointer_set_create(NULL);
+   check(cs.buffers != NULL, "fastpath: test BO set allocated");
+
+   /* Witness disabled: cs_add_buffer is NULL and radv_cs_add_buffer is a safe no-op. */
+   ws->deferred.witness = false;
+   radv_wddm2_cs_init_functions(ws);
+   check(ws->base.cs_add_buffer == NULL, "fastpath: witness=false leaves cs_add_buffer NULL");
+   radv_cs_add_buffer(&ws->base, &cs.base.base, &bo.base);
+   check(cs.buffers->entries == 0, "fastpath: witness=false radv_cs_add_buffer records 0 BOs");
+
+   /* Witness enabled: cs_add_buffer is wired and radv_cs_add_buffer records the BO. */
+   ws->deferred.witness = true;
+   radv_wddm2_cs_init_functions(ws);
+   check(ws->base.cs_add_buffer != NULL, "fastpath: witness=true wires cs_add_buffer");
+   radv_cs_add_buffer(&ws->base, &cs.base.base, &bo.base);
+   check(cs.buffers->entries == 1 && _mesa_set_search(cs.buffers, &bo) != NULL,
+         "fastpath: witness=true radv_cs_add_buffer records BO in cs->buffers");
+   _mesa_set_destroy(cs.buffers, NULL);
+
+   /* Generic radv_cs_add_buffer guard: NULL hook and resident BOs skip invocation. */
+   memset(&mock_ws, 0, sizeof(mock_ws));
+   mock_ws.cs_add_buffer = counting_cs_add_buffer;
+   test_cs_add_buffer_calls = 0;
+   radv_cs_add_buffer(&mock_ws, &cs.base.base, &bo.base);
+   check(test_cs_add_buffer_calls == 1, "fastpath: non-resident BO invokes non-NULL cs_add_buffer");
+   bo.base.use_global_list = true;
+   radv_cs_add_buffer(&mock_ws, &cs.base.base, &bo.base);
+   check(test_cs_add_buffer_calls == 1, "fastpath: use_global_list BO skips cs_add_buffer");
+   bo.base.use_global_list = false;
+   bo.base.is_local = true;
+   radv_cs_add_buffer(&mock_ws, &cs.base.base, &bo.base);
+   check(test_cs_add_buffer_calls == 1, "fastpath: is_local BO skips cs_add_buffer");
+   bo.base.is_local = false;
+   mock_ws.cs_add_buffer = NULL;
+   radv_cs_add_buffer(&mock_ws, &cs.base.base, &bo.base);
+   check(test_cs_add_buffer_calls == 1, "fastpath: NULL cs_add_buffer skips invocation");
+
+   /* Inline radv_wddm2_deferred_drain_budgeted coarse-gate fast check + trim_next_ns=0 bypass. */
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                &cached_bo) == VK_SUCCESS && cached_bo,
+         "fastpath: create cacheable BO");
+   ws->base.buffer_destroy(&ws->base, cached_bo);
+   check(ws->bo_cache.count == 1, "fastpath: BO inserted into bo_cache (count=%u)", ws->bo_cache.count);
+
+   ws->bo_cache.max_age_ns = 1;
+   Sleep(2);
+   future_ns = os_time_get_nano() + 60000000000ull;
+   future_tick_ms = radv_wddm2_coarse_tick_ms() + 60000ull;
+   p_atomic_set(&ws->bo_cache.trim_next_ns, future_ns);
+   p_atomic_set(&ws->bo_cache.trim_gate_tick_ms, future_tick_ms);
+   p_atomic_set(&ws->bo_cache.trim_gate_for_next_ns, future_ns);
+#if RADV_WDDM2_HAS_COARSE_GATE
+   check(!radv_wddm2_bo_cache_trim_due(ws), "fastpath: armed coarse gate suppresses trim_due");
+#endif
+   radv_wddm2_deferred_drain_budgeted(ws, 4u, 4u);
+   check(ws->bo_cache.count == 1, "fastpath: armed coarse gate keeps cached BO untrimmed (count=%u)",
+         ws->bo_cache.count);
+
+   /* Mutating trim_next_ns to 0 immediately invalidates the coarse gate and triggers trim. */
+   p_atomic_set(&ws->bo_cache.trim_next_ns, 0);
+   check(radv_wddm2_bo_cache_trim_due(ws), "fastpath: trim_next_ns=0 bypasses coarse gate");
+   radv_wddm2_deferred_drain_budgeted(ws, 4u, 4u);
+   check(ws->bo_cache.count == 0, "fastpath: trim_next_ns=0 triggers budgeted cache trim (count=%u)",
+         ws->bo_cache.count);
+
+   radv_wddm2_deferred_finish(ws);
+   radv_wddm2_bo_pool_finish(ws);
+   contract();
+   free(ws);
+}
+
 static const struct {
    const char *name;
    void (*fn)(void);
@@ -3680,6 +3778,7 @@ static const struct {
    {"preamble_wait_before_signal", test_preamble_wait_before_signal},
    {"preamble_flags_refused", test_preamble_flags_refused},
    {"bo_cache", test_bo_cache},
+   {"cs_add_buffer_and_drain_fastpath", test_cs_add_buffer_and_drain_fastpath},
 };
 
 int

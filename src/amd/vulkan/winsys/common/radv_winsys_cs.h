@@ -186,7 +186,7 @@ radv_winsys_cs_get_new_ib(struct radv_winsys_cs *cs, uint32_t ib_size)
    cs->ib_size_ptr = cs->chain_ib ? &cs->chain_ib_size : NULL;
    cs->next_ib_chained = false;
 
-   cs->ws->cs_add_buffer(&cs->base, cs->ib_buffer);
+   radv_cs_add_buffer(cs->ws, &cs->base, cs->ib_buffer);
 
    return VK_SUCCESS;
 }
@@ -373,7 +373,7 @@ radv_winsys_cs_reset(struct radv_winsys_cs *cs)
    if (!cs->ib_buffer)
       radv_winsys_restore_last_ib(cs);
 
-   cs->ws->cs_add_buffer(&cs->base, cs->ib_buffer);
+   radv_cs_add_buffer(cs->ws, &cs->base, cs->ib_buffer);
 
    for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
       cs->ws->buffer_destroy(cs->ws, cs->ib_buffers[i].bo);
@@ -443,7 +443,7 @@ radv_winsys_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
    }
    cs->ib_mapped = mapped;
 
-   cs->ws->cs_add_buffer(&cs->base, cs->ib_buffer);
+   radv_cs_add_buffer(cs->ws, &cs->base, cs->ib_buffer);
 
    if (cs->chain_ib) {
       cs->base.buf[cs->base.cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
@@ -765,7 +765,7 @@ radv_winsys_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
       }
       cs->ib_mapped = mapped;
 
-      cs->ws->cs_add_buffer(&cs->base, cs->ib_buffer);
+      radv_cs_add_buffer(cs->ws, &cs->base, cs->ib_buffer);
 
       /* Chain back the trailer (DGC CS) to the newly created one. */
       ib_va_ptr[0] = (uint32_t)cs->ib_buffer->va;
