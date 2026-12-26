@@ -172,6 +172,11 @@ struct wsi_device {
       bool linear_blit_image;
       /* Checks that the memory bound to a linear blit image has the image's own layout. */
       VkResult (*check_blit_image)(VkDevice device, VkImage image, VkDeviceMemory memory);
+      /* Marks an imported DXGI swapchain backbuffer's memory as a WDDM2 primary so writes to it
+       * populate D3DKMT_SUBMITCOMMAND::WrittenPrimaries[]. Must only be called on genuine DXGI
+       * swapchain backbuffers, never on non-primary shared staging resources.
+       */
+      VkResult (*mark_primary_memory)(VkDevice device, VkDeviceMemory memory);
       /* true: CreateSwapChainForHwnd. false: CreateSwapChainForComposition with a DComp target. */
       bool hwnd_target;
       /* true: Stage 1B same-queue direct Vulkan copy from OPTIMAL+DCC app images into imported

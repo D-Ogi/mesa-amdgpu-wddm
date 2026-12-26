@@ -215,18 +215,6 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
             if (result != VK_SUCCESS)
                goto fail;
          }
-
-         /* An imported scan-out/primary surface (e.g. DXGI swapchain backbuffer in WSI Stage 1B)
-          * must report its KMT allocation in D3DKMT_SUBMITCOMMAND::WrittenPrimaries[] whenever
-          * Vulkan writes to it so WDDM2 VidSch / DWM synchronize flips against our copy submits.
-          */
-         if (mem->image &&
-             (mem->image->planes[0].surface.flags & RADEON_SURF_SCANOUT) &&
-             device->ws->buffer_mark_primary) {
-            result = device->ws->buffer_mark_primary(device->ws, mem->bo);
-            if (result != VK_SUCCESS)
-               goto fail;
-         }
       }
    } else if (mem->vk.host_ptr) {
       result = radv_bo_from_ptr(device, mem->vk.host_ptr, pAllocateInfo->allocationSize, priority, mem);

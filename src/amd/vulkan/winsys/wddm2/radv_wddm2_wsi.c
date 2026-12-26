@@ -422,6 +422,17 @@ radv_wddm2_wsi_check_blit_image(VkDevice _device, VkImage _image, VkDeviceMemory
    return VK_SUCCESS;
 }
 
+static VkResult
+radv_wddm2_wsi_mark_primary_memory(VkDevice _device, VkDeviceMemory _memory)
+{
+   VK_FROM_HANDLE(radv_device, device, _device);
+   VK_FROM_HANDLE(radv_device_memory, memory, _memory);
+
+   if (!memory || !memory->bo || !device->ws->buffer_mark_primary)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   return device->ws->buffer_mark_primary(device->ws, memory->bo);
+}
+
 /* ---- the per-application graphics settings (radv_wddm2_app_settings.h) ---- */
 
 static enum radv_wddm2_setting_read
@@ -646,6 +657,7 @@ radv_wddm2_wsi_init(struct radeon_winsys *_ws, struct wsi_device *wsi)
       wsi->win32.scanout_plane_formats = radv_wddm2_wsi_scanout_plane_formats;
       wsi->win32.linear_blit_image = true;
       wsi->win32.check_blit_image = radv_wddm2_wsi_check_blit_image;
+      wsi->win32.mark_primary_memory = radv_wddm2_wsi_mark_primary_memory;
       wsi->win32.hwnd_target = choice.route == RADV_WDDM2_WSI_ROUTE_DXGI;
       wsi->win32.direct_dxgi_copy = direct_copy;
       wsi->win32.route_log = radv_wddm2_wsi_route_log;

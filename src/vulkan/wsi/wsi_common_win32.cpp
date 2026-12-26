@@ -270,6 +270,7 @@ struct wsi_win32_swapchain {
    struct wsi_iflip_geometry  iflip_geometry;
    /* The driver's reading of the scan-out plane's formats the plan was made from. */
    const char                *iflip_plane;
+   bool                       iflip_plane_formats;
    /* The present overrides of the per-application graphics settings (wsi_win32_present_policy.h):
     * the release time of the previous frame of the frame rate limit (QueryPerformanceCounter ticks),
     * its waitable timer (NULL until the first wait, or when none could be made), the presents that
@@ -1626,7 +1627,7 @@ wsi_dxgi_import_backbuffer(struct wsi_win32_swapchain *chain,
    struct wsi_image_create_info blit_wsi = {
       VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
       NULL,
-      true,  /* scanout: marks imported BO as WDDM2 WrittenPrimary */
+      true,  /* scanout */
       false, /* blit_src */
    };
    VkExternalMemoryImageCreateInfo blit_ext_mem = {
@@ -1705,6 +1706,26 @@ wsi_dxgi_import_backbuffer(struct wsi_win32_swapchain *chain,
    if (wsi->win32.check_blit_image) {
       result = wsi->win32.check_blit_image(chain->base.device, image->blit.image,
                                            image->blit.memory);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   /* Mark ONLY genuine scanout primary DXGI backbuffers (hwnd target, primary format admitted by
+    * scanout plane, and ALLOW_DISPLAY heap) as WDDM2 primaries so Vulkan copy submits populate
+    * D3DKMT_SUBMITCOMMAND::WrittenPrimaries[]. Non-primary allocations (composition chains,
+    * scRGB FP16, stood-down formats, or legacy shared staging textures) must never enter
+    * WrittenPrimaries (dxgkrnl returns STATUS_INVALID_PARAMETER 0xC000000D).
+    */
+   bool is_primary = chain->hwnd_target &&
+      wsi_iflip_format_is_primary((uint32_t)chain->buffer_format, chain->iflip_plane_formats);
+   if (is_primary) {
+      D3D12_HEAP_PROPERTIES heap_props = {};
+      D3D12_HEAP_FLAGS heap_flags = D3D12_HEAP_FLAG_NONE;
+      if (SUCCEEDED(win32_image->dxgi.swapchain_res->GetHeapProperties(&heap_props, &heap_flags)))
+         is_primary = (heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) != 0;
+   }
+   if (is_primary && wsi->win32.mark_primary_memory) {
+      result = wsi->win32.mark_primary_memory(chain->base.device, image->blit.memory);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -4006,6 +4027,7 @@ wsi_win32_create_chain(wsi_win32_surface *surface,
       chain->iflip.buffer_count = 0;
    chain->iflip_geometry = geometry;
    chain->iflip_plane = plane_reading;
+   chain->iflip_plane_formats = plane_formats;
    chain->iflip_reason = plan.eligible ? WSI_IFLIP_ELIGIBLE : plan.reason;
    chain->iflip_presents = 0;
    chain->iflip_warned = false;
