@@ -1451,8 +1451,8 @@ test_gfx11_mesh_shader_and_gang_submit(void)
       const struct gang_submit_rec *g1 = &mock.submits[before_mb + 3];
       CHECK(a0->ip_type == BC250_IP_COMPUTE && a1->ip_type == BC250_IP_COMPUTE);
       CHECK(g0->ip_type == BC250_IP_GFX && g1->ip_type == BC250_IP_GFX);
-      /* ACE never receives GFX WrittenPrimaries; GFX gets them only on final batch g1. */
-      CHECK(a0->num_primaries == 0 && a1->num_primaries == 0 && g0->num_primaries == 0 && g1->num_primaries == 1);
+      /* ACE never receives GFX WrittenPrimaries; GFX gets them on both batch 0 (g0) and final batch (g1). */
+      CHECK(a0->num_primaries == 0 && a1->num_primaries == 0 && g0->num_primaries == 1 && g1->num_primaries == 1);
       /* gang_wait_preamble_cs appears only in batch 0, replaced by normal continue_preamble_cs in batch 1. */
       CHECK(a0->ib_va[0] == 0x310000ull && a1->ib_va[0] == 0x330000ull);
       CHECK(g0->ib_va[0] == 0x300000ull && g1->ib_va[0] == 0x320000ull);

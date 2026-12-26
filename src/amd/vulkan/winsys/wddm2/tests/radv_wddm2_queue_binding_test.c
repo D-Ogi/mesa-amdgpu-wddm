@@ -150,8 +150,9 @@ struct event {
    uint64_t vals[4];
    /* SubmitCommand of a watched queue: the value its IB1's RELEASE_MEM writes, 0 if none. */
    uint64_t progress_write;
-   /* SubmitCommand: the NumPrimaries it names, and its CommandLength. */
+   /* SubmitCommand: the NumPrimaries it names, WrittenPrimaries[0] (0 if none), and its CommandLength. */
    unsigned primaries;
+   uint32_t primary0;
    uint32_t bytes;
    /* FreeGpuVirtualAddress: what the host answered (its value is the BaseAddress). */
    int32_t status;
@@ -661,6 +662,7 @@ fake_dispatch(void *userdata, uint32_t op, void *arg)
       record(op, c->BroadcastContext[0], 0, c->Commands, NULL);
       h.ev[h.n_ev - 1].progress_write = write;
       h.ev[h.n_ev - 1].primaries = c->NumPrimaries;
+      h.ev[h.n_ev - 1].primary0 = c->NumPrimaries ? c->WrittenPrimaries[0] : 0u;
       h.ev[h.n_ev - 1].bytes = c->CommandLength;
       return 0;
    }
@@ -6942,6 +6944,23 @@ two_submits(unsigned mark, int *first, int *second)
    return count_op(mark, BC250_HOST_SubmitCommand);
 }
 
+/* Collect up to cap SubmitCommand event indices since mark (-1 where absent); returns total count. */
+static unsigned
+collect_submits(unsigned mark, int *out, unsigned cap)
+{
+   unsigned pos = mark;
+   for (unsigned i = 0; i < cap; i++)
+      out[i] = -1;
+   for (unsigned i = 0; i < cap; i++) {
+      int idx = find_op(pos, BC250_HOST_SubmitCommand, 0);
+      if (idx < 0)
+         break;
+      out[i] = idx;
+      pos = (unsigned)idx + 1u;
+   }
+   return count_op(mark, BC250_HOST_SubmitCommand);
+}
+
 /* The IB1 that the SubmitCommand at index ran, in q's gather ring; NULL if index < 0. */
 static const uint32_t *
 part_ib1(const struct radv_wddm2_queue *q, int index)
@@ -7482,17 +7501,19 @@ test_split_slot_refused(void)
    compute_end(ws, c, 3, bo);
 }
 
-/* BD-564, contract (b): only the last part names the written primaries. WrittenPrimaries tells the kernel that
- * the submission writes a scan-out surface, and the end of the last part is the end of the whole submission. */
+/* BD-564 + split-gather part-0 contract: part 0 and the final part name WrittenPrimaries (part 0 so host
+ * bridges and dxgkrnl serialize incoming present waits before part 0 writes the primary; the final part so
+ * dxgkrnl records the end of the whole submission as the latest writer), while middle parts pass none. */
 static void
 test_split_primaries(void)
 {
    const unsigned half = 0x80000;
    struct radv_wddm2_winsys *ws = make_compute_ws();
    struct radeon_winsys_ctx *c = device_ctx(ws);
-   struct radeon_winsys_bo *bo[2];
-   if (!big_pattern_bo(ws, half, 1, &bo[0]) || !big_pattern_bo(ws, half, 2, &bo[1])) {
-      check(false, "two mapped command BOs of 0x80000 dwords");
+   struct radeon_winsys_bo *bo[3];
+   if (!big_pattern_bo(ws, half, 1, &bo[0]) || !big_pattern_bo(ws, half, 2, &bo[1]) ||
+       !big_pattern_bo(ws, half, 3, &bo[2])) {
+      check(false, "three mapped command BOs of 0x80000 dwords");
       return;
    }
    struct obj *primary = host_alloc();
@@ -7503,22 +7524,44 @@ test_split_primaries(void)
          "a scan-out primary is imported");
    if (!pbo)
       return;
-   struct fake_cs fa, fb;
-   struct ac_cmdbuf *cs[2] = {fake_cs(&fa, bo[0], bo[0]->va, half), fake_cs(&fb, bo[1], bo[1]->va, half)};
+   struct fake_cs fa, fb, fc;
+   struct ac_cmdbuf *cs[3] = {
+      fake_cs(&fa, bo[0], bo[0]->va, half),
+      fake_cs(&fb, bo[1], bo[1]->va, half),
+      fake_cs(&fc, bo[2], bo[2]->va, half),
+   };
    fa.buffers = _mesa_pointer_set_create(NULL);
    _mesa_set_add(fa.buffers, radv_wddm2_bo(pbo));
+
+   /* Negative control: referencing pbo without cs_mark_written_primary produces 0 primaries on all 3 parts. */
+   const unsigned neg_mark = h.n_ev;
+   const VkResult neg_res = submit_ip(ws, c, AMD_IP_COMPUTE, 3, cs, 0, NULL, 0, NULL);
+   int neg_p[3];
+   const unsigned neg_submits = collect_submits(neg_mark, neg_p, 3);
+   check(neg_res == VK_SUCCESS && neg_submits == 3 && neg_p[0] >= 0 && neg_p[1] > neg_p[0] &&
+            neg_p[2] > neg_p[1] && h.ev[neg_p[0]].primaries == 0 && h.ev[neg_p[1]].primaries == 0 &&
+            h.ev[neg_p[2]].primaries == 0,
+         "split gather negative control: unmarked primary yields 0 primaries on all 3 parts (%u, %u, %u)",
+         neg_p[0] >= 0 ? h.ev[neg_p[0]].primaries : 0, neg_p[1] >= 0 ? h.ev[neg_p[1]].primaries : 0,
+         neg_p[2] >= 0 ? h.ev[neg_p[2]].primaries : 0);
+
+   /* Positive: cs_mark_written_primary on cs[0] -> part 0 and final part (part 2) name it; middle part 1 does not. */
    ws->base.cs_mark_written_primary(cs[0], pbo);
    const unsigned mark = h.n_ev;
-   const VkResult result = submit_ip(ws, c, AMD_IP_COMPUTE, 2, cs, 0, NULL, 0, NULL);
-   int first, second;
-   const unsigned submits = two_submits(mark, &first, &second);
-   check(result == VK_SUCCESS && submits == 2 && second > first && !h.ev[first].primaries &&
-            h.ev[second].primaries == 1 && h.submit_num_primaries == 1 && h.submit_primaries[0] == primary->handle,
-         "the first stream writes the primary; only part 2, the last, names it (%u, %u primaries)",
-         first >= 0 ? h.ev[first].primaries : 0, second >= 0 ? h.ev[second].primaries : 0);
+   const VkResult result = submit_ip(ws, c, AMD_IP_COMPUTE, 3, cs, 0, NULL, 0, NULL);
+   int p[3];
+   const unsigned submits = collect_submits(mark, p, 3);
+   check(result == VK_SUCCESS && submits == 3 && p[0] >= 0 && p[1] > p[0] && p[2] > p[1] &&
+            h.ev[p[0]].primaries == 1 && h.ev[p[0]].primary0 == primary->handle &&
+            h.ev[p[1]].primaries == 0 && h.ev[p[1]].primary0 == 0u &&
+            h.ev[p[2]].primaries == 1 && h.ev[p[2]].primary0 == primary->handle &&
+            h.submit_num_primaries == 1 && h.submit_primaries[0] == primary->handle,
+         "3-part split gather: part 0 and part 2 name primary 0x%x, middle part 1 passes none (%u/%u/%u)",
+         primary->handle, p[0] >= 0 ? h.ev[p[0]].primaries : 0, p[1] >= 0 ? h.ev[p[1]].primaries : 0,
+         p[2] >= 0 ? h.ev[p[2]].primaries : 0);
    _mesa_set_destroy(fa.buffers, NULL);
    ws->base.buffer_destroy(&ws->base, pbo);
-   compute_end(ws, c, 2, bo);
+   compute_end(ws, c, 3, bo);
 }
 
 /* BD-564: a split takes one gather slot per part, all of them before the first part goes. With
@@ -8803,9 +8846,10 @@ test_compute_chain_witness_primaries(void)
    check(!tbo->last_use_serial && !b_ib_bo->last_use_serial,
          "release flavour skips per-BO witness stamping on chained_to targets");
 #endif
-   check(!h.ev[first].primaries && h.ev[second].primaries == 1 && h.submit_num_primaries == 1 &&
-            h.submit_primaries[0] == primary->handle,
-         "WrittenPrimaries collects host_primary from chained_to target cb_b on final part");
+   check(h.ev[first].primaries == 1 && h.ev[first].primary0 == primary->handle &&
+            h.ev[second].primaries == 1 && h.ev[second].primary0 == primary->handle &&
+            h.submit_num_primaries == 1 && h.submit_primaries[0] == primary->handle,
+         "WrittenPrimaries collects host_primary from chained_to target cb_b on part 0 and final part");
    check(gpu_run(8) && fence_value(q->bc250_progress.handle) == val, "fake GPU completes progress write");
 
    ws->base.cs_unchain(cb_a);
@@ -9559,12 +9603,14 @@ test_inline_written_primaries(void)
          "20 multi-chunk chains_out GFX CSs + gpu_progress succeeds under 8 gather slots");
    int mb2_first = -1, mb2_second = -1;
    const unsigned mb2_submits = two_submits(mb2_mark, &mb2_first, &mb2_second);
-   /* Batch 0: 16 user IBs. Batch 1: 4 user IBs + 1 progress tail = 5 IBs. */
+   /* Batch 0: 16 user IBs. Batch 1: 4 user IBs + 1 progress tail = 5 IBs.
+    * Both batch 0 and the final batch carry WrittenPrimaries. */
    check(mb2_submits == 2 && h.submit_blob.num_ibs == 5u &&
-            !h.ev[mb2_first].primaries && h.ev[mb2_second].primaries == 1 &&
+            h.ev[mb2_first].primaries == 1 && h.ev[mb2_first].primary0 == 0x5001u &&
+            h.ev[mb2_second].primaries == 1 && h.ev[mb2_second].primary0 == 0x5001u &&
             h.submit_num_primaries == 1 && h.submit_primaries[0] == 0x5001u &&
             ws->submit_stats.markers_refused == ref0 + 1u,
-         "20-CS multi-IB batches into 2 submits (final=5 IBs, primaries final-only, R3 marker refused)");
+         "20-CS multi-IB batches into 2 submits (final=5 IBs, primaries on batch 0 and final, R3 marker refused)");
 
    /* (2) Same 20 CSs with continue_preamble (20 collected IBs, cont_pre only on batch_num > 0) ->
     * 2 submits (Batch 0: 16 user IBs; Batch 1: 1 cont_pre + 4 user IBs + 1 progress = 6 IBs). */
@@ -9574,17 +9620,65 @@ test_inline_written_primaries(void)
    memset(h.submit_primaries, 0, sizeof(h.submit_primaries));
    check(ws->base.cs_submit(ctx, &mb_info, 0, NULL, 0, NULL) == VK_SUCCESS,
          "20 multi-chunk chains_out GFX CSs + continue_preamble + gpu_progress succeeds under 8 gather slots");
-   const unsigned mb_submits = count_op(mb_mark, BC250_HOST_SubmitCommand);
+   int mb_first = -1, mb_second = -1;
+   const unsigned mb_submits = two_submits(mb_mark, &mb_first, &mb_second);
    const uint64_t cont_va = radv_winsys_cs(cont_pre)->ib_buffers[0].va;
    check(mb_submits == 2 && h.submit_blob.num_ibs == 6u && h.submit_blob.ib[0].va_start == cont_va &&
+            h.ev[mb_first].primaries == 1 && h.ev[mb_first].primary0 == 0x5001u &&
+            h.ev[mb_second].primaries == 1 && h.ev[mb_second].primary0 == 0x5001u &&
             h.submit_num_primaries == 1 && h.submit_primaries[0] == 0x5001u &&
             ws->submit_stats.markers_refused == ref1 + 1u,
          "20-CS + continue_preamble multi-IB batches into 2 submits (final=6 IBs starting with cont_pre, "
-         "primaries final-only, R3 refused)");
+         "primaries on batch 0 and final, R3 refused)");
+
+   /* (3) 34 multi-chunk chains_out GFX CSs -> 3 batches (16 + 16 + 3 with progress):
+    * verify batch 0 and final batch (batch 2) carry WrittenPrimaries while middle batch 1 passes NULL,
+    * plus negative control with no marked written primary (0/0/0). */
+   struct ac_cmdbuf *sim34[34];
+   for (unsigned s = 0; s < 34; s++) {
+      sim34[s] = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+      emit_nop_pads(sim34[s], 8);
+      ws->base.cs_grow(sim34[s], 8);
+      emit_nop_pads(sim34[s], 8);
+      check(ws->base.cs_finalize(sim34[s]) == VK_SUCCESS && radv_winsys_cs(sim34[s])->ib_buffers[0].chains_out,
+            "sim34[%u] multi-chunk GFX chains_out", s);
+   }
+   struct radv_winsys_submit_info mb3_info = {
+      .ip_type = AMD_IP_GFX,
+      .cs_array = sim34,
+      .cs_count = 34,
+   };
+   const unsigned mb3_neg_mark = h.n_ev;
+   check(ws->base.cs_submit(ctx, &mb3_info, 0, NULL, 0, NULL) == VK_SUCCESS,
+         "34-CS multi-IB negative control succeeds");
+   int mb3_neg[3];
+   const unsigned mb3_neg_submits = collect_submits(mb3_neg_mark, mb3_neg, 3);
+   check(mb3_neg_submits == 3 && mb3_neg[0] >= 0 && mb3_neg[1] > mb3_neg[0] && mb3_neg[2] > mb3_neg[1] &&
+            h.ev[mb3_neg[0]].primaries == 0 && h.ev[mb3_neg[1]].primaries == 0 && h.ev[mb3_neg[2]].primaries == 0,
+         "34-CS 3-batch multi-IB negative control: 0 primaries on all 3 batches (%u/%u/%u)",
+         mb3_neg[0] >= 0 ? h.ev[mb3_neg[0]].primaries : 0, mb3_neg[1] >= 0 ? h.ev[mb3_neg[1]].primaries : 0,
+         mb3_neg[2] >= 0 ? h.ev[mb3_neg[2]].primaries : 0);
+
+   ws->base.cs_mark_written_primary(sim34[33], &p1.base);
+   const unsigned mb3_pos_mark = h.n_ev;
+   check(ws->base.cs_submit(ctx, &mb3_info, 0, NULL, 0, NULL) == VK_SUCCESS,
+         "34-CS multi-IB with written primary succeeds");
+   int mb3_pos[3];
+   const unsigned mb3_pos_submits = collect_submits(mb3_pos_mark, mb3_pos, 3);
+   check(mb3_pos_submits == 3 && mb3_pos[0] >= 0 && mb3_pos[1] > mb3_pos[0] && mb3_pos[2] > mb3_pos[1] &&
+            h.ev[mb3_pos[0]].primaries == 1 && h.ev[mb3_pos[0]].primary0 == 0x5001u &&
+            h.ev[mb3_pos[1]].primaries == 0 && h.ev[mb3_pos[1]].primary0 == 0u &&
+            h.ev[mb3_pos[2]].primaries == 1 && h.ev[mb3_pos[2]].primary0 == 0x5001u &&
+            h.submit_blob.num_ibs == 3u,
+         "34-CS 3-batch multi-IB: batch 0 and final batch 2 carry 0x5001, middle batch 1 passes none (%u/%u/%u)",
+         mb3_pos[0] >= 0 ? h.ev[mb3_pos[0]].primaries : 0, mb3_pos[1] >= 0 ? h.ev[mb3_pos[1]].primaries : 0,
+         mb3_pos[2] >= 0 ? h.ev[mb3_pos[2]].primaries : 0);
 
    check(ws->base.ctx_wait_idle(ctx, AMD_IP_GFX, 0), "queue idle");
    check(unbind(ws, ctx, cookie) == VK_SUCCESS, "ctx unbound");
    ws->base.ctx_destroy(ctx);
+   for (unsigned s = 0; s < 34; s++)
+      ws->base.cs_destroy(sim34[s]);
    ws->base.cs_destroy(cont_pre);
    for (unsigned s = 0; s < 20; s++)
       ws->base.cs_destroy(sim20[s]);

@@ -146,6 +146,9 @@ struct mock_host {
    unsigned submit_calls;
    D3DKMT_SUBMITCOMMAND last_cmd;
    bool last_had_cmd;
+   unsigned submit_log_count;
+   uint32_t submit_log_num_primaries[16];
+   uint32_t submit_log_primary0[16];
 };
 
 static struct mock_alloc *
@@ -280,8 +283,14 @@ mock_dispatch(void *userdata, uint32_t op, void *arg)
    case BC250_HOST_SubmitCommand: {
       m->submit_calls++;
       if (arg) {
-         m->last_cmd = *(const D3DKMT_SUBMITCOMMAND *)arg;
+         const D3DKMT_SUBMITCOMMAND *cmd = (const D3DKMT_SUBMITCOMMAND *)arg;
+         m->last_cmd = *cmd;
          m->last_had_cmd = true;
+         if (m->submit_log_count < ARRAY_SIZE(m->submit_log_num_primaries)) {
+            m->submit_log_num_primaries[m->submit_log_count] = cmd->NumPrimaries;
+            m->submit_log_primary0[m->submit_log_count] = cmd->NumPrimaries ? cmd->WrittenPrimaries[0] : 0u;
+            m->submit_log_count++;
+         }
       }
       return STATUS_SUCCESS;
    }
@@ -3303,6 +3312,150 @@ test_B9_buffer_mark_primary_lifecycle(struct test_env *e)
           base_count, p_atomic_read(&e->ws->host_primary_count));
 }
 
+/* B10: multi-batch (BC250_SUBMIT_MULTI_IB) and split-gather (BC250_SUBMIT_SPLIT_GATHER) submissions
+ * must carry WrittenPrimaries on BOTH part 0 (so host bridges and dxgkrnl serialize incoming present
+ * waits before part 0 writes the backbuffer) AND the final part (so dxgkrnl records the final part as
+ * the latest writer for outgoing presents), while intermediate parts pass NULL. */
+static void
+test_B10_split_primaries_part0_and_final(struct test_env *e)
+{
+   struct radv_wddm2_winsys *ws = e->ws;
+   struct radeon_winsys_ctx *ctx = e->ctx;
+
+   /* B10a: 3-batch BC250_SUBMIT_MULTI_IB (34 multi-chunk chains_out GFX CSs -> 16 + 16 + 2 [+ progress]). */
+   {
+      struct ac_cmdbuf *cs34[34];
+      for (unsigned i = 0; i < 34; i++) {
+         cs34[i] = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+         CHECK(cs34[i] != NULL);
+         if (!cs34[i])
+            return;
+         cs34[i]->reserved_dw = cs34[i]->cdw + 8u;
+         for (unsigned d = 0; d < 8; d++)
+            cs34[i]->buf[cs34[i]->cdw++] = 0xffff1000u;
+         ws->base.cs_grow(cs34[i], 8);
+         cs34[i]->reserved_dw = cs34[i]->cdw + 8u;
+         for (unsigned d = 0; d < 8; d++)
+            cs34[i]->buf[cs34[i]->cdw++] = 0xffff1000u;
+         ws->base.cs_add_buffer(cs34[i], e->bo_primary_src);
+         CHECK(ws->base.cs_finalize(cs34[i]) == VK_SUCCESS);
+      }
+
+      struct radv_winsys_submit_info submit = {
+         .ip_type = AMD_IP_GFX,
+         .queue_index = 0,
+         .cs_count = 34,
+         .cs_array = cs34,
+      };
+
+      /* Negative control: read-only primary_src only -> 0 primaries on all 3 batches. */
+      e->host.submit_log_count = 0;
+      CHECK(ws->base.cs_submit(ctx, &submit, 0, NULL, 0, NULL) == VK_SUCCESS);
+      CHECKF(e->host.submit_log_count == 3 &&
+                e->host.submit_log_num_primaries[0] == 0 &&
+                e->host.submit_log_num_primaries[1] == 0 &&
+                e->host.submit_log_num_primaries[2] == 0,
+             "B10a negative: expected 3 batches with 0/0/0 primaries, got count=%u (%u/%u/%u)",
+             e->host.submit_log_count, e->host.submit_log_num_primaries[0],
+             e->host.submit_log_num_primaries[1], e->host.submit_log_num_primaries[2]);
+
+      /* Positive: mark primary_dst written on the last CS -> batch 0 and batch 2 name it, middle batch 1 passes NULL. */
+      ws->base.cs_mark_written_primary(cs34[33], e->bo_primary_dst);
+      e->host.submit_log_count = 0;
+      CHECK(ws->base.cs_submit(ctx, &submit, 0, NULL, 0, NULL) == VK_SUCCESS);
+      CHECKF(e->host.submit_log_count == 3 &&
+                e->host.submit_log_num_primaries[0] == 1 && e->host.submit_log_primary0[0] == PRIMARY_DST_HANDLE &&
+                e->host.submit_log_num_primaries[1] == 0 && e->host.submit_log_primary0[1] == 0u &&
+                e->host.submit_log_num_primaries[2] == 1 && e->host.submit_log_primary0[2] == PRIMARY_DST_HANDLE,
+             "B10a positive: expected 3 batches [0x%x]/[]/[0x%x], got count=%u (%u:0x%x / %u:0x%x / %u:0x%x)",
+             PRIMARY_DST_HANDLE, PRIMARY_DST_HANDLE, e->host.submit_log_count,
+             e->host.submit_log_num_primaries[0], e->host.submit_log_primary0[0],
+             e->host.submit_log_num_primaries[1], e->host.submit_log_primary0[1],
+             e->host.submit_log_num_primaries[2], e->host.submit_log_primary0[2]);
+
+      for (unsigned i = 0; i < 34; i++)
+         ws->base.cs_destroy(cs34[i]);
+   }
+
+   /* B10b: 3-part BC250_SUBMIT_SPLIT_GATHER (3 COMPUTE IBs of 0x80000 dwords each -> 3 gather parts). */
+   {
+      const bool saved_multi_ib = ws->bc250_multi_ib_submit;
+      ws->bc250_multi_ib_submit = false;
+      const unsigned half = 0x80000u;
+      struct radeon_winsys_bo *ib_bo[3] = {NULL, NULL, NULL};
+      struct radv_wddm2_cs fake_cs[3];
+      struct radv_winsys_ib fake_ib[3];
+      struct ac_cmdbuf *arr[3];
+      memset(fake_cs, 0, sizeof(fake_cs));
+      memset(fake_ib, 0, sizeof(fake_ib));
+
+      for (unsigned i = 0; i < 3; i++) {
+         VkResult r = ws->base.buffer_create(&ws->base, (uint64_t)half * 4ull, 4096, RADEON_DOMAIN_GTT,
+                                             RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING,
+                                             RADV_BO_PRIORITY_CS, 0, NULL, &ib_bo[i]);
+         CHECK(r == VK_SUCCESS && ib_bo[i] != NULL);
+         if (!ib_bo[i]) {
+            ws->bc250_multi_ib_submit = saved_multi_ib;
+            return;
+         }
+         uint32_t *map = ws->base.buffer_map(&ws->base, ib_bo[i], false, NULL);
+         CHECK(map != NULL);
+         if (map) {
+            for (unsigned d = 0; d < half; d++)
+               map[d] = 0xffff1000u;
+         }
+         fake_ib[i].bo = ib_bo[i];
+         fake_ib[i].va = ib_bo[i]->va;
+         fake_ib[i].cdw = half;
+         fake_cs[i].base.ib_buffers = &fake_ib[i];
+         fake_cs[i].base.num_ib_buffers = 1;
+         fake_cs[i].base.hw_ip = AMD_IP_COMPUTE;
+         fake_cs[i].base.status = VK_SUCCESS;
+         arr[i] = &fake_cs[i].base.base;
+      }
+
+      struct radv_winsys_submit_info submit = {
+         .ip_type = AMD_IP_COMPUTE,
+         .queue_index = 0,
+         .cs_count = 3,
+         .cs_array = arr,
+      };
+
+      /* Negative control: no marked written primary -> 0 primaries on all 3 split parts. */
+      e->host.submit_log_count = 0;
+      memset(e->host.submit_log_num_primaries, 0, sizeof(e->host.submit_log_num_primaries));
+      memset(e->host.submit_log_primary0, 0, sizeof(e->host.submit_log_primary0));
+      CHECK(ws->base.cs_submit(ctx, &submit, 0, NULL, 0, NULL) == VK_SUCCESS);
+      CHECKF(e->host.submit_log_count == 3 &&
+                e->host.submit_log_num_primaries[0] == 0 &&
+                e->host.submit_log_num_primaries[1] == 0 &&
+                e->host.submit_log_num_primaries[2] == 0,
+             "B10b negative: expected 3 split parts with 0/0/0 primaries, got count=%u (%u/%u/%u)",
+             e->host.submit_log_count, e->host.submit_log_num_primaries[0],
+             e->host.submit_log_num_primaries[1], e->host.submit_log_num_primaries[2]);
+
+      /* Positive: mark primary_dst written on part 0's CS -> part 0 and part 2 name it, middle part 1 passes NULL. */
+      ws->base.cs_mark_written_primary(arr[0], e->bo_primary_dst);
+      e->host.submit_log_count = 0;
+      memset(e->host.submit_log_num_primaries, 0, sizeof(e->host.submit_log_num_primaries));
+      memset(e->host.submit_log_primary0, 0, sizeof(e->host.submit_log_primary0));
+      CHECK(ws->base.cs_submit(ctx, &submit, 0, NULL, 0, NULL) == VK_SUCCESS);
+      CHECKF(e->host.submit_log_count == 3 &&
+                e->host.submit_log_num_primaries[0] == 1 && e->host.submit_log_primary0[0] == PRIMARY_DST_HANDLE &&
+                e->host.submit_log_num_primaries[1] == 0 && e->host.submit_log_primary0[1] == 0u &&
+                e->host.submit_log_num_primaries[2] == 1 && e->host.submit_log_primary0[2] == PRIMARY_DST_HANDLE,
+             "B10b positive: expected 3 split parts [0x%x]/[]/[0x%x], got count=%u (%u:0x%x / %u:0x%x / %u:0x%x)",
+             PRIMARY_DST_HANDLE, PRIMARY_DST_HANDLE, e->host.submit_log_count,
+             e->host.submit_log_num_primaries[0], e->host.submit_log_primary0[0],
+             e->host.submit_log_num_primaries[1], e->host.submit_log_primary0[1],
+             e->host.submit_log_num_primaries[2], e->host.submit_log_primary0[2]);
+
+      for (unsigned i = 0; i < 3; i++)
+         ws->base.buffer_destroy(&ws->base, ib_bo[i]);
+      ws->bc250_multi_ib_submit = saved_multi_ib;
+   }
+}
+
 int
 main(void)
 {
@@ -3330,6 +3483,7 @@ main(void)
    test_B6f_large_storage_primaries_snapshot(&e);
    test_B7_pipeline_barrier2(&e);
    test_B9_buffer_mark_primary_lifecycle(&e);
+   test_B10_split_primaries_part0_and_final(&e);
 
    test_env_finish(&e);
 

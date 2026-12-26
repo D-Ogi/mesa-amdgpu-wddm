@@ -2016,8 +2016,11 @@ struct bc250_ib_entry {
 };
 
 /* One SubmitCommand carrying 1..BC250_SUBMIT_MAX_IBS IB1 entries in its BC2S blob, on the queue's
- * context. primaries is the submission whose written primaries the call names (the last IB1 of a
- * split names them, the others NULL). When no_mem_sync is true (GFX11+ ws->bc250 with an IP-matching
+ * context. primaries is the submission whose written primaries the call names: for a split or
+ * multi-batch submission, both the first part (so host bridges and dxgkrnl serialize incoming
+ * present waits before part 0 writes the backbuffer) and the final part (so dxgkrnl records the
+ * end of the whole submission as the latest writer for outgoing presents) name them, while
+ * intermediate parts pass NULL. When no_mem_sync is true (GFX11+ ws->bc250 with an IP-matching
  * initial_preamble_cs that emits AC_BARRIER_INV_L2 and MTYPE_UC GTT placement active), sets
  * BC250_S_NO_MEM_SYNC (0x4): pre-Wave-3 KMDs did not inspect flags and always emitted MEM_SYNC
  * (backward-safe), while Wave-3 Phoenix KMD validates flags against UMD_BLOB_S_KNOWN_MASK == 0x7
@@ -3001,7 +3004,7 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
          }
          const bool is_final = (remaining == 0 && emitted_progress);
          status = bc250_submit_ibs(ws, queue, entries, entry_count, prep->multi_batch ? entry_count : n,
-                                   prep->no_mem_sync, is_final ? prep->primaries_submit : NULL,
+                                   prep->no_mem_sync, (batch_num == 0 || is_final) ? prep->primaries_submit : NULL,
                                    (!prep->multi_batch && prep->use_markers) ? prep->markers : NULL,
                                    (!prep->multi_batch && prep->use_markers) ? prep->history_handle : 0u);
          if (!NT_SUCCESS(status))
@@ -3038,7 +3041,7 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
             (prep->attach_markers_part0 && j == 0 && prep->use_markers) ? prep->markers : NULL;
          const uint32_t part_history = part_markers ? prep->history_handle : 0u;
          status = bc250_submit_ib1(ws, queue, prep->split_slots[j]->bo->va, bytes, part_ibs, prep->no_mem_sync,
-                                   j == k - 1 ? prep->primaries_submit : NULL, part_markers, part_history);
+                                   (j == 0 || j == k - 1) ? prep->primaries_submit : NULL, part_markers, part_history);
          if (!NT_SUCCESS(status)) {
             amdgpu_wddm_log("bc250: part %u of %u refused 0x%X after %u accepted\n", j + 1, k, (unsigned)status, j);
             *slots_used = j;
