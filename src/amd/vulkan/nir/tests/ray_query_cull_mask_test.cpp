@@ -22,7 +22,7 @@ int main()
                          "branch-only", "both-branches", "dominating-branch", "loop-before", "loop-after",
                          "array", "array-dynamic", "other-query", "freeze-after-free"};
    for (unsigned c = 0; c < sizeof(names) / sizeof(names[0]); ++c) {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, names[c]);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "%s", names[c]);
       const bool array = c == 12 || c == 13;
       nir_variable *v = nir_local_variable_create(b.impl, array ? glsl_array_type(glsl_uint_type(), 2, 0)
                                                                : glsl_uint_type(), "query");

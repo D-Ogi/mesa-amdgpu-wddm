@@ -293,7 +293,7 @@ test_signed_range_shared_memory(void)
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
       mesa_shader_stage stage =
          cases[i].kind == SHARED_UNSAFE_NON_COMPUTE ? MESA_SHADER_TESS_CTRL : MESA_SHADER_COMPUTE;
-      nir_builder b = nir_builder_init_simple_shader(stage, &opts, cases[i].name);
+      nir_builder b = nir_builder_init_simple_shader(stage, &opts, "%s", cases[i].name);
 
       nir_def *x = nir_load_vector_arg_amd(&b, 1, .base = 0);
       nir_def *off = nir_ishl_imm(&b, nir_load_vector_arg_amd(&b, 1, .base = 1), 2);

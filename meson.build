@@ -1369,9 +1369,30 @@ _attributes = [
   'weak', 'format', 'packed', 'returns_nonnull', 'alias', 'noreturn',
   'optimize', 'cold',
 ]
-foreach a : cc.get_supported_function_attributes(_attributes)
+_supported_attrs = cc.get_supported_function_attributes(_attributes)
+foreach a : _supported_attrs
   pre_args += '-DHAVE_FUNC_ATTRIBUTE_@0@'.format(a.to_upper())
 endforeach
+# Meson's VisualStudioLikeCompiler.has_function_attribute() returns false without compiling under clang-cl.
+# Probe Clang-supported codegen and diagnostic attributes explicitly; keep 'packed' disabled here to avoid
+# implicitly changing PACKED/ENUM_PACKED struct and enum layouts on Windows builds.
+if cc.get_id() == 'clang-cl'
+  _clang_cl_attr_probes = {
+    'cold': '__attribute__((__cold__)) void f(void);',
+    'flatten': 'void f(void); __attribute__((__flatten__)) void f(void) {}',
+    'format': '__attribute__((format(__printf__, 1, 2))) void f(const char *s, ...);',
+    'malloc': '__attribute__((__malloc__)) void *f(void);',
+    'pure': '__attribute__((__pure__)) int f(int x);',
+    'returns_nonnull': '__attribute__((__returns_nonnull__)) void *f(void);',
+    'unused': '__attribute__((__unused__)) static int f(void) { return 0; }',
+    'warn_unused_result': '__attribute__((warn_unused_result)) int f(void);',
+  }
+  foreach a, snippet : _clang_cl_attr_probes
+    if not _supported_attrs.contains(a) and cc.compiles(snippet, name : 'clang-cl __attribute__((' + a + '))', werror : true)
+      pre_args += '-DHAVE_FUNC_ATTRIBUTE_@0@'.format(a.to_upper())
+    endif
+  endforeach
+endif
 if cc.has_function_attribute('visibility:hidden')
   pre_args += '-DHAVE_FUNC_ATTRIBUTE_VISIBILITY'
 endif

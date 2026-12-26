@@ -120,7 +120,7 @@ NTSTATUS_to_VkResult(struct vk_device *device,
       return vk_device_set_lost(device, "Received STATUS_DEVICE_REMOVED");
    default:
       return vk_errorf(device, VK_ERROR_UNKNOWN,
-                       "Unknown NTSTATUS: 0x%x", status);
+                       "Unknown NTSTATUS: 0x%" PRIx32, (uint32_t)status);
    }
 }
 
