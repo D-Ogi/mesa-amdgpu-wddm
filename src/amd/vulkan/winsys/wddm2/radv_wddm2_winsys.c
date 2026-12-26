@@ -948,9 +948,15 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
     * addresses in regs.generated.h and writes neither; driver/contract/bc250_umd_submit.h:109 names
     * GDS and OA as a WDDM gap). A shader's GDS access would therefore never retire. */
    ws->base.supports_gds = false;
-   /* BC2S carries one ip_type per submit and radv_wddm2_queue_init leaves ace_queue->handle == 0
-    * on ws->bc250, so gang submit (Task+Mesh) is unsupported until WDDM HwQueues land. */
-   ws->base.no_gang_submit = ws->bc250;
+   /* BC2S carries one ip_type per submit. On GFX11+ with the compute node open
+    * (Node 2), radv_wddm2_cs_submit runs gang submits (Task+Mesh) across the
+    * GFX context (Node 0) and a companion ACE context (Node 2), synchronized by
+    * RADV's gang_sem_bo preambles/postambles and WDDM monitored fences. GFX10
+    * (BC-250) keeps no_gang_submit = true so its native/hybrid mesh route is
+    * unchanged, and GFX11+ without an open compute node fails closed. */
+   ws->base.no_gang_submit =
+      ws->bc250 && (ws->gpu_info.gfx_level < GFX11 || !ws->gpu_info.ip[AMD_IP_COMPUTE].num_queues);
+   ws->base.gang_sem_needs_gtt_zero = ws->bc250;
    ws->base.supports_wddm2_history_buffer =
       ws->bc250 && (ws->host.dispatch != NULL || ws->adapter_query) && ws->gpu_info.gfx_level >= GFX10;
    radv_wddm2_bo_init_functions(ws);

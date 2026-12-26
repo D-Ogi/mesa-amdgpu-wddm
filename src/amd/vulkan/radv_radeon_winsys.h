@@ -667,6 +667,11 @@ struct radeon_winsys {
     * (e.g. single-IP BC2S WDDM2 submits before WDDM HwQueues). Prevents GFX11 Task+Mesh from
     * advertising gang submit and failing with VK_ERROR_DEVICE_LOST on first draw. */
    bool no_gang_submit;
+
+   /* True when gang semaphore BOs must be allocated in CPU-visible GTT (hardware MTYPE_UC / GL2
+    * bypass) and explicitly zeroed on the CPU because the KMD neither clears VRAM on allocation
+    * nor honors RADEON_FLAG_GL2_BYPASS on VRAM allocations (BC25 WDDM2 contract). */
+   bool gang_sem_needs_gtt_zero;
 };
 
 static inline uint64_t

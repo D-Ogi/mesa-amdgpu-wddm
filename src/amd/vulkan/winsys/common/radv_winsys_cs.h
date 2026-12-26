@@ -33,6 +33,10 @@ struct radv_winsys_cs {
    unsigned chain_ib_size;
    uint64_t chain_ib_va;
    bool is_secondary;
+   /* True for gang_wait_preamble_cs streams (leader write / ACE wait on gang_sem_bo).
+    * Intra-submission continuation batches on BC2S skip these so a single gang submit
+    * never re-arms or deadlocks gang_sem_bo mid-submission. */
+   bool is_gang_wait_preamble;
    /* The stream holds an INDIRECT_BUFFER packet that the CP runs as an IB2 (a secondary
     * command buffer, a DGC buffer, an execute_ib) or chains into GPU-written commands.
     * Such a stream must itself run at IB1 level: the CP has no third IB level. Cleared

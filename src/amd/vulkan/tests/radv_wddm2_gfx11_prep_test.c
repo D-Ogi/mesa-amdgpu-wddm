@@ -41,8 +41,10 @@
 #include "util/macros.h"
 #include "vk_dx_adapter_info.h"
 #include "vk_wddm2_dispatch_table.h"
+#include "winsys/common/radv_winsys_cs.h"
 #include "winsys/wddm2/radv_wddm2_bc250.h"
 #include "winsys/wddm2/radv_wddm2_bo.h"
+#include "winsys/wddm2/radv_wddm2_cs.h"
 #include "winsys/wddm2/radv_wddm2_winsys.h"
 #include "winsys/wddm2/radv_wddm2_winsys_public.h"
 
@@ -933,6 +935,35 @@ test_phoenix_caps_parity(void)
       CHECK(info->total_attribute_pos_prim_ring_size == 768u * 1024u);
       CHECK(ws->bc250_progress_gpu == false);
       CHECK(rws->supports_gds == false);
+      /* Without Node 2 compute open (submittable_node_mask == 0), gang submit stays off. */
+      CHECK(info->ip[AMD_IP_COMPUTE].num_queues == 0u);
+      CHECK(rws->no_gang_submit == true);
+      rws->destroy(rws);
+   }
+
+   /* 4c. Phoenix with Node 2 compute open (submittable_node_mask bit 2 + COMPUTE IP):
+    * exposes 1 compute queue and enables dual-context BC2S gang submit (no_gang_submit == false). */
+   build_phoenix_caps_blob(g_caps_blob, 1ull << 47);
+   wr32(g_caps_blob, 560u + 1u * 40u + 0, 11);
+   wr32(g_caps_blob, 560u + 1u * 40u + 4, 0);
+   wr32(g_caps_blob, 560u + 1u * 40u + 16, 256);
+   wr32(g_caps_blob, 560u + 1u * 40u + 20, 4);
+   wr32(g_caps_blob, 560u + 1u * 40u + 24, 1);
+   wr32(g_caps_blob, 560u + 1u * 40u + 28, 0x0b0001u);
+   wr32(g_caps_blob, 960u, (1u << 0) | (1u << 1)); /* hw_ip_mask: GFX | COMPUTE */
+   wr32(g_caps_blob, 964u + 1u * 4u, 1);           /* hw_ip_inst[COMPUTE] */
+   wr32(g_caps_blob, 1344u + 1u * 4u, 16);         /* max_submitted_ibs[COMPUTE] */
+   wr32(g_caps_blob, 1408u, (1u << 0) | (1u << 2)); /* submittable_node_mask: node 0 | node 2 */
+   adapter.adapter_luid.LowPart = 0x5013;
+   rws = NULL;
+   res = radv_wddm2_winsys_create(&adapter, debug_flags, NULL, NULL, false, &rws);
+   CHECK(res == VK_SUCCESS && rws != NULL);
+   if (rws) {
+      const struct radeon_info *info = rws->query_info(rws);
+      CHECK(info->has_bc250_compute_node == true);
+      CHECK(info->ip[AMD_IP_COMPUTE].num_queues == 1u);
+      CHECK(rws->no_gang_submit == false);
+      CHECK(rws->gang_sem_needs_gtt_zero == true);
       rws->destroy(rws);
    }
 
@@ -1018,6 +1049,484 @@ test_gfx11_ngg_culling(void)
    CHECK(radv_consider_culling(&ci, &shader, 0x3u, 3, &sinfo, &gkey) == true);
 }
 
+/* ------------------------------------------------------------------ *
+ * Test 6: GFX11 VK_EXT_mesh_shader exposure and BC2S dual-context
+ *         gang submit (Node 0 GFX + Node 2 COMPUTE)
+ * ------------------------------------------------------------------ */
+
+struct gang_submit_rec {
+   uint32_t context_h;
+   uint32_t ip_type;
+   uint32_t num_ibs;
+   uint32_t num_primaries;
+   uint64_t ib_va[16];
+};
+
+struct gang_mock_host {
+   uint32_t next_ctx;
+   uint32_t next_sync;
+   uint64_t sync_vals[32];
+   uint32_t gfx_ctx;
+   uint32_t ace_ctx;
+   void *gfx_cookie;
+   unsigned create_ctx_calls;
+   unsigned destroy_ctx_calls;
+   unsigned ace_create_calls;
+   unsigned ace_destroy_calls;
+   unsigned gfx_destroy_calls;
+   unsigned ace_waits_seen;
+   uint32_t ace_wait_handles[8];
+   uint64_t ace_wait_values[8];
+   struct gang_submit_rec submits[32];
+   unsigned submit_count;
+   bool auto_advance_signals;
+   bool fail_next_ace_submit;
+   bool fail_next_gfx_submit;
+   bool fail_next_sync_create;
+   bool fail_next_ctx_destroy;
+   /* Trace call order of SubmitCommand / Signal / Publish for pass-2 ordering check. */
+   uint32_t event_log[64];
+   unsigned event_count;
+};
+
+static int32_t
+gang_mock_dispatch(void *userdata, uint32_t op, void *arg)
+{
+   struct gang_mock_host *m = (struct gang_mock_host *)userdata;
+   switch (op) {
+   case BC250_HOST_CHECK_STATUS:
+      return 0;
+   case BC250_HOST_CREATE_QUEUE_CONTEXT: {
+      struct bc250_host_queue_context *w = (struct bc250_host_queue_context *)arg;
+      D3DKMT_CREATECONTEXTVIRTUAL *c = (D3DKMT_CREATECONTEXTVIRTUAL *)w->arguments;
+      m->create_ctx_calls++;
+      const uint32_t tok = (w->queue ? 0x100u : 0x80000100u) | (++m->next_ctx);
+      c->hContext = tok;
+      if (c->NodeOrdinal == BC250_COMPUTE_NODE) {
+         m->ace_ctx = tok;
+         m->ace_create_calls++;
+         CHECK(w->queue == NULL);
+         CHECK(c->PrivateDriverDataSize == sizeof(struct bc250_context_blob));
+         const struct bc250_context_blob *blob = (const struct bc250_context_blob *)c->pPrivateDriverData;
+         CHECK(blob && blob->magic == BC250_CONTEXT_MAGIC && blob->ip_type == BC250_IP_COMPUTE &&
+               blob->node_ordinal == BC250_COMPUTE_NODE);
+      } else {
+         m->gfx_ctx = tok;
+         m->gfx_cookie = w->queue;
+      }
+      return 0;
+   }
+   case BC250_HOST_DESTROY_QUEUE_CONTEXT: {
+      struct bc250_host_queue_context *w = (struct bc250_host_queue_context *)arg;
+      D3DKMT_DESTROYCONTEXT *d = (D3DKMT_DESTROYCONTEXT *)w->arguments;
+      if (m->fail_next_ctx_destroy) {
+         m->fail_next_ctx_destroy = false;
+         return (int32_t)0xC0000001u;
+      }
+      m->destroy_ctx_calls++;
+      if (d->hContext == m->ace_ctx) {
+         m->ace_destroy_calls++;
+         CHECK(w->queue == NULL);
+      } else if (d->hContext == m->gfx_ctx) {
+         m->gfx_destroy_calls++;
+      }
+      return 0;
+   }
+   case BC250_HOST_CreateSynchronizationObject2: {
+      if (m->fail_next_sync_create) {
+         m->fail_next_sync_create = false;
+         return (int32_t)0xC0000017u;
+      }
+      D3DKMT_CREATESYNCHRONIZATIONOBJECT2 *s = (D3DKMT_CREATESYNCHRONIZATIONOBJECT2 *)arg;
+      const uint32_t idx = ++m->next_sync;
+      CHECK(idx < ARRAY_SIZE(m->sync_vals));
+      m->sync_vals[idx] = s->Info.MonitoredFence.InitialFenceValue;
+      s->hSyncObject = idx;
+      s->Info.MonitoredFence.FenceValueCPUVirtualAddress = &m->sync_vals[idx];
+      s->Info.MonitoredFence.FenceValueGPUVirtualAddress = 0;
+      return 0;
+   }
+   case BC250_HOST_DestroySynchronizationObject:
+      return 0;
+   case BC250_HOST_WaitForSynchronizationObjectFromGpu: {
+      D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *w = (D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU *)arg;
+      if (w->hContext == m->ace_ctx) {
+         for (uint32_t i = 0; i < w->ObjectCount && m->ace_waits_seen < ARRAY_SIZE(m->ace_wait_handles); i++) {
+            m->ace_wait_handles[m->ace_waits_seen] = w->ObjectHandleArray[i];
+            m->ace_wait_values[m->ace_waits_seen] = w->MonitoredFenceValueArray[i];
+            m->ace_waits_seen++;
+         }
+      }
+      return 0;
+   }
+   case BC250_HOST_SubmitCommand: {
+      D3DKMT_SUBMITCOMMAND *s = (D3DKMT_SUBMITCOMMAND *)arg;
+      if (m->fail_next_ace_submit && s->BroadcastContext[0] == m->ace_ctx) {
+         m->fail_next_ace_submit = false;
+         return (int32_t)0xC0000001u;
+      }
+      if (m->fail_next_gfx_submit && s->BroadcastContext[0] == m->gfx_ctx) {
+         m->fail_next_gfx_submit = false;
+         return (int32_t)0xC0000001u;
+      }
+      if (m->event_count < ARRAY_SIZE(m->event_log))
+         m->event_log[m->event_count++] = (s->BroadcastContext[0] == m->ace_ctx) ? 1u : 2u;
+      CHECK(m->submit_count < ARRAY_SIZE(m->submits));
+      if (m->submit_count < ARRAY_SIZE(m->submits)) {
+         struct gang_submit_rec *rec = &m->submits[m->submit_count++];
+         memset(rec, 0, sizeof(*rec));
+         rec->context_h = s->BroadcastContext[0];
+         rec->num_primaries = s->NumPrimaries;
+         if (s->pPrivateDriverData && s->PrivateDriverDataSize >= 40u) {
+            const struct bc250_submit_blob *blob = (const struct bc250_submit_blob *)s->pPrivateDriverData;
+            CHECK(blob->magic == BC250_SUBMIT_MAGIC);
+            rec->ip_type = blob->ip_type;
+            rec->num_ibs = blob->num_ibs;
+            for (unsigned i = 0; i < blob->num_ibs && i < ARRAY_SIZE(rec->ib_va); i++)
+               rec->ib_va[i] = blob->ib[i].va_start;
+         }
+      }
+      return 0;
+   }
+   case BC250_HOST_SignalSynchronizationObjectFromGpu2: {
+      D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *sig = (D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 *)arg;
+      if (m->event_count < ARRAY_SIZE(m->event_log))
+         m->event_log[m->event_count++] = (sig->BroadcastContextArray[0] == m->ace_ctx) ? 3u : 4u;
+      if (m->auto_advance_signals) {
+         for (uint32_t i = 0; i < sig->ObjectCount; i++) {
+            const uint32_t h = sig->ObjectHandleArray[i];
+            if (h > 0 && h < ARRAY_SIZE(m->sync_vals))
+               m->sync_vals[h] = sig->MonitoredFenceValueArray[i];
+         }
+      }
+      return 0;
+   }
+   case BC250_HOST_PUBLISH_PROGRESS: {
+      const struct bc250_host_progress *p = (const struct bc250_host_progress *)arg;
+      if (m->event_count < ARRAY_SIZE(m->event_log))
+         m->event_log[m->event_count++] = (p->context == m->ace_ctx) ? 5u : 6u;
+      return 0;
+   }
+   default:
+      return 0;
+   }
+}
+
+static void
+init_fake_cs(struct radv_wddm2_cs *cs, struct radv_wddm2_bo *bo, struct radv_winsys_ib *ib,
+             enum amd_ip_type hw_ip, uint64_t va, uint32_t cdw)
+{
+   memset(cs, 0, sizeof(*cs));
+   memset(bo, 0, sizeof(*bo));
+   memset(ib, 0, sizeof(*ib));
+   bo->base.va = va;
+   bo->base.size = 4096;
+   ib->bo = &bo->base;
+   ib->va = va;
+   ib->cdw = cdw;
+   cs->base.hw_ip = hw_ip;
+   cs->base.num_ib_buffers = 1;
+   cs->base.ib_buffers = ib;
+}
+
+static void
+test_gfx11_mesh_shader_and_gang_submit(void)
+{
+   /* Part A: VK_EXT_mesh_shader + taskShader/meshShader feature exposure on GFX11 Phoenix. */
+   for (unsigned enable = 0; enable < 2; enable++) {
+      struct radv_instance *instance = calloc(1, sizeof(*instance));
+      struct radeon_winsys *ws = calloc(1, sizeof(*ws));
+      struct radv_physical_device *pdev = calloc(1, sizeof(*pdev));
+      CHECK(instance && ws && pdev);
+      if (!instance || !ws || !pdev) {
+         free(pdev);
+         free(ws);
+         free(instance);
+         continue;
+      }
+      instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+      ws->supports_gds = false;
+      ws->no_gang_submit = !enable;
+
+      pdev->vk.instance = &instance->vk;
+      pdev->ws = ws;
+      pdev->use_ngg = true;
+      pdev->use_llvm = false;
+      pdev->info.gfx_level = GFX11;
+      pdev->info.family = CHIP_PHOENIX;
+      pdev->info.has_graphics = true;
+      pdev->info.ip[AMD_IP_GFX].num_queues = 1;
+      pdev->info.ip[AMD_IP_COMPUTE].num_queues = enable ? 1 : 0;
+      pdev->drirc.debug.force_vk_devicename = (char *)"";
+      ac_fill_compiler_info(&pdev->info, NULL, false);
+
+      struct vk_device_extension_table ext = {0};
+      struct vk_features features = {0};
+      radv_physical_device_get_supported_extensions(pdev, &ext);
+      radv_physical_device_get_features(pdev, &features);
+
+      const bool want = enable != 0;
+      CHECK(ext.EXT_mesh_shader == want);
+      CHECK(features.meshShader == want);
+      CHECK(features.taskShader == want);
+      CHECK(features.multiviewMeshShader == want);
+      CHECK(features.primitiveFragmentShadingRateMeshShader == want);
+      CHECK(features.meshShaderQueries == want);
+
+      free(pdev);
+      free(ws);
+      free(instance);
+   }
+
+   /* Part B: Dual-context BC2S gang submit on hosted bindable GFX context (Node 0 + Node 2). */
+   struct radv_wddm2_winsys ws;
+   struct gang_mock_host mock;
+   memset(&ws, 0, sizeof(ws));
+   memset(&mock, 0, sizeof(mock));
+   ws.bc250 = true;
+   ws.bc250_multi_ib_submit = true;
+   ws.bc250_gather_slots = 8;
+   ws.gpu_info.gfx_level = GFX11;
+   ws.gpu_info.family = CHIP_PHOENIX;
+   ws.gpu_info.ip[AMD_IP_GFX].num_queues = 1;
+   ws.gpu_info.ip[AMD_IP_COMPUTE].num_queues = 1;
+   ws.host.dispatch = gang_mock_dispatch;
+   ws.host.userdata = &mock;
+   radv_wddm2_bo_init_functions(&ws);
+   radv_wddm2_cs_init_functions(&ws);
+   CHECK(ws.bc250_progress_gpu == false);
+
+   struct radeon_winsys_ctx *rwctx = NULL;
+   VkResult res = ws.base.ctx_create_bindable(&ws.base, RADEON_CTX_PRIORITY_MEDIUM, &rwctx);
+   CHECK(res == VK_SUCCESS && rwctx != NULL);
+   int fake_cookie = 42;
+   res = ws.base.ctx_bind(rwctx, AMD_IP_GFX, &fake_cookie);
+   CHECK(res == VK_SUCCESS);
+   CHECK(mock.gfx_ctx != 0 && mock.ace_ctx == 0 && mock.ace_create_calls == 0);
+
+   /* Submit #1: non-gang GFX submit with progress fence kept in-flight (not yet retired). */
+   struct radv_wddm2_cs gfx_only_cs;
+   struct radv_wddm2_bo gfx_only_bo;
+   struct radv_winsys_ib gfx_only_ib;
+   init_fake_cs(&gfx_only_cs, &gfx_only_bo, &gfx_only_ib, AMD_IP_GFX, 0x100000ull, 16u);
+   struct ac_cmdbuf *only_arr[1] = {&gfx_only_cs.base.base};
+   struct radv_winsys_submit_info s1 = {
+      .ip_type = AMD_IP_GFX,
+      .cs_count = 1,
+      .cs_array = only_arr,
+   };
+   mock.auto_advance_signals = false;
+   res = ws.base.cs_submit(rwctx, &s1, 0, NULL, 0, NULL);
+   CHECK(res == VK_SUCCESS);
+   CHECK(mock.submit_count == 1 && mock.submits[0].context_h == mock.gfx_ctx &&
+         mock.submits[0].ip_type == BC250_IP_GFX && mock.ace_create_calls == 0);
+
+   /* Submit #2: gang submit (Node 0 GFX + Node 2 ACE) while Submit #1 is still in flight. */
+   struct radv_wddm2_cs gfx_pre, ace_pre, ace_cs, gfx_cs, ace_post, gfx_post;
+   struct radv_wddm2_bo b0, b1, b2, b3, b4, b5;
+   struct radv_winsys_ib ib0, ib1, ib2, ib3, ib4, ib5;
+   init_fake_cs(&gfx_pre,  &b0, &ib0, AMD_IP_GFX,     0x200000ull, 8u);
+   init_fake_cs(&ace_pre,  &b1, &ib1, AMD_IP_COMPUTE, 0x210000ull, 8u);
+   init_fake_cs(&ace_cs,   &b2, &ib2, AMD_IP_COMPUTE, 0x220000ull, 24u);
+   init_fake_cs(&gfx_cs,   &b3, &ib3, AMD_IP_GFX,     0x230000ull, 32u);
+   init_fake_cs(&ace_post, &b4, &ib4, AMD_IP_COMPUTE, 0x240000ull, 8u);
+   init_fake_cs(&gfx_post, &b5, &ib5, AMD_IP_GFX,     0x250000ull, 8u);
+
+   struct ac_cmdbuf *pre_arr[2] = {&gfx_pre.base.base, &ace_pre.base.base};
+   struct ac_cmdbuf *main_arr[2] = {&ace_cs.base.base, &gfx_cs.base.base};
+   struct ac_cmdbuf *post_arr[2] = {&ace_post.base.base, &gfx_post.base.base};
+   struct radv_winsys_submit_info s2 = {
+      .ip_type = AMD_IP_GFX,
+      .is_gang = true,
+      .initial_preamble_count = 2,
+      .initial_preamble_cs = pre_arr,
+      .cs_count = 2,
+      .cs_array = main_arr,
+      .postamble_count = 2,
+      .postamble_cs = post_arr,
+   };
+   mock.auto_advance_signals = true;
+   res = ws.base.cs_submit(rwctx, &s2, 0, NULL, 0, NULL);
+   CHECK(res == VK_SUCCESS);
+   CHECK(mock.ace_create_calls == 1 && mock.ace_ctx != 0);
+   /* ACE must have waited for GFX's in-flight prior progress fence (value 1) and accounted stats (L1). */
+   CHECK(mock.ace_waits_seen == 1 && mock.ace_wait_values[0] == 1u);
+   CHECK(p_atomic_read(&ws.submit_stats.wait_calls) >= 1u);
+   CHECK(p_atomic_read(&ws.submit_stats.wait_objects) >= 1u);
+   /* C2: ACE (Node 2) and GFX (Node 0) SubmitCommand run back-to-back BEFORE ACE signal/publish. */
+   CHECK(mock.submit_count == 3);
+   if (mock.submit_count == 3) {
+      const struct gang_submit_rec *a = &mock.submits[1];
+      const struct gang_submit_rec *g = &mock.submits[2];
+      CHECK(a->context_h == mock.ace_ctx && a->ip_type == BC250_IP_COMPUTE && a->num_ibs == 3u && a->num_primaries == 0u);
+      CHECK(a->ib_va[0] == 0x210000ull && a->ib_va[1] == 0x220000ull && a->ib_va[2] == 0x240000ull);
+      CHECK(g->context_h == mock.gfx_ctx && g->ip_type == BC250_IP_GFX && g->num_ibs == 3u);
+      CHECK(g->ib_va[0] == 0x200000ull && g->ib_va[1] == 0x230000ull && g->ib_va[2] == 0x250000ull);
+   }
+   /* Submit #1 logged [2(gfx_sub), 4(gfx_sig), 6(gfx_pub)]; Submit #2 must log
+    * [1(ace_sub), 2(gfx_sub), 3(ace_sig), 5(ace_pub), 4(gfx_sig), 6(gfx_pub)]. */
+   CHECK(mock.event_count == 9);
+   if (mock.event_count == 9) {
+      CHECK(mock.event_log[3] == 1u && mock.event_log[4] == 2u && mock.event_log[5] == 3u &&
+            mock.event_log[6] == 5u && mock.event_log[7] == 4u && mock.event_log[8] == 6u);
+   }
+
+   /* C1 + M1: Multi-batch (>16 IBs) gang submit stays on native multi-IB BC2S, skips
+    * is_gang_wait_preamble on continuation batches, emits postamble only on final batch,
+    * and never leaks WrittenPrimaries to Node 2 ACE. */
+   p_atomic_set(&ws.host_primary_count, 1);
+   struct radv_wddm2_cs mb_gfx_wait_pre, mb_ace_wait_pre, mb_gfx_cont, mb_ace_cont, mb_gfx_post, mb_ace_post;
+   struct radv_wddm2_bo mb_b[6];
+   struct radv_winsys_ib mb_ib[6];
+   init_fake_cs(&mb_gfx_wait_pre, &mb_b[0], &mb_ib[0], AMD_IP_GFX,     0x300000ull, 8u);
+   init_fake_cs(&mb_ace_wait_pre, &mb_b[1], &mb_ib[1], AMD_IP_COMPUTE, 0x310000ull, 8u);
+   init_fake_cs(&mb_gfx_cont,     &mb_b[2], &mb_ib[2], AMD_IP_GFX,     0x320000ull, 8u);
+   init_fake_cs(&mb_ace_cont,     &mb_b[3], &mb_ib[3], AMD_IP_COMPUTE, 0x330000ull, 8u);
+   init_fake_cs(&mb_gfx_post,     &mb_b[4], &mb_ib[4], AMD_IP_GFX,     0x340000ull, 8u);
+   init_fake_cs(&mb_ace_post,     &mb_b[5], &mb_ib[5], AMD_IP_COMPUTE, 0x350000ull, 8u);
+   mb_gfx_wait_pre.base.is_gang_wait_preamble = true;
+   mb_ace_wait_pre.base.is_gang_wait_preamble = true;
+
+   struct radv_wddm2_cs mb_ace_cs[17], mb_gfx_cs[17];
+   struct radv_wddm2_bo mb_ace_bo[17], mb_gfx_bo[17];
+   struct radv_winsys_ib mb_ace_ib[17], mb_gfx_ib[17];
+   struct ac_cmdbuf *mb_main[34];
+   for (unsigned i = 0; i < 17; i++) {
+      init_fake_cs(&mb_ace_cs[i], &mb_ace_bo[i], &mb_ace_ib[i], AMD_IP_COMPUTE, 0x400000ull + i * 0x1000ull, 8u);
+      init_fake_cs(&mb_gfx_cs[i], &mb_gfx_bo[i], &mb_gfx_ib[i], AMD_IP_GFX,     0x500000ull + i * 0x1000ull, 8u);
+      mb_main[2 * i] = &mb_ace_cs[i].base.base;
+      mb_main[2 * i + 1] = &mb_gfx_cs[i].base.base;
+   }
+   mb_gfx_cs[0].written_primaries[0] = 0x777u;
+   mb_gfx_cs[0].num_written_primaries = 1;
+   struct ac_cmdbuf *mb_pre[2] = {&mb_gfx_wait_pre.base.base, &mb_ace_wait_pre.base.base};
+   struct ac_cmdbuf *mb_cont[4] = {&mb_gfx_cont.base.base, &mb_gfx_wait_pre.base.base,
+                                   &mb_ace_wait_pre.base.base, &mb_ace_cont.base.base};
+   struct ac_cmdbuf *mb_post[2] = {&mb_ace_post.base.base, &mb_gfx_post.base.base};
+   struct radv_winsys_submit_info s_mb = {
+      .ip_type = AMD_IP_GFX,
+      .is_gang = true,
+      .initial_preamble_count = 2,
+      .initial_preamble_cs = mb_pre,
+      .continue_preamble_count = 4,
+      .continue_preamble_cs = mb_cont,
+      .cs_count = 34,
+      .cs_array = mb_main,
+      .postamble_count = 2,
+      .postamble_cs = mb_post,
+   };
+   const unsigned before_mb = mock.submit_count;
+   res = ws.base.cs_submit(rwctx, &s_mb, 0, NULL, 0, NULL);
+   CHECK(res == VK_SUCCESS);
+   /* 2 ACE batches then 2 GFX batches on native multi-IB BC2S. */
+   CHECK(mock.submit_count == before_mb + 4);
+   if (mock.submit_count == before_mb + 4) {
+      const struct gang_submit_rec *a0 = &mock.submits[before_mb + 0];
+      const struct gang_submit_rec *a1 = &mock.submits[before_mb + 1];
+      const struct gang_submit_rec *g0 = &mock.submits[before_mb + 2];
+      const struct gang_submit_rec *g1 = &mock.submits[before_mb + 3];
+      CHECK(a0->ip_type == BC250_IP_COMPUTE && a1->ip_type == BC250_IP_COMPUTE);
+      CHECK(g0->ip_type == BC250_IP_GFX && g1->ip_type == BC250_IP_GFX);
+      /* ACE never receives GFX WrittenPrimaries; GFX gets them only on final batch g1. */
+      CHECK(a0->num_primaries == 0 && a1->num_primaries == 0 && g0->num_primaries == 0 && g1->num_primaries == 1);
+      /* gang_wait_preamble_cs appears only in batch 0, replaced by normal continue_preamble_cs in batch 1. */
+      CHECK(a0->ib_va[0] == 0x310000ull && a1->ib_va[0] == 0x330000ull);
+      CHECK(g0->ib_va[0] == 0x300000ull && g1->ib_va[0] == 0x320000ull);
+      /* gang_wait_postamble_cs appears only at the end of the final batch (a1 / g1), never in a0 / g0. */
+      CHECK(a0->ib_va[a0->num_ibs - 1] != 0x350000ull && a1->ib_va[a1->num_ibs - 1] == 0x350000ull);
+      CHECK(g0->ib_va[g0->num_ibs - 1] != 0x340000ull && g1->ib_va[g1->num_ibs - 1] == 0x340000ull);
+   }
+   p_atomic_set(&ws.host_primary_count, 0);
+
+   /* C2a: Invalid ACE IB fails during prepare with ZERO SubmitCommand calls to either ring. */
+   struct radv_wddm2_cs bad_ace_cs;
+   struct radv_wddm2_bo bad_ace_bo;
+   struct radv_winsys_ib bad_ace_ib;
+   init_fake_cs(&bad_ace_cs, &bad_ace_bo, &bad_ace_ib, AMD_IP_COMPUTE, 0x220000ull, 24u);
+   bad_ace_ib.va = 0; /* invalid VA */
+   struct ac_cmdbuf *bad_main[2] = {&bad_ace_cs.base.base, &gfx_cs.base.base};
+   struct radv_winsys_submit_info s_bad = s2;
+   s_bad.cs_array = bad_main;
+   const unsigned before_bad = mock.submit_count;
+   res = ws.base.cs_submit(rwctx, &s_bad, 0, NULL, 0, NULL);
+   CHECK(res == VK_ERROR_DEVICE_LOST);
+   CHECK(mock.submit_count == before_bad);
+
+   /* C2b + L1: Kernel refusal on ACE SubmitCommand happens BEFORE GFX commit -> ZERO GFX submits,
+    * and latches ace_queue->bc250_submit_failed = true so subsequent gang submits fail closed. */
+   const unsigned before_ace_fail = mock.submit_count;
+   mock.fail_next_ace_submit = true;
+   res = ws.base.cs_submit(rwctx, &s2, 0, NULL, 0, NULL);
+   CHECK(res == VK_ERROR_DEVICE_LOST);
+   CHECK(mock.submit_count == before_ace_fail);
+   res = ws.base.cs_submit(rwctx, &s2, 0, NULL, 0, NULL);
+   CHECK(res == VK_ERROR_DEVICE_LOST);
+   CHECK(mock.submit_count == before_ace_fail);
+
+   /* ctx_wait_idle waits for both GFX and ACE progress fences, and ctx_unbind tears both down. */
+   CHECK(ws.base.ctx_wait_idle(rwctx, AMD_IP_GFX, 0) == true);
+   res = ws.base.ctx_unbind(rwctx);
+   /* ace_queue had bc250_submit_failed latched -> unretired -> VK_ERROR_DEVICE_LOST is expected. */
+   CHECK(res == VK_ERROR_DEVICE_LOST);
+   ws.base.ctx_destroy(rwctx);
+
+   /* H2: Destroying a still-bound hosted context directly (without ctx_unbind) still destroys the
+    * internal NULL-cookie ACE context while leaving the embedder's bound GFX context untouched. */
+   struct gang_mock_host mock2;
+   memset(&mock2, 0, sizeof(mock2));
+   mock2.auto_advance_signals = true;
+   ws.host.userdata = &mock2;
+   struct radeon_winsys_ctx *rwctx2 = NULL;
+   res = ws.base.ctx_create_bindable(&ws.base, RADEON_CTX_PRIORITY_MEDIUM, &rwctx2);
+   CHECK(res == VK_SUCCESS && rwctx2 != NULL);
+   CHECK(ws.base.ctx_bind(rwctx2, AMD_IP_GFX, &fake_cookie) == VK_SUCCESS);
+   CHECK(ws.base.cs_submit(rwctx2, &s2, 0, NULL, 0, NULL) == VK_SUCCESS);
+   CHECK(mock2.ace_create_calls == 1 && mock2.ace_destroy_calls == 0);
+   ws.base.ctx_destroy(rwctx2);
+   CHECK(mock2.ace_destroy_calls == 1 && mock2.gfx_destroy_calls == 0);
+
+   /* H3: Partial lazy ACE init failure (CreateSynchronizationObject2 fails AND DestroyContext fails,
+    * leaving ace_queue.context_h != 0 with value_map == NULL) latches bc250_submit_failed and never
+    * dereferences NULL on a follow-up gang submit. */
+   struct gang_mock_host mock3;
+   memset(&mock3, 0, sizeof(mock3));
+   mock3.auto_advance_signals = true;
+   ws.host.userdata = &mock3;
+   struct radeon_winsys_ctx *rwctx3 = NULL;
+   CHECK(ws.base.ctx_create_bindable(&ws.base, RADEON_CTX_PRIORITY_MEDIUM, &rwctx3) == VK_SUCCESS);
+   CHECK(ws.base.ctx_bind(rwctx3, AMD_IP_GFX, &fake_cookie) == VK_SUCCESS);
+   mock3.fail_next_sync_create = true;
+   mock3.fail_next_ctx_destroy = true;
+   CHECK(ws.base.cs_submit(rwctx3, &s2, 0, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST);
+   /* Second submit must fail cleanly without touching NULL value_map. */
+   CHECK(ws.base.cs_submit(rwctx3, &s2, 0, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST);
+   CHECK(mock3.submit_count == 0);
+   ws.base.ctx_destroy(rwctx3);
+
+   /* Pass-2 H1: GFX commit failure after ACE commit latches ace_queue->bc250_submit_failed = true
+    * so a subsequent gang submit fails closed without touching either ring. */
+   struct gang_mock_host mock4;
+   memset(&mock4, 0, sizeof(mock4));
+   mock4.auto_advance_signals = true;
+   ws.host.userdata = &mock4;
+   struct radeon_winsys_ctx *rwctx4 = NULL;
+   CHECK(ws.base.ctx_create_bindable(&ws.base, RADEON_CTX_PRIORITY_MEDIUM, &rwctx4) == VK_SUCCESS);
+   CHECK(ws.base.ctx_bind(rwctx4, AMD_IP_GFX, &fake_cookie) == VK_SUCCESS);
+   mock4.fail_next_gfx_submit = true;
+   CHECK(ws.base.cs_submit(rwctx4, &s2, 0, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST);
+   CHECK(mock4.submit_count == 1 && mock4.submits[0].ip_type == BC250_IP_COMPUTE);
+   /* Subsequent gang submit must fail closed immediately due to latched ace_queue->bc250_submit_failed. */
+   CHECK(ws.base.cs_submit(rwctx4, &s2, 0, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST);
+   CHECK(mock4.submit_count == 1);
+   ws.base.ctx_destroy(rwctx4);
+
+   radv_wddm2_deferred_finish(&ws);
+   radv_wddm2_bo_pool_finish(&ws);
+   simple_mtx_destroy(&ws.bo_cache.lock);
+   simple_mtx_destroy(&ws.deferred.lock);
+   simple_mtx_destroy(&ws.summary.lock);
+}
+
 int
 main(void)
 {
@@ -1026,6 +1535,7 @@ main(void)
    test_progress_gpu_default();
    test_phoenix_caps_parity();
    test_gfx11_ngg_culling();
+   test_gfx11_mesh_shader_and_gang_submit();
 
    printf("radv_wddm2_gfx11_prep_test: %u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;

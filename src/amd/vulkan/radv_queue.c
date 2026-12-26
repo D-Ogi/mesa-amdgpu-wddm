@@ -13,6 +13,9 @@
 #include "radv_bc250_history.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include "tools/radv_debug_hang.h"
 #include "tools/radv_debug_nir.h"
 #include "tools/radv_rmv.h"
@@ -1694,10 +1697,29 @@ radv_create_gang_wait_preambles_postambles(struct radv_queue *queue)
     * DWORD 0: used in preambles, gang leader writes, gang members wait.
     * DWORD 1: used in postambles, gang leader waits, gang members write.
     */
-   r = radv_bo_create(device, NULL, 8, 4, RADEON_DOMAIN_VRAM, gang_sem_bo_flags, RADV_BO_PRIORITY_SCRATCH, 0, true,
+   enum radeon_bo_domain gang_sem_domain = RADEON_DOMAIN_VRAM;
+   if (ws->gang_sem_needs_gtt_zero) {
+      gang_sem_domain = RADEON_DOMAIN_GTT;
+      gang_sem_bo_flags |= RADEON_FLAG_CPU_ACCESS;
+   }
+   r = radv_bo_create(device, NULL, 8, 4, gang_sem_domain, gang_sem_bo_flags, RADV_BO_PRIORITY_SCRATCH, 0, true,
                       &gang_sem_bo);
    if (r != VK_SUCCESS)
       return r;
+   if (ws->gang_sem_needs_gtt_zero) {
+      void *ptr = radv_buffer_map(ws, gang_sem_bo);
+      if (!ptr) {
+         radv_bo_destroy(device, &queue->vk.base, gang_sem_bo);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      memset(ptr, 0, 8);
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+      _mm_sfence();
+#else
+      __sync_synchronize();
+#endif
+      ws->buffer_unmap(ws, gang_sem_bo, false);
+   }
 
    struct radv_cmd_stream *leader_pre_cs = NULL, *leader_post_cs = NULL;
    struct radv_cmd_stream *ace_pre_cs = NULL, *ace_post_cs = NULL;
@@ -2063,8 +2085,10 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
       initial_preambles[num_initial_preambles++] = need_wait ? queue->follower_state->initial_full_flush_preamble_cs->b
                                                              : queue->follower_state->initial_preamble_cs->b;
 
-      continue_preambles[num_continue_preambles++] = queue->state.gang_wait_preamble_cs->b;
-      continue_preambles[num_continue_preambles++] = queue->follower_state->gang_wait_preamble_cs->b;
+      if (!device->ws->gang_sem_needs_gtt_zero) {
+         continue_preambles[num_continue_preambles++] = queue->state.gang_wait_preamble_cs->b;
+         continue_preambles[num_continue_preambles++] = queue->follower_state->gang_wait_preamble_cs->b;
+      }
       continue_preambles[num_continue_preambles++] = queue->follower_state->continue_preamble_cs->b;
 
       postambles[num_postambles++] = queue->follower_state->gang_wait_postamble_cs->b;

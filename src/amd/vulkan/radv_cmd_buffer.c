@@ -39,6 +39,9 @@
 #include "radv_shader_object.h"
 #include "radv_tracepoints.h"
 #include "sid.h"
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 #include "vk_command_pool.h"
 #include "vk_enum_defines.h"
 #include "vk_format.h"
@@ -2119,6 +2122,10 @@ radv_gang_sem_should_use_separate_bo(struct radv_cmd_buffer *cmd_buffer)
    if (cmd_buffer->vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT)
       return true;
 
+   /* BC25 WDDM2 requires GTT MTYPE_UC + explicit CPU zeroing for gang semaphores. */
+   if (device->ws->gang_sem_needs_gtt_zero)
+      return true;
+
    /* Use separate BO when gang members aren't coherent */
    return !radv_gang_is_coherent(&pdev->info, cmd_buffer->cs->hw_ip, cmd_buffer->gang.cs->hw_ip);
 }
@@ -2130,20 +2137,44 @@ radv_gang_sem_init_with_separate_bo(struct radv_cmd_buffer *cmd_buffer)
    const struct radv_physical_device *const pdev = radv_device_physical(device);
 
    if (!cmd_buffer->gang.sem.bo) {
-      enum radeon_bo_flag flags = RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING;
+      enum radeon_bo_domain domain = RADEON_DOMAIN_VRAM;
+      enum radeon_bo_flag flags = RADEON_FLAG_NO_INTERPROCESS_SHARING;
 
-      /* BYPASS L2 cache when gang members are non-coherent. */
-      if (!radv_gang_is_coherent(&pdev->info, cmd_buffer->cs->hw_ip, cmd_buffer->gang.cs->hw_ip))
-         flags |= RADEON_FLAG_GL2_BYPASS;
+      if (device->ws->gang_sem_needs_gtt_zero) {
+         domain = RADEON_DOMAIN_GTT;
+         flags |= RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GL2_BYPASS;
+      } else {
+         flags |= RADEON_FLAG_NO_CPU_ACCESS;
+         /* BYPASS L2 cache when gang members are non-coherent. */
+         if (!radv_gang_is_coherent(&pdev->info, cmd_buffer->cs->hw_ip, cmd_buffer->gang.cs->hw_ip))
+            flags |= RADEON_FLAG_GL2_BYPASS;
+      }
 
       if (cmd_buffer->vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT)
          flags |= RADEON_FLAG_ENCRYPTED;
 
-      VkResult r = radv_bo_create(device, &cmd_buffer->vk.base, 8, 4, RADEON_DOMAIN_VRAM, flags, RADV_BO_PRIORITY_FENCE,
+      VkResult r = radv_bo_create(device, &cmd_buffer->vk.base, 8, 4, domain, flags, RADV_BO_PRIORITY_FENCE,
                                   0, true, &cmd_buffer->gang.sem.bo);
       if (r != VK_SUCCESS) {
          vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return false;
+      }
+
+      if (device->ws->gang_sem_needs_gtt_zero) {
+         void *ptr = radv_buffer_map(device->ws, cmd_buffer->gang.sem.bo);
+         if (!ptr) {
+            radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->gang.sem.bo);
+            cmd_buffer->gang.sem.bo = NULL;
+            vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return false;
+         }
+         memset(ptr, 0, 8);
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+         _mm_sfence();
+#else
+         __sync_synchronize();
+#endif
+         device->ws->buffer_unmap(device->ws, cmd_buffer->gang.sem.bo, false);
       }
 
       radv_rmv_log_command_buffer_bo_create(device, cmd_buffer->gang.sem.bo, 0, 8, 0);
