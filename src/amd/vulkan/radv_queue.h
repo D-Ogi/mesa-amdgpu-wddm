@@ -11,6 +11,7 @@
 #ifndef RADV_QUEUE_H
 #define RADV_QUEUE_H
 
+#include "ac_barrier.h"
 #include "vk_queue.h"
 
 #include "radv_radeon_winsys.h"
@@ -67,6 +68,9 @@ struct radv_queue_state {
    struct radv_cmd_stream *initial_preamble_cs;
    struct radv_cmd_stream *initial_full_flush_preamble_cs;
    struct radv_cmd_stream *continue_preamble_cs;
+   struct radv_cmd_stream *task_initial_preamble_cs;
+   struct radv_cmd_stream *task_initial_full_flush_preamble_cs;
+   struct radv_cmd_stream *task_continue_preamble_cs;
    struct radv_cmd_stream *gang_wait_preamble_cs;
    struct radv_cmd_stream *gang_wait_postamble_cs;
    struct radv_cmd_stream *flush_postamble_cs; /* GFX6 only */
@@ -132,6 +136,22 @@ VkResult radv_queue_init_emulated(struct radv_device *device, struct radv_queue 
                                   struct radv_queue *real_queue);
 
 void radv_queue_finish(struct radv_queue *queue);
+
+enum ac_barrier_flags radv_queue_preamble_flush_bits(enum radv_queue_family qf, enum amd_gfx_level gfx_level,
+                                                     unsigned preamble_idx, bool with_task_rings);
+
+static inline void
+radv_queue_select_gfx_preambles(const struct radv_queue_state *state, bool submit_ace, bool need_wait,
+                                struct radv_cmd_stream **initial_out, struct radv_cmd_stream **continue_out)
+{
+   if (submit_ace && state->task_initial_preamble_cs) {
+      *initial_out = need_wait ? state->task_initial_full_flush_preamble_cs : state->task_initial_preamble_cs;
+      *continue_out = state->task_continue_preamble_cs;
+   } else {
+      *initial_out = need_wait ? state->initial_full_flush_preamble_cs : state->initial_preamble_cs;
+      *continue_out = state->continue_preamble_cs;
+   }
+}
 
 int32_t radv_bc250_bind_queue(void *vk_queue, void *cookie);
 

@@ -1015,6 +1015,118 @@ radv_preamble_idle_wait(const struct radeon_winsys *ws)
    return ws->destroy_defers_to_queued_work ? RADV_PREAMBLE_WAIT_SKIPPED_BY_WINSYS : RADV_PREAMBLE_WAIT;
 }
 
+enum ac_barrier_flags
+radv_queue_preamble_flush_bits(enum radv_queue_family qf, enum amd_gfx_level gfx_level, unsigned preamble_idx,
+                               bool with_task_rings)
+{
+   if (preamble_idx >= 2 && !with_task_rings)
+      return 0;
+
+   /* The two initial preambles (and task-ring continuation preambles) flush caches at the start. */
+   enum ac_barrier_flags flush_bits = AC_BARRIER_INV_ICACHE | AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM |
+                                      AC_BARRIER_INV_L2 | AC_BARRIER_PIPELINESTAT_START;
+
+   if (qf == RADV_QUEUE_GENERAL && gfx_level >= GFX11) {
+      /* Fold PFP_SYNC_ME into the existing PKT3_ACQUIRE_MEM (S_581A_ENGINE_SEL(PFP),
+       * zero extra packets) so CP PFP waits for GL2_INV before reading CPU-updated
+       * DEVICE_LOCAL | HOST_VISIBLE (MTYPE_NC VRAM) indirect-draw / predication buffers
+       * when KMD elides per-submit MEM_SYNC. */
+      flush_bits |= AC_BARRIER_PFP_SYNC_ME;
+   }
+
+   if (preamble_idx == 0) {
+      /* The full flush preamble should also wait for previous shader work to finish. */
+      flush_bits |= AC_BARRIER_SYNC_CS;
+      if (qf == RADV_QUEUE_GENERAL)
+         flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
+   } else if (with_task_rings && qf == RADV_QUEUE_COMPUTE) {
+      /* Task shaders run on ACE compute; drain prior ACE waves before re-initializing the task
+       * control buffer. On GFX (RADV_QUEUE_GENERAL), pixel shaders and GFX-queue compute shaders
+       * never touch task_rings_bo, and mesh/geometry waves are already drained by the preceding
+       * VS_PARTIAL_FLUSH + VGT_FLUSH, so avoid stalling Frame N+1 geometry on Frame N's PS/CS tail. */
+      flush_bits |= AC_BARRIER_SYNC_CS;
+   }
+
+   return flush_bits;
+}
+
+static VkResult
+radv_build_preamble_cs(struct radv_queue_state *queue, struct radv_device *device,
+                       const struct radv_queue_ring_info *needs, enum amd_ip_type hw_ip, unsigned preamble_idx,
+                       bool with_task_rings, struct radeon_winsys_bo *scratch_bo,
+                       struct radeon_winsys_bo *compute_scratch_bo, struct radeon_winsys_bo *esgs_ring_bo,
+                       struct radeon_winsys_bo *gsvs_ring_bo, struct radeon_winsys_bo *tess_rings_bo,
+                       struct radeon_winsys_bo *task_rings_bo, struct radeon_winsys_bo *mesh_scratch_ring_bo,
+                       struct radeon_winsys_bo *ge_rings_bo, struct radeon_winsys_bo *descriptor_bo,
+                       struct radv_cmd_stream **cs_out)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   struct radeon_winsys *ws = device->ws;
+   enum ac_rgp_flush_bits rgp_flush_bits = 0;
+   struct radv_cmd_stream *cs = NULL;
+   VkResult result;
+
+   result = radv_create_cmd_stream(device, hw_ip, false, &cs);
+   if (result != VK_SUCCESS)
+      return result;
+
+   radeon_check_space(ws, cs->b, 512);
+   *cs_out = cs;
+
+   if (scratch_bo)
+      radv_cs_add_buffer(ws, cs->b, scratch_bo);
+
+   /* Emit initial configuration. */
+   switch (queue->qf) {
+   case RADV_QUEUE_GENERAL:
+      if (queue->uses_shadow_regs)
+         radv_emit_shadow_regs_preamble(cs, device, queue);
+      radv_init_graphics_state(cs, device);
+
+      if (esgs_ring_bo || gsvs_ring_bo || tess_rings_bo || (with_task_rings && task_rings_bo)) {
+         radeon_begin(cs);
+         radeon_event_write(V_028A90_VS_PARTIAL_FLUSH);
+         radeon_event_write(V_028A90_VGT_FLUSH);
+         radeon_end();
+      }
+
+      if (mesh_scratch_ring_bo)
+         radv_cs_add_buffer(device->ws, cs->b, mesh_scratch_ring_bo);
+
+      radv_emit_gs_ring_sizes(device, cs, esgs_ring_bo, needs->esgs_ring_size, gsvs_ring_bo, needs->gsvs_ring_size);
+      radv_emit_tess_factor_ring(device, cs, tess_rings_bo);
+      radv_emit_ge_rings(device, cs, ge_rings_bo);
+      radv_emit_graphics_shader_pointers(device, cs, descriptor_bo);
+      radv_emit_compute_scratch(device, cs, needs->compute_scratch_size_per_wave, needs->compute_scratch_waves,
+                                compute_scratch_bo);
+      radv_emit_graphics_scratch(device, cs, needs->scratch_size_per_wave, needs->scratch_waves, scratch_bo);
+      break;
+   case RADV_QUEUE_COMPUTE:
+      radv_emit_compute(device, cs, true);
+      radv_emit_compute_shader_pointers(device, cs, descriptor_bo);
+      radv_emit_compute_scratch(device, cs, needs->compute_scratch_size_per_wave, needs->compute_scratch_waves,
+                                compute_scratch_bo);
+      break;
+   default:
+      break;
+   }
+
+   const enum amd_gfx_level gfx_level = pdev->info.gfx_level;
+   const enum ac_barrier_flags flush_bits =
+      radv_queue_preamble_flush_bits(queue->qf, gfx_level, preamble_idx, with_task_rings && task_rings_bo);
+   if (flush_bits)
+      radv_cs_emit_cache_flush(ws, cs, gfx_level, NULL, 0, flush_bits, &rgp_flush_bits, AC_PWS_ACQUIRE_POINT_PFP, 0);
+
+   /* Emit task rings after the initial cache flush and wait
+    * to make sure that we aren't reading stale data from cache
+    * and that a previous submission isn't perturbing the BO.
+    */
+   if (with_task_rings && task_rings_bo)
+      radv_emit_task_rings(device, cs, task_rings_bo, queue->qf == RADV_QUEUE_COMPUTE);
+
+   return radv_finalize_cmd_stream(device, cs);
+}
+
 static VkResult
 radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *device,
                         const struct radv_queue_ring_info *needs, bool secure,
@@ -1034,6 +1146,7 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    struct radeon_winsys_bo *gds_bo = queue->gds_bo;
    struct radeon_winsys_bo *gds_oa_bo = queue->gds_oa_bo;
    struct radv_cmd_stream *dest_cs[3] = {0};
+   struct radv_cmd_stream *task_dest_cs[3] = {0};
    const uint32_t ring_bo_flags = RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING;
    const uint32_t ring_bo_flags_tmz = ring_bo_flags | (secure ? RADEON_FLAG_ENCRYPTED : 0);
    VkResult result = VK_SUCCESS;
@@ -1238,90 +1351,27 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    }
 
    const enum amd_ip_type hw_ip = radv_queue_family_to_ring(pdev, queue->qf);
+   const bool base_with_task_rings = queue->qf == RADV_QUEUE_COMPUTE && task_rings_bo != NULL;
 
    for (int i = 0; i < 3; ++i) {
-      enum ac_rgp_flush_bits rgp_flush_bits = 0;
-      struct radv_cmd_stream *cs = NULL;
-
-      result = radv_create_cmd_stream(device, hw_ip, false, &cs);
+      result = radv_build_preamble_cs(queue, device, needs, hw_ip, i, base_with_task_rings, scratch_bo,
+                                      compute_scratch_bo, esgs_ring_bo, gsvs_ring_bo, tess_rings_bo, task_rings_bo,
+                                      mesh_scratch_ring_bo, ge_rings_bo, descriptor_bo, &dest_cs[i]);
       if (result != VK_SUCCESS)
          goto fail;
+   }
 
-      radeon_check_space(ws, cs->b, 512);
-      dest_cs[i] = cs;
-
-      if (scratch_bo)
-         radv_cs_add_buffer(ws, cs->b, scratch_bo);
-
-      /* Emit initial configuration. */
-      switch (queue->qf) {
-      case RADV_QUEUE_GENERAL:
-         if (queue->uses_shadow_regs)
-            radv_emit_shadow_regs_preamble(cs, device, queue);
-         radv_init_graphics_state(cs, device);
-
-         if (esgs_ring_bo || gsvs_ring_bo || tess_rings_bo || task_rings_bo) {
-            radeon_begin(cs);
-            radeon_event_write(V_028A90_VS_PARTIAL_FLUSH);
-            radeon_event_write(V_028A90_VGT_FLUSH);
-            radeon_end();
-         }
-
-         if (mesh_scratch_ring_bo)
-            radv_cs_add_buffer(device->ws, cs->b, mesh_scratch_ring_bo);
-
-         radv_emit_gs_ring_sizes(device, cs, esgs_ring_bo, needs->esgs_ring_size, gsvs_ring_bo, needs->gsvs_ring_size);
-         radv_emit_tess_factor_ring(device, cs, tess_rings_bo);
-         radv_emit_ge_rings(device, cs, ge_rings_bo);
-         radv_emit_graphics_shader_pointers(device, cs, descriptor_bo);
-         radv_emit_compute_scratch(device, cs, needs->compute_scratch_size_per_wave, needs->compute_scratch_waves,
-                                   compute_scratch_bo);
-         radv_emit_graphics_scratch(device, cs, needs->scratch_size_per_wave, needs->scratch_waves, scratch_bo);
-         break;
-      case RADV_QUEUE_COMPUTE:
-         radv_emit_compute(device, cs, true);
-         radv_emit_compute_shader_pointers(device, cs, descriptor_bo);
-         radv_emit_compute_scratch(device, cs, needs->compute_scratch_size_per_wave, needs->compute_scratch_waves,
-                                   compute_scratch_bo);
-         break;
-      default:
-         break;
+   /* On GFX queues with task rings allocated, keep a dedicated task-ring preamble triple for gang
+    * submissions so non-gang submissions stay free of VS_PARTIAL_FLUSH / VGT_FLUSH /
+    * PKT3_DISPATCH_TASK_STATE_INIT while gang submissions pay zero extra IBs. */
+   if (queue->qf == RADV_QUEUE_GENERAL && task_rings_bo) {
+      for (int i = 0; i < 3; ++i) {
+         result = radv_build_preamble_cs(queue, device, needs, hw_ip, i, true, scratch_bo, compute_scratch_bo,
+                                         esgs_ring_bo, gsvs_ring_bo, tess_rings_bo, task_rings_bo,
+                                         mesh_scratch_ring_bo, ge_rings_bo, descriptor_bo, &task_dest_cs[i]);
+         if (result != VK_SUCCESS)
+            goto fail;
       }
-
-      if (i < 2 || task_rings_bo) {
-         /* The two initial preambles have a cache flush at the beginning. */
-         const enum amd_gfx_level gfx_level = pdev->info.gfx_level;
-         enum ac_barrier_flags flush_bits = AC_BARRIER_INV_ICACHE | AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM |
-                                            AC_BARRIER_INV_L2 | AC_BARRIER_PIPELINESTAT_START;
-
-         if (queue->qf == RADV_QUEUE_GENERAL && gfx_level >= GFX11) {
-            /* Fold PFP_SYNC_ME into the existing PKT3_ACQUIRE_MEM (S_581A_ENGINE_SEL(PFP),
-             * zero extra packets) so CP PFP waits for GL2_INV before reading CPU-updated
-             * DEVICE_LOCAL | HOST_VISIBLE (MTYPE_NC VRAM) indirect-draw / predication buffers
-             * when KMD elides per-submit MEM_SYNC. */
-            flush_bits |= AC_BARRIER_PFP_SYNC_ME;
-         }
-
-         if (i == 0 || task_rings_bo) {
-            /* The full flush preamble should also wait for previous shader work to finish. */
-            flush_bits |= AC_BARRIER_SYNC_CS;
-            if (queue->qf == RADV_QUEUE_GENERAL)
-               flush_bits |= AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_PS;
-         }
-
-         radv_cs_emit_cache_flush(ws, cs, gfx_level, NULL, 0, flush_bits, &rgp_flush_bits, AC_PWS_ACQUIRE_POINT_PFP, 0);
-      }
-
-      /* Emit task rings after the initial cache flush and wait
-       * to make sure that we aren't reading stale data from cache
-       * and that a previous submission isn't perturbing the BO.
-       */
-      if (task_rings_bo)
-         radv_emit_task_rings(device, cs, task_rings_bo, queue->qf == RADV_QUEUE_COMPUTE);
-
-      result = radv_finalize_cmd_stream(device, cs);
-      if (result != VK_SUCCESS)
-         goto fail;
    }
 
    /* Submissions in flight on this queue still use the old scratch, rings, descriptors and preamble
@@ -1393,9 +1443,21 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
    if (queue->continue_preamble_cs && old_idle)
       RADV_PREAMBLE_DESTROY(radv_destroy_cmd_stream_queued(device, queue->continue_preamble_cs));
 
+   if (queue->task_initial_full_flush_preamble_cs && old_idle)
+      RADV_PREAMBLE_DESTROY(radv_destroy_cmd_stream_queued(device, queue->task_initial_full_flush_preamble_cs));
+
+   if (queue->task_initial_preamble_cs && old_idle)
+      RADV_PREAMBLE_DESTROY(radv_destroy_cmd_stream_queued(device, queue->task_initial_preamble_cs));
+
+   if (queue->task_continue_preamble_cs && old_idle)
+      RADV_PREAMBLE_DESTROY(radv_destroy_cmd_stream_queued(device, queue->task_continue_preamble_cs));
+
    queue->initial_full_flush_preamble_cs = dest_cs[0];
    queue->initial_preamble_cs = dest_cs[1];
    queue->continue_preamble_cs = dest_cs[2];
+   queue->task_initial_full_flush_preamble_cs = task_dest_cs[0];
+   queue->task_initial_preamble_cs = task_dest_cs[1];
+   queue->task_continue_preamble_cs = task_dest_cs[2];
 
    if (scratch_bo != queue->scratch_bo) {
       if (queue->scratch_bo && old_idle) {
@@ -1466,6 +1528,9 @@ fail:
    for (int i = 0; i < ARRAY_SIZE(dest_cs); ++i)
       if (dest_cs[i])
          radv_destroy_cmd_stream(device, dest_cs[i]);
+   for (int i = 0; i < ARRAY_SIZE(task_dest_cs); ++i)
+      if (task_dest_cs[i])
+         radv_destroy_cmd_stream(device, task_dest_cs[i]);
    if (descriptor_bo && descriptor_bo != queue->descriptor_bo)
       radv_bo_destroy(device, NULL, descriptor_bo);
    if (scratch_bo && scratch_bo != queue->scratch_bo)
@@ -2170,6 +2235,14 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
          chainable = can_chain_next ? cs->b : NULL;
       }
 
+      if (num_1q_initial_preambles) {
+         struct radv_cmd_stream *init_pre = NULL;
+         struct radv_cmd_stream *cont_pre = NULL;
+         radv_queue_select_gfx_preambles(&queue->state, submit_ace, j == 0 && need_wait, &init_pre, &cont_pre);
+         initial_preambles[0] = init_pre->b;
+         continue_preambles[0] = cont_pre->b;
+      }
+
       submit.is_gang = submit_ace;
       submit.cs_count = num_submitted_cs;
       submit.initial_preamble_count = submit_ace ? num_initial_preambles : num_1q_initial_preambles;
@@ -2195,9 +2268,6 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
       if (device->tma_bo) {
          radv_check_trap_handler(queue);
       }
-
-      if (num_1q_initial_preambles)
-         initial_preambles[0] = queue->state.initial_preamble_cs->b;
    }
 
    queue->last_shader_upload_seq = MAX2(queue->last_shader_upload_seq, shader_upload_seq);
@@ -2621,6 +2691,12 @@ radv_queue_state_finish(struct radv_queue_state *queue, struct radv_device *devi
       radv_destroy_cmd_stream(device, queue->initial_preamble_cs);
    if (queue->continue_preamble_cs)
       radv_destroy_cmd_stream(device, queue->continue_preamble_cs);
+   if (queue->task_initial_full_flush_preamble_cs)
+      radv_destroy_cmd_stream(device, queue->task_initial_full_flush_preamble_cs);
+   if (queue->task_initial_preamble_cs)
+      radv_destroy_cmd_stream(device, queue->task_initial_preamble_cs);
+   if (queue->task_continue_preamble_cs)
+      radv_destroy_cmd_stream(device, queue->task_continue_preamble_cs);
    if (queue->gang_wait_preamble_cs)
       radv_destroy_cmd_stream(device, queue->gang_wait_preamble_cs);
    if (queue->gang_wait_postamble_cs)

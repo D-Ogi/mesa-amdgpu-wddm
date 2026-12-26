@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ac_barrier.h"
 #include "ac_gpu_info.h"
 #include "common/ac_linux_drm.h"
 #include "common/amd_family.h"
@@ -35,9 +36,11 @@
 #include "radv_device.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
+#include "radv_queue.h"
 #include "radv_radeon_winsys.h"
 #include "radv_shader.h"
 #include "radv_shader_graphics.h"
+#include "sid.h"
 #include "tools/radv_debug.h"
 #include "util/bc250_env.h"
 #include "util/bc250_host_bootstrap.h"
@@ -2230,6 +2233,142 @@ test_gfx11_gang_ace_pacing_and_cs_reuse(void)
    free(inst);
 }
 
+/* ------------------------------------------------------------------ *
+ * Test 9: Task-ring preamble barrier bits, PM4 packet emission, and
+ *         gang vs non-gang GFX preamble selection
+ * ------------------------------------------------------------------ */
+
+static bool
+pm4_contains_event_write(const uint32_t *buf, unsigned cdw, uint32_t event_type)
+{
+   const uint32_t hdr = PKT3(PKT3_EVENT_WRITE, 0, 0);
+   const uint32_t want = EVENT_TYPE(event_type) | EVENT_INDEX(4);
+   for (unsigned i = 0; i + 1 < cdw; i++) {
+      if (buf[i] == hdr && buf[i + 1] == want)
+         return true;
+   }
+   return false;
+}
+
+static bool
+pm4_contains_pkt3_op(const uint32_t *buf, unsigned cdw, uint32_t op)
+{
+   for (unsigned i = 0; i < cdw; i++) {
+      if ((buf[i] & 0xC000FF00u) == (0xC0000000u | (op << 8)))
+         return true;
+   }
+   return false;
+}
+
+static void
+test_gfx11_task_ring_preamble_flush_and_selection(void)
+{
+   /* Part A: radv_queue_preamble_flush_bits across GFX11/GFX10, GFX/COMPUTE, and task rings. */
+   const enum ac_barrier_flags gfx11_full_task =
+      radv_queue_preamble_flush_bits(RADV_QUEUE_GENERAL, GFX11, 0, true);
+   CHECK((gfx11_full_task & (AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_CS |
+                             AC_BARRIER_INV_L2 | AC_BARRIER_PFP_SYNC_ME)) ==
+         (AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_VS | AC_BARRIER_SYNC_CS |
+          AC_BARRIER_INV_L2 | AC_BARRIER_PFP_SYNC_ME));
+
+   /* GFX initial and continue preambles with task_rings MUST NOT stall on PS or GFX-queue CS
+    * (nor emit a duplicate VS_PARTIAL_FLUSH after line 1265's VS_PARTIAL_FLUSH + VGT_FLUSH). */
+   const enum ac_barrier_flags gfx11_init_task =
+      radv_queue_preamble_flush_bits(RADV_QUEUE_GENERAL, GFX11, 1, true);
+   CHECK((gfx11_init_task & (AC_BARRIER_INV_L2 | AC_BARRIER_PFP_SYNC_ME)) ==
+         (AC_BARRIER_INV_L2 | AC_BARRIER_PFP_SYNC_ME));
+   CHECK((gfx11_init_task & (AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS | AC_BARRIER_SYNC_VS)) == 0);
+
+   const enum ac_barrier_flags gfx11_cont_task =
+      radv_queue_preamble_flush_bits(RADV_QUEUE_GENERAL, GFX11, 2, true);
+   CHECK((gfx11_cont_task & (AC_BARRIER_INV_L2 | AC_BARRIER_PFP_SYNC_ME)) ==
+         (AC_BARRIER_INV_L2 | AC_BARRIER_PFP_SYNC_ME));
+   CHECK((gfx11_cont_task & (AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS | AC_BARRIER_SYNC_VS)) == 0);
+
+   /* Negative controls: non-task continue preamble has zero flush; GFX10 omits PFP_SYNC_ME. */
+   CHECK(radv_queue_preamble_flush_bits(RADV_QUEUE_GENERAL, GFX11, 2, false) == 0);
+   CHECK(radv_queue_preamble_flush_bits(RADV_QUEUE_COMPUTE, GFX11, 2, false) == 0);
+   const enum ac_barrier_flags gfx10_init_task =
+      radv_queue_preamble_flush_bits(RADV_QUEUE_GENERAL, GFX10, 1, true);
+   CHECK((gfx10_init_task & AC_BARRIER_INV_L2) != 0);
+   CHECK((gfx10_init_task & (AC_BARRIER_PFP_SYNC_ME | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS)) == 0);
+
+   /* Positive control: ACE compute preambles with task_rings MUST keep AC_BARRIER_SYNC_CS. */
+   for (unsigned idx = 0; idx < 3; idx++) {
+      const enum ac_barrier_flags ace_task =
+         radv_queue_preamble_flush_bits(RADV_QUEUE_COMPUTE, GFX11, idx, true);
+      CHECK((ace_task & (AC_BARRIER_SYNC_CS | AC_BARRIER_INV_L2)) ==
+            (AC_BARRIER_SYNC_CS | AC_BARRIER_INV_L2));
+      CHECK((ace_task & (AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_VS | AC_BARRIER_PFP_SYNC_ME)) == 0);
+   }
+   const enum ac_barrier_flags ace_init_no_task =
+      radv_queue_preamble_flush_bits(RADV_QUEUE_COMPUTE, GFX11, 1, false);
+   CHECK((ace_init_no_task & AC_BARRIER_INV_L2) != 0 && (ace_init_no_task & AC_BARRIER_SYNC_CS) == 0);
+
+   /* Part B: Verify emitted PM4 barrier packets on GFX11 directly via ac_emit_barrier. */
+   uint32_t pm4_buf[128];
+   struct ac_cmdbuf cmd = { .buf = pm4_buf, .max_dw = ARRAY_SIZE(pm4_buf) };
+   enum ac_rgp_flush_bits rgp = 0;
+   struct ac_barrier_state barrier = {
+      .flags = gfx11_init_task,
+      .pws_acquire_point = AC_PWS_ACQUIRE_POINT_PFP,
+   };
+   ac_emit_barrier(&cmd, GFX11, AMD_IP_GFX, &barrier, NULL, &rgp);
+   CHECK(cmd.cdw > 0);
+   CHECK(pm4_contains_pkt3_op(pm4_buf, cmd.cdw, PKT3_ACQUIRE_MEM));
+   CHECK(!pm4_contains_event_write(pm4_buf, cmd.cdw, V_028A90_PS_PARTIAL_FLUSH));
+   CHECK(!pm4_contains_event_write(pm4_buf, cmd.cdw, V_028A90_CS_PARTIAL_FLUSH));
+   CHECK(!pm4_contains_event_write(pm4_buf, cmd.cdw, V_028A90_VS_PARTIAL_FLUSH));
+
+   /* Negative control: full flush preamble (i == 0) MUST emit PS, CS, and VS partial flushes. */
+   cmd.cdw = 0;
+   rgp = 0;
+   barrier.flags = gfx11_full_task;
+   ac_emit_barrier(&cmd, GFX11, AMD_IP_GFX, &barrier, NULL, &rgp);
+   CHECK(pm4_contains_event_write(pm4_buf, cmd.cdw, V_028A90_PS_PARTIAL_FLUSH));
+   CHECK(pm4_contains_event_write(pm4_buf, cmd.cdw, V_028A90_CS_PARTIAL_FLUSH));
+   CHECK(pm4_contains_event_write(pm4_buf, cmd.cdw, V_028A90_VS_PARTIAL_FLUSH));
+   CHECK(pm4_contains_pkt3_op(pm4_buf, cmd.cdw, PKT3_ACQUIRE_MEM));
+
+   /* Positive control: ACE compute task preamble emits CS_PARTIAL_FLUSH + ACQUIRE_MEM. */
+   cmd.cdw = 0;
+   rgp = 0;
+   barrier.flags = radv_queue_preamble_flush_bits(RADV_QUEUE_COMPUTE, GFX11, 1, true);
+   ac_emit_barrier(&cmd, GFX11, AMD_IP_COMPUTE, &barrier, NULL, &rgp);
+   CHECK(pm4_contains_event_write(pm4_buf, cmd.cdw, V_028A90_CS_PARTIAL_FLUSH));
+   CHECK(!pm4_contains_event_write(pm4_buf, cmd.cdw, V_028A90_PS_PARTIAL_FLUSH));
+   CHECK(pm4_contains_pkt3_op(pm4_buf, cmd.cdw, PKT3_ACQUIRE_MEM));
+
+   /* Part C: Gang vs non-gang GFX preamble selection. */
+   struct radv_cmd_stream s_init = {0}, s_full = {0}, s_cont = {0};
+   struct radv_cmd_stream t_init = {0}, t_full = {0}, t_cont = {0};
+   struct radv_queue_state qs = {
+      .initial_preamble_cs = &s_init,
+      .initial_full_flush_preamble_cs = &s_full,
+      .continue_preamble_cs = &s_cont,
+      .task_initial_preamble_cs = &t_init,
+      .task_initial_full_flush_preamble_cs = &t_full,
+      .task_continue_preamble_cs = &t_cont,
+   };
+   struct radv_cmd_stream *got_init = NULL, *got_cont = NULL;
+   /* Non-gang submit selects non-task preambles even when task_rings_bo is allocated. */
+   radv_queue_select_gfx_preambles(&qs, false, false, &got_init, &got_cont);
+   CHECK(got_init == &s_init && got_cont == &s_cont);
+   radv_queue_select_gfx_preambles(&qs, false, true, &got_init, &got_cont);
+   CHECK(got_init == &s_full && got_cont == &s_cont);
+   /* Gang submit selects task-ring preambles. */
+   radv_queue_select_gfx_preambles(&qs, true, false, &got_init, &got_cont);
+   CHECK(got_init == &t_init && got_cont == &t_cont);
+   radv_queue_select_gfx_preambles(&qs, true, true, &got_init, &got_cont);
+   CHECK(got_init == &t_full && got_cont == &t_cont);
+   /* Gang submit without task rings (e.g. meta gang compute) falls back to normal preambles. */
+   qs.task_initial_preamble_cs = NULL;
+   qs.task_initial_full_flush_preamble_cs = NULL;
+   qs.task_continue_preamble_cs = NULL;
+   radv_queue_select_gfx_preambles(&qs, true, false, &got_init, &got_cont);
+   CHECK(got_init == &s_init && got_cont == &s_cont);
+}
+
 int
 main(void)
 {
@@ -2241,6 +2380,7 @@ main(void)
    test_gfx11_mesh_shader_and_gang_submit();
    test_gfx11_uc_gtt_placement_and_no_mem_sync();
    test_gfx11_gang_ace_pacing_and_cs_reuse();
+   test_gfx11_task_ring_preamble_flush_and_selection();
 
    printf("radv_wddm2_gfx11_prep_test: %u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;
