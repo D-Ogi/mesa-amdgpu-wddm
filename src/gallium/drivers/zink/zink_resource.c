@@ -3192,6 +3192,8 @@ create_transfer(struct zink_context *ctx, struct pipe_resource *pres, unsigned u
 static void
 destroy_transfer(struct zink_context *ctx, struct zink_transfer *trans)
 {
+   pipe_resource_reference(&trans->staging_res, NULL);
+   pipe_resource_reference(&trans->base.b.resource, NULL);
    if (trans->base.b.usage & PIPE_MAP_THREAD_SAFE) {
       free(trans);
    } else {
@@ -3428,6 +3430,7 @@ zink_buffer_map(struct pipe_context *pctx,
 
    if (!trans) {
       bc250_audit_map_result(audit_id, NULL, NULL, NULL, usage);
+      *transfer = NULL;
       return NULL;
    }
 
@@ -3505,6 +3508,8 @@ zink_buffer_map(struct pipe_context *pctx,
             trans->offset = box->x % MAX2(screen->info.props.limits.minMemoryMapAlignment, 1 << MIN_SLAB_ORDER);
             trans->staging_res = pipe_buffer_create_clientptr(&screen->base, PIPE_BIND_LINEAR, PIPE_USAGE_STAGING, box->width + trans->offset,
                                                               (usage & PIPE_MAP_CLIENT_POINTER) ? &clientptr_heap->b.b : NULL);
+            if (!trans->staging_res)
+               goto fail;
             trans->unsync_upload = true;
          } else {
             /* If we are not called from the driver thread, we have
@@ -3525,17 +3530,23 @@ zink_buffer_map(struct pipe_context *pctx,
                      u_upload_clone_clientptr(upload_ctx,
                                               upload_ctx->stream_uploader,
                                               &clientptr_heap->b.b);
+                  if (!upload_ctx->clientptr_uploader)
+                     goto fail;
                }
 
                u_upload_alloc_clientptr_ref(upload_ctx->clientptr_uploader, box->width,
                            screen->info.props.limits.minMemoryMapAlignment, &offset,
                            (struct pipe_resource **)&trans->staging_res, &trans->clientptr_upload);
+               if (!trans->staging_res || !trans->clientptr_upload)
+                  goto fail;
 
                ptr = PIPE_TRANSFER_CLIENT_POINTER;
             } else {
                u_upload_alloc_ref(upload_ctx->stream_uploader, 0, box->width,
                            screen->info.props.limits.minMemoryMapAlignment, &offset,
                            (struct pipe_resource **)&trans->staging_res, (void **)&ptr);
+               if (!trans->staging_res || !ptr)
+                  goto fail;
             }
             trans->offset = offset;
          }
@@ -3672,7 +3683,8 @@ fail:
    if (ctx == screen->copy_context)
       zink_screen_unlock_context(screen);
    bc250_audit_map_result(audit_id, trans, NULL, NULL, usage);
-   destroy_transfer(ctx, trans);
+   destroy_transfer(zink_context(pctx), trans);
+   *transfer = NULL;
    return NULL;
 }
 
@@ -3697,6 +3709,7 @@ zink_image_map(struct pipe_context *pctx,
    struct zink_transfer *trans = create_transfer(ctx, pres, usage, box);
    if (!trans) {
       bc250_audit_map_result(audit_id, NULL, NULL, NULL, usage);
+      *transfer = NULL;
       return NULL;
    }
 
@@ -3819,6 +3832,7 @@ zink_image_map(struct pipe_context *pctx,
 fail:
    bc250_audit_map_result(audit_id, trans, NULL, NULL, usage);
    destroy_transfer(ctx, trans);
+   *transfer = NULL;
    return NULL;
 }
 

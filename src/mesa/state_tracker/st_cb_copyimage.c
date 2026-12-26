@@ -22,6 +22,7 @@
  *
  */
 
+#include "main/errors.h"
 #include "state_tracker/st_context.h"
 #include "state_tracker/st_cb_bitmap.h"
 #include "state_tracker/st_cb_copyimage.h"
@@ -408,7 +409,8 @@ create_texture(struct pipe_screen *screen, enum pipe_format format,
  *    This blit only swaps R and G 16-bit components.
  */
 static bool
-handle_complex_copy(struct pipe_context *pipe,
+handle_complex_copy(struct gl_context *ctx,
+                    struct pipe_context *pipe,
                     struct pipe_resource *dst,
                     unsigned dst_level,
                     unsigned dstx, unsigned dsty, unsigned dstz,
@@ -458,6 +460,10 @@ handle_complex_copy(struct pipe_context *pipe,
       temp = create_texture(pipe->screen, canon_format, src->nr_samples,
                             src->nr_storage_samples, src_box->width,
                             src_box->height, src_box->depth);
+      if (!temp) {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+         return true;
+      }
 
       u_box_3d(0, 0, 0, src_box->width, src_box->height, src_box->depth,
                &temp_box);
@@ -483,6 +489,10 @@ handle_complex_copy(struct pipe_context *pipe,
       temp = create_texture(pipe->screen, canon_format, dst->nr_samples,
                             dst->nr_storage_samples, src_box->width,
                             src_box->height, src_box->depth);
+      if (!temp) {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+         return true;
+      }
 
       u_box_3d(0, 0, 0, src_box->width, src_box->height, src_box->depth,
                &temp_box);
@@ -498,7 +508,8 @@ handle_complex_copy(struct pipe_context *pipe,
 }
 
 static void
-copy_image(struct pipe_context *pipe,
+copy_image(struct gl_context *ctx,
+           struct pipe_context *pipe,
            struct pipe_resource *dst,
            unsigned dst_level,
            unsigned dstx, unsigned dsty, unsigned dstz,
@@ -523,7 +534,7 @@ copy_image(struct pipe_context *pipe,
    /* Copying to/from B10G10R10*2 needs 2 blits with R10G10B10A2
     * as a temporary texture in between.
     */
-   if (handle_complex_copy(pipe, dst, dst_level, dstx, dsty, dstz, src,
+   if (handle_complex_copy(ctx, pipe, dst, dst_level, dstx, dsty, dstz, src,
                            src_level, src_box, PIPE_FORMAT_B10G10R10A2_UINT,
                            PIPE_FORMAT_R10G10B10A2_UINT))
       return;
@@ -531,7 +542,7 @@ copy_image(struct pipe_context *pipe,
    /* Copying to/from G8R8 needs 2 blits with R8G8 as a temporary texture
     * in between.
     */
-   if (handle_complex_copy(pipe, dst, dst_level, dstx, dsty, dstz, src,
+   if (handle_complex_copy(ctx, pipe, dst, dst_level, dstx, dsty, dstz, src,
                            src_level, src_box, PIPE_FORMAT_G8R8_UNORM,
                            PIPE_FORMAT_R8G8_UNORM))
       return;
@@ -539,7 +550,7 @@ copy_image(struct pipe_context *pipe,
    /* Copying to/from G16R16 needs 2 blits with R16G16 as a temporary texture
     * in between.
     */
-   if (handle_complex_copy(pipe, dst, dst_level, dstx, dsty, dstz, src,
+   if (handle_complex_copy(ctx, pipe, dst, dst_level, dstx, dsty, dstz, src,
                            src_level, src_box, PIPE_FORMAT_G16R16_UNORM,
                            PIPE_FORMAT_R16G16_UNORM))
       return;
@@ -551,7 +562,7 @@ copy_image(struct pipe_context *pipe,
                  src_box);
 }
 
-static void
+static bool
 fallback_copy_image(struct st_context *st,
                     struct gl_texture_image *dst_image,
                     struct pipe_resource *dst_res,
@@ -561,9 +572,9 @@ fallback_copy_image(struct st_context *st,
                     int src_x, int src_y, int src_z,
                     int src_w, int src_h)
 {
-   uint8_t *dst, *src;
-   int dst_stride, src_stride;
-   struct pipe_transfer *dst_transfer, *src_transfer;
+   uint8_t *dst = NULL, *src = NULL;
+   int dst_stride = 0, src_stride = 0;
+   struct pipe_transfer *dst_transfer = NULL, *src_transfer = NULL;
    unsigned line_bytes;
 
    bool dst_is_compressed = dst_image && _mesa_is_format_compressed(dst_image->TexFormat);
@@ -607,6 +618,10 @@ fallback_copy_image(struct st_context *st,
             st->ctx, dst_image, dst_z,
             min_x, min_y, max_x - min_x, max_y - min_y,
             GL_MAP_READ_BIT | GL_MAP_WRITE_BIT, &dst, &dst_stride);
+      if (!dst) {
+         _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+         return false;
+      }
       src = dst;
       src_stride = dst_stride;
 
@@ -623,11 +638,19 @@ fallback_copy_image(struct st_context *st,
                dst_x, dst_y, dst_w, dst_h,
                GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT,
                &dst, &dst_stride);
+         if (!dst) {
+            _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+            return false;
+         }
       } else {
          dst = pipe_texture_map(st->pipe, dst_res, 0, dst_z,
                                  PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
                                  dst_x, dst_y, dst_w, dst_h,
                                  &dst_transfer);
+         if (!dst || !dst_transfer) {
+            _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+            return false;
+         }
          dst_stride = dst_transfer->stride;
       }
 
@@ -636,11 +659,27 @@ fallback_copy_image(struct st_context *st,
                st->ctx, src_image, src_z,
                src_x, src_y, src_w, src_h,
                GL_MAP_READ_BIT, &src, &src_stride);
+         if (!src) {
+            if (dst_image)
+               st_UnmapTextureImage(st->ctx, dst_image, dst_z);
+            else
+               pipe_texture_unmap(st->pipe, dst_transfer);
+            _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+            return false;
+         }
       } else {
          src = pipe_texture_map(st->pipe, src_res, 0, src_z,
                                  PIPE_MAP_READ,
                                  src_x, src_y, src_w, src_h,
                                  &src_transfer);
+         if (!src || !src_transfer) {
+            if (dst_image)
+               st_UnmapTextureImage(st->ctx, dst_image, dst_z);
+            else
+               pipe_texture_unmap(st->pipe, dst_transfer);
+            _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+            return false;
+         }
          src_stride = src_transfer->stride;
       }
    }
@@ -663,6 +702,8 @@ fallback_copy_image(struct st_context *st,
    } else {
       pipe_texture_unmap(st->pipe, src_transfer);
    }
+
+   return true;
 }
 
 void
@@ -688,6 +729,10 @@ st_CopyImageSubData(struct gl_context *ctx,
    if (src_image) {
       struct gl_texture_image *src = src_image;
       src_res = src->pt;
+      if (!src_res) {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+         return;
+      }
       src_level = st_texture_image_resource_level(src_image);
       src_z += src_image->Face;
       if (src_image->TexObject->Immutable) {
@@ -695,12 +740,20 @@ st_CopyImageSubData(struct gl_context *ctx,
       }
    } else {
       src_res = src_renderbuffer->texture;
+      if (!src_res) {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+         return;
+      }
       src_level = 0;
    }
 
    if (dst_image) {
       struct gl_texture_image *dst = dst_image;
       dst_res = dst->pt;
+      if (!dst_res) {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+         return;
+      }
       dst_level = st_texture_image_resource_level(dst_image);
       dst_z += dst_image->Face;
       if (dst_image->TexObject->Immutable) {
@@ -708,6 +761,10 @@ st_CopyImageSubData(struct gl_context *ctx,
       }
    } else {
       dst_res = dst_renderbuffer->texture;
+      if (!dst_res) {
+         _mesa_error(ctx, GL_OUT_OF_MEMORY, "glCopyImageSubData");
+         return;
+      }
       dst_level = 0;
    }
 
@@ -716,12 +773,14 @@ st_CopyImageSubData(struct gl_context *ctx,
    if ((src_image && st_compressed_format_fallback(st, src_image->TexFormat)) ||
        (dst_image && st_compressed_format_fallback(st, dst_image->TexFormat))) {
       for (int i = 0; i < src_depth; i++) {
-         fallback_copy_image(st, dst_image, dst_res, dst_x, dst_y, orig_dst_z + i,
-                             src_image, src_res, src_x, src_y, orig_src_z + i,
-                             src_width, src_height);
+         if (!fallback_copy_image(st, dst_image, dst_res, dst_x, dst_y,
+                                  orig_dst_z + i, src_image, src_res,
+                                  src_x, src_y, orig_src_z + i,
+                                  src_width, src_height))
+            break;
       }
    } else {
-      copy_image(pipe, dst_res, dst_level, dst_x, dst_y, dst_z,
+      copy_image(ctx, pipe, dst_res, dst_level, dst_x, dst_y, dst_z,
                  src_res, src_level, &box);
    }
 }
