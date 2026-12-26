@@ -1355,18 +1355,18 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
       result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
       goto error_alloc;
    }
-   /* Align each sub-buffer to 8 bytes so runtime and resource private payloads (e.g. DXGI
-    * backbuffer PrivateRuntimeDataSize=280, ResourcePrivateDriverDataSize=12, LB7A=32) are
-    * always naturally aligned without buffer-size assumptions. */
-   const size_t total_priv_aligned = (size_t)align64(query_info.TotalPrivateDriverDataSize, 8);
-   const size_t res_priv_aligned = (size_t)align64(query_info.ResourcePrivateDriverDataSize, 8);
-   const size_t runtime_aligned = (size_t)align64(query_info.PrivateRuntimeDataSize, 8);
-   if (total_priv_aligned > SIZE_MAX - res_priv_aligned ||
-       total_priv_aligned + res_priv_aligned > SIZE_MAX - runtime_aligned) {
+   /* Align each sub-buffer to 8 bytes in uint64_t before checking SIZE_MAX so 32-bit builds
+    * cannot truncate large sizes and runtime/resource payloads (e.g. DXGI backbuffer
+    * PrivateRuntimeDataSize=280, ResourcePrivateDriverDataSize=12, LB7A=32) stay aligned. */
+   const uint64_t total_priv_aligned = align64((uint64_t)query_info.TotalPrivateDriverDataSize, 8);
+   const uint64_t res_priv_aligned = align64((uint64_t)query_info.ResourcePrivateDriverDataSize, 8);
+   const uint64_t runtime_aligned = align64((uint64_t)query_info.PrivateRuntimeDataSize, 8);
+   const uint64_t pdata_size64 = total_priv_aligned + res_priv_aligned + runtime_aligned;
+   if (pdata_size64 > SIZE_MAX) {
       result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
       goto error_alloc;
    }
-   size_t pdata_size = total_priv_aligned + res_priv_aligned + runtime_aligned;
+   const size_t pdata_size = (size_t)pdata_size64;
    void *pdata = calloc(1, MAX2(pdata_size, 1));
    D3DDDI_OPENALLOCATIONINFO2 alloc_info[1] = {0};
    if (!pdata) {
@@ -1374,10 +1374,10 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
       goto error_alloc;
    }
    void *res_pdata = query_info.ResourcePrivateDriverDataSize
-                        ? (uint8_t *)pdata + total_priv_aligned
+                        ? (uint8_t *)pdata + (size_t)total_priv_aligned
                         : NULL;
    void *runtime_data = query_info.PrivateRuntimeDataSize
-                           ? (uint8_t *)pdata + total_priv_aligned + res_priv_aligned
+                           ? (uint8_t *)pdata + (size_t)(total_priv_aligned + res_priv_aligned)
                            : NULL;
 
    D3DKMT_OPENRESOURCEFROMNTHANDLE open_resource = {
@@ -2596,8 +2596,9 @@ radv_wddm2_bo_cache_purge(struct radv_wddm2_winsys *ws, bool all)
 static bool
 radv_wddm2_bo_cache_try_insert(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo)
 {
-   if (bo->borrowed || bo->resource_handle || bo->lock_kept || bo->lock_failed || bo->va_leaked || bo->va_gone ||
-       bo->base.is_virtual || radv_wddm2_bo_owns_va(bo) || radv_wddm2_device_is_lost(&ws->base))
+   if (bo->borrowed || bo->resource_handle || bo->host_primary || bo->lock_kept || bo->lock_failed ||
+       bo->va_leaked || bo->va_gone || bo->base.is_virtual || radv_wddm2_bo_owns_va(bo) ||
+       radv_wddm2_device_is_lost(&ws->base))
       return false;
    uint32_t key_flags = 0;
    const int bucket = radv_wddm2_bo_cache_key(ws, bo->base.size, bo->base.initial_domain, bo->flags,

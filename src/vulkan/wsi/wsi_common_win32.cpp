@@ -968,6 +968,71 @@ wsi_win32_retire_blit_waits(struct wsi_win32_swapchain *chain,
          continue;
       }
 
+      if (chain->direct_copy) {
+         /* Stage 1B direct copy: Vulkan QueueSubmit2 signals are always odd (1, 3, 5, ...) and
+          * D3D12 presenter Signals are always even (2, 4, 6, ...). When the presenter is proved
+          * REMOVED and owes want_present, advance step-by-step from have to want_present:
+          * - if have is even, bounded-wait for Vulkan's pending odd signal (have + 1) so we never
+          *   signal past a pending Vulkan signal (VUID-VkSemaphoreSignalInfo-value-03259);
+          * - if have is odd, host-signal the even presenter milestone (have + 1), unblocking any
+          *   Vulkan QueueSubmit2 waiting on it (and strictly below its odd signal >= have + 3).
+          */
+         if (!want_present || have >= want_present || !owes)
+            continue;
+         if (presenter != WSI_WIN32_PRESENTER_REMOVED) {
+            outstanding = true;
+            wsi_win32_route_log(chain, "chain %p: backbuffer %u: direct-copy timeline NOT "
+                                "signalled from CPU: presenter %s, semaphore %" PRIu64
+                                ", owed %" PRIu64, (void *)chain, i,
+                                wsi_win32_presenter_state_name(presenter), have, want_present);
+            continue;
+         }
+         for (unsigned step = 0; step < 64u && have < want_present; step++) {
+            if ((have & 1u) == 0u) {
+               const uint64_t wait_value = have + 1u;
+               if (!wsi->WaitSemaphores)
+                  break;
+               const VkSemaphoreWaitInfo wait_info = {
+                  VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                  NULL,
+                  0,
+                  1,
+                  &semaphore,
+                  &wait_value,
+               };
+               const VkResult waited = wsi->WaitSemaphores(chain->base.device, &wait_info,
+                                                           WSI_WIN32_ROUTE_RETIRE_DEADLINE_NS);
+               if (waited != VK_SUCCESS ||
+                   wsi->GetSemaphoreCounterValue(chain->base.device, semaphore, &have) != VK_SUCCESS ||
+                   have < wait_value) {
+                  wsi_win32_route_log(chain, "chain %p: backbuffer %u: direct-copy retire wait "
+                                      "for Vulkan signal %" PRIu64 " returned %d (have %" PRIu64 ")",
+                                      (void *)chain, i, wait_value, (int)waited, have);
+                  break;
+               }
+               continue;
+            }
+            const uint64_t next_even = have + 1u;
+            const VkSemaphoreSignalInfo signal_info = {
+               VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+               NULL,
+               semaphore,
+               next_even,
+            };
+            const VkResult result = wsi->SignalSemaphore(chain->base.device, &signal_info);
+            wsi_win32_route_log(chain, "chain %p: backbuffer %u: direct-copy timeline signalled "
+                                "from CPU, %" PRIu64 " -> %" PRIu64 " (%d)", (void *)chain, i,
+                                have, next_even, (int)result);
+            if (result != VK_SUCCESS)
+               break;
+            if (wsi->GetSemaphoreCounterValue(chain->base.device, semaphore, &have) != VK_SUCCESS)
+               have = next_even;
+         }
+         if (have < want_present)
+            outstanding = true;
+         continue;
+      }
+
       enum wsi_win32_retire_action action =
          wsi_win32_route_retire_action(presenter, owes, want_present, have, &want);
 
@@ -1810,10 +1875,16 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
       wsi_configure_image_blit_image(chain, info);
       info->select_image_memory_type = wsi_select_device_memory_type;
       info->select_blit_dst_memory_type = wsi_select_device_memory_type;
-      if (params->direct_copy)
+      if (params->direct_copy) {
+         /* Stage 1B executes vkCmdCopyImage on the graphics/compute queue, not SDMA; keep
+          * blit_src false so RADV preserves DCC on GPUs without SDMA compression (e.g. BC-250
+          * GFX1013).
+          */
+         info->wsi.blit_src = false;
          info->finish_create = NULL;
-      else if (!wsi->win32.create_image_memory)
+      } else if (!wsi->win32.create_image_memory) {
          info->finish_create = wsi_dxgi_finish_create_image;
+      }
    }
 
    /* Stage 1B direct copy keeps app images OPTIMAL+DCC and imports DXGI backbuffers as linear
@@ -2078,6 +2149,12 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
     */
    enum wsi_win32_flush_result flushed =
       chain->is_dxgi ? wsi_win32_flush_d3d12_queue(chain) : WSI_WIN32_FLUSH_DRAINED;
+   if (chain->direct_copy && flushed == WSI_WIN32_FLUSH_REMOVED) {
+      /* Presenter is proved removed: retire any direct-copy presenter milestones BEFORE waiting on
+       * Vulkan copy fences so blocked QueueSubmit2 calls unblock immediately instead of stalling.
+       */
+      (void)wsi_win32_retire_blit_waits(chain, WSI_WIN32_PRESENTER_REMOVED);
+   }
    if (chain->direct_copy && wsi_win32_flush_releases(flushed) &&
        !wsi_win32_drain_direct_copy_fences(chain))
       flushed = WSI_WIN32_FLUSH_UNPROVEN;
@@ -2371,9 +2448,9 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
        *   have >= want       the copy completed and the fence is done, yet the Vulkan fence of the
        *                      image did not signal: the wait on our side is the defect.
        */
+      const uint32_t fence_idx = chain->direct_copy ?
+         chain->images[index].dxgi.last_backbuffer : index;
       if (chain->d3d12_blit_fences && chain->base.blit.timeline_values) {
-         const uint32_t fence_idx = chain->direct_copy ?
-            chain->images[index].dxgi.last_backbuffer : index;
          const uint64_t want = chain->direct_copy ?
             chain->images[index].dxgi.last_present_done :
             chain->base.blit.timeline_values[index];
@@ -2389,7 +2466,7 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
        * the lab read. This reading says which of the three presenter states holds, and a timeout on
        * its own says none of them (V1).
        */
-      const enum wsi_win32_presenter_state presenter = wsi_win32_presenter_read(chain, index);
+      const enum wsi_win32_presenter_state presenter = wsi_win32_presenter_read(chain, fence_idx);
       /* The route is retired; now retire the work it queued, as far as the presenter's state proves
        * the host may, or the application freezes in its own recovery instead
        * (wsi_win32_retire_blit_waits). What cannot be proved is reported, not forced.
@@ -2421,8 +2498,15 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
    if (!presented && chain->d3d12_blit_fences && chain->base.blit.timeline_values) {
       const uint32_t fence_idx = chain->direct_copy ?
          chain->images[index].dxgi.last_backbuffer : index;
+      /* In Stage 1B direct copy, WaitForFences(fences[index]) proves Vulkan's vkCmdCopyImage
+       * completed (2k - 1), which itself waited on frame k - 1's D3D12 Present1 Signal (2k - 2).
+       * In VSync FIFO mode, frame k's D3D12 Signal (2k) is typically still queued when image index
+       * is re-acquired, so comparing against 2k would never lift the 2s deadline. Reaching F[b] >= 2
+       * (with done != UINT64_MAX) proves a full Vulkan Copy -> Signal(1) -> D3D12 Wait(1) ->
+       * Present1 -> Signal(2) cycle completed.
+       */
       const uint64_t want = chain->direct_copy ?
-         chain->images[index].dxgi.last_present_done :
+         (chain->images[index].dxgi.last_present_done >= 2u ? 2u : 0u) :
          chain->base.blit.timeline_values[index];
       ID3D12Fence *fence = fence_idx < chain->base.image_count ?
          chain->d3d12_blit_fences[fence_idx] : NULL;
@@ -2661,7 +2745,14 @@ wsi_win32_prepare_present_blit(struct wsi_swapchain *drv_chain,
       };
    }
 
-   const uint64_t signal_val = chain->direct_timeline_values[b] + 1;
+   /* Keep Vulkan signals strictly odd (1, 3, 5, ...) and D3D12 presenter Signals strictly even
+    * (2, 4, 6, ...), even if a prior Present1 failed without a D3D12 Signal, so dead-route
+    * retirement can advance odd->even presenter milestones without ever passing a pending Vulkan
+    * signal.
+    */
+   uint64_t signal_val = chain->direct_timeline_values[b] + 1;
+   if ((signal_val & 1u) == 0u)
+      signal_val++;
    *out_signal_sem = (VkSemaphoreSubmitInfo){
       VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
       NULL,
@@ -2700,7 +2791,7 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
 
    /* Stage 1B direct copy: our single Vulkan QueueSubmit2 just copied OPTIMAL+DCC image_index into
     * imported DXGI backbuffer b and signaled F[b] = signal_val. Enqueue GPU Wait(F[b], signal_val)
-    * on d3d12_queue BEFORE Present1, and Signal(F[b], signal_val + 1) AFTER Present1 — zero
+    * on d3d12_queue BEFORE Present1, and Signal(F[b], signal_val + 1) AFTER Present1 -- zero
     * ExecuteCommandLists, zero CopyResource, zero cross-context GPU drains.
     */
    ID3D12CommandQueue *direct_queue = NULL;
@@ -2712,7 +2803,10 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
       image->dxgi.pending_signal_value = 0;
       if (direct_sig != 0) {
          chain->direct_timeline_values[direct_b] = direct_sig;
-         wsi_win32_image_debt_reset(&chain->images[direct_b].debt);
+         /* Do NOT reset chain->images[direct_b].debt here: direct_present_done[direct_b] from the
+          * previous present may still be unretired while this Vulkan QueueSubmit2 waits on it.
+          * debt advances atomically when d3d12_queue->Signal(done_val) below is accepted.
+          */
          direct_queue = (ID3D12CommandQueue *)
             chain->wsi->wsi->win32.get_d3d12_command_queue(chain->base.device);
          if (!direct_queue || !chain->d3d12_blit_fences || !chain->d3d12_blit_fences[direct_b])
@@ -3180,6 +3274,8 @@ wsi_win32_take_old_dxgi(struct wsi_win32_swapchain *old_chain, HWND hwnd)
     * for every other failure too.
     */
    enum wsi_win32_flush_result flushed = wsi_win32_flush_d3d12_queue(old_chain);
+   if (old_chain->direct_copy && flushed == WSI_WIN32_FLUSH_REMOVED)
+      (void)wsi_win32_retire_blit_waits(old_chain, WSI_WIN32_PRESENTER_REMOVED);
    if (old_chain->direct_copy && wsi_win32_flush_releases(flushed) &&
        !wsi_win32_drain_direct_copy_fences(old_chain))
       flushed = WSI_WIN32_FLUSH_UNPROVEN;
