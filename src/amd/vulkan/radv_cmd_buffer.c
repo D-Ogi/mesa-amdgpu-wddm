@@ -10554,6 +10554,7 @@ radv_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t firstBindi
    assert(firstBinding + bindingCount <= MAX_VBS);
 
    uint32_t misaligned_mask_invalid = 0;
+   bool vb_changed = false;
 
    for (uint32_t i = 0; i < bindingCount; i++) {
       const VkBindVertexBuffer3InfoKHR *binding_info = &pBindingInfos[i];
@@ -10569,8 +10570,12 @@ radv_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t firstBindi
          misaligned_mask_invalid |= d->vertex_input.bindings_match_attrib ? BITFIELD_BIT(idx) : 0xffffffff;
       }
 
-      if (vertex_buffer->bindings[idx].addr != addr || vertex_buffer->bindings[idx].size != size)
+      uint32_t bit = BITFIELD_BIT(idx);
+      const bool bound_changed = ((vertex_buffer->bound_mask & bit) != 0) != (size != 0);
+      if (vertex_buffer->bindings[idx].addr != addr || vertex_buffer->bindings[idx].size != size || bound_changed) {
          radv_vb_desc_invalidate(cmd_buffer);
+         vb_changed = true;
+      }
       vertex_buffer->bindings[idx].addr = addr;
       vertex_buffer->bindings[idx].size = size;
 
@@ -10578,7 +10583,6 @@ radv_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t firstBindi
       if (binding_info->setStride)
          radv_cmd_set_vertex_binding_strides(cmd_buffer, idx, 1, (uint16_t *)&stride);
 
-      uint32_t bit = BITFIELD_BIT(idx);
       if (size) {
          vertex_buffer->bound_mask |= bit;
       } else {
@@ -10593,7 +10597,8 @@ radv_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer, uint32_t firstBindi
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY(VS_PROLOG_STATE);
    }
 
-   cmd_buffer->state.dirty |= RADV_CMD_DIRTY(VERTEX_BUFFER);
+   if (vb_changed)
+      cmd_buffer->state.dirty |= RADV_CMD_DIRTY(VERTEX_BUFFER);
 }
 
 static uint32_t
@@ -10677,19 +10682,23 @@ radv_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer, const VkBindIndexBuff
    /* bc250: counted here for the VkBuffer binds and the binds by address alike, as the vertex buffers. */
    RADV_DRAW_STATS_COMMAND(cmd_buffer, ib_calls, 0);
 
-   index_buffer->index_type = vk_to_index_type(pInfo->indexType);
-   index_buffer->index_size = radv_get_vgt_index_size(index_buffer->index_type);
+   const uint32_t new_type = vk_to_index_type(pInfo->indexType);
+   const uint32_t new_size = radv_get_vgt_index_size(new_type);
+   const uint64_t new_va = pInfo->addressRange.size ? pInfo->addressRange.address : 0;
+   const uint32_t new_max_count = pInfo->addressRange.size ? pInfo->addressRange.size / new_size : 0;
 
    radv_cmd_set_primitive_restart_index(cmd_buffer, radv_get_primitive_restart_index(pInfo->indexType));
 
-   if (pInfo->addressRange.size) {
-      index_buffer->va = pInfo->addressRange.address;
+   /* Fresh command buffers start with index_size == 0 while valid binds always have 1/2/4, so the
+    * first bind always dirties INDEX_BUFFER and only identical repeat binds skip it. */
+   if (index_buffer->index_type == new_type && index_buffer->index_size == new_size &&
+       index_buffer->va == new_va && index_buffer->max_index_count == new_max_count)
+      return;
 
-      index_buffer->max_index_count = pInfo->addressRange.size / index_buffer->index_size;
-   } else {
-      index_buffer->va = 0;
-      index_buffer->max_index_count = 0;
-   }
+   index_buffer->index_type = new_type;
+   index_buffer->index_size = new_size;
+   index_buffer->va = new_va;
+   index_buffer->max_index_count = new_max_count;
 
    cmd_buffer->state.dirty |= RADV_CMD_DIRTY(INDEX_BUFFER);
 }
@@ -11987,21 +11996,31 @@ radv_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipeline
          cmd_buffer->bc250_idx_restore = NULL;
    }
 
+   const bool had_shader_objs =
+      (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+       (cmd_buffer->state.shader_obj_stages & RADV_GRAPHICS_STAGE_BITS)) ||
+      (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE &&
+       (cmd_buffer->state.shader_obj_stages & VK_SHADER_STAGE_COMPUTE_BIT));
+   bool same_pipeline = false;
+
    radv_reset_shader_object_state(cmd_buffer, pipelineBindPoint);
 
    switch (pipelineBindPoint) {
    case VK_PIPELINE_BIND_POINT_COMPUTE: {
       struct radv_compute_pipeline *compute_pipeline = radv_pipeline_to_compute(pipeline);
+      same_pipeline = !had_shader_objs && cmd_buffer->state.compute_pipeline == compute_pipeline;
       radv_bind_compute_pipeline(cmd_buffer, compute_pipeline);
       break;
    }
    case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: {
       struct radv_ray_tracing_pipeline *rt_pipeline = radv_pipeline_to_ray_tracing(pipeline);
+      same_pipeline = !had_shader_objs && cmd_buffer->state.rt_pipeline == rt_pipeline;
       radv_bind_rt_pipeline(cmd_buffer, rt_pipeline);
       break;
    }
    case VK_PIPELINE_BIND_POINT_GRAPHICS: {
       struct radv_graphics_pipeline *graphics_pipeline = radv_pipeline_to_graphics(pipeline);
+      same_pipeline = !had_shader_objs && cmd_buffer->state.graphics_pipeline == graphics_pipeline;
       radv_bind_graphics_pipeline(cmd_buffer, graphics_pipeline);
       break;
    }
@@ -12010,7 +12029,8 @@ radv_CmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipeline
       break;
    }
 
-   radv_mark_descriptors_dirty(cmd_buffer, pipelineBindPoint);
+   if (!same_pipeline)
+      radv_mark_descriptors_dirty(cmd_buffer, pipelineBindPoint);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -12124,7 +12144,12 @@ VKAPI_ATTR void VKAPI_CALL
 radv_CmdSetPrimitiveTopology(VkCommandBuffer commandBuffer, VkPrimitiveTopology primitiveTopology)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
-   radv_cmd_set_primitive_topology(cmd_buffer, radv_translate_prim(primitiveTopology));
+   const uint32_t prim = radv_translate_prim(primitiveTopology);
+
+   if (cmd_buffer->state.dynamic.vk.ia.primitive_topology == prim)
+      return;
+
+   radv_cmd_set_primitive_topology(cmd_buffer, prim);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -18688,12 +18713,21 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
          cmd_buffer->state.compute_pipeline = NULL;
       radv_after_dispatch(cmd_buffer);
    } else {
-      if (!(layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED))) {
-         /* Non-indexed draws overwrite VGT_INDEX_TYPE, so the state must be
+      if (!(layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW_INDEXED)) ||
+          (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_IB))) {
+         /* Non-indexed draws and DGC IB tokens overwrite VGT_INDEX_TYPE, so the state must be
           * re-emitted before the next indexed draw.
           */
          cmd_buffer->state.last_index_type = -1;
       }
+
+      /* DGC VB/IB tokens overwrite GPU SH/index registers directly without updating cmd_buffer->state,
+       * so mark them dirty so a subsequent rebind of the same VB/IB still re-emits hardware state. */
+      if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_VB))
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY(VERTEX_BUFFER);
+
+      if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_IB))
+         cmd_buffer->state.dirty |= RADV_CMD_DIRTY(INDEX_BUFFER);
 
       radv_invalidate_vertex_draw_state(cmd_buffer);
 
@@ -21144,8 +21178,14 @@ radv_set_descriptor_buffer_offsets(struct radv_cmd_buffer *cmd_buffer,
       const uint32_t buffer_idx = pSetDescriptorBufferOffsetsInfo->pBufferIndices[i];
       const uint64_t offset = pSetDescriptorBufferOffsetsInfo->pOffsets[i];
       unsigned idx = i + pSetDescriptorBufferOffsetsInfo->firstSet;
+      const uint64_t va = cmd_buffer->descriptor_buffers[buffer_idx] + offset;
+      const uint32_t bit = 1u << idx;
 
-      descriptors_state->descriptor_buffers[idx] = cmd_buffer->descriptor_buffers[buffer_idx] + offset;
+      if (descriptors_state->descriptor_buffers[idx] == va && descriptors_state->sets[idx] == NULL &&
+          (descriptors_state->valid & bit))
+         continue;
+
+      descriptors_state->descriptor_buffers[idx] = va;
 
       radv_set_descriptor_set(cmd_buffer, bind_point, NULL, idx);
    }

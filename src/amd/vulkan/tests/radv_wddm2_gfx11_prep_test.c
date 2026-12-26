@@ -2720,12 +2720,13 @@ test_vb_stride_and_suballoc_fastpath(void)
    CHECK((cb->state.dirty & RADV_CMD_DIRTY(VS_PROLOG_STATE)) == 0);
    CHECK(cb->state.dirty_dynamic == 0);
 
-   /* Part A4: Identical VB rebind (same addr, size, stride) preserves vb_desc_vs cache and dirty_dynamic == 0. */
+   /* Part A4: Identical VB rebind (same addr, size, stride) preserves vb_desc_vs cache and skips dirtying. */
    cb->state.dirty = 0;
    cb->state.dirty_dynamic = 0;
    cb->state.vb_desc_vs = &dummy_vs;
    radv_CmdBindVertexBuffers3KHR(h_cb, 0, 1, &vb_info);
    CHECK(cb->state.vb_desc_vs == &dummy_vs);
+   CHECK(cb->state.dirty == 0);
    CHECK(cb->state.dirty_dynamic == 0);
 
    /* Part A5 (negative control): Misaligned stride change (32 -> 33) MUST dirty VS_PROLOG_STATE,
@@ -2838,6 +2839,117 @@ test_vb_stride_and_suballoc_fastpath(void)
    cb->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].bo = NULL;
    cb->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].cpu_map = NULL;
    cb->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].size = 0;
+
+   /* Part D: No-op primitive topology, descriptor-buffer offsets, same-pipeline bind, and VB/IB bind. */
+
+   /* D1: Primitive topology no-op vs change vs line-list RASTER_STATE transition. */
+   cb->state.dirty = 0;
+   cb->state.dirty_dynamic = 0;
+   radv_CmdSetPrimitiveTopology(h_cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   CHECK((cb->state.dirty_dynamic & RADV_DYNAMIC(PRIMITIVE_TOPOLOGY)) != 0);
+   cb->state.dirty = 0;
+   cb->state.dirty_dynamic = 0;
+   radv_CmdSetPrimitiveTopology(h_cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   CHECK(cb->state.dirty == 0 && cb->state.dirty_dynamic == 0);
+   radv_CmdSetPrimitiveTopology(h_cb, VK_PRIMITIVE_TOPOLOGY_LINE_LIST);
+   CHECK((cb->state.dirty_dynamic & RADV_DYNAMIC(PRIMITIVE_TOPOLOGY)) != 0);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(RASTER_STATE)) != 0);
+
+   /* H1 regression: identical VB rebind preserves already-set dirty bits (e.g. post-DGC). */
+   cb->state.dirty = RADV_CMD_DIRTY(VERTEX_BUFFER);
+   radv_CmdBindVertexBuffers3KHR(h_cb, 0, 1, &vb_info);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(VERTEX_BUFFER)) != 0);
+
+   /* D3: Descriptor buffer offsets no-op skip vs VA change vs set-to-buffer transition. */
+   const VkDescriptorBufferBindingInfoEXT db_bind = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+      .address = 0x90000000ull,
+   };
+   radv_CmdBindDescriptorBuffersEXT(h_cb, 1, &db_bind);
+   const uint32_t db_idx = 0;
+   VkDeviceSize db_off = 0x100ull;
+   VkSetDescriptorBufferOffsetsInfoEXT db_info = {
+      .sType = VK_STRUCTURE_TYPE_SET_DESCRIPTOR_BUFFER_OFFSETS_INFO_EXT,
+      .stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS,
+      .firstSet = 0,
+      .setCount = 1,
+      .pBufferIndices = &db_idx,
+      .pOffsets = &db_off,
+   };
+   struct radv_descriptor_state *gfx_ds = radv_get_descriptors_state(cb, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   gfx_ds->valid = 0;
+   gfx_ds->dirty = 0;
+   radv_CmdSetDescriptorBufferOffsets2EXT(h_cb, &db_info);
+   CHECK((gfx_ds->valid & 1u) != 0 && (gfx_ds->dirty & 1u) != 0);
+   CHECK(gfx_ds->descriptor_buffers[0] == 0x90000100ull);
+   /* Identical repeat offset skips dirtying. */
+   gfx_ds->dirty = 0;
+   radv_CmdSetDescriptorBufferOffsets2EXT(h_cb, &db_info);
+   CHECK(gfx_ds->dirty == 0);
+   /* If dirty was already set (e.g. by pipeline change), no-op must preserve it. */
+   gfx_ds->dirty = 1u;
+   radv_CmdSetDescriptorBufferOffsets2EXT(h_cb, &db_info);
+   CHECK(gfx_ds->dirty == 1u);
+   /* Switching from a bound descriptor set back to the same buffer VA MUST dirty. */
+   gfx_ds->dirty = 0;
+   gfx_ds->sets[0] = (struct radv_descriptor_set *)(uintptr_t)0x1000u;
+   radv_CmdSetDescriptorBufferOffsets2EXT(h_cb, &db_info);
+   CHECK(gfx_ds->sets[0] == NULL && (gfx_ds->dirty & 1u) != 0);
+   /* Changing offset MUST dirty. */
+   gfx_ds->dirty = 0;
+   db_off = 0x200ull;
+   radv_CmdSetDescriptorBufferOffsets2EXT(h_cb, &db_info);
+   CHECK(gfx_ds->descriptor_buffers[0] == 0x90000200ull && (gfx_ds->dirty & 1u) != 0);
+
+   /* D4: Same-pipeline CmdBindPipeline skips radv_mark_descriptors_dirty; shader-object transition dirties. */
+   struct radv_graphics_pipeline *pipe_d = calloc(1, sizeof(*pipe_d));
+   CHECK(pipe_d != NULL);
+   if (pipe_d) {
+      pipe_d->base.type = RADV_PIPELINE_GRAPHICS;
+      cb->state.graphics_pipeline = pipe_d;
+      cb->state.shader_obj_stages = 0;
+      gfx_ds->valid = 1u;
+      gfx_ds->dirty = 0;
+      radv_CmdBindPipeline(h_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, radv_pipeline_to_handle(&pipe_d->base));
+      CHECK(gfx_ds->dirty == 0);
+
+      /* Negative control: if a graphics shader object was bound, rebinding MUST dirty descriptors. */
+      cb->state.shader_obj_stages = VK_SHADER_STAGE_VERTEX_BIT;
+      gfx_ds->dirty = 0;
+      radv_CmdBindPipeline(h_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, radv_pipeline_to_handle(&pipe_d->base));
+      CHECK((gfx_ds->dirty & 1u) != 0);
+      cb->state.graphics_pipeline = NULL;
+      free(pipe_d);
+   }
+
+   /* D5: Index buffer bind: first bind always dirties (index_size starts 0), identical repeat skips
+    * INDEX_BUFFER while still restoring primitive_restart_index, changed VA/size/type dirties. */
+   memset(&cb->state.index_buffer, 0, sizeof(cb->state.index_buffer));
+   cb->state.dirty = 0;
+   VkBindIndexBuffer3InfoKHR ib_info = {
+      .sType = VK_STRUCTURE_TYPE_BIND_INDEX_BUFFER_3_INFO_KHR,
+      .addressRange = { .address = 0xA0000000ull, .size = 256u },
+      .indexType = VK_INDEX_TYPE_UINT16,
+   };
+   radv_CmdBindIndexBuffer3KHR(h_cb, &ib_info);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(INDEX_BUFFER)) != 0);
+   CHECK(cb->state.index_buffer.index_size == 2u && cb->state.index_buffer.max_index_count == 128u);
+   cb->state.dirty = 0;
+   cb->state.primitive_restart_index = 0x1234u;
+   radv_CmdBindIndexBuffer3KHR(h_cb, &ib_info);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(INDEX_BUFFER)) == 0);
+   CHECK(cb->state.primitive_restart_index == 0xffffu);
+   ib_info.addressRange.address = 0xA0000200ull;
+   radv_CmdBindIndexBuffer3KHR(h_cb, &ib_info);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(INDEX_BUFFER)) != 0);
+   cb->state.dirty = 0;
+   ib_info.indexType = VK_INDEX_TYPE_UINT32;
+   radv_CmdBindIndexBuffer3KHR(h_cb, &ib_info);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(INDEX_BUFFER)) != 0);
+   CHECK(cb->state.index_buffer.index_size == 4u && cb->state.primitive_restart_index == 0xffffffffu);
+   /* H1 regression: identical IB rebind preserves an already-set INDEX_BUFFER dirty bit (post-DGC). */
+   radv_CmdBindIndexBuffer3KHR(h_cb, &ib_info);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(INDEX_BUFFER)) != 0);
 
    vk_common_FreeCommandBuffers(vk_device_to_handle(&dev->vk), vk_command_pool_to_handle(&pool), 1, &h_cb);
    vk_command_pool_finish(&pool);

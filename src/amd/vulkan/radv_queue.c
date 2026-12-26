@@ -2066,9 +2066,13 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
    const unsigned max_cs_submission = radv_device_fault_detection_enabled(device) ? 1 : cmd_buffer_count;
    const unsigned cs_array_size = (use_ace ? 2 : 1) * MIN2(max_cs_submission, cmd_buffer_count);
 
-   struct ac_cmdbuf **cs_array = malloc(sizeof(struct ac_cmdbuf *) * cs_array_size);
-   if (!cs_array)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   struct ac_cmdbuf *cs_array_inline[16];
+   struct ac_cmdbuf **cs_array = cs_array_inline;
+   if (cs_array_size > ARRAY_SIZE(cs_array_inline)) {
+      cs_array = malloc(sizeof(struct ac_cmdbuf *) * cs_array_size);
+      if (!cs_array)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
 
    if (radv_device_fault_detection_enabled(device))
       simple_mtx_lock(&device->trace_mtx);
@@ -2279,7 +2283,8 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
    radv_bc250_task_witness_after_submit(device, bc250_task_witness);
 
 fail:
-   free(cs_array);
+   if (cs_array != cs_array_inline)
+      free(cs_array);
    if (waits != submission->waits)
       free(waits);
    if (radv_device_fault_detection_enabled(device))
