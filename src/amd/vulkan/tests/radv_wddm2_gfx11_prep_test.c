@@ -30,9 +30,12 @@
 #include "ac_gpu_info.h"
 #include "common/ac_linux_drm.h"
 #include "common/amd_family.h"
+#include "nir.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
 #include "radv_radeon_winsys.h"
+#include "radv_shader.h"
+#include "radv_shader_graphics.h"
 #include "tools/radv_debug.h"
 #include "util/bc250_host_bootstrap.h"
 #include "util/macros.h"
@@ -949,6 +952,72 @@ test_phoenix_caps_parity(void)
    *tbl = saved;
 }
 
+/* ------------------------------------------------------------------ *
+ * Test 5: GFX11 NGG culling policy (max_render_backends >= 2,
+ *         RADV_DEBUG=nonggc escape hatch, and VS/TES streamout guard)
+ * ------------------------------------------------------------------ */
+
+static void
+test_gfx11_ngg_culling(void)
+{
+   struct radeon_info info;
+   memset(&info, 0, sizeof(info));
+
+   /* GFX11 Phoenix (4 RBs): enabled by default; RADV_DEBUG=nonggc disables it. */
+   info.gfx_level = GFX11;
+   info.family = CHIP_PHOENIX;
+   info.max_render_backends = 4;
+   CHECK(radv_use_ngg_culling_for_info(true, &info, false, false) == true);
+   CHECK(radv_use_ngg_culling_for_info(true, &info, false, true) == false);
+   CHECK(radv_use_ngg_culling_for_info(true, &info, true, true) == false);
+   CHECK(radv_use_ngg_culling_for_info(false, &info, false, false) == false);
+
+   /* Small 1-RB GFX11 part: excluded by default, opt-in via RADV_PERFTEST=nggc. */
+   info.max_render_backends = 1;
+   CHECK(radv_use_ngg_culling_for_info(true, &info, false, false) == false);
+   CHECK(radv_use_ngg_culling_for_info(true, &info, true, false) == true);
+
+   /* GFX10 (BC-250) stays enabled; GFX10.3 Raphael/Mendocino stays excluded. */
+   info.gfx_level = GFX10;
+   info.family = CHIP_NAVI10;
+   info.max_render_backends = 8;
+   CHECK(radv_use_ngg_culling_for_info(true, &info, false, false) == true);
+
+   info.gfx_level = GFX10_3;
+   info.family = CHIP_RAPHAEL_MENDOCINO;
+   info.max_render_backends = 1;
+   CHECK(radv_use_ngg_culling_for_info(true, &info, false, false) == false);
+
+   /* radv_consider_culling streamout exclusion: VS/TES with xfb_info -> false,
+    * VS without xfb_info -> true, GS with xfb_info -> true. */
+   struct radv_compiler_info ci;
+   memset(&ci, 0, sizeof(ci));
+   ci.key.use_ngg_culling = true;
+   ci.key.nggc_max_ps_params = 8;
+
+   struct radv_shader_info sinfo;
+   memset(&sinfo, 0, sizeof(sinfo));
+
+   struct radv_graphics_state_key gkey;
+   memset(&gkey, 0, sizeof(gkey));
+
+   nir_shader shader;
+   memset(&shader, 0, sizeof(shader));
+   shader.info.stage = MESA_SHADER_VERTEX;
+   shader.xfb_info = NULL;
+   CHECK(radv_consider_culling(&ci, &shader, 0x3u, 3, &sinfo, &gkey) == true);
+
+   char fake_xfb = 0;
+   shader.xfb_info = (nir_xfb_info *)&fake_xfb;
+   CHECK(radv_consider_culling(&ci, &shader, 0x3u, 3, &sinfo, &gkey) == false);
+
+   shader.info.stage = MESA_SHADER_TESS_EVAL;
+   CHECK(radv_consider_culling(&ci, &shader, 0x3u, 3, &sinfo, &gkey) == false);
+
+   shader.info.stage = MESA_SHADER_GEOMETRY;
+   CHECK(radv_consider_culling(&ci, &shader, 0x3u, 3, &sinfo, &gkey) == true);
+}
+
 int
 main(void)
 {
@@ -956,6 +1025,7 @@ main(void)
    test_transform_feedback_gating();
    test_progress_gpu_default();
    test_phoenix_caps_parity();
+   test_gfx11_ngg_culling();
 
    printf("radv_wddm2_gfx11_prep_test: %u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;

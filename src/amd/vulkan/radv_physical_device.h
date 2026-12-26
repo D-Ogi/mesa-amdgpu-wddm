@@ -424,4 +424,16 @@ radv_use_shader_query_buf(const struct radv_physical_device *pdev)
    return pdev->info.gfx_level >= GFX11 || (pdev->info.gfx_level >= GFX10 && !pdev->ws->supports_gds);
 }
 
+static inline bool
+radv_use_ngg_culling_for_info(bool use_ngg, const struct radeon_info *info,
+                              bool perftest_nggc, bool debug_no_nggc)
+{
+   return use_ngg &&
+          (info->gfx_level == GFX10 ||
+           (info->gfx_level == GFX10_3 && info->family != CHIP_RAPHAEL_MENDOCINO) ||
+           (info->gfx_level == GFX11 && info->max_render_backends >= 2) ||
+           perftest_nggc) &&
+          !debug_no_nggc;
+}
+
 #endif /* RADV_PHYSICAL_DEVICE_H */

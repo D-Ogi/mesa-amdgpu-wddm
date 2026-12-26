@@ -11,6 +11,9 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 #include <assert.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -88,11 +91,22 @@ mock_set_lost(struct vk_device *device)
 #define vk_errorf(device, result, ...) (result)
 #define vk_error(device, result) (result)
 
+static volatile uint64_t *os_time_hook_addr;
+static uint64_t os_time_hook_value;
+static int os_time_hook_countdown;
+static volatile bool *os_time_hook_lost_flag;
+
 int64_t
 os_time_get_nano(void)
 {
    static LARGE_INTEGER frequency;
    LARGE_INTEGER now;
+   if (os_time_hook_countdown > 0 && --os_time_hook_countdown == 0) {
+      if (os_time_hook_lost_flag)
+         *os_time_hook_lost_flag = true;
+      if (os_time_hook_addr)
+         p_atomic_set((uint64_t *)os_time_hook_addr, os_time_hook_value);
+   }
    if (!frequency.QuadPart)
       QueryPerformanceFrequency(&frequency);
    QueryPerformanceCounter(&now);
@@ -120,8 +134,10 @@ struct mock_fence {
 static struct mock_fence mock_fences[MOCK_FENCES];
 static unsigned mock_fence_count;
 static volatile bool host_lost;
+static NTSTATUS mock_get_device_state_status = STATUS_SUCCESS;
+static volatile LONG mock_spurious_wakes;
 static volatile LONG kernel_waits, cpu_signals, host_reported_lost, unexpected_calls;
-static volatile LONG host_status_fast_calls, host_status_full_calls;
+static volatile LONG host_status_fast_calls, host_status_full_calls, check_device_status_calls;
 
 /* The kernel wait in flight, read by the async event mock. */
 static D3DKMT_HANDLE kwait_handles[8];
@@ -153,8 +169,14 @@ reset_mock(void)
    printf("case %s\n", group);
    mock_fence_count = 0;
    host_lost = false;
+   mock_get_device_state_status = STATUS_SUCCESS;
+   mock_spurious_wakes = 0;
+   os_time_hook_addr = NULL;
+   os_time_hook_value = 0;
+   os_time_hook_countdown = 0;
+   os_time_hook_lost_flag = NULL;
    kernel_waits = cpu_signals = host_reported_lost = 0;
-   host_status_fast_calls = host_status_full_calls = 0;
+   host_status_fast_calls = host_status_full_calls = check_device_status_calls = 0;
    kwait_count = 0;
 }
 
@@ -196,6 +218,8 @@ mock_GetDeviceState(D3DKMT_GETDEVICESTATE *state)
 {
    if (state->StateType != D3DKMT_DEVICESTATE_EXECUTION)
       return STATUS_NOT_IMPLEMENTED;
+   if (!NT_SUCCESS(mock_get_device_state_status))
+      return mock_get_device_state_status;
    state->ExecutionState = host_lost ? D3DKMT_DEVICEEXECUTION_STOPPED
                                      : D3DKMT_DEVICEEXECUTION_ACTIVE;
    return STATUS_SUCCESS;
@@ -246,6 +270,9 @@ static VkResult
 vk_wddm2_check_device_status(struct vk_device *dev)
 {
    (void)dev;
+   InterlockedIncrement(&check_device_status_calls);
+   if (!NT_SUCCESS(mock_get_device_state_status))
+      return VK_ERROR_UNKNOWN;
    return host_lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
 }
 
@@ -269,6 +296,8 @@ static VkResult
 vk_async_event_wait(HANDLE event, uint64_t abs_timeout_ns)
 {
    (void)event;
+   if (mock_spurious_wakes > 0 && InterlockedDecrement(&mock_spurious_wakes) >= 0)
+      return VK_SUCCESS;
    const uint64_t now = os_time_get_nano();
    const uint64_t rel = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
    const uint64_t end = now + MIN2(rel, 10000000000ull);

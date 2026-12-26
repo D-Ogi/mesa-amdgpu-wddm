@@ -28,6 +28,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#elif defined(_M_ARM64)
+#include <intrin.h>
+#endif
 
 #include "c11/threads.h"
 #include "util/os_time.h"
@@ -272,14 +277,23 @@ vk_wddm2_monitored_fence_poll(struct vk_device *device,
                               const char *site)
 {
    uint32_t ready = 0;
+   bool saw_max = false;
    for (uint32_t i = 0; i < wait_count; i++) {
       struct vk_wddm2_monitored_fence *fence =
          to_wddm2_monitored_fence(waits[i].sync);
 
-      uint64_t value=p_atomic_read(fence->value_map);
-      if (!bc250_host_fence_valid_fast(&device->bc250_host,value,site,fence->handle))
-         return vk_device_set_lost(device,"Hosted fence lost while polling");
-      if (value >= waits[i].wait_value) ready++;
+      uint64_t value = p_atomic_read(fence->value_map);
+      if (!bc250_host_fence_valid_fast(&device->bc250_host, value, site, fence->handle))
+         return vk_device_set_lost(device, "Hosted fence lost while polling");
+      if (unlikely(value == UINT64_MAX))
+         saw_max = true;
+      if (value >= waits[i].wait_value)
+         ready++;
+   }
+   if (unlikely(saw_max)) {
+      VkResult dev_status = vk_wddm2_check_device_status(device);
+      if (dev_status != VK_SUCCESS)
+         return dev_status;
    }
    if (ready == wait_count || ((wait_flags & VK_SYNC_WAIT_ANY) && ready > 0))
       return VK_SUCCESS;
@@ -359,6 +373,56 @@ vk_wddm2_monitored_fence_wait_many(struct vk_device *device,
    if (abs_timeout_ns <= now_ns)
       return VK_TIMEOUT;
 
+   /* Brief user-mode spin (~8 us) before paying the kernel wait syscall for
+    * sub-millisecond GPU completions. Polls the mapped fence values directly
+    * and stops immediately on satisfaction or the UINT64_MAX lost sentinel.
+    */
+   const uint64_t spin_budget_ns = 8000ull;
+   const uint64_t spin_deadline_ns =
+      (abs_timeout_ns - now_ns > spin_budget_ns) ? (now_ns + spin_budget_ns) : abs_timeout_ns;
+   bool spin_hit = false;
+   bool spin_saw_max = false;
+   for (;;) {
+      for (unsigned iter = 0; iter < 16; iter++) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+         _mm_pause();
+#elif defined(_M_ARM64)
+         __yield();
+#elif defined(__aarch64__)
+         __asm__ volatile("yield" ::: "memory");
+#endif
+      }
+      uint32_t ready = 0;
+      for (uint32_t i = 0; i < wait_count; i++) {
+         struct vk_wddm2_monitored_fence *fence =
+            to_wddm2_monitored_fence(waits[i].sync);
+         const uint64_t val = p_atomic_read(fence->value_map);
+         if (unlikely(val == UINT64_MAX)) {
+            spin_saw_max = true;
+            break;
+         }
+         if (val >= waits[i].wait_value)
+            ready++;
+      }
+      if (unlikely(spin_saw_max) ||
+          ready == wait_count ||
+          ((wait_flags & VK_SYNC_WAIT_ANY) && ready > 0)) {
+         spin_hit = true;
+         break;
+      }
+      now_ns = os_time_get_nano();
+      if (now_ns >= spin_deadline_ns)
+         break;
+   }
+   if (spin_hit) {
+      result = vk_wddm2_monitored_fence_poll(device, wait_count, waits,
+                                             wait_flags, "sync CPU wait: spin");
+      if (result != VK_NOT_READY)
+         return result;
+   }
+   if (now_ns >= abs_timeout_ns)
+      return VK_TIMEOUT;
+
    /* A NULL hAsyncEvent makes D3DKMT wait indefinitely. Always request
     * notification so finite Vulkan deadlines remain under our control.
     */
@@ -375,7 +439,7 @@ vk_wddm2_monitored_fence_wait_many(struct vk_device *device,
       wait_values[i] = waits[i].wait_value;
    }
 
-   const D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
+   D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
       .hDevice = device->wddm2_handle,
       .ObjectCount = wait_count,
       .ObjectHandleArray = handles,
@@ -386,9 +450,6 @@ vk_wddm2_monitored_fence_wait_many(struct vk_device *device,
       .hAsyncEvent = async_event,
    };
    status = BC250_WDDM_CALL(&device->bc250_host, WaitForSynchronizationObjectFromCpu, &wait);
-
-   STACK_ARRAY_FINISH(handles);
-   STACK_ARRAY_FINISH(wait_values);
 
    if (unlikely(!NT_SUCCESS(status))) {
       result = NTSTATUS_to_VkResult(device, status);
@@ -407,6 +468,7 @@ vk_wddm2_monitored_fence_wait_many(struct vk_device *device,
     * on a live device is no loss (K225): the wait then continues to the
     * caller's deadline.
     */
+   unsigned rearm_count = 0;
    for (;;) {
       now_ns = os_time_get_nano();
       if (now_ns >= abs_timeout_ns) {
@@ -416,13 +478,81 @@ vk_wddm2_monitored_fence_wait_many(struct vk_device *device,
       const uint64_t step_ns = MIN2(abs_timeout_ns - now_ns,
                                     vk_wddm2_monitored_fence_wait_slice_ns);
       result = vk_async_event_wait(async_event, now_ns + step_ns);
-      if (result != VK_TIMEOUT)
+      if (result != VK_TIMEOUT) {
+         if (result == VK_SUCCESS) {
+            /* Verify device status unconditionally on wake: WDDM2 VidSch can
+             * complete a TDR/page-faulted fence to wait_value (< UINT64_MAX) or
+             * abort the wait early, and hosted devices require the full
+             * bc250_host_check_status() check.
+             */
+            for (uint32_t i = 0; i < wait_count; ++i) {
+               struct vk_wddm2_monitored_fence *fence = to_wddm2_monitored_fence(waits[i].sync);
+               if (!bc250_host_fence_valid_fast(&device->bc250_host, p_atomic_read(fence->value_map),
+                                                "sync CPU wait: wake", fence->handle)) {
+                  result = vk_device_set_lost(device, "Hosted fence lost after wake");
+                  break;
+               }
+            }
+            if (result == VK_SUCCESS)
+               result = vk_wddm2_check_device_status(device);
+            if (result == VK_SUCCESS) {
+               /* Verify the WAIT_ANY / WAIT_ALL fence condition actually holds
+                * after wake so an early/aborted kernel wake on an active device
+                * never reports VK_SUCCESS prematurely.
+                */
+               VkResult poll_res = vk_wddm2_monitored_fence_poll(device, wait_count, waits,
+                                                                 wait_flags, "sync CPU wait: wake-verify");
+               if (poll_res == VK_NOT_READY) {
+                  now_ns = os_time_get_nano();
+                  if (now_ns >= abs_timeout_ns) {
+                     result = VK_TIMEOUT;
+                     break;
+                  }
+                  if (++rearm_count >= 4) {
+                     const uint64_t remaining_ns = abs_timeout_ns - now_ns;
+                     if (remaining_ns > 1000000ull) {
+#ifdef _WIN32
+                        Sleep(1);
+#else
+                        os_time_sleep(1000);
+#endif
+                        now_ns = os_time_get_nano();
+                        if (now_ns >= abs_timeout_ns) {
+                           result = VK_TIMEOUT;
+                           break;
+                        }
+                     }
+                  }
+                  vk_async_event_close(async_event);
+                  async_event = 0;
+                  result = vk_async_event_create(&async_event);
+                  if (unlikely(result != VK_SUCCESS)) {
+                     STACK_ARRAY_FINISH(handles);
+                     STACK_ARRAY_FINISH(wait_values);
+                     return result;
+                  }
+                  wait.hAsyncEvent = async_event;
+                  status = BC250_WDDM_CALL(&device->bc250_host, WaitForSynchronizationObjectFromCpu, &wait);
+                  if (unlikely(!NT_SUCCESS(status))) {
+                     result = NTSTATUS_to_VkResult(device, status);
+                     break;
+                  }
+                  result = VK_TIMEOUT;
+                  continue;
+               }
+               result = poll_res;
+            }
+         }
          break;
+      }
       result = vk_wddm2_monitored_fence_poll(device, wait_count, waits,
                                              wait_flags,
                                              "sync CPU wait: slice");
-      if (result != VK_NOT_READY)
+      if (result != VK_NOT_READY) {
+         if (result == VK_SUCCESS)
+            result = vk_wddm2_check_device_status(device);
          break;
+      }
       if (vk_wddm2_wait_slice_device_lost(device)) {
          result = vk_device_set_lost(device,
             "Device lost during a fence wait (stopped adapter, BD-179)");
@@ -431,19 +561,9 @@ vk_wddm2_monitored_fence_wait_many(struct vk_device *device,
       result = VK_TIMEOUT;
    }
 
-   if (result == VK_SUCCESS) {
-      for (uint32_t i=0;i<wait_count;++i) {
-         struct vk_wddm2_monitored_fence *fence=to_wddm2_monitored_fence(waits[i].sync);
-         if (!bc250_host_fence_valid_fast(&device->bc250_host,p_atomic_read(fence->value_map),"sync CPU wait: wake",
-                                     fence->handle)) {
-            result=vk_device_set_lost(device,"Hosted fence lost after wake");
-            break;
-         }
-      }
-      if (result==VK_SUCCESS) result=vk_wddm2_check_device_status(device);
-   }
-
 fail_close_event:
+   STACK_ARRAY_FINISH(handles);
+   STACK_ARRAY_FINISH(wait_values);
    vk_async_event_close(async_event);
 
    return result;

@@ -73,6 +73,10 @@ radv_consider_culling(const struct radv_compiler_info *compiler_info, struct nir
    if (num_vertices_per_primitive != 3)
       return false;
 
+   /* NGG culling after streamout is not supported for VS/TES (ac_nir_lower_ngg_nogs asserts !can_cull). */
+   if (nir->info.stage != MESA_SHADER_GEOMETRY && nir->xfb_info)
+      return false;
+
    /* When the shader writes memory, it is difficult to guarantee correctness.
     * Future work:
     * - if only write-only SSBOs are used

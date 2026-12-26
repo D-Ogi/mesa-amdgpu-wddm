@@ -149,3 +149,18 @@ idep_vulkan_util = declare_dependency(
   link_with : libvulkan_util,
   dependencies : [idep_vulkan_util_headers, idep_mesautil],
 )
+
+if with_tests and host_machine.system() == 'windows'
+  test(
+    'vk_async_event_test',
+    executable(
+      'vk_async_event_test',
+      files('tests/vk_async_event_test.c'),
+      include_directories : [inc_include, inc_src, '.'],
+      dependencies : [idep_vulkan_util, idep_mesautil],
+      c_args : [c_msvc_compat_args, soong_compat_c_args],
+    ),
+    suite : ['vulkan', 'util'],
+    timeout : 15,
+  )
+endif

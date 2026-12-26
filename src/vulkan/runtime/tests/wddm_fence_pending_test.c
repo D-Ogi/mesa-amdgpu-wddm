@@ -376,6 +376,142 @@ test_fast_status_query(void)
    CHECK(vk_wddm2_monitored_fence_wait_many(&device, 1, &wg, VK_SYNC_WAIT_COMPLETE, 0) == VK_ERROR_DEVICE_LOST);
 }
 
+struct delayed_signal {
+   struct mock_fence *fence;
+   uint64_t value;
+   unsigned sleep_ms;
+   bool mark_lost;
+};
+
+static int
+delayed_signal_main(void *arg)
+{
+   struct delayed_signal *ds = arg;
+   if (ds->sleep_ms)
+      Sleep(ds->sleep_ms);
+   if (ds->mark_lost)
+      host_lost = true;
+   p_atomic_set(ds->fence->fence.value_map, ds->value);
+   return 0;
+}
+
+/* Wave 1 perf + audit fixes:
+ * - Sub-8us user-mode spin completes with kernel_waits == 0.
+ * - UINT64_MAX during initial poll or spin/poll TOCTOU triggers device-status check.
+ * - TDR/page-fault wake with val == wait_value (< UINT64_MAX) still checks device status.
+ * - Post-wake verifies WAIT_ALL vs WAIT_ANY and re-arms on early/spurious wake.
+ * - VK_TIMEOUT is not clobbered by a non-device-removed GetDeviceState NTSTATUS failure.
+ */
+static void
+test_spin_and_wake_semantics(void)
+{
+   group = "spin-and-wake";
+
+   /* 1. Deterministic spin-loop completion: fence reaches target on 2nd os_time_get_nano()
+    * (inside the 8 us spin loop) -> VK_SUCCESS with kernel_waits == 0. */
+   reset_mock();
+   struct mock_fence *f_spin = new_fence(0, 0);
+   os_time_hook_addr = f_spin->fence.value_map;
+   os_time_hook_value = 5;
+   os_time_hook_countdown = 2;
+   struct vk_sync_wait w_spin = {&f_spin->fence.base, 0, 5};
+   CHECK(vk_wddm2_monitored_fence_wait_many(&kdevice, 1, &w_spin, VK_SYNC_WAIT_COMPLETE,
+                                            os_time_get_nano() + 2000000000ull) == VK_SUCCESS);
+   CHECK(kernel_waits == 0);
+   CHECK(check_device_status_calls == 0);
+
+   /* 2. UINT64_MAX during initial poll on kernel device: must check device status and report lost. */
+   reset_mock();
+   struct mock_fence *f_init_max = new_fence(0, 0);
+   *f_init_max->fence.value_map = UINT64_MAX;
+   host_lost = true;
+   struct vk_sync_wait w_init_max = {&f_init_max->fence.base, 0, 5};
+   CHECK(vk_wddm2_monitored_fence_wait_many(&kdevice, 1, &w_init_max, VK_SYNC_WAIT_COMPLETE,
+                                            0) == VK_ERROR_DEVICE_LOST);
+   CHECK(kernel_waits == 0);
+   CHECK(check_device_status_calls > 0);
+
+   /* 3. UINT64_MAX during spin on 1 of 2 WAIT_ALL fences on kernel device (spin/poll TOCTOU):
+    * must detect saw_max, check device status, and return VK_ERROR_DEVICE_LOST without kernel wait. */
+   reset_mock();
+   struct mock_fence *f_s1 = new_fence(0, 0), *f_s2 = new_fence(0, 0);
+   os_time_hook_addr = f_s1->fence.value_map;
+   os_time_hook_value = UINT64_MAX;
+   os_time_hook_lost_flag = &host_lost;
+   os_time_hook_countdown = 2;
+   struct vk_sync_wait w_sall[2] = {{&f_s1->fence.base, 0, 5}, {&f_s2->fence.base, 0, 5}};
+   CHECK(vk_wddm2_monitored_fence_wait_many(&kdevice, 2, w_sall, VK_SYNC_WAIT_COMPLETE,
+                                            os_time_get_nano() + 2000000000ull) == VK_ERROR_DEVICE_LOST);
+   CHECK(kernel_waits == 0);
+   CHECK(check_device_status_calls > 0);
+
+   /* 4. TDR wake where VidSch completes fence to wait_value (< UINT64_MAX) while device is lost:
+    * must unconditionally call vk_wddm2_check_device_status and return VK_ERROR_DEVICE_LOST. */
+   reset_mock();
+   struct mock_fence *f_tdr = new_fence(0, 0);
+   struct delayed_signal ds_tdr = {f_tdr, 5, 10, true};
+   thrd_t t;
+   CHECK(thrd_create(&t, delayed_signal_main, &ds_tdr) == thrd_success);
+   struct vk_sync_wait w_tdr = {&f_tdr->fence.base, 0, 5};
+   CHECK(vk_wddm2_monitored_fence_wait_many(&kdevice, 1, &w_tdr, VK_SYNC_WAIT_COMPLETE,
+                                            os_time_get_nano() + 2000000000ull) == VK_ERROR_DEVICE_LOST);
+   thrd_join(t, NULL);
+   CHECK(kernel_waits == 1);
+   CHECK(check_device_status_calls > 0);
+
+   /* 5. Post-wake WAIT_ALL vs WAIT_ANY verification: early/spurious wake when only 1 of 2 fences
+    * is ready must NOT succeed for WAIT_ALL; it must re-arm and wait for fence 2. */
+   reset_mock();
+   struct mock_fence *f_a = new_fence(0, 0), *f_b = new_fence(0, 0);
+   *f_a->fence.value_map = 5;
+   mock_spurious_wakes = 1;
+   struct delayed_signal ds_b = {f_b, 5, 15, false};
+   CHECK(thrd_create(&t, delayed_signal_main, &ds_b) == thrd_success);
+   struct vk_sync_wait w_both[2] = {{&f_a->fence.base, 0, 5}, {&f_b->fence.base, 0, 5}};
+   CHECK(vk_wddm2_monitored_fence_wait_many(&kdevice, 2, w_both, VK_SYNC_WAIT_COMPLETE,
+                                            os_time_get_nano() + 2000000000ull) == VK_SUCCESS);
+   thrd_join(t, NULL);
+   CHECK(kernel_waits == 2); /* initial wait + re-arm after early wake */
+   CHECK(*f_b->fence.value_map == 5);
+
+   /* WAIT_ANY succeeds when 1 of 2 fences completes on wake. */
+   reset_mock();
+   struct mock_fence *f_any1 = new_fence(0, 0), *f_any2 = new_fence(0, 0);
+   struct delayed_signal ds_any2 = {f_any2, 5, 10, false};
+   CHECK(thrd_create(&t, delayed_signal_main, &ds_any2) == thrd_success);
+   struct vk_sync_wait w_any[2] = {{&f_any1->fence.base, 0, 5}, {&f_any2->fence.base, 0, 5}};
+   CHECK(vk_wddm2_monitored_fence_wait_many(&kdevice, 2, w_any, VK_SYNC_WAIT_COMPLETE | VK_SYNC_WAIT_ANY,
+                                            os_time_get_nano() + 2000000000ull) == VK_SUCCESS);
+   thrd_join(t, NULL);
+   CHECK(*f_any1->fence.value_map == 0 && *f_any2->fence.value_map == 5);
+   CHECK(check_device_status_calls > 0);
+
+   /* 6. Timeout after re-arm on spurious wake (WAIT_ALL with only 1 of 2 fences ready):
+    * must close/recreate async_event, re-arm WaitForSynchronizationObjectFromCpu, and
+    * return VK_TIMEOUT when the deadline expires (also tests backoff after >= 4 rearms). */
+   reset_mock();
+   struct mock_fence *f_r1 = new_fence(0, 0), *f_r2 = new_fence(0, 0);
+   *f_r1->fence.value_map = 5;
+   mock_spurious_wakes = 5;
+   struct vk_sync_wait w_rearm_to[2] = {{&f_r1->fence.base, 0, 5}, {&f_r2->fence.base, 0, 5}};
+   CHECK(vk_wddm2_monitored_fence_wait_many(&kdevice, 2, w_rearm_to, VK_SYNC_WAIT_COMPLETE,
+                                            os_time_get_nano() + 25000000ull) == VK_TIMEOUT);
+   CHECK(kernel_waits >= 2);
+
+   /* 7. Timeout with non-device-removed GetDeviceState NTSTATUS failure:
+    * must return VK_TIMEOUT (NOT VK_ERROR_UNKNOWN, NOT VK_ERROR_DEVICE_LOST). */
+   reset_mock();
+   vk_wddm2_monitored_fence_wait_slice_ns = 5000000ull;
+   mock_get_device_state_status = STATUS_NOT_IMPLEMENTED;
+   struct mock_fence *f_to = new_fence(0, 0);
+   struct vk_sync_wait w_to = {&f_to->fence.base, 0, 5};
+   CHECK(vk_wddm2_monitored_fence_wait_many(&kdevice, 1, &w_to, VK_SYNC_WAIT_COMPLETE,
+                                            os_time_get_nano() + 15000000ull) == VK_TIMEOUT);
+   CHECK(kernel_waits == 1);
+   CHECK(check_device_status_calls == 0);
+   vk_wddm2_monitored_fence_wait_slice_ns = 1000000000ull;
+}
+
 int
 main(void)
 {
@@ -394,6 +530,7 @@ main(void)
 #endif
    test_pending_waiters_dekker_stress();
    test_fast_status_query();
+   test_spin_and_wake_semantics();
    printf("%ld checks, %ld failures\n", (long)checks, (long)failures);
    return failures != 0;
 }

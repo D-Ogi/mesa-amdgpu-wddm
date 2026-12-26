@@ -34,6 +34,12 @@ extern "C" {
 typedef void *HANDLE;
 #endif
 
+/* Create, wait on, and close an OS async wait event.
+ *
+ * Thread affinity: vk_async_event_create(), vk_async_event_wait(), and
+ * vk_async_event_close() for a given HANDLE must be called on the same
+ * thread (Win32 caches a per-thread auto-reset event via FLS).
+ */
 VkResult vk_async_event_create(HANDLE *event_out);
 VkResult vk_async_event_wait(HANDLE event, uint64_t abs_timeout_ns);
 void vk_async_event_close(HANDLE event);
