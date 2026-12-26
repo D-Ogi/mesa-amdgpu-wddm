@@ -34,8 +34,10 @@
 #include "nir.h"
 #include "radv_cmd_buffer.h"
 #include "radv_device.h"
+#include "radv_entrypoints.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
+#include "radv_pipeline_graphics.h"
 #include "radv_queue.h"
 #include "radv_radeon_winsys.h"
 #include "radv_shader.h"
@@ -2369,6 +2371,260 @@ test_gfx11_task_ring_preamble_flush_and_selection(void)
    CHECK(got_init == &s_init && got_cont == &s_cont);
 }
 
+static unsigned g_suballoc_cs_domain_calls;
+
+static enum radeon_bo_domain
+suballoc_counting_cs_domain(const struct radeon_winsys *ws)
+{
+   (void)ws;
+   g_suballoc_cs_domain_calls++;
+   return RADEON_DOMAIN_VRAM;
+}
+
+/* Test 10: VERTEX_INPUT_BINDING_STRIDE fast path, sibling viewport/scissor no-op dirtying,
+ * and zero cs_domain() calls on CPU_UPLOAD / APU linear suballocations. */
+static void
+test_vb_stride_and_suballoc_fastpath(void)
+{
+   memset(&g_reuse_stats, 0, sizeof(g_reuse_stats));
+   g_suballoc_cs_domain_calls = 0;
+
+   struct radeon_winsys fake_ws;
+   memset(&fake_ws, 0, sizeof(fake_ws));
+   fake_ws.cs_create = gang_reuse_cs_create;
+   fake_ws.cs_reset = gang_reuse_cs_reset;
+   fake_ws.cs_destroy = gang_reuse_cs_destroy;
+   fake_ws.cs_domain = suballoc_counting_cs_domain;
+
+   struct radv_instance *inst = calloc(1, sizeof(*inst));
+   struct radv_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct radv_device *dev = calloc(1, sizeof(*dev));
+   CHECK(inst && pdev && dev);
+   if (!inst || !pdev || !dev) {
+      free(dev);
+      free(pdev);
+      free(inst);
+      return;
+   }
+
+   vk_object_base_instance_init(&inst->vk, &inst->vk.base, VK_OBJECT_TYPE_INSTANCE);
+   list_inithead(&inst->vk.debug_utils.instance_callbacks);
+   list_inithead(&inst->vk.debug_utils.callbacks);
+   list_inithead(&inst->vk.debug_report.callbacks);
+
+   pdev->vk.instance = &inst->vk;
+   pdev->ws = &fake_ws;
+   pdev->info.gfx_level = GFX11;
+   pdev->info.has_dedicated_vram = false;
+   pdev->info.smem_cache_line_size = 64;
+   pdev->vk_queue_to_radv[0] = RADV_QUEUE_GENERAL;
+
+   const VkAllocationCallbacks alloc = {
+      .pfnAllocation = gang_reuse_alloc,
+      .pfnReallocation = gang_reuse_realloc,
+      .pfnFree = gang_reuse_free,
+   };
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = alloc;
+   dev->vk.command_buffer_ops = &radv_cmd_buffer_ops;
+   dev->ws = &fake_ws;
+   dev->ps_epilogs.ops = &gang_reuse_ps_epilog_ops;
+
+   struct vk_command_pool pool;
+   memset(&pool, 0, sizeof(pool));
+   const VkCommandPoolCreateInfo pool_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0,
+   };
+   CHECK(vk_command_pool_init(&dev->vk, &pool, &pool_info, &alloc) == VK_SUCCESS);
+
+   const VkCommandBufferAllocateInfo cb_alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = vk_command_pool_to_handle(&pool),
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer h_cb = VK_NULL_HANDLE;
+   CHECK(vk_common_AllocateCommandBuffers(vk_device_to_handle(&dev->vk), &cb_alloc_info, &h_cb) == VK_SUCCESS);
+   VK_FROM_HANDLE(radv_cmd_buffer, cb, h_cb);
+
+   struct radv_shader dummy_vs;
+   memset(&dummy_vs, 0, sizeof(dummy_vs));
+
+   /* Part A1: First bind after zero-init with stride == 0 (matching vi_binding_strides[0] == 0). */
+   cb->state.dirty = 0;
+   cb->state.dirty_dynamic = 0;
+   cb->state.vb_desc_vs = &dummy_vs;
+   VkBindVertexBuffer3InfoKHR vb_info = {
+      .sType = VK_STRUCTURE_TYPE_BIND_VERTEX_BUFFER_3_INFO_KHR,
+      .addressRange = { .address = 0x10000ull, .size = 4096u, .stride = 0u },
+      .setStride = VK_TRUE,
+   };
+   radv_CmdBindVertexBuffers3KHR(h_cb, 0, 1, &vb_info);
+   CHECK(cb->state.dynamic.vk.vi_binding_strides[0] == 0u);
+   CHECK(cb->state.vb_desc_vs == NULL);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(VERTEX_BUFFER)) != 0);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(VS_PROLOG_STATE)) != 0);
+   CHECK(cb->state.dynamic.vertex_input.vbo_misaligned_mask_invalid != 0);
+   CHECK((cb->state.dirty_dynamic & RADV_DYNAMIC(VERTEX_INPUT_BINDING_STRIDE)) == 0);
+
+   /* Part A2: Aligned stride change (0 -> 32) invalidates VB desc + sets VERTEX_BUFFER,
+    * without dirtying dirty_dynamic or VS_PROLOG_STATE. */
+   cb->state.dirty = 0;
+   cb->state.dirty_dynamic = 0;
+   cb->state.vb_desc_vs = &dummy_vs;
+   cb->state.dynamic.vertex_input.vbo_misaligned_mask_invalid = 0;
+   vb_info.addressRange.address = 0x20000ull;
+   vb_info.addressRange.stride = 32u;
+   radv_CmdBindVertexBuffers3KHR(h_cb, 0, 1, &vb_info);
+   CHECK(cb->state.dynamic.vk.vi_binding_strides[0] == 32u);
+   CHECK(cb->state.vb_desc_vs == NULL);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(VERTEX_BUFFER)) != 0);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(VS_PROLOG_STATE)) == 0);
+   CHECK(cb->state.dirty_dynamic == 0);
+
+   /* Part A3: Steady-state VB switch with unchanged stride (32 == 32): stays off dirty_dynamic. */
+   cb->state.dirty = 0;
+   cb->state.dirty_dynamic = 0;
+   cb->state.vb_desc_vs = &dummy_vs;
+   vb_info.addressRange.address = 0x30000ull;
+   vb_info.addressRange.stride = 32u;
+   radv_CmdBindVertexBuffers3KHR(h_cb, 0, 1, &vb_info);
+   CHECK(cb->state.vb_desc_vs == NULL);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(VERTEX_BUFFER)) != 0);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(VS_PROLOG_STATE)) == 0);
+   CHECK(cb->state.dirty_dynamic == 0);
+
+   /* Part A4: Identical VB rebind (same addr, size, stride) preserves vb_desc_vs cache and dirty_dynamic == 0. */
+   cb->state.dirty = 0;
+   cb->state.dirty_dynamic = 0;
+   cb->state.vb_desc_vs = &dummy_vs;
+   radv_CmdBindVertexBuffers3KHR(h_cb, 0, 1, &vb_info);
+   CHECK(cb->state.vb_desc_vs == &dummy_vs);
+   CHECK(cb->state.dirty_dynamic == 0);
+
+   /* Part A5 (negative control): Misaligned stride change (32 -> 33) MUST dirty VS_PROLOG_STATE,
+    * invalidate vb_desc_vs, and set VERTEX_BUFFER. */
+   cb->state.dirty = 0;
+   cb->state.dirty_dynamic = 0;
+   cb->state.vb_desc_vs = &dummy_vs;
+   cb->state.dynamic.vertex_input.vbo_misaligned_mask_invalid = 0;
+   vb_info.addressRange.stride = 33u;
+   radv_CmdBindVertexBuffers3KHR(h_cb, 0, 1, &vb_info);
+   CHECK(cb->state.dynamic.vk.vi_binding_strides[0] == 33u);
+   CHECK(cb->state.vb_desc_vs == NULL);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(VERTEX_BUFFER)) != 0);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(VS_PROLOG_STATE)) != 0);
+   CHECK(cb->state.dynamic.vertex_input.vbo_misaligned_mask_invalid != 0);
+   CHECK(cb->state.dirty_dynamic == 0);
+
+   /* Part A6: Rebinding same graphics pipeline with static stride 32 restores vi_binding_strides[0] = 32,
+    * invalidates vb_desc_vs, and sets VERTEX_BUFFER even on the same-pipeline early return. */
+   struct radv_graphics_pipeline *pipe = calloc(1, sizeof(*pipe));
+   CHECK(pipe != NULL);
+   if (pipe) {
+      pipe->base.type = RADV_PIPELINE_GRAPHICS;
+      pipe->dynamic_state.mask = RADV_DYNAMIC(VERTEX_INPUT_BINDING_STRIDE);
+      pipe->dynamic_state.vk.vi_binding_strides[0] = 32u;
+      cb->state.graphics_pipeline = pipe;
+      cb->state.dirty = 0;
+      cb->state.dirty_dynamic = 0;
+      cb->state.vb_desc_vs = &dummy_vs;
+      radv_CmdBindPipeline(h_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, radv_pipeline_to_handle(&pipe->base));
+      CHECK(cb->state.dynamic.vk.vi_binding_strides[0] == 32u);
+      CHECK(cb->state.vb_desc_vs == NULL);
+      CHECK((cb->state.dirty & RADV_CMD_DIRTY(VERTEX_BUFFER)) != 0);
+      CHECK(cb->state.dirty_dynamic == 0);
+
+      /* Rebinding same pipeline again with stride already 32 is a complete no-op. */
+      cb->state.dirty = 0;
+      cb->state.dirty_dynamic = 0;
+      cb->state.vb_desc_vs = &dummy_vs;
+      radv_CmdBindPipeline(h_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, radv_pipeline_to_handle(&pipe->base));
+      CHECK(cb->state.vb_desc_vs == &dummy_vs);
+      CHECK(cb->state.dirty == 0 && cb->state.dirty_dynamic == 0);
+
+      cb->state.graphics_pipeline = NULL;
+      free(pipe);
+   }
+
+   /* Part B: Sibling viewport/scissor no-op dirtying (positive & negative controls). */
+   const VkViewport vp_a = { 0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f };
+   const VkRect2D sc_a = { { 0, 0 }, { 1280u, 720u } };
+   cb->state.dirty = 0;
+   cb->state.dirty_dynamic = 0;
+   radv_CmdSetViewportWithCount(h_cb, 1, &vp_a);
+   radv_CmdSetScissorWithCount(h_cb, 1, &sc_a);
+   CHECK((cb->state.dirty_dynamic & RADV_DYNAMIC(VIEWPORT_WITH_COUNT)) != 0);
+   CHECK((cb->state.dirty_dynamic & RADV_DYNAMIC(VIEWPORT)) != 0);
+   CHECK((cb->state.dirty_dynamic & RADV_DYNAMIC(SCISSOR_WITH_COUNT)) != 0);
+   CHECK((cb->state.dirty_dynamic & RADV_DYNAMIC(SCISSOR)) != 0);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(GUARDBAND)) != 0);
+
+   /* Re-setting identical viewport and scissor must not dirty anything. */
+   cb->state.dirty = 0;
+   cb->state.dirty_dynamic = 0;
+   radv_CmdSetViewportWithCount(h_cb, 1, &vp_a);
+   radv_CmdSetScissorWithCount(h_cb, 1, &sc_a);
+   CHECK(cb->state.dirty == 0 && cb->state.dirty_dynamic == 0);
+
+   /* Negative control: changing viewport width or sign of -0.0f or scissor width MUST dirty. */
+   const VkViewport vp_neg_zero = { -0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f };
+   radv_CmdSetViewport(h_cb, 0, 1, &vp_neg_zero);
+   CHECK((cb->state.dirty_dynamic & RADV_DYNAMIC(VIEWPORT)) != 0);
+   CHECK((cb->state.dirty & RADV_CMD_DIRTY(GUARDBAND)) != 0);
+
+   cb->state.dirty = 0;
+   cb->state.dirty_dynamic = 0;
+   const VkRect2D sc_b = { { 0, 0 }, { 1920u, 1080u } };
+   radv_CmdSetScissorWithCount(h_cb, 1, &sc_b);
+   CHECK((cb->state.dirty_dynamic & RADV_DYNAMIC(SCISSOR)) != 0);
+   CHECK((cb->state.dirty_dynamic & RADV_DYNAMIC(SCISSOR_WITH_COUNT)) == 0);
+
+   /* Part C: radv_cmd_buffer_linear_suballoc avoids cs_domain() on CPU_UPLOAD and on APUs. */
+   uint8_t upload_backing[4096];
+   struct radeon_winsys_bo fake_upload_bo;
+   memset(&fake_upload_bo, 0, sizeof(fake_upload_bo));
+   fake_upload_bo.va = 0x80000000ull;
+   fake_upload_bo.size = sizeof(upload_backing);
+   fake_upload_bo.initial_domain = RADEON_DOMAIN_VRAM;
+   cb->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].bo = &fake_upload_bo;
+   cb->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].cpu_map = upload_backing;
+   cb->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].size = sizeof(upload_backing);
+   cb->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].offset = 0;
+
+   uint64_t out_va = 0;
+   void *out_ptr = NULL;
+   g_suballoc_cs_domain_calls = 0;
+   CHECK(radv_cmd_buffer_upload_alloc(cb, 64, 16, &out_va, &out_ptr));
+   CHECK(g_suballoc_cs_domain_calls == 0);
+   CHECK(radv_cmd_buffer_vram_suballoc(cb, 64, 16, &out_va));
+   CHECK(g_suballoc_cs_domain_calls == 0);
+
+   /* Positive control (dGPU): CPU_UPLOAD still skips cs_domain(), while VRAM suballoc queries it. */
+   pdev->info.has_dedicated_vram = true;
+   g_suballoc_cs_domain_calls = 0;
+   CHECK(radv_cmd_buffer_upload_alloc(cb, 64, 16, &out_va, &out_ptr));
+   CHECK(g_suballoc_cs_domain_calls == 0);
+   CHECK(radv_cmd_buffer_vram_suballoc(cb, 64, 16, &out_va));
+   CHECK(g_suballoc_cs_domain_calls == 1);
+
+   /* Clear mock upload buffer pointer before freeing cmd_buffer. */
+   cb->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].bo = NULL;
+   cb->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].cpu_map = NULL;
+   cb->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].size = 0;
+
+   vk_common_FreeCommandBuffers(vk_device_to_handle(&dev->vk), vk_command_pool_to_handle(&pool), 1, &h_cb);
+   vk_command_pool_finish(&pool);
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&inst->vk.base);
+   free(dev);
+   free(pdev);
+   free(inst);
+}
+
 int
 main(void)
 {
@@ -2381,6 +2637,7 @@ main(void)
    test_gfx11_uc_gtt_placement_and_no_mem_sync();
    test_gfx11_gang_ace_pacing_and_cs_reuse();
    test_gfx11_task_ring_preamble_flush_and_selection();
+   test_vb_stride_and_suballoc_fastpath();
 
    printf("radv_wddm2_gfx11_prep_test: %u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;

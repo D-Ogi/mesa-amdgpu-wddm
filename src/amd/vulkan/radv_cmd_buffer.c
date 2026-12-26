@@ -699,6 +699,9 @@ radv_cmd_set_viewport_with_count(struct radv_cmd_buffer *cmd_buffer, uint32_t vi
 {
    struct radv_cmd_state *state = &cmd_buffer->state;
 
+   if (state->dynamic.vk.vp.viewport_count == viewport_count)
+      return;
+
    state->dynamic.vk.vp.viewport_count = viewport_count;
 
    state->dirty_dynamic |= RADV_DYNAMIC(VIEWPORT_WITH_COUNT);
@@ -723,6 +726,9 @@ radv_cmd_set_scissor_with_count(struct radv_cmd_buffer *cmd_buffer, uint32_t sci
 {
    struct radv_cmd_state *state = &cmd_buffer->state;
 
+   if (state->dynamic.vk.vp.scissor_count == scissor_count)
+      return;
+
    state->dynamic.vk.vp.scissor_count = scissor_count;
 
    state->dirty_dynamic |= RADV_DYNAMIC(SCISSOR_WITH_COUNT);
@@ -732,6 +738,9 @@ ALWAYS_INLINE static void
 radv_cmd_set_scissor(struct radv_cmd_buffer *cmd_buffer, uint32_t first, uint32_t count, const VkRect2D *scissors)
 {
    struct radv_cmd_state *state = &cmd_buffer->state;
+
+   if (!count || !memcmp(state->dynamic.vk.vp.scissors + first, scissors, count * sizeof(*scissors)))
+      return;
 
    memcpy(state->dynamic.vk.vp.scissors + first, scissors, count * sizeof(*scissors));
 
@@ -929,11 +938,11 @@ radv_cmd_set_vertex_binding_strides(struct radv_cmd_buffer *cmd_buffer, uint32_t
 {
    struct radv_cmd_state *state = &cmd_buffer->state;
 
-   if (memcmp(state->dynamic.vk.vi_binding_strides + first, strides, count * sizeof(*strides)))
+   if (count && memcmp(state->dynamic.vk.vi_binding_strides + first, strides, count * sizeof(*strides))) {
       radv_vb_desc_invalidate(cmd_buffer);
-   typed_memcpy(state->dynamic.vk.vi_binding_strides + first, strides, count);
-
-   state->dirty_dynamic |= RADV_DYNAMIC(VERTEX_INPUT_BINDING_STRIDE);
+      typed_memcpy(state->dynamic.vk.vi_binding_strides + first, strides, count);
+      state->dirty |= RADV_CMD_DIRTY(VERTEX_BUFFER);
+   }
 }
 
 ALWAYS_INLINE static void
@@ -1730,7 +1739,6 @@ radv_cmd_buffer_linear_suballoc(struct radv_cmd_buffer *cmd_buffer, enum radv_li
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const struct radv_linear_suballoc_buffer *upload = &cmd_buffer->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD];
-   bool next_cpu_upload_domain_is_vram = device->ws->cs_domain(device->ws) == RADEON_DOMAIN_VRAM;
    bool must_use_vram = false;
 
    /* If CPU_UPLOAD is in VRAM or is going to be in VRAM or it's an APU, use CPU_UPLOAD for
@@ -1738,11 +1746,14 @@ radv_cmd_buffer_linear_suballoc(struct radv_cmd_buffer *cmd_buffer, enum radv_li
     * CPU access is forbidden for them)
     *
     * Checking whether the next upload buffer will be in VRAM prevents getting GTT due to cs_domain()
-    * being non-deterministic if the current upload buffer is full or missing.
+    * being non-deterministic if the current upload buffer is full or missing. Only query cs_domain()
+    * when SUBALLOCATOR_VRAM on a dedicated-VRAM GPU actually needs it so CPU_UPLOAD and APUs avoid
+    * per-upload winsys calls (including QueryPerformanceCounter on WDDM2).
     */
    if (suballocator == RADV_SUBALLOCATOR_VRAM && !(cmd_buffer->vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) &&
        (!pdev->info.has_dedicated_vram ||
-        (next_cpu_upload_domain_is_vram && (!upload->bo || upload->bo->initial_domain == RADEON_DOMAIN_VRAM)))) {
+        ((!upload->bo || upload->bo->initial_domain == RADEON_DOMAIN_VRAM) &&
+         device->ws->cs_domain(device->ws) == RADEON_DOMAIN_VRAM))) {
       suballocator = RADV_SUBALLOCATOR_CPU_UPLOAD;
 
       /* This prevents calling cs_domain() during allocation again and unexpectedly getting GTT when we want VRAM. */
@@ -12008,6 +12019,11 @@ radv_CmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint3
                     const VkViewport *pViewports)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+
+   if (!viewportCount || !memcmp(cmd_buffer->state.dynamic.vk.vp.viewports + firstViewport, pViewports,
+                                 viewportCount * sizeof(*pViewports)))
+      return;
+
    struct radv_viewport_xform_state vp_xform[MAX_VIEWPORTS];
 
    for (unsigned i = 0; i < viewportCount; i++) {
@@ -15108,8 +15124,12 @@ radv_get_needed_dynamic_states(struct radv_cmd_buffer *cmd_buffer)
       }
    }
 
-   /* Primitive restart enable is emitted as part of the draw registers. */
-   return dynamic_states & ~RADV_DYNAMIC(PRIMITIVE_RESTART_ENABLE);
+   /* Primitive restart enable is emitted as part of the draw registers; vertex input binding
+    * strides are consumed by radv_flush_vertex_descriptors / lookup_vs_prolog (via
+    * RADV_CMD_DIRTY(VERTEX_BUFFER) / RADV_CMD_DIRTY(VS_PROLOG_STATE)), never by
+    * radv_validate_dynamic_states or radv_emit_all_graphics_states.
+    */
+   return dynamic_states & ~(RADV_DYNAMIC(PRIMITIVE_RESTART_ENABLE) | RADV_DYNAMIC(VERTEX_INPUT_BINDING_STRIDE));
 }
 
 /*
