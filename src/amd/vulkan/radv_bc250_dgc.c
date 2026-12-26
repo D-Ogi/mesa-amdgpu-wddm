@@ -577,8 +577,10 @@ bc250_dgc_capture(struct radv_cmd_buffer *owner, const struct radv_cmd_buffer *s
       radeon_check_space(device->ws, cmd->cs->b, (shape->task ? BC250_DGC_CODE_TASK : shape->code) / 4);
       struct radv_graphics_pipeline *pipeline = cmd->state.graphics_pipeline;
       cmd->state.graphics_pipeline = NULL;
-      radv_foreach_stage(stage, RADV_GRAPHICS_STAGE_BITS)
+      radv_foreach_stage(stage, RADV_GRAPHICS_STAGE_BITS) {
          cmd->state.shaders[stage] = NULL;
+         cmd->state.bc250_pgp_view_stages &= ~(1u << stage);
+      }
       cmd->state.active_stages &= ~RADV_GRAPHICS_STAGE_BITS;
       radv_CmdBindPipeline(radv_cmd_buffer_to_handle(cmd), VK_PIPELINE_BIND_POINT_GRAPHICS,
                           radv_pipeline_to_handle(&pipeline->base));

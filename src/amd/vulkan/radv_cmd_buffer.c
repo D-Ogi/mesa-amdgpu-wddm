@@ -1524,7 +1524,7 @@ radv_cmd_buffer_reset_rendering(struct radv_cmd_buffer *cmd_buffer)
 }
 
 static void
-radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, UNUSED VkCommandBufferResetFlags flags)
+radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, VkCommandBufferResetFlags flags)
 {
    struct radv_cmd_buffer *cmd_buffer = container_of(vk_cmd_buffer, struct radv_cmd_buffer, vk);
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
@@ -1560,7 +1560,16 @@ radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, UNUSED VkCommandB
       return;
 
    radv_reset_cmd_stream(device, cs);
-   if (cmd_buffer->gang.cs) {
+   if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) {
+      if (cmd_buffer->gang.cs) {
+         radv_destroy_cmd_stream(device, cmd_buffer->gang.cs);
+         cmd_buffer->gang.cs = NULL;
+      }
+      if (cmd_buffer->gang.saved_cs) {
+         radv_destroy_cmd_stream(device, cmd_buffer->gang.saved_cs);
+         cmd_buffer->gang.saved_cs = NULL;
+      }
+   } else if (cmd_buffer->gang.cs) {
       assert(!cmd_buffer->gang.saved_cs);
       radv_reset_cmd_stream(device, cmd_buffer->gang.cs);
       cmd_buffer->gang.saved_cs = cmd_buffer->gang.cs;
@@ -21161,6 +21170,7 @@ radv_reset_pipeline_state(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoin
          cmd_buffer->state.graphics_pipeline = NULL;
 
          cmd_buffer->state.gs_copy_shader = NULL;
+         cmd_buffer->state.bc250_pgp_view_stages &= ~(1u << MESA_VULKAN_SHADER_STAGES);
          cmd_buffer->state.last_vgt_shader = NULL;
          cmd_buffer->state.emitted_vs_prolog = NULL;
          cmd_buffer->state.uses_out_of_order_rast = false;

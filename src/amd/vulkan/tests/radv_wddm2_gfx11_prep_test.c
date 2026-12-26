@@ -2202,6 +2202,27 @@ test_gfx11_gang_ace_pacing_and_cs_reuse(void)
       vk_common_FreeCommandBuffers(vk_device_to_handle(&dev->vk), vk_command_pool_to_handle(&pool), 1, &h_cb2);
       CHECK(g_reuse_stats.destroy_compute == 2);
 
+      /* Reset with VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT destroys both active gang.cs
+       * and parked gang.saved_cs, and re-allocates cleanly on a subsequent radv_gang_init. */
+      VkCommandBuffer h_cb3 = VK_NULL_HANDLE;
+      CHECK(vk_common_AllocateCommandBuffers(vk_device_to_handle(&dev->vk), &cb_alloc_info, &h_cb3) == VK_SUCCESS);
+      VK_FROM_HANDLE(radv_cmd_buffer, cb3, h_cb3);
+      CHECK(radv_gang_init(cb3));
+      CHECK(g_reuse_stats.create_compute == 3 && cb3->gang.cs != NULL && cb3->gang.saved_cs == NULL);
+      radv_cmd_buffer_ops.reset(&cb3->vk, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+      CHECK(cb3->gang.cs == NULL && cb3->gang.saved_cs == NULL);
+      CHECK(g_reuse_stats.destroy_compute == 3);
+
+      CHECK(radv_gang_init(cb3));
+      CHECK(g_reuse_stats.create_compute == 4 && cb3->gang.cs != NULL && cb3->gang.saved_cs == NULL);
+      radv_cmd_buffer_ops.reset(&cb3->vk, 0);
+      CHECK(cb3->gang.cs == NULL && cb3->gang.saved_cs != NULL);
+      radv_cmd_buffer_ops.reset(&cb3->vk, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+      CHECK(cb3->gang.cs == NULL && cb3->gang.saved_cs == NULL);
+      CHECK(g_reuse_stats.destroy_compute == 4);
+      vk_common_FreeCommandBuffers(vk_device_to_handle(&dev->vk), vk_command_pool_to_handle(&pool), 1, &h_cb3);
+      CHECK(g_reuse_stats.destroy_compute == 4);
+
       vk_command_pool_finish(&pool);
    }
    free(dev);
