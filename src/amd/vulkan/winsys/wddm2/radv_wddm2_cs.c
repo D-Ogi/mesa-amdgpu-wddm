@@ -2666,12 +2666,13 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
 
    const bool is_gang_ace = submit->is_gang && queue->hw_ip == AMD_IP_COMPUTE;
    prep->primaries_submit = is_gang_ace ? NULL : submit;
-   /* Dynamically CPU-written shader arenas (radv_shader.c arena->bo), descriptor pools
-    * (radv_descriptor_pool.c pool->bo), and DGC IES tables (radv_dgc.c set->bo) stay in MTYPE_NC
-    * VRAM and rely on initial_preamble_cs emitting AC_BARRIER_INV_L2 before shaders/TC/SQC run.
-    * Only opt into BC250_S_NO_MEM_SYNC when this ring actually carries an IP-matching
-    * initial_preamble_cs (never on radv_queue_internal_submit() where initial_preamble_count == 0
-    * or gang-wait-only preambles). */
+   /* Non-GL2_BYPASS application ReBAR BOs (DEVICE_LOCAL | HOST_VISIBLE), shader arenas
+    * (radv_shader.c arena->bo), descriptor pools (radv_descriptor_pool.c pool->bo), and DGC IES
+    * tables (radv_dgc.c set->bo) stay in MTYPE_NC VRAM for full 2 MiB GL2 caching and rely on
+    * initial_preamble_cs emitting AC_BARRIER_INV_L2 before shaders/TC/SQC run. Only opt into
+    * BC250_S_NO_MEM_SYNC when this ring actually carries an IP-matching initial_preamble_cs
+    * (never on radv_queue_internal_submit() where initial_preamble_count == 0 or gang-wait-only
+    * preambles). */
    bool has_ip_initial_preamble = false;
    for (unsigned p = 0; p < submit->initial_preamble_count; p++) {
       const struct radv_winsys_cs *pre = radv_winsys_cs(submit->initial_preamble_cs[p]);

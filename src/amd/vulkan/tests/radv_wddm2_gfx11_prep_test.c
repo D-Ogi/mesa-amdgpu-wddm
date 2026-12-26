@@ -1596,6 +1596,8 @@ test_gfx11_uc_gtt_placement_and_no_mem_sync(void)
       RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GL2_BYPASS;
    const enum radeon_bo_flag app_host_vis_flags =
       RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO | RADEON_FLAG_CPU_ACCESS;
+   const enum radeon_bo_flag app_host_vis_32_flags =
+      RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT;
    const enum radeon_bo_flag app_dev_local_flags =
       RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO | RADEON_FLAG_NO_CPU_ACCESS;
    const enum radeon_bo_flag shader_flags =
@@ -1607,15 +1609,21 @@ test_gfx11_uc_gtt_placement_and_no_mem_sync(void)
    const enum radeon_bo_flag border_color_flags =
       RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS |
       RADEON_FLAG_READ_ONLY | RADEON_FLAG_GL2_BYPASS;
+   const enum radeon_bo_flag shadow_regs_flags =
+      RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC |
+      RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_READ_ONLY;
    const enum radeon_bo_flag tma_flags =
       RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT |
       RADEON_FLAG_GL2_BYPASS;
    const enum radeon_bo_flag tma_flags_no_bypass =
       RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT;
 
-   /* GFX11: GL2_BYPASS, CS IB1, CPU upload, VkEvent (device-only & host), gang_sem,
-    * DEVICE_COHERENT_AMD, border_color_data.bo, tma_bo, and app HOST_VISIBLE BOs MUST land in MTYPE_UC GTT. */
+   /* GFX11: GL2_BYPASS (CS IB1/IB2, shadow_regs_ib, VkEvent, gang_sem, DEVICE_COHERENT_AMD,
+    * border_color_data.bo, tma_bo) and writable 32-bit internal CPU upload BOs MUST land in
+    * MTYPE_UC GTT. */
    check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, cs_flags, RADV_BO_PRIORITY_CS,
+                   RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, shadow_regs_flags, RADV_BO_PRIORITY_CS,
                    RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
    check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, upload_flags, RADV_BO_PRIORITY_UPLOAD_BUFFER,
                    RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
@@ -1623,29 +1631,27 @@ test_gfx11_uc_gtt_placement_and_no_mem_sync(void)
                    RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
    check_bo_domain(&ws11, &mock11, 4096, 4096, RADEON_DOMAIN_VRAM, gang_sem_flags, RADV_BO_PRIORITY_SCRATCH,
                    RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
-   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, dev_coherent_flags, 0,
-                   RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
    check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, border_color_flags, RADV_BO_PRIORITY_SHADER,
                    RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
    check_bo_domain(&ws11, &mock11, 4096, 4096, RADEON_DOMAIN_VRAM, tma_flags, RADV_BO_PRIORITY_SCRATCH,
                    RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
    check_bo_domain(&ws11, &mock11, 4096, 4096, RADEON_DOMAIN_VRAM, tma_flags_no_bypass, RADV_BO_PRIORITY_SCRATCH,
                    RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
-   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM | RADEON_DOMAIN_GTT, app_host_vis_flags, 0,
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM | RADEON_DOMAIN_GTT, dev_coherent_flags, 0,
                    RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
-   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, app_host_vis_flags, 0,
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, dev_coherent_flags, 0,
                    RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
-   /* App DEVICE_LOCAL | HOST_VISIBLE redirected to GTT keeps GTT_USWC clear -> Cached WB + SNOOPED. */
+   /* Redirected DEVICE_COHERENT_AMD GTT BO keeps GTT_USWC clear -> Cached WB + SNOOPED. */
    CHECK((mock11.last_alloc_gem_flags & (1ull << 0)) != 0);
    CHECK((mock11.last_alloc_gem_flags & (1ull << 2)) == 0);
 
-   /* Exact account_domain create/destroy symmetry: redirected VRAM HOST_VISIBLE BOs charge
+   /* Exact account_domain create/destroy symmetry: redirected VRAM GL2_BYPASS BOs charge
     * allocated_vram_vis (preserving requested heap for VK_EXT_memory_budget) and uncharge
     * cleanly back to 0 on destroy without touching allocated_gtt. */
    {
       CHECK(ws11.allocated_vram == 0 && ws11.allocated_vram_vis == 0 && ws11.allocated_gtt == 0);
       struct radeon_winsys_bo *bo_vis = NULL;
-      CHECK(ws11.base.buffer_create(&ws11.base, 65536, 4096, RADEON_DOMAIN_VRAM, app_host_vis_flags, 0, 0, NULL,
+      CHECK(ws11.base.buffer_create(&ws11.base, 65536, 4096, RADEON_DOMAIN_VRAM, dev_coherent_flags, 0, 0, NULL,
                                     &bo_vis) == VK_SUCCESS &&
             bo_vis != NULL);
       if (bo_vis) {
@@ -1659,7 +1665,7 @@ test_gfx11_uc_gtt_placement_and_no_mem_sync(void)
       CHECK(ws11.allocated_vram == 0 && ws11.allocated_vram_vis == 0 && ws11.allocated_gtt == 0);
 
       struct radeon_winsys_bo *bo_both = NULL;
-      CHECK(ws11.base.buffer_create(&ws11.base, 65536, 4096, RADEON_DOMAIN_VRAM | RADEON_DOMAIN_GTT, app_host_vis_flags,
+      CHECK(ws11.base.buffer_create(&ws11.base, 65536, 4096, RADEON_DOMAIN_VRAM | RADEON_DOMAIN_GTT, dev_coherent_flags,
                                     0, 0, NULL, &bo_both) == VK_SUCCESS &&
             bo_both != NULL);
       if (bo_both) {
@@ -1672,10 +1678,17 @@ test_gfx11_uc_gtt_placement_and_no_mem_sync(void)
       CHECK(ws11.allocated_vram == 0 && ws11.allocated_vram_vis == 0 && ws11.allocated_gtt == 0);
    }
 
-   /* GFX11: DEVICE_LOCAL-only, shader arenas, descriptor pools, encrypted BOs, and internal
-    * GPU task_rings_bo / queue descriptor_bo MUST stay in Segment 1 VRAM (MTYPE_NC GL2-cached).
-    * Dynamically mutated internal tables (border_color_data.bo above) opt into GL2_BYPASS;
-    * shader arenas, descriptor pools, and DGC IES tables rely on initial_preamble_cs INV_L2. */
+   /* GFX11: non-GL2_BYPASS app DEVICE_LOCAL | HOST_VISIBLE ("ReBAR", both 64-bit and 32-bit),
+    * DEVICE_LOCAL-only, shader arenas, descriptor pools, encrypted BOs, and internal GPU
+    * task_rings_bo / queue descriptor_bo MUST stay in Segment 1 VRAM (MTYPE_NC GL2-cached).
+    * ReBAR BOs, shader arenas, descriptor pools, and DGC IES tables rely on initial_preamble_cs
+    * INV_L2 for CPU-write visibility while keeping full 2 MiB GL2 caching for hot GPU reads. */
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, app_host_vis_flags, 0,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, app_host_vis_32_flags, 0,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM | RADEON_DOMAIN_GTT, app_host_vis_flags, 0,
+                   RADEON_DOMAIN_VRAM | RADEON_DOMAIN_GTT, BC250_HEAP_VRAM);
    check_bo_domain(&ws11, &mock11, 65536, 65536, RADEON_DOMAIN_VRAM, app_dev_local_flags, 0,
                    RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
    check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, shader_flags, RADV_BO_PRIORITY_SHADER,
@@ -1706,7 +1719,7 @@ test_gfx11_uc_gtt_placement_and_no_mem_sync(void)
                    RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
    check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, upload_flags, RADV_BO_PRIORITY_UPLOAD_BUFFER,
                    RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
-   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, app_host_vis_flags, 0,
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, dev_coherent_flags, 0,
                    RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
    check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, border_color_flags, RADV_BO_PRIORITY_SHADER,
                    RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
@@ -1724,7 +1737,8 @@ test_gfx11_uc_gtt_placement_and_no_mem_sync(void)
       radv_wddm2_cs_init_functions(&ws_non);
       CHECK(ws_non.bc250_no_mem_sync == false);
       CHECK(!radv_wddm2_bo_needs_uc_gtt(&ws_non, RADEON_DOMAIN_VRAM, cs_flags, RADV_BO_PRIORITY_CS));
-      CHECK(!radv_wddm2_bo_needs_uc_gtt(&ws_non, RADEON_DOMAIN_VRAM, app_host_vis_flags, 0));
+      CHECK(!radv_wddm2_bo_needs_uc_gtt(&ws_non, RADEON_DOMAIN_VRAM, dev_coherent_flags, 0));
+      CHECK(!radv_wddm2_bo_needs_uc_gtt(&ws_non, RADEON_DOMAIN_VRAM, upload_flags, RADV_BO_PRIORITY_UPLOAD_BUFFER));
       CHECK(!radv_wddm2_cs_use_uc_gtt(ws_non.bc250, ws_non.gpu_info.gfx_level >= GFX11, true));
    }
 

@@ -214,19 +214,23 @@ bool radv_wddm2_primary_is_active(struct radv_wddm2_winsys *ws, uint32_t handle,
  * (hardware GL2 bypass + SNOOPED) in the same physical LPDDR5X DRAM as VRAM, while Segment 1
  * VRAM keeps MTYPE_NC (GL2-cached). When ws->bc250_no_mem_sync is active, route GL2_BYPASS BOs
  * (CS IB1/IB2, gang_sem_bo, VkEvent, DEVICE_COHERENT_AMD, border_color_data.bo, tma_bo,
- * shadow_regs_ib, prime blit), writable 32-bit internal CPU upload/trap BOs, and non-internal
- * HOST_VISIBLE BOs to GTT so CP fetches and CPU writes never observe stale GL2 lines when KMD
- * elides per-submit MEM_SYNC.
+ * shadow_regs_ib, trace_bo, prime blit) and writable 32-bit internal CPU upload/trap BOs to GTT
+ * so CP fetches and uncached/coherent CPU accesses never observe stale GL2 lines when KMD elides
+ * per-submit MEM_SYNC.
  *
  * Kept in MTYPE_NC VRAM (full 2 MiB GL2 cache + 2 MiB/1 GiB LargePages):
  * - DEVICE_LOCAL-only allocations (render targets, textures, depth, static geometry, BVH),
+ * - Non-GL2_BYPASS application DEVICE_LOCAL | HOST_VISIBLE ("ReBAR") allocations (dynamic UBOs,
+ *   bone matrices, dynamic vertex/constant buffers: full 2 MiB GL2 caching on hot GPU reads),
  * - GPU-active rings and one-shot init BOs (task_rings_bo, ge_rings_bo, descriptor_bo, scratch),
  * - Dynamically CPU-written shader arenas (radv_shader.c arena->bo), descriptor pools
  *   (radv_descriptor_pool.c pool->bo), and DGC IES tables (radv_dgc.c set->bo).
  *
- * COHERENCE CONTRACT: arena->bo, pool->bo, and set->bo remain in MTYPE_NC VRAM strictly because
- * bc250_prepare_submit() only sets BC250_S_NO_MEM_SYNC when the submission runs an IP-matching
- * initial_preamble_cs (which emits AC_BARRIER_INV_L2 before shaders/TC/SQC execute). Any future
+ * COHERENCE CONTRACT: non-GL2_BYPASS ReBAR BOs, arena->bo, pool->bo, and set->bo remain in
+ * MTYPE_NC VRAM strictly because bc250_prepare_submit() only sets BC250_S_NO_MEM_SYNC when the
+ * submission runs an IP-matching initial_preamble_cs (which emits AC_BARRIER_INV_L2 before
+ * shaders/TC/SQC execute), and VK_ACCESS_HOST_READ_BIT emits AC_BARRIER_WB_L2. Non-DEVICE_LOCAL
+ * HOST_VISIBLE Vulkan memory types already request RADEON_DOMAIN_GTT directly. Any future
  * preamble-elision work must either invalidate GL2 or move those BOs before eliding preambles.
  *
  * BC-250 (GFX10), non-bc250 adapters, and ws->bc250_no_mem_sync == false (RADV_BC250_NO_MEM_SYNC=0
@@ -246,12 +250,12 @@ radv_wddm2_bo_needs_uc_gtt(const struct radv_wddm2_winsys *ws, enum radeon_bo_do
    if (!(flags & RADEON_FLAG_CPU_ACCESS))
       return false;
    if (!(flags & RADEON_FLAG_INTERNAL))
-      return true;
+      return false;
    /* Note: RADV_BO_PRIORITY_SCRATCH == _SHADER == _CS (31) and RADV_BO_PRIORITY_FENCE ==
-    * _DESCRIPTOR == _UPLOAD_BUFFER (30). CS IB BOs, border_color_data.bo, and tma_bo carry
-    * RADEON_FLAG_GL2_BYPASS (handled above); also catch any writable 32-bit internal CPU BO
-    * (e.g. RADV_SUBALLOCATOR_CPU_UPLOAD or tma_bo) while keeping non-32-bit task_rings_bo
-    * and READ_ONLY descriptor_bo / null_prt.bo in MTYPE_NC VRAM. */
+    * _DESCRIPTOR == _UPLOAD_BUFFER (30). CS IB BOs, border_color_data.bo, shadow_regs_ib, and
+    * tma_bo carry RADEON_FLAG_GL2_BYPASS (handled above); also route writable 32-bit internal
+    * CPU BOs (e.g. RADV_SUBALLOCATOR_CPU_UPLOAD or tma_bo) to MTYPE_UC GTT while keeping
+    * non-32-bit task_rings_bo and READ_ONLY descriptor_bo / null_prt.bo in MTYPE_NC VRAM. */
    return (flags & RADEON_FLAG_32BIT) && !(flags & RADEON_FLAG_READ_ONLY);
 }
 
