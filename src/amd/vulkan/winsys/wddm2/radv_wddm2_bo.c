@@ -36,7 +36,9 @@
 #include "radv_wddm2_wsi_route.h"
 #include "util/amdgpu_wddm_stdio.h"
 #include "radv_wddm2_cs.h"
+#include "util/bc250_env.h"
 #include "util/os_time.h"
+#include "util/u_debug.h"
 #include "util/u_memory.h"
 
 #include <inttypes.h>
@@ -700,6 +702,7 @@ radv_wddm2_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    bo->base.initial_domain = initial_domain;
+   bo->account_domain = initial_domain;
    bo->ws = ws;
    bo->flags = flags;
    bo->priority = MIN2(priority, UINT8_MAX);
@@ -756,13 +759,14 @@ radv_wddm2_bo_account(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo, bo
       return;
    const uint64_t bytes = bo->base.size;
    const uint64_t delta = add ? bytes : (uint64_t)0 - bytes;
-   if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
+   const enum radeon_bo_domain domain = bo->account_domain ? bo->account_domain : bo->base.initial_domain;
+   if (domain & RADEON_DOMAIN_VRAM) {
       if (bo->flags & RADEON_FLAG_NO_CPU_ACCESS)
          p_atomic_add(&ws->allocated_vram, delta);
       else
          p_atomic_add(&ws->allocated_vram_vis, delta);
    }
-   if (bo->base.initial_domain & RADEON_DOMAIN_GTT)
+   if (domain & RADEON_DOMAIN_GTT)
       p_atomic_add(&ws->allocated_gtt, delta);
 }
 
@@ -773,14 +777,15 @@ static void radv_wddm2_bo_keep_va_refused(struct radv_wddm2_winsys *ws, struct r
 /* outcome (may be NULL): what a failure left (struct radv_wddm2_create_outcome). */
 static bool radv_wddm2_bo_cache_try_acquire(struct radv_wddm2_winsys *ws, uint64_t phys_size, uint32_t phys_alignment,
                                             enum radeon_bo_domain initial_domain,
+                                            enum radeon_bo_domain account_domain,
                                             enum radeon_bo_flag flags, unsigned priority,
                                             struct radeon_winsys_bo **out_bo);
 static bool radv_wddm2_bo_cache_purge(struct radv_wddm2_winsys *ws, bool all);
 
 static VkResult
 radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned alignment,
-                              enum radeon_bo_domain initial_domain, enum radeon_bo_flag flags,
-                              unsigned priority, uint64_t address, void *cpu_ptr,
+                              enum radeon_bo_domain initial_domain, enum radeon_bo_domain account_domain,
+                              enum radeon_bo_flag flags, unsigned priority, uint64_t address, void *cpu_ptr,
                               struct radeon_winsys_bo **out_bo, struct radv_wddm2_create_outcome *outcome)
 {
    struct radv_wddm2_winsys *ws = radv_wddm2_winsys(_ws);
@@ -803,6 +808,7 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
           !(flags & RADEON_FLAG_CPU_ACCESS) || (flags & (RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_VIRTUAL)))
          return VK_ERROR_FEATURE_NOT_PRESENT;
       initial_domain = RADEON_DOMAIN_GTT;
+      account_domain = RADEON_DOMAIN_GTT;
       flags &= ~RADEON_FLAG_GTT_WC;
    }
    if (address && (address >= RADV_WDDM2_PRT_CONTROL_MASK ||
@@ -840,8 +846,11 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
 
    const uint64_t phys_size = align64(size, phys_alignment);
 
+   const enum radeon_bo_domain eff_account_domain = account_domain ? account_domain : initial_domain;
+
    if (!cpu_ptr && !address &&
-       radv_wddm2_bo_cache_try_acquire(ws, phys_size, phys_alignment, initial_domain, flags, priority, out_bo))
+       radv_wddm2_bo_cache_try_acquire(ws, phys_size, phys_alignment, initial_domain, eff_account_domain, flags,
+                                       priority, out_bo))
       return VK_SUCCESS;
 
    bo = radv_wddm2_bo_struct_alloc(ws);
@@ -849,6 +858,7 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    bo->base.initial_domain = initial_domain;
+   bo->account_domain = eff_account_domain;
    bo->ws = ws;
    bo->flags = flags;
    bo->priority = MIN2(priority, UINT8_MAX);
@@ -1164,15 +1174,15 @@ error_ptr_alloc:
 
 static VkResult
 radv_wddm2_bo_create_once(struct radeon_winsys *_ws, uint64_t size, unsigned alignment,
-                          enum radeon_bo_domain initial_domain, enum radeon_bo_flag flags,
-                          unsigned priority, uint64_t address, struct radeon_winsys_bo **out_bo,
-                          struct radv_wddm2_create_outcome *outcome)
+                          enum radeon_bo_domain initial_domain, enum radeon_bo_domain account_domain,
+                          enum radeon_bo_flag flags, unsigned priority, uint64_t address,
+                          struct radeon_winsys_bo **out_bo, struct radv_wddm2_create_outcome *outcome)
 {
    if (flags & RADEON_FLAG_VIRTUAL)
       return radv_wddm2_virtual_bo_create(_ws, size, alignment, initial_domain, flags,
                                           priority, address, out_bo);
-   return radv_wddm2_bo_create_internal(_ws, size, alignment, initial_domain, flags, priority, address, NULL, out_bo,
-                                        outcome);
+   return radv_wddm2_bo_create_internal(_ws, size, alignment, initial_domain, account_domain, flags, priority, address,
+                                        NULL, out_bo, outcome);
 }
 
 static bool radv_wddm2_deferred_wait_oldest(struct radv_wddm2_winsys *ws, uint64_t *waited_ns);
@@ -1183,8 +1193,8 @@ static void radv_wddm2_deferred_line(const char *format, ...);
  * not asked again while a failed attempt holds an allocation, or on a device that cannot serve it. */
 static VkResult
 radv_wddm2_bo_create_checked(struct radeon_winsys *_ws, uint64_t size, unsigned alignment,
-                             enum radeon_bo_domain initial_domain, enum radeon_bo_flag flags,
-                             unsigned priority, uint64_t address, struct radv_image *image,
+                             enum radeon_bo_domain initial_domain, enum radeon_bo_domain account_domain,
+                             enum radeon_bo_flag flags, unsigned priority, uint64_t address, struct radv_image *image,
                              struct radeon_winsys_bo **out_bo, struct radv_wddm2_create_outcome *outcome)
 {
    struct radv_wddm2_winsys *ws = radv_wddm2_winsys(_ws);
@@ -1197,8 +1207,8 @@ radv_wddm2_bo_create_checked(struct radeon_winsys *_ws, uint64_t size, unsigned 
       return VK_ERROR_UNKNOWN;
    }
    radv_wddm2_deferred_drain_budgeted(ws, RADV_WDDM2_SUBMIT_DRAIN_MAX_BOS, RADV_WDDM2_SUBMIT_DRAIN_MAX_CACHE_PURGES);
-   VkResult result =
-      radv_wddm2_bo_create_once(_ws, size, alignment, initial_domain, flags, priority, address, out_bo, outcome);
+   VkResult result = radv_wddm2_bo_create_once(_ws, size, alignment, initial_domain, account_domain, flags, priority,
+                                               address, out_bo, outcome);
    /* Before failing OOM or waiting on held ranges, drain all retired deferred BOs and purge idle cached BOs. */
    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !outcome->cleanup_refused &&
        !radv_wddm2_status_ends_device(outcome->status)) {
@@ -1207,8 +1217,8 @@ radv_wddm2_bo_create_checked(struct radeon_winsys *_ws, uint64_t size, unsigned 
       const bool drained = p_atomic_read(&ws->deferred.count) < deferred_before;
       const bool purged = radv_wddm2_bo_cache_purge(ws, true);
       if (drained || purged) {
-         result =
-            radv_wddm2_bo_create_once(_ws, size, alignment, initial_domain, flags, priority, address, out_bo, outcome);
+         result = radv_wddm2_bo_create_once(_ws, size, alignment, initial_domain, account_domain, flags, priority,
+                                            address, out_bo, outcome);
       }
    }
    /* R7: the sweep runs after a failed allocation and after a failed VA reservation alike. Both report
@@ -1233,8 +1243,8 @@ radv_wddm2_bo_create_checked(struct radeon_winsys *_ws, uint64_t size, unsigned 
       if (!released)
          break;
       waits++;
-      result =
-         radv_wddm2_bo_create_once(_ws, size, alignment, initial_domain, flags, priority, address, out_bo, outcome);
+      result = radv_wddm2_bo_create_once(_ws, size, alignment, initial_domain, account_domain, flags, priority, address,
+                                         out_bo, outcome);
       if (outcome->cleanup_refused || radv_wddm2_status_ends_device(outcome->status))
          break;
    }
@@ -1256,12 +1266,12 @@ radv_wddm2_bo_create_checked(struct radeon_winsys *_ws, uint64_t size, unsigned 
 
 static VkResult
 radv_wddm2_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned alignment,
-                     enum radeon_bo_domain initial_domain, enum radeon_bo_flag flags,
-                     unsigned priority, uint64_t address, struct radv_image *image,
+                     enum radeon_bo_domain initial_domain, enum radeon_bo_domain account_domain,
+                     enum radeon_bo_flag flags, unsigned priority, uint64_t address, struct radv_image *image,
                      struct radeon_winsys_bo **out_bo)
 {
-   return radv_wddm2_bo_create_checked(_ws, size, alignment, initial_domain, flags, priority, address, image, out_bo,
-                                       NULL);
+   return radv_wddm2_bo_create_checked(_ws, size, alignment, initial_domain, account_domain, flags, priority, address,
+                                       image, out_bo, NULL);
 }
 
 static VkResult
@@ -1273,8 +1283,8 @@ radv_wddm2_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_t size, 
    enum radeon_bo_flag flags = RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS;
    unsigned alignment = ws->gpu_info.gart_page_size;
 
-   return radv_wddm2_bo_create_internal(_ws, size, alignment, initial_domain, flags, priority, 0, pointer, out_bo,
-                                        NULL);
+   return radv_wddm2_bo_create_internal(_ws, size, alignment, initial_domain, initial_domain, flags, priority, 0,
+                                        pointer, out_bo, NULL);
 }
 
 static bool
@@ -2662,7 +2672,7 @@ radv_wddm2_bo_cache_try_insert(struct radv_wddm2_winsys *ws, struct radv_wddm2_b
 
 static bool
 radv_wddm2_bo_cache_try_acquire(struct radv_wddm2_winsys *ws, uint64_t phys_size, uint32_t phys_alignment,
-                                enum radeon_bo_domain initial_domain,
+                                enum radeon_bo_domain initial_domain, enum radeon_bo_domain account_domain,
                                 enum radeon_bo_flag flags, unsigned priority,
                                 struct radeon_winsys_bo **out_bo)
 {
@@ -2674,7 +2684,8 @@ radv_wddm2_bo_cache_try_acquire(struct radv_wddm2_winsys *ws, uint64_t phys_size
    struct radv_wddm2_bo *found = NULL;
    simple_mtx_lock(&ws->bo_cache.lock);
    list_for_each_entry_safe (struct radv_wddm2_bo, cand, &ws->bo_cache.buckets[bucket], pool_link) {
-      if (cand->base.initial_domain != initial_domain || cand->cache_flags != key_flags ||
+      if (cand->base.initial_domain != initial_domain || cand->account_domain != account_domain ||
+          cand->cache_flags != key_flags ||
           cand->base.size != phys_size || cand->phys_alignment < phys_alignment ||
           (phys_alignment && (cand->base.va % phys_alignment) != 0))
          continue;
@@ -4096,14 +4107,16 @@ radv_wddm2_bo_create_placed(struct radeon_winsys *_ws, uint64_t size, unsigned a
                             uint64_t address, struct radv_image *image, struct radeon_winsys_bo **out_bo)
 {
    struct radv_wddm2_winsys *ws = radv_wddm2_winsys(_ws);
+   const enum radeon_bo_domain account_domain = initial_domain;
    if (radv_wddm2_bo_needs_uc_gtt(ws, initial_domain, flags, priority))
       initial_domain = RADEON_DOMAIN_GTT;
    if (!radv_wddm2_cs_vram_bo(initial_domain, flags, priority))
-      return radv_wddm2_bo_create(_ws, size, alignment, initial_domain, flags, priority, address, image, out_bo);
+      return radv_wddm2_bo_create(_ws, size, alignment, initial_domain, account_domain, flags, priority, address, image,
+                                  out_bo);
 
    struct radv_wddm2_create_outcome outcome = {STATUS_SUCCESS, false};
-   VkResult result = radv_wddm2_bo_create_checked(_ws, size, alignment, initial_domain, flags, priority, address,
-                                                  image, out_bo, &outcome);
+   VkResult result = radv_wddm2_bo_create_checked(_ws, size, alignment, initial_domain, account_domain, flags, priority,
+                                                  address, image, out_bo, &outcome);
    const char *stage = "allocation";
    if (result == VK_SUCCESS && !radv_wddm2_bo_lock(radv_wddm2_bo(*out_bo), NULL, &outcome.status)) {
       /* No work and no other thread has seen this BO: it is released now, never held. The lock's status is
@@ -4130,7 +4143,8 @@ radv_wddm2_bo_create_placed(struct radeon_winsys *_ws, uint64_t size, unsigned a
       return result;
    }
    p_atomic_inc(&ws->cs_vram_fallbacks);
-   result = radv_wddm2_bo_create(_ws, size, alignment, RADEON_DOMAIN_GTT, flags, priority, address, image, out_bo);
+   result = radv_wddm2_bo_create(_ws, size, alignment, RADEON_DOMAIN_GTT, RADEON_DOMAIN_GTT, flags, priority, address,
+                                 image, out_bo);
    amdgpu_wddm_log("BD-226: a %" PRIu64 "-byte command buffer BO failed in VRAM (%s); in GTT it %s\n", size, stage,
                    result == VK_SUCCESS ? "succeeded" : "failed too");
    return result;
@@ -4268,6 +4282,11 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
       else
          slots_from = "invalid, default";
    }
+   /* GFX11+ BC250/Phoenix: 1-knob Wave 3 GL2 preservation gate. Enabled by default on GFX11+;
+    * setting RADV_BC250_NO_MEM_SYNC=0 in a lab build disables both the MTYPE_UC GTT placement
+    * redirect and the BC2S BC250_S_NO_MEM_SYNC flag for 1:1 Wave 2 vs Wave 3 A/B comparison. */
+   ws->bc250_no_mem_sync =
+      ws->bc250 && ws->gpu_info.gfx_level >= GFX11 && BC250_ENV_BOOL(RADV_BC250_NO_MEM_SYNC, true);
    /* BC250_PROGRESS_FENCE: "gpu" (the default on GFX10/GFX10_3) has each queue's IB1 end with the
     * GPU's write of its progress value (radv_wddm2_cs.c, bc250_emit_progress_write), so that fence
     * takes no kernel signal; "kernel" (the default on GFX11+) signals it through

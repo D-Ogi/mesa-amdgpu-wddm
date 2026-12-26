@@ -104,10 +104,16 @@ static VkResult
 radv_device_init_border_color(struct radv_device *device)
 {
    VkResult result;
+   enum radeon_bo_flag flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_READ_ONLY | RADEON_FLAG_NO_INTERPROCESS_SHARING;
+
+   /* Dynamically mutated on CPU in radv_sampler.c when samplers with custom border colors are
+    * created/destroyed; mark GL2_BYPASS on GFX11+ so MTYPE_UC GTT avoids stale GL2 lines when
+    * KMD elides per-submit MEM_SYNC. */
+   if (radv_device_physical(device)->info.gfx_level >= GFX11)
+      flags |= RADEON_FLAG_GL2_BYPASS;
 
    result = radv_bo_create(device, NULL, RADV_BORDER_COLOR_BUFFER_SIZE, 4096, RADEON_DOMAIN_VRAM,
-                           RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_READ_ONLY | RADEON_FLAG_NO_INTERPROCESS_SHARING,
-                           RADV_BO_PRIORITY_SHADER, 0, true, &device->border_color_data.bo);
+                           flags, RADV_BO_PRIORITY_SHADER, 0, true, &device->border_color_data.bo);
 
    if (result != VK_SUCCESS)
       return vk_error(device, result);

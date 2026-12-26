@@ -68,11 +68,13 @@ test_refusals(void)
 static void
 test_uc_gtt_policy(void)
 {
-   /* GFX11+ BC250/Phoenix routes CS and upload BOs to MTYPE_UC GTT; BC-250 GFX10 and non-bc250 stay untouched. */
-   CHECK(radv_wddm2_cs_use_uc_gtt(true, true));
-   CHECK(!radv_wddm2_cs_use_uc_gtt(true, false));
-   CHECK(!radv_wddm2_cs_use_uc_gtt(false, true));
-   CHECK(!radv_wddm2_cs_use_uc_gtt(false, false));
+   /* GFX11+ BC250/Phoenix routes CS and upload BOs to MTYPE_UC GTT when no_mem_sync is active;
+    * opting out (no_mem_sync == false), BC-250 GFX10, and non-bc250 stay untouched. */
+   CHECK(radv_wddm2_cs_use_uc_gtt(true, true, true));
+   CHECK(!radv_wddm2_cs_use_uc_gtt(true, true, false));
+   CHECK(!radv_wddm2_cs_use_uc_gtt(true, false, true));
+   CHECK(!radv_wddm2_cs_use_uc_gtt(false, true, true));
+   CHECK(!radv_wddm2_cs_use_uc_gtt(false, false, false));
 }
 
 int

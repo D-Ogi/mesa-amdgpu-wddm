@@ -1095,7 +1095,8 @@ radv_wddm2_cs_domain(const struct radeon_winsys *_ws)
 {
    struct radv_wddm2_winsys *ws = radv_wddm2_winsys((struct radeon_winsys *)_ws);
 
-   if (!ws->gpu_info.all_vram_visible || radv_wddm2_cs_use_uc_gtt(ws->bc250, ws->gpu_info.gfx_level >= GFX11))
+   if (!ws->gpu_info.all_vram_visible ||
+       radv_wddm2_cs_use_uc_gtt(ws->bc250, ws->gpu_info.gfx_level >= GFX11, ws->bc250_no_mem_sync))
       return RADEON_DOMAIN_GTT;
    const uint64_t now = os_time_get_nano();
    const uint64_t checked = p_atomic_read(&ws->cs_domain_checked_ns);
@@ -2016,11 +2017,15 @@ struct bc250_ib_entry {
 
 /* One SubmitCommand carrying 1..BC250_SUBMIT_MAX_IBS IB1 entries in its BC2S blob, on the queue's
  * context. primaries is the submission whose written primaries the call names (the last IB1 of a
- * split names them, the others NULL). When markers is non-NULL (BD-506), dispatches via
- * BC250_HOST_SubmitCommandEx. */
+ * split names them, the others NULL). When no_mem_sync is true (GFX11+ ws->bc250 with an IP-matching
+ * initial_preamble_cs that emits AC_BARRIER_INV_L2 and MTYPE_UC GTT placement active), sets
+ * BC250_S_NO_MEM_SYNC (0x4): pre-Wave-3 KMDs did not inspect flags and always emitted MEM_SYNC
+ * (backward-safe), while Wave-3 Phoenix KMD validates flags against UMD_BLOB_S_KNOWN_MASK == 0x7
+ * and elides per-submit GL2 MEM_SYNC on same-VMID/same-context submits. When markers is non-NULL
+ * (BD-506), dispatches via BC250_HOST_SubmitCommandEx. */
 static NTSTATUS
 bc250_submit_ibs(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
-                 const struct bc250_ib_entry *entries, unsigned num_ibs, unsigned n,
+                 const struct bc250_ib_entry *entries, unsigned num_ibs, unsigned n, bool no_mem_sync,
                  const struct radv_winsys_submit_info *primaries,
                  const struct radv_winsys_submit_markers *markers, uint32_t history_handle)
 {
@@ -2035,7 +2040,7 @@ bc250_submit_ibs(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
    _Static_assert(ARRAY_SIZE(blob.ib) == BC250_SUBMIT_MAX_IBS, "BC2S ib array matches max");
    blob.magic = BC250_SUBMIT_MAGIC;
    blob.version = 1;
-   if (ws->bc250_no_mem_sync)
+   if (no_mem_sync)
       blob.flags |= BC250_S_NO_MEM_SYNC;
    blob.num_ibs = num_ibs;
    /* bc250kmd runs a BC2S blob only on the node of its IP: GFX on node 0, COMPUTE on node 2. */
@@ -2093,11 +2098,11 @@ bc250_submit_ibs(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
 
 static NTSTATUS
 bc250_submit_ib1(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue, uint64_t va, uint32_t bytes,
-                 unsigned n, const struct radv_winsys_submit_info *primaries,
+                 unsigned n, bool no_mem_sync, const struct radv_winsys_submit_info *primaries,
                  const struct radv_winsys_submit_markers *markers, uint32_t history_handle)
 {
    const struct bc250_ib_entry entry = {.va = va, .bytes = bytes};
-   return bc250_submit_ibs(ws, queue, &entry, 1u, n, primaries, markers, history_handle);
+   return bc250_submit_ibs(ws, queue, &entry, 1u, n, no_mem_sync, primaries, markers, history_handle);
 }
 
 /* BC250_TRACE_SUBMITS: the IB1 that SubmitCommand took and its first dwords (dw, NULL if not mapped); for a
@@ -2476,6 +2481,7 @@ struct bc250_prepared_submit {
    const struct radv_winsys_submit_markers *markers;
    uint32_t history_handle;
    bool use_markers;
+   bool no_mem_sync;
    uint64_t progress_value;
    bool gpu_progress;
    unsigned n;
@@ -2660,6 +2666,21 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
 
    const bool is_gang_ace = submit->is_gang && queue->hw_ip == AMD_IP_COMPUTE;
    prep->primaries_submit = is_gang_ace ? NULL : submit;
+   /* Dynamically CPU-written shader arenas (radv_shader.c arena->bo), descriptor pools
+    * (radv_descriptor_pool.c pool->bo), and DGC IES tables (radv_dgc.c set->bo) stay in MTYPE_NC
+    * VRAM and rely on initial_preamble_cs emitting AC_BARRIER_INV_L2 before shaders/TC/SQC run.
+    * Only opt into BC250_S_NO_MEM_SYNC when this ring actually carries an IP-matching
+    * initial_preamble_cs (never on radv_queue_internal_submit() where initial_preamble_count == 0
+    * or gang-wait-only preambles). */
+   bool has_ip_initial_preamble = false;
+   for (unsigned p = 0; p < submit->initial_preamble_count; p++) {
+      const struct radv_winsys_cs *pre = radv_winsys_cs(submit->initial_preamble_cs[p]);
+      if (pre && pre->hw_ip == queue->hw_ip && !pre->is_gang_wait_preamble) {
+         has_ip_initial_preamble = true;
+         break;
+      }
+   }
+   prep->no_mem_sync = ws->bc250_no_mem_sync && has_ip_initial_preamble;
 
    unsigned required = 0;
    if (!bc250_collect_submit(submit, queue->hw_ip, NULL, &required, UINT_MAX))
@@ -2979,7 +3000,7 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
          }
          const bool is_final = (remaining == 0 && emitted_progress);
          status = bc250_submit_ibs(ws, queue, entries, entry_count, prep->multi_batch ? entry_count : n,
-                                   is_final ? prep->primaries_submit : NULL,
+                                   prep->no_mem_sync, is_final ? prep->primaries_submit : NULL,
                                    (!prep->multi_batch && prep->use_markers) ? prep->markers : NULL,
                                    (!prep->multi_batch && prep->use_markers) ? prep->history_handle : 0u);
          if (!NT_SUCCESS(status))
@@ -3015,7 +3036,7 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
          const struct radv_winsys_submit_markers *part_markers =
             (prep->attach_markers_part0 && j == 0 && prep->use_markers) ? prep->markers : NULL;
          const uint32_t part_history = part_markers ? prep->history_handle : 0u;
-         status = bc250_submit_ib1(ws, queue, prep->split_slots[j]->bo->va, bytes, part_ibs,
+         status = bc250_submit_ib1(ws, queue, prep->split_slots[j]->bo->va, bytes, part_ibs, prep->no_mem_sync,
                                    j == k - 1 ? prep->primaries_submit : NULL, part_markers, part_history);
          if (!NT_SUCCESS(status)) {
             amdgpu_wddm_log("bc250: part %u of %u refused 0x%X after %u accepted\n", j + 1, k, (unsigned)status, j);
@@ -3034,7 +3055,7 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
 
    if (!prep->direct)
       bc250_note_fallback(ws, prep->copy_all, prep->copies, n, prep->nested, prep->copied_dw);
-   status = bc250_submit_ib1(ws, queue, prep->va, prep->bytes, n, prep->primaries_submit,
+   status = bc250_submit_ib1(ws, queue, prep->va, prep->bytes, n, prep->no_mem_sync, prep->primaries_submit,
                              prep->use_markers ? prep->markers : NULL, prep->history_handle);
    if (!NT_SUCCESS(status))
       return status;
@@ -3775,8 +3796,6 @@ radv_wddm2_wait_is_signaled(struct radeon_winsys *rws, const struct vk_sync_wait
 void
 radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
 {
-   ws->bc250_no_mem_sync =
-      ws->bc250 && ws->gpu_info.gfx_level >= GFX11 && BC250_ENV_BOOL(RADV_BC250_NO_MEM_SYNC, true);
    if (ws->bc250) {
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
       const char *nocopy = BC250_GETENV(BC250_IB_NOCOPY);

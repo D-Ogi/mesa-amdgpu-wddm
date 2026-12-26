@@ -1042,8 +1042,11 @@ radv_trap_handler_init(struct radv_device *device)
    /* Compute the TMA BO size. */
    size = sizeof(desc) + sizeof(struct aco_trap_handler_layout);
 
+   /* GPU-written by trap handler and read back on CPU after ctx_wait_idle() without a GFX11
+    * flush postamble: mark GL2_BYPASS so GFX11+ MTYPE_UC GTT keeps trap data coherent. */
    result = radv_bo_create(device, NULL, size, 256, RADEON_DOMAIN_VRAM,
-                           RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT,
+                           RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT |
+                              RADEON_FLAG_GL2_BYPASS,
                            RADV_BO_PRIORITY_SCRATCH, 0, true, &device->tma_bo);
    if (result != VK_SUCCESS)
       return false;

@@ -46,7 +46,8 @@ radv_create_shadow_regs_preamble(struct radv_device *device, struct radv_queue_s
 
    result = radv_bo_create(
       device, NULL, cs->b->cdw * 4, 4096, ws->cs_domain(ws),
-      RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY | RADEON_FLAG_GTT_WC,
+      RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY | RADEON_FLAG_GTT_WC |
+         RADEON_FLAG_GL2_BYPASS,
       RADV_BO_PRIORITY_CS, 0, true, &queue_state->shadow_regs_ib);
    if (result != VK_SUCCESS)
       goto fail_ib_buffer;
