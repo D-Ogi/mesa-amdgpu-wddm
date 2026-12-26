@@ -386,4 +386,22 @@ radv_wddm2_ip_chain_ib(const struct radv_wddm2_winsys *ws, enum amd_ip_type ip_t
    return ip_type == AMD_IP_GFX || ip_type == AMD_IP_COMPUTE;
 }
 
+/* Maximum number of unretired Node 0 GFX submissions allowed ahead of a Node 2 ACE
+ * gang submission before injecting a kernel WaitForSynchronizationObjectFromGpu on
+ * GFX progress. Within this window, ace_pre_cs already waits in hardware via
+ * WAIT_MEM_PREEMPTABLE on gang_sem_bo (radv_queue.c), avoiding a PASSIVE-level VidSch
+ * wakeup bubble on double/triple-buffered frames while still capping Node 2 TDR
+ * exposure when Node 0 has a deep queue ahead of the gang submission. */
+#define RADV_WDDM2_GANG_MAX_GFX_IN_FLIGHT 4u
+
+static inline bool
+radv_wddm2_gang_gfx_wait_target(uint64_t gfx_wait_value, uint64_t gfx_seen, uint64_t *wait_target_out)
+{
+   if (gfx_wait_value <= gfx_seen || (gfx_wait_value - gfx_seen) <= RADV_WDDM2_GANG_MAX_GFX_IN_FLIGHT)
+      return false;
+   if (wait_target_out)
+      *wait_target_out = gfx_wait_value - RADV_WDDM2_GANG_MAX_GFX_IN_FLIGHT;
+   return true;
+}
+
 #endif /* RADV_WDDM2_WINSYS_H */

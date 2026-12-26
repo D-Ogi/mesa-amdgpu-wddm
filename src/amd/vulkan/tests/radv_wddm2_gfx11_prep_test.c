@@ -31,6 +31,8 @@
 #include "common/ac_linux_drm.h"
 #include "common/amd_family.h"
 #include "nir.h"
+#include "radv_cmd_buffer.h"
+#include "radv_device.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
 #include "radv_radeon_winsys.h"
@@ -41,6 +43,8 @@
 #include "util/bc250_host_bootstrap.h"
 #include "util/macros.h"
 #include "util/u_debug.h"
+#include "vk_command_pool.h"
+#include "vk_common_entrypoints.h"
 #include "vk_dx_adapter_info.h"
 #include "vk_wddm2_dispatch_table.h"
 #include "winsys/common/radv_winsys_cs.h"
@@ -1367,10 +1371,9 @@ test_gfx11_mesh_shader_and_gang_submit(void)
    res = ws.base.cs_submit(rwctx, &s2, 0, NULL, 0, NULL);
    CHECK(res == VK_SUCCESS);
    CHECK(mock.ace_create_calls == 1 && mock.ace_ctx != 0);
-   /* ACE must have waited for GFX's in-flight prior progress fence (value 1) and accounted stats (L1). */
-   CHECK(mock.ace_waits_seen == 1 && mock.ace_wait_values[0] == 1u);
-   CHECK(p_atomic_read(&ws.submit_stats.wait_calls) >= 1u);
-   CHECK(p_atomic_read(&ws.submit_stats.wait_objects) >= 1u);
+   /* Within RADV_WDDM2_GANG_MAX_GFX_IN_FLIGHT (depth 1 <= 4), ACE relies on hardware
+    * WAIT_MEM_PREEMPTABLE on gang_sem_bo instead of stalling on a VidSch GFX wait. */
+   CHECK(mock.ace_waits_seen == 0);
    /* C2: ACE (Node 2) and GFX (Node 0) SubmitCommand run back-to-back BEFORE ACE signal/publish. */
    CHECK(mock.submit_count == 3);
    if (mock.submit_count == 3) {
@@ -1925,6 +1928,287 @@ test_gfx11_uc_gtt_placement_and_no_mem_sync(void)
    finish_align_ws(&ws_bc250);
 }
 
+/* ------------------------------------------------------------------ *
+ * Test 8: Bounded GFX-to-ACE gang wait + gang.cs reuse across resets
+ * ------------------------------------------------------------------ */
+
+struct gang_reuse_ws_stats {
+   unsigned create_gfx;
+   unsigned create_compute;
+   unsigned reset_gfx;
+   unsigned reset_compute;
+   unsigned destroy_gfx;
+   unsigned destroy_compute;
+};
+
+struct gang_reuse_cs {
+   struct ac_cmdbuf base;
+   enum amd_ip_type ip;
+   struct gang_reuse_ws_stats *stats;
+};
+
+static struct gang_reuse_ws_stats g_reuse_stats;
+
+static struct ac_cmdbuf *
+gang_reuse_cs_create(struct radeon_winsys *ws, enum amd_ip_type ip, bool is_secondary)
+{
+   (void)ws;
+   (void)is_secondary;
+   struct gang_reuse_cs *c = calloc(1, sizeof(*c));
+   if (!c)
+      return NULL;
+   c->ip = ip;
+   c->stats = &g_reuse_stats;
+   if (ip == AMD_IP_COMPUTE)
+      g_reuse_stats.create_compute++;
+   else
+      g_reuse_stats.create_gfx++;
+   return &c->base;
+}
+
+static void
+gang_reuse_cs_reset(struct ac_cmdbuf *b)
+{
+   struct gang_reuse_cs *c = (struct gang_reuse_cs *)b;
+   b->cdw = 0;
+   if (c->ip == AMD_IP_COMPUTE)
+      c->stats->reset_compute++;
+   else
+      c->stats->reset_gfx++;
+}
+
+static void
+gang_reuse_cs_destroy(struct ac_cmdbuf *b)
+{
+   struct gang_reuse_cs *c = (struct gang_reuse_cs *)b;
+   if (c->ip == AMD_IP_COMPUTE)
+      c->stats->destroy_compute++;
+   else
+      c->stats->destroy_gfx++;
+   free(c);
+}
+
+static void *VKAPI_PTR
+gang_reuse_alloc(void *user_data, size_t size, size_t align, VkSystemAllocationScope scope)
+{
+   (void)user_data;
+   (void)align;
+   (void)scope;
+   return malloc(size ? size : 1);
+}
+
+static void *VKAPI_PTR
+gang_reuse_realloc(void *user_data, void *orig, size_t size, size_t align, VkSystemAllocationScope scope)
+{
+   (void)user_data;
+   (void)align;
+   (void)scope;
+   return realloc(orig, size ? size : 1);
+}
+
+static void VKAPI_PTR
+gang_reuse_free(void *user_data, void *mem)
+{
+   (void)user_data;
+   free(mem);
+}
+
+static uint32_t
+gang_reuse_part_hash(const void *key)
+{
+   return (uint32_t)(uintptr_t)key;
+}
+
+static bool
+gang_reuse_part_equals(const void *a, const void *b)
+{
+   return a == b;
+}
+
+static struct radv_shader_part_cache_ops gang_reuse_ps_epilog_ops = {
+   .hash = gang_reuse_part_hash,
+   .equals = gang_reuse_part_equals,
+};
+
+static void
+test_gfx11_gang_ace_pacing_and_cs_reuse(void)
+{
+   /* Part A: radv_wddm2_gang_gfx_wait_target helper boundary cases. */
+   uint64_t target = 0xdeadbeefull;
+   CHECK(!radv_wddm2_gang_gfx_wait_target(0, 0, &target));
+   CHECK(!radv_wddm2_gang_gfx_wait_target(3, 5, &target)); /* seen > wait must not underflow */
+   for (uint64_t depth = 0; depth <= RADV_WDDM2_GANG_MAX_GFX_IN_FLIGHT; depth++) {
+      CHECK(!radv_wddm2_gang_gfx_wait_target(100u + depth, 100u, &target));
+   }
+   CHECK(radv_wddm2_gang_gfx_wait_target(100u + RADV_WDDM2_GANG_MAX_GFX_IN_FLIGHT + 1u, 100u, &target));
+   CHECK(target == 101u);
+   CHECK(radv_wddm2_gang_gfx_wait_target(50u, 10u, &target));
+   CHECK(target == 50u - RADV_WDDM2_GANG_MAX_GFX_IN_FLIGHT);
+
+   /* Part B: Live cs_submit enforces bounded in-flight depth on Node 2 ACE. */
+   struct radv_wddm2_winsys ws;
+   struct gang_mock_host mock;
+   memset(&ws, 0, sizeof(ws));
+   memset(&mock, 0, sizeof(mock));
+   ws.bc250 = true;
+   ws.bc250_multi_ib_submit = true;
+   ws.bc250_gather_slots = 16;
+   ws.gpu_info.gfx_level = GFX11;
+   ws.gpu_info.family = CHIP_PHOENIX;
+   ws.gpu_info.ip[AMD_IP_GFX].num_queues = 1;
+   ws.gpu_info.ip[AMD_IP_COMPUTE].num_queues = 1;
+   ws.host.dispatch = gang_mock_dispatch;
+   ws.host.userdata = &mock;
+   radv_wddm2_bo_init_functions(&ws);
+   radv_wddm2_cs_init_functions(&ws);
+
+   struct radeon_winsys_ctx *rwctx = NULL;
+   CHECK(ws.base.ctx_create_bindable(&ws.base, RADEON_CTX_PRIORITY_MEDIUM, &rwctx) == VK_SUCCESS);
+   int fake_cookie = 99;
+   CHECK(ws.base.ctx_bind(rwctx, AMD_IP_GFX, &fake_cookie) == VK_SUCCESS);
+
+   struct radv_wddm2_cs gfx_cs, ace_cs;
+   struct radv_wddm2_bo gfx_bo, ace_bo;
+   struct radv_winsys_ib gfx_ib, ace_ib;
+   init_fake_cs(&gfx_cs, &gfx_bo, &gfx_ib, AMD_IP_GFX, 0x600000ull, 16u);
+   init_fake_cs(&ace_cs, &ace_bo, &ace_ib, AMD_IP_COMPUTE, 0x610000ull, 16u);
+   struct ac_cmdbuf *gfx_only[1] = {&gfx_cs.base.base};
+   struct ac_cmdbuf *gang_arr[2] = {&ace_cs.base.base, &gfx_cs.base.base};
+   struct radv_winsys_submit_info non_gang = {
+      .ip_type = AMD_IP_GFX,
+      .cs_count = 1,
+      .cs_array = gfx_only,
+   };
+   struct radv_winsys_submit_info gang_sub = {
+      .ip_type = AMD_IP_GFX,
+      .is_gang = true,
+      .cs_count = 2,
+      .cs_array = gang_arr,
+   };
+
+   /* Keep GFX progress fence unretired (seen == 0). Queue RADV_WDDM2_GANG_MAX_GFX_IN_FLIGHT
+    * non-gang GFX submits -> depth == 4 -> next gang submit must NOT emit an ACE->GFX wait. */
+   mock.auto_advance_signals = false;
+   for (unsigned i = 0; i < RADV_WDDM2_GANG_MAX_GFX_IN_FLIGHT; i++)
+      CHECK(ws.base.cs_submit(rwctx, &non_gang, 0, NULL, 0, NULL) == VK_SUCCESS);
+   CHECK(ws.base.cs_submit(rwctx, &gang_sub, 0, NULL, 0, NULL) == VK_SUCCESS);
+   CHECK(mock.ace_waits_seen == 0);
+
+   /* Now depth == 5 (> 4) with seen == 0 -> next gang submit MUST wait on GFX progress value
+    * (5 - 4) == 1 and account submit_stats. */
+   CHECK(ws.base.cs_submit(rwctx, &gang_sub, 0, NULL, 0, NULL) == VK_SUCCESS);
+   CHECK(mock.ace_waits_seen == 1 && mock.ace_wait_values[0] == 1u);
+   CHECK(p_atomic_read(&ws.submit_stats.wait_calls) == 1u);
+   CHECK(p_atomic_read(&ws.submit_stats.wait_objects) == 1u);
+
+   /* Advance progress so teardown unbinds cleanly. */
+   mock.auto_advance_signals = true;
+   CHECK(ws.base.cs_submit(rwctx, &gang_sub, 0, NULL, 0, NULL) == VK_SUCCESS);
+   CHECK(ws.base.ctx_unbind(rwctx) == VK_SUCCESS);
+   ws.base.ctx_destroy(rwctx);
+   finish_align_ws(&ws);
+
+   /* Part C: cmd_buffer->gang.cs is reset and parked in gang.saved_cs across resets, stays NULL
+    * on a non-mesh follow-up recording, and reuses the same stream on the next radv_gang_init. */
+   memset(&g_reuse_stats, 0, sizeof(g_reuse_stats));
+   struct radeon_winsys fake_ws;
+   memset(&fake_ws, 0, sizeof(fake_ws));
+   fake_ws.cs_create = gang_reuse_cs_create;
+   fake_ws.cs_reset = gang_reuse_cs_reset;
+   fake_ws.cs_destroy = gang_reuse_cs_destroy;
+
+   struct radv_instance *inst = calloc(1, sizeof(*inst));
+   struct radv_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct radv_device *dev = calloc(1, sizeof(*dev));
+   CHECK(inst && pdev && dev);
+   if (inst && pdev && dev) {
+      vk_object_base_instance_init(&inst->vk, &inst->vk.base, VK_OBJECT_TYPE_INSTANCE);
+      list_inithead(&inst->vk.debug_utils.instance_callbacks);
+      list_inithead(&inst->vk.debug_utils.callbacks);
+      list_inithead(&inst->vk.debug_report.callbacks);
+
+      pdev->vk.instance = &inst->vk;
+      pdev->ws = &fake_ws;
+      pdev->info.gfx_level = GFX11;
+      pdev->vk_queue_to_radv[0] = RADV_QUEUE_GENERAL;
+
+      const VkAllocationCallbacks alloc = {
+         .pfnAllocation = gang_reuse_alloc,
+         .pfnReallocation = gang_reuse_realloc,
+         .pfnFree = gang_reuse_free,
+      };
+      vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = alloc;
+      dev->vk.command_buffer_ops = &radv_cmd_buffer_ops;
+      dev->ws = &fake_ws;
+      dev->ps_epilogs.ops = &gang_reuse_ps_epilog_ops;
+
+      struct vk_command_pool pool;
+      memset(&pool, 0, sizeof(pool));
+      const VkCommandPoolCreateInfo pool_info = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+         .queueFamilyIndex = 0,
+      };
+      CHECK(vk_command_pool_init(&dev->vk, &pool, &pool_info, &alloc) == VK_SUCCESS);
+
+      const VkCommandBufferAllocateInfo cb_alloc_info = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = vk_command_pool_to_handle(&pool),
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1,
+      };
+      VkCommandBuffer h_cb1 = VK_NULL_HANDLE;
+      CHECK(vk_common_AllocateCommandBuffers(vk_device_to_handle(&dev->vk), &cb_alloc_info, &h_cb1) == VK_SUCCESS);
+      VK_FROM_HANDLE(radv_cmd_buffer, cb1, h_cb1);
+      CHECK(cb1->gang.cs == NULL && cb1->gang.saved_cs == NULL);
+      CHECK(g_reuse_stats.create_compute == 0);
+
+      /* Frame 1 (mesh): allocates compute gang stream once. */
+      CHECK(radv_gang_init(cb1));
+      struct radv_cmd_stream *orig_stream = cb1->gang.cs;
+      CHECK(orig_stream != NULL && cb1->gang.saved_cs == NULL);
+      CHECK(g_reuse_stats.create_compute == 1 && g_reuse_stats.destroy_compute == 0);
+
+      /* Reset 1: resets and parks stream in saved_cs; gang.cs becomes NULL so a non-mesh
+       * follow-up recording does not trigger a gang submission. */
+      radv_cmd_buffer_ops.reset(&cb1->vk, 0);
+      CHECK(cb1->gang.cs == NULL && cb1->gang.saved_cs == orig_stream);
+      CHECK(g_reuse_stats.reset_compute == 1 && g_reuse_stats.destroy_compute == 0);
+
+      /* Frame 2 (non-mesh follow-up) + Reset 2: gang.cs stays NULL, saved_cs stays parked. */
+      radv_cmd_buffer_ops.reset(&cb1->vk, 0);
+      CHECK(cb1->gang.cs == NULL && cb1->gang.saved_cs == orig_stream);
+      CHECK(g_reuse_stats.reset_compute == 1 && g_reuse_stats.destroy_compute == 0);
+
+      /* Frame 3 (mesh again): reuses exact same stream with zero new allocations. */
+      CHECK(radv_gang_init(cb1));
+      CHECK(cb1->gang.cs == orig_stream && cb1->gang.saved_cs == NULL);
+      CHECK(g_reuse_stats.create_compute == 1 && g_reuse_stats.destroy_compute == 0);
+
+      /* Destroy while active in gang.cs. */
+      vk_common_FreeCommandBuffers(vk_device_to_handle(&dev->vk), vk_command_pool_to_handle(&pool), 1, &h_cb1);
+      CHECK(g_reuse_stats.destroy_compute == 1);
+
+      /* Second cmdbuf destroyed while parked in gang.saved_cs must also free with zero leak. */
+      VkCommandBuffer h_cb2 = VK_NULL_HANDLE;
+      CHECK(vk_common_AllocateCommandBuffers(vk_device_to_handle(&dev->vk), &cb_alloc_info, &h_cb2) == VK_SUCCESS);
+      VK_FROM_HANDLE(radv_cmd_buffer, cb2, h_cb2);
+      CHECK(radv_gang_init(cb2));
+      CHECK(g_reuse_stats.create_compute == 2);
+      radv_cmd_buffer_ops.reset(&cb2->vk, 0);
+      CHECK(cb2->gang.cs == NULL && cb2->gang.saved_cs != NULL);
+      vk_common_FreeCommandBuffers(vk_device_to_handle(&dev->vk), vk_command_pool_to_handle(&pool), 1, &h_cb2);
+      CHECK(g_reuse_stats.destroy_compute == 2);
+
+      vk_command_pool_finish(&pool);
+   }
+   free(dev);
+   free(pdev);
+   free(inst);
+}
+
 int
 main(void)
 {
@@ -1935,6 +2219,7 @@ main(void)
    test_gfx11_ngg_culling();
    test_gfx11_mesh_shader_and_gang_submit();
    test_gfx11_uc_gtt_placement_and_no_mem_sync();
+   test_gfx11_gang_ace_pacing_and_cs_reuse();
 
    printf("radv_wddm2_gfx11_prep_test: %u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;

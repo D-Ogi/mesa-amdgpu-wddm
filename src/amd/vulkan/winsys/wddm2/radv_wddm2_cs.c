@@ -3300,17 +3300,18 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
             ace_need_paging_wait = true;
          }
       }
-      /* Order Node 2 ACE behind any in-flight prior submission on Node 0 GFX so dxgkrnl does not
-       * dispatch ACE early to spin on gang_sem_bo while prior GFX work is still running. */
+      /* Bound Node 2 ACE lead over unretired Node 0 GFX submissions: within the window, ace_pre_cs
+       * already waits in hardware (WAIT_MEM_PREEMPTABLE on gang_sem_bo) for leader_pre_cs without
+       * stalling Node 2 on a PASSIVE-level VidSch fence wakeup. Only inject a kernel GFX wait when
+       * more than RADV_WDDM2_GANG_MAX_GFX_IN_FLIGHT GFX submissions are unretired so Node 2's TDR
+       * timer cannot start far ahead of Node 0. */
       if (queue->bc250_progress.handle && queue->bc250_progress.wait_value) {
          const uint64_t gfx_seen = p_atomic_read(queue->bc250_progress.value_map);
          if (!bc250_host_fence_valid_fast(&ws->host, gfx_seen, "gang gfx progress before wait",
                                           queue->bc250_progress.handle))
             return VK_ERROR_DEVICE_LOST;
-         if (gfx_seen < queue->bc250_progress.wait_value) {
+         if (radv_wddm2_gang_gfx_wait_target(queue->bc250_progress.wait_value, gfx_seen, &ace_gfx_wait_val))
             ace_need_gfx_wait = true;
-            ace_gfx_wait_val = queue->bc250_progress.wait_value;
-         }
       }
    }
 

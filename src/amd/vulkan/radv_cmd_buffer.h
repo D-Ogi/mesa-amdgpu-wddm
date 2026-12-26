@@ -722,8 +722,11 @@ struct radv_cmd_buffer {
     * Currently only one follower is possible per command buffer.
     */
    struct {
-      /** Follower command stream. */
+      /** Follower command stream active for the current recording. */
       struct radv_cmd_stream *cs;
+
+      /** Reset follower command stream cached across command-buffer resets. */
+      struct radv_cmd_stream *saved_cs;
 
       /** Flush bits for the follower cmdbuf. */
       enum ac_barrier_flags flush_bits;

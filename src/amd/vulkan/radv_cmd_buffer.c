@@ -1426,6 +1426,8 @@ radv_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
          radv_destroy_cmd_stream(device, cmd_buffer->cs);
       if (cmd_buffer->gang.cs)
          radv_destroy_cmd_stream(device, cmd_buffer->gang.cs);
+      if (cmd_buffer->gang.saved_cs)
+         radv_destroy_cmd_stream(device, cmd_buffer->gang.saved_cs);
 
       if (cmd_buffer->transfer.copy_temp)
          radv_bo_destroy(device, &cmd_buffer->vk.base, cmd_buffer->transfer.copy_temp);
@@ -1559,7 +1561,9 @@ radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, UNUSED VkCommandB
 
    radv_reset_cmd_stream(device, cs);
    if (cmd_buffer->gang.cs) {
-      radv_destroy_cmd_stream(device, cmd_buffer->gang.cs);
+      assert(!cmd_buffer->gang.saved_cs);
+      radv_reset_cmd_stream(device, cmd_buffer->gang.cs);
+      cmd_buffer->gang.saved_cs = cmd_buffer->gang.cs;
       cmd_buffer->gang.cs = NULL;
    }
 
@@ -2344,6 +2348,12 @@ radv_gang_init(struct radv_cmd_buffer *cmd_buffer)
 
    if (cmd_buffer->gang.cs)
       return true;
+
+   if (cmd_buffer->gang.saved_cs) {
+      cmd_buffer->gang.cs = cmd_buffer->gang.saved_cs;
+      cmd_buffer->gang.saved_cs = NULL;
+      return true;
+   }
 
    result = radv_create_cmd_stream(device, AMD_IP_COMPUTE, cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY,
                                    &cmd_buffer->gang.cs);
