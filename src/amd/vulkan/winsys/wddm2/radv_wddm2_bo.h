@@ -228,10 +228,13 @@ bool radv_wddm2_primary_is_active(struct radv_wddm2_winsys *ws, uint32_t handle,
  *
  * COHERENCE CONTRACT: non-GL2_BYPASS ReBAR BOs, arena->bo, pool->bo, and set->bo remain in
  * MTYPE_NC VRAM strictly because bc250_prepare_submit() only sets BC250_S_NO_MEM_SYNC when the
- * submission runs an IP-matching initial_preamble_cs (which emits AC_BARRIER_INV_L2 before
- * shaders/TC/SQC execute), and VK_ACCESS_HOST_READ_BIT emits AC_BARRIER_WB_L2. Non-DEVICE_LOCAL
- * HOST_VISIBLE Vulkan memory types already request RADEON_DOMAIN_GTT directly. Any future
- * preamble-elision work must either invalidate GL2 or move those BOs before eliding preambles.
+ * submission runs an IP-matching initial_preamble_cs (which emits AC_BARRIER_INV_L2 - plus
+ * AC_BARRIER_PFP_SYNC_ME on GFX11 GENERAL queues so CP PFP waits for GL2_INV before indirect-draw
+ * or predication reads - before shaders/TC/SQC execute). GPU-to-CPU readback coherence is backed
+ * by radv_barrier_tracked() (VK_PIPELINE_STAGE_2_HOST_BIT forcing AC_BARRIER_INV_L2 -> GL2_WB |
+ * GL2_INV on GFX11) plus KMD's end-of-submit gfx_v11_0_ring_emit_fence (RELEASE_MEM GCR_GL2_WB).
+ * Non-DEVICE_LOCAL HOST_VISIBLE Vulkan memory types already request RADEON_DOMAIN_GTT directly.
+ * Any future preamble-elision work must either invalidate GL2 or move those BOs first.
  *
  * BC-250 (GFX10), non-bc250 adapters, and ws->bc250_no_mem_sync == false (RADV_BC250_NO_MEM_SYNC=0
  * in lab builds) are untouched for exact 1:1 Wave 2 vs Wave 3 A/B comparison. */

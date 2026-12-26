@@ -1294,6 +1294,14 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
          enum ac_barrier_flags flush_bits = AC_BARRIER_INV_ICACHE | AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM |
                                             AC_BARRIER_INV_L2 | AC_BARRIER_PIPELINESTAT_START;
 
+         if (queue->qf == RADV_QUEUE_GENERAL && gfx_level >= GFX11) {
+            /* Fold PFP_SYNC_ME into the existing PKT3_ACQUIRE_MEM (S_581A_ENGINE_SEL(PFP),
+             * zero extra packets) so CP PFP waits for GL2_INV before reading CPU-updated
+             * DEVICE_LOCAL | HOST_VISIBLE (MTYPE_NC VRAM) indirect-draw / predication buffers
+             * when KMD elides per-submit MEM_SYNC. */
+            flush_bits |= AC_BARRIER_PFP_SYNC_ME;
+         }
+
          if (i == 0 || task_rings_bo) {
             /* The full flush preamble should also wait for previous shader work to finish. */
             flush_bits |= AC_BARRIER_SYNC_CS;
