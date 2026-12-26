@@ -3226,6 +3226,83 @@ test_lab_omitted_primary_once_per_site(void)
 }
 #endif
 
+/* B9: Non-borrowed BO marked via buffer_mark_primary (WSI Stage 1B imported DXGI backbuffer):
+ * - idempotent mark increments host_primary_count once and registers active primary,
+ * - CopyImage from OPTIMAL normal image -> LINEAR marked primary on GENERAL queue emits the
+ *   marked handle in D3DKMT_SUBMITCOMMAND::WrittenPrimaries[],
+ * - buffer_destroy unregisters active primary and decrements host_primary_count back to baseline.
+ */
+static void
+test_B9_buffer_mark_primary_lifecycle(struct test_env *e)
+{
+   VkDevice dev = radv_device_to_handle(e->device);
+   const uint32_t base_count = p_atomic_read(&e->ws->host_primary_count);
+   struct radeon_winsys_bo *bo = NULL;
+
+   CHECK(e->ws->base.buffer_mark_primary != NULL);
+   CHECK(e->ws->base.buffer_create(&e->ws->base, 256 * 1024, 65536, RADEON_DOMAIN_VRAM,
+                                   RADEON_FLAG_NO_CPU_ACCESS, 0, 0, NULL, &bo) == VK_SUCCESS);
+   CHECK(bo != NULL && bo->handle != 0 && !bo->is_primary);
+   if (!bo)
+      return;
+
+   const uint32_t handle = bo->handle;
+   CHECK(e->ws->base.buffer_mark_primary(&e->ws->base, bo) == VK_SUCCESS);
+   CHECK(bo->is_primary && bo->primary_id != 0);
+   CHECK(p_atomic_read(&e->ws->host_primary_count) == base_count + 1u);
+   CHECK(radv_wddm2_primary_is_active(e->ws, handle, bo->primary_id));
+
+   /* Idempotent repeat mark must not double-count. */
+   const uint64_t saved_id = bo->primary_id;
+   CHECK(e->ws->base.buffer_mark_primary(&e->ws->base, bo) == VK_SUCCESS);
+   CHECK(bo->primary_id == saved_id);
+   CHECK(p_atomic_read(&e->ws->host_primary_count) == base_count + 1u);
+
+   struct radv_device_memory mem = {0};
+   vk_object_base_init(&e->device->vk, &mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   mem.bo = bo;
+   mem.alloc_size = bo->size;
+
+   const VkImageUsageFlags dst_usage =
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   VkImage dst_img = make_bound_image(e, &mem, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_TILING_LINEAR,
+                                      VK_SAMPLE_COUNT_1_BIT, dst_usage, 64, 64);
+   CHECK(dst_img != VK_NULL_HANDLE);
+
+   const VkImageCopy2 region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .extent = {64, 64, 1},
+   };
+   const VkCopyImageInfo2 copy_info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+      .srcImage = e->img_normal,
+      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .dstImage = dst_img,
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &region,
+   };
+
+   VkCommandBuffer cmd = alloc_and_begin_cmd(e, &e->pool_gfx, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+   radv_CmdCopyImage2(cmd, &copy_info);
+
+   uint32_t n = 0, p[D3DDDI_MAX_WRITTEN_PRIMARIES] = {0};
+   submit_and_free_cmd(e, &e->pool_gfx, cmd, &n, p);
+   CHECKF(n == 1 && p[0] == handle,
+          "B9 CopyImage to marked non-borrowed primary expected [%#x], got n=%u [0]=%#x",
+          handle, n, p[0]);
+
+   radv_DestroyImage(dev, dst_img, NULL);
+   vk_object_base_finish(&mem.vk.base);
+   e->ws->base.buffer_destroy(&e->ws->base, bo);
+   CHECK(!radv_wddm2_primary_is_active(e->ws, handle, saved_id));
+   CHECKF(p_atomic_read(&e->ws->host_primary_count) == base_count,
+          "B9 host_primary_count expected %u after destroy, got %u",
+          base_count, p_atomic_read(&e->ws->host_primary_count));
+}
+
 int
 main(void)
 {
@@ -3252,6 +3329,7 @@ main(void)
    test_B6e_destroyed_and_recycled_primary_no_uaf(&e);
    test_B6f_large_storage_primaries_snapshot(&e);
    test_B7_pipeline_barrier2(&e);
+   test_B9_buffer_mark_primary_lifecycle(&e);
 
    test_env_finish(&e);
 

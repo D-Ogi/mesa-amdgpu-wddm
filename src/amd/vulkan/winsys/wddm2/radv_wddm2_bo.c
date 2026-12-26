@@ -1355,16 +1355,30 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
       result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
       goto error_alloc;
    }
-   size_t pdata_size = (size_t)query_info.TotalPrivateDriverDataSize +
-                       query_info.ResourcePrivateDriverDataSize + query_info.PrivateRuntimeDataSize;
+   /* Align each sub-buffer to 8 bytes so runtime and resource private payloads (e.g. DXGI
+    * backbuffer PrivateRuntimeDataSize=280, ResourcePrivateDriverDataSize=12, LB7A=32) are
+    * always naturally aligned without buffer-size assumptions. */
+   const size_t total_priv_aligned = (size_t)align64(query_info.TotalPrivateDriverDataSize, 8);
+   const size_t res_priv_aligned = (size_t)align64(query_info.ResourcePrivateDriverDataSize, 8);
+   const size_t runtime_aligned = (size_t)align64(query_info.PrivateRuntimeDataSize, 8);
+   if (total_priv_aligned > SIZE_MAX - res_priv_aligned ||
+       total_priv_aligned + res_priv_aligned > SIZE_MAX - runtime_aligned) {
+      result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      goto error_alloc;
+   }
+   size_t pdata_size = total_priv_aligned + res_priv_aligned + runtime_aligned;
    void *pdata = calloc(1, MAX2(pdata_size, 1));
    D3DDDI_OPENALLOCATIONINFO2 alloc_info[1] = {0};
    if (!pdata) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto error_alloc;
    }
-   void *res_pdata = (uint8_t *)pdata + query_info.TotalPrivateDriverDataSize;
-   void *runtime_data = (uint8_t *)res_pdata + query_info.ResourcePrivateDriverDataSize;
+   void *res_pdata = query_info.ResourcePrivateDriverDataSize
+                        ? (uint8_t *)pdata + total_priv_aligned
+                        : NULL;
+   void *runtime_data = query_info.PrivateRuntimeDataSize
+                           ? (uint8_t *)pdata + total_priv_aligned + res_priv_aligned
+                           : NULL;
 
    D3DKMT_OPENRESOURCEFROMNTHANDLE open_resource = {
       .hDevice = ws->device_h,
@@ -1372,7 +1386,7 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
       .NumAllocations = query_info.NumAllocations,
       .pOpenAllocationInfo2 = alloc_info,
       .TotalPrivateDriverDataBufferSize = query_info.TotalPrivateDriverDataSize,
-      .pTotalPrivateDriverDataBuffer = pdata,
+      .pTotalPrivateDriverDataBuffer = query_info.TotalPrivateDriverDataSize ? pdata : NULL,
       .ResourcePrivateDriverDataSize = query_info.ResourcePrivateDriverDataSize,
       .pResourcePrivateDriverData = res_pdata,
       .PrivateRuntimeDataSize = query_info.PrivateRuntimeDataSize,
@@ -1910,6 +1924,12 @@ radv_wddm2_bo_destroy_now_status(struct radv_wddm2_winsys *ws, struct radv_wddm2
       if (NT_SUCCESS(status) && destroy.Flags.AssumeNotInUse)
          p_atomic_inc(&ws->deferred.assume_used);
       if (NT_SUCCESS(status)) {
+         if (bo->host_primary) {
+            radv_wddm2_active_primary_remove(ws, bo->base.handle, bo->base.primary_id);
+            p_atomic_dec(&ws->host_primary_count);
+            bo->host_primary = false;
+            bo->base.is_primary = false;
+         }
          radv_wddm2_bo_account(ws, bo, false);
       } else {
          /* R7: the allocation is still this driver's. It keeps its byte charge and goes on the kept
@@ -4052,6 +4072,26 @@ radv_wddm2_dump_bo_ranges(struct radeon_winsys *_ws, FILE *file)
 }
 
 static VkResult
+radv_wddm2_bo_mark_primary(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+{
+   struct radv_wddm2_winsys *ws = radv_wddm2_winsys(_ws);
+   struct radv_wddm2_bo *bo = radv_wddm2_bo(_bo);
+
+   if (!bo || bo->base.is_virtual || !bo->base.handle)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   if (bo->host_primary)
+      return VK_SUCCESS;
+   uint64_t primary_id = 0;
+   if (!radv_wddm2_active_primary_add(ws, bo->base.handle, &primary_id))
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   bo->host_primary = true;
+   bo->base.is_primary = true;
+   bo->base.primary_id = primary_id;
+   p_atomic_inc(&ws->host_primary_count);
+   return VK_SUCCESS;
+}
+
+static VkResult
 radv_wddm2_bo_from_hosted(struct radeon_winsys *rws, void *identity, uint32_t allocation, uint32_t flags,
                          uint64_t va, uint64_t size, struct radeon_winsys_bo **out)
 {
@@ -4376,6 +4416,7 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
    ws->base.buffer_get_handle = radv_wddm2_bo_get_handle;
    ws->base.buffer_get_kmt_allocation = radv_wddm2_bo_get_kmt_allocation;
    ws->base.buffer_from_handle = radv_wddm2_bo_from_handle;
+   ws->base.buffer_mark_primary = radv_wddm2_bo_mark_primary;
    ws->base.buffer_get_flags_from_handle = radv_wddm2_bo_get_flags_from_handle;
    ws->base.buffer_set_metadata = radv_wddm2_bo_set_metadata;
    ws->base.buffer_get_metadata = radv_wddm2_bo_get_metadata;

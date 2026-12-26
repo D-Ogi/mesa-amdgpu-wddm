@@ -464,6 +464,11 @@ struct radeon_winsys {
    VkResult (*buffer_from_handle)(struct radeon_winsys *ws, void *handle, unsigned priority,
                                   struct radeon_winsys_bo **out_bo, uint64_t *alloc_size);
 
+   /* Optional (WDDM2): mark an imported scan-out/primary BO (such as a DXGI swapchain
+    * backbuffer opened via NT handle) so writes to it populate
+    * D3DKMT_SUBMITCOMMAND::WrittenPrimaries[]. */
+   VkResult (*buffer_mark_primary)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo);
+
    bool (*buffer_get_fd)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, int *fd);
 
    bool (*buffer_get_flags_from_fd)(struct radeon_winsys *ws, int fd, enum radeon_bo_domain *domains,
