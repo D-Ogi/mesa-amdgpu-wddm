@@ -7564,49 +7564,89 @@ radv_must_flush_constants(const struct radv_cmd_buffer *cmd_buffer, VkShaderStag
    return 0;
 }
 
-static void
+static ATTRIBUTE_NOINLINE void
+radv_capture_push_constants_per_stage(const struct radv_shader *shader, const uint32_t *values,
+                                      uint64_t push_constants_va, uint64_t dgc_application_va)
+{
+   const struct radv_shader_push_const_regs *pc = &shader->push_const_regs;
+
+   flockfile(stderr);
+   fprintf(stderr, "BC250PTR stage=%u shader=%llx pc=%llx inline_source=%llx mask=%llx pc_reg=%u inline_reg=%u compat=%u words=",
+           shader->info.stage, (unsigned long long)radv_shader_get_va(shader),
+           (unsigned long long)push_constants_va, (unsigned long long)dgc_application_va,
+           (unsigned long long)shader->info.inline_push_constant_mask, pc->ptr_reg, pc->inline_reg,
+           shader->info.bc250_compat_constants);
+   for (unsigned i = 0; i < MAX_PUSH_CONSTANTS_SIZE / 4; i++)
+      fprintf(stderr, "%08x", values[i]);
+   fprintf(stderr, "\n");
+   funlockfile(stderr);
+}
+
+static ATTRIBUTE_NOINLINE void
+radv_emit_push_constants_per_stage_dgc(const struct radv_device *device, struct radv_cmd_stream *cs,
+                                       const struct radv_shader *shader, uint64_t push_constants_va,
+                                       uint64_t dgc_application_va)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radv_shader_push_const_regs *pc = &shader->push_const_regs;
+   const uint32_t inline_count = pc->inline_count;
+
+   radeon_check_space(device->ws, cs->b, 2 + 5 * inline_count + 3);
+   radeon_begin(cs);
+
+   /* bc250 mesh DGC route: the CP loads each inline dword from the application's DGC block. */
+   for (uint32_t i = 0; i < inline_count; i++) {
+      const uint64_t va = dgc_application_va + pc->inline_dwords[i] * 4;
+      radeon_emit(PKT3(PKT3_LOAD_SH_REG_INDEX, 3, 0));
+      radeon_emit(va);
+      radeon_emit(va >> 32);
+      radeon_emit((pc->inline_reg + i * 4 - SI_SH_REG_OFFSET) >> 2);
+      radeon_emit(1);
+   }
+
+   if (pc->ptr_reg) {
+      if (pdev->info.gfx_level >= GFX12) {
+         gfx12_push_32bit_pointer(pc->ptr_reg, push_constants_va, &pdev->info);
+      } else {
+         radeon_emit_32bit_pointer(pc->ptr_reg, push_constants_va, &pdev->info);
+      }
+   }
+
+   radeon_end();
+}
+
+ALWAYS_INLINE static void
 radv_emit_push_constants_per_stage(const struct radv_device *device, struct radv_cmd_stream *cs,
                                    const struct radv_shader *shader, uint32_t *values, uint64_t push_constants_va,
-                                   uint64_t dgc_application_va)
+                                   uint64_t dgc_application_va, bool check_space)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    /* bc250: the registers and dwords come from the shader's precomputed block (radv_shader_push_const_regs). */
    const struct radv_shader_push_const_regs *pc = &shader->push_const_regs;
    const uint32_t inline_count = pc->inline_count;
 
-   if (debug_get_option_bc250_capture_pointers()) {
-      flockfile(stderr);
-      fprintf(stderr, "BC250PTR stage=%u shader=%llx pc=%llx inline_source=%llx mask=%llx pc_reg=%u inline_reg=%u compat=%u words=",
-              shader->info.stage, (unsigned long long)radv_shader_get_va(shader),
-              (unsigned long long)push_constants_va, (unsigned long long)dgc_application_va,
-              (unsigned long long)shader->info.inline_push_constant_mask, pc->ptr_reg, pc->inline_reg,
-              shader->info.bc250_compat_constants);
-      for (unsigned i = 0; i < MAX_PUSH_CONSTANTS_SIZE / 4; i++)
-         fprintf(stderr, "%08x", values[i]);
-      fprintf(stderr, "\n");
-      funlockfile(stderr);
-   }
+   if (unlikely(debug_get_option_bc250_capture_pointers()))
+      radv_capture_push_constants_per_stage(shader, values, push_constants_va, dgc_application_va);
 
    if (!inline_count && !pc->ptr_reg)
       return;
 
-   /* bc250 mesh DGC route: the CP loads each inline dword from the application's DGC block. */
-   const bool load_inline = inline_count && dgc_application_va;
+   if (unlikely(inline_count && dgc_application_va)) {
+      radv_emit_push_constants_per_stage_dgc(device, cs, shader, push_constants_va, dgc_application_va);
+      return;
+   }
 
-   radeon_check_space(device->ws, cs->b, 2 + (load_inline ? 5 : 1) * inline_count + 3);
+   const unsigned needed = (inline_count ? 2 + inline_count : 0) + (pc->ptr_reg ? 3 : 0);
+   if (check_space) {
+      radeon_check_space(device->ws, cs->b, needed);
+   } else {
+      assert(cs->b->max_dw - cs->b->cdw >= needed);
+      assert(cs->b->cdw + needed <= cs->b->reserved_dw);
+   }
    radeon_begin(cs);
 
    /* Emit inlined push constants. */
-   if (load_inline) {
-      for (uint32_t i = 0; i < inline_count; i++) {
-         const uint64_t va = dgc_application_va + pc->inline_dwords[i] * 4;
-         radeon_emit(PKT3(PKT3_LOAD_SH_REG_INDEX, 3, 0));
-         radeon_emit(va);
-         radeon_emit(va >> 32);
-         radeon_emit((pc->inline_reg + i * 4 - SI_SH_REG_OFFSET) >> 2);
-         radeon_emit(1);
-      }
-   } else if (inline_count) {
+   if (inline_count) {
       if (pdev->info.gfx_level >= GFX12) {
          for (uint32_t i = 0; i < inline_count; i++)
             gfx12_push_sh_reg(pc->inline_reg + i * 4, values[pc->inline_dwords[i]]);
@@ -7688,7 +7728,7 @@ radv_upload_push_constants(struct radv_cmd_buffer *cmd_buffer, const struct radv
                            uint64_t *va)
 {
    void *ptr;
-   unsigned size = cmd_buffer->bc250_dgc_task_uploads ? MAX2(pc_state->size, 72) : pc_state->size;
+   unsigned size = unlikely(cmd_buffer->bc250_dgc_task_uploads) ? MAX2(pc_state->size, 72) : pc_state->size;
 
    if (!radv_cmd_buffer_upload_alloc(cmd_buffer, size, 4, va, &ptr))
       return;
@@ -7696,7 +7736,7 @@ radv_upload_push_constants(struct radv_cmd_buffer *cmd_buffer, const struct radv
    memcpy(ptr, cmd_buffer->push_constants, size);
 
    /* A DGC capture keeps the offset of each Task constant upload in its preprocess range. */
-   if (cmd_buffer->bc250_dgc_task_uploads) {
+   if (unlikely(cmd_buffer->bc250_dgc_task_uploads)) {
       if (cmd_buffer->bc250_dgc_task_uploads->count == 2050)
          cmd_buffer->bc250_dgc_task_uploads->overflow = true;
       else
@@ -7705,8 +7745,9 @@ radv_upload_push_constants(struct radv_cmd_buffer *cmd_buffer, const struct radv
    }
 }
 
-static void
-radv_flush_constants(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags stages, VkPipelineBindPoint bind_point)
+static ATTRIBUTE_NOINLINE void
+radv_flush_constants_slow(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags stages, VkPipelineBindPoint bind_point,
+                          bool check_space)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *cs = radv_get_pm4_cs(cmd_buffer);
@@ -7733,19 +7774,21 @@ radv_flush_constants(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags stag
     * Its inline SGPRs and pointer upload must therefore use the private block,
     * even when an application DGC block also exists. The shader flag survives
     * NIR cloning and binary serialization; pipeline shape cannot identify ABI. */
-   bool compat_constants = false;
-   if (internal_stages & VK_SHADER_STAGE_COMPUTE_BIT) {
-      const struct radv_shader *shader = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE
-         ? cmd_buffer->state.shaders[MESA_SHADER_COMPUTE] : cmd_buffer->state.rt_prolog;
-      compat_constants = shader && shader->info.bc250_compat_constants;
-   } else {
-      radv_foreach_stage(stage, internal_stages & ~VK_SHADER_STAGE_TASK_BIT_EXT) {
-         const struct radv_shader *shader = radv_get_shader(cmd_buffer->state.shaders, stage);
-         compat_constants |= shader && shader->info.bc250_compat_constants;
+   if (unlikely(dgc_va)) {
+      bool compat_constants = false;
+      if (internal_stages & VK_SHADER_STAGE_COMPUTE_BIT) {
+         const struct radv_shader *shader = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE
+            ? cmd_buffer->state.shaders[MESA_SHADER_COMPUTE] : cmd_buffer->state.rt_prolog;
+         compat_constants = shader && shader->info.bc250_compat_constants;
+      } else {
+         radv_foreach_stage(stage, internal_stages & ~VK_SHADER_STAGE_TASK_BIT_EXT) {
+            const struct radv_shader *shader = radv_get_shader(cmd_buffer->state.shaders, stage);
+            compat_constants |= shader && shader->info.bc250_compat_constants;
+         }
       }
+      if (compat_constants)
+         dgc_va = 0;
    }
-   if (compat_constants)
-      dgc_va = 0;
 
    if (cmd_buffer->bc250_dgc_task_uploads) {
       /* A count stream reuses the ordinary Task constants. Load inlined
@@ -7762,7 +7805,8 @@ radv_flush_constants(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags stag
                                                     ? cmd_buffer->state.shaders[MESA_SHADER_COMPUTE]
                                                     : cmd_buffer->state.rt_prolog;
 
-      radv_emit_push_constants_per_stage(device, cs, compute_shader, (uint32_t *)cmd_buffer->push_constants, va, dgc_va);
+      radv_emit_push_constants_per_stage(device, cs, compute_shader, (uint32_t *)cmd_buffer->push_constants, va, dgc_va,
+                                         check_space);
       if (radv_draw_stats_on(cmd_buffer))
          radv_draw_stats_push_consts(cmd_buffer, MESA_SHADER_COMPUTE, compute_shader,
                                      (uint32_t *)cmd_buffer->push_constants, va);
@@ -7774,11 +7818,11 @@ radv_flush_constants(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags stag
 
          /* Avoid redundantly emitting the same values for merged stages. */
          if (shader && shader != prev_shader) {
-            const uint64_t fragment_va = stage == MESA_SHADER_FRAGMENT &&
+            const uint64_t fragment_va = stage == MESA_SHADER_FRAGMENT && cmd_buffer->bc250_dgc_application_va &&
                !shader->info.bc250_compat_constants && !cmd_buffer->state.meta.inside_meta_op
                ? cmd_buffer->bc250_dgc_application_va : 0;
             radv_emit_push_constants_per_stage(device, cs, shader, (uint32_t *)cmd_buffer->push_constants,
-               fragment_va ? fragment_va : va, fragment_va ? fragment_va : dgc_va);
+               fragment_va ? fragment_va : va, fragment_va ? fragment_va : dgc_va, check_space);
             if (radv_draw_stats_on(cmd_buffer))
                radv_draw_stats_push_consts(cmd_buffer, stage, shader, (uint32_t *)cmd_buffer->push_constants,
                                            fragment_va ? fragment_va : va);
@@ -7789,10 +7833,71 @@ radv_flush_constants(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags stag
 
       if (internal_stages & VK_SHADER_STAGE_TASK_BIT_EXT) {
          radv_emit_push_constants_per_stage(device, cmd_buffer->gang.cs, cmd_buffer->state.shaders[MESA_SHADER_TASK],
-                                            (uint32_t *)cmd_buffer->push_constants, va, dgc_va);
+                                            (uint32_t *)cmd_buffer->push_constants, va, dgc_va, check_space);
          if (radv_draw_stats_on(cmd_buffer))
             radv_draw_stats_push_consts(cmd_buffer, MESA_SHADER_TASK, cmd_buffer->state.shaders[MESA_SHADER_TASK],
                                         (uint32_t *)cmd_buffer->push_constants, va);
+      }
+   }
+
+   cmd_buffer->push_constant_stages &= ~stages;
+}
+
+ALWAYS_INLINE static void
+radv_flush_constants(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags stages, VkPipelineBindPoint bind_point,
+                     bool check_space)
+{
+   if (unlikely(cmd_buffer->bc250_dgc_application_va || cmd_buffer->bc250_dgc_task_uploads ||
+                radv_draw_stats_on(cmd_buffer))) {
+      radv_flush_constants_slow(cmd_buffer, stages, bind_point, check_space);
+      return;
+   }
+
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   struct radv_cmd_stream *cs = radv_get_pm4_cs(cmd_buffer);
+   const struct radv_push_constant_state *push_constants = radv_get_push_constants_state(cmd_buffer, bind_point);
+   uint64_t va = 0;
+   uint32_t internal_stages = stages;
+
+   switch (bind_point) {
+   case VK_PIPELINE_BIND_POINT_GRAPHICS:
+      break;
+   case VK_PIPELINE_BIND_POINT_COMPUTE:
+      break;
+   case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
+      internal_stages = VK_SHADER_STAGE_COMPUTE_BIT;
+      break;
+   default:
+      UNREACHABLE("Unhandled bind point");
+   }
+
+   if (push_constants->need_upload)
+      radv_upload_push_constants(cmd_buffer, push_constants, &va);
+
+   if (internal_stages & VK_SHADER_STAGE_COMPUTE_BIT) {
+      const struct radv_shader *compute_shader = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE
+                                                    ? cmd_buffer->state.shaders[MESA_SHADER_COMPUTE]
+                                                    : cmd_buffer->state.rt_prolog;
+
+      radv_emit_push_constants_per_stage(device, cs, compute_shader, (uint32_t *)cmd_buffer->push_constants, va, 0,
+                                         check_space);
+   } else {
+      struct radv_shader *prev_shader = NULL;
+
+      radv_foreach_stage (stage, internal_stages & ~VK_SHADER_STAGE_TASK_BIT_EXT) {
+         struct radv_shader *shader = radv_get_shader(cmd_buffer->state.shaders, stage);
+
+         /* Avoid redundantly emitting the same values for merged stages. */
+         if (shader && shader != prev_shader) {
+            radv_emit_push_constants_per_stage(device, cs, shader, (uint32_t *)cmd_buffer->push_constants, va, 0,
+                                               check_space);
+            prev_shader = shader;
+         }
+      }
+
+      if (internal_stages & VK_SHADER_STAGE_TASK_BIT_EXT) {
+         radv_emit_push_constants_per_stage(device, cmd_buffer->gang.cs, cmd_buffer->state.shaders[MESA_SHADER_TASK],
+                                            (uint32_t *)cmd_buffer->push_constants, va, 0, check_space);
       }
    }
 
@@ -8326,7 +8431,7 @@ radv_upload_graphics_shader_descriptors(struct radv_cmd_buffer *cmd_buffer)
    const VkShaderStageFlags pc_stages =
       radv_must_flush_constants(cmd_buffer, VK_SHADER_STAGE_ALL_GRAPHICS, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (pc_stages)
-      radv_flush_constants(cmd_buffer, pc_stages, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      radv_flush_constants(cmd_buffer, pc_stages, VK_PIPELINE_BIND_POINT_GRAPHICS, false);
 }
 
 struct radv_prim_vertex_count {
@@ -10202,14 +10307,6 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
    cmd_buffer->state.xfer_cb_inv = true;
    cmd_buffer->state.xfer_db_inv = true;
 
-   if (cmd_buffer->qf == RADV_QUEUE_COMPUTE || device->vk.enabled_features.taskShader) {
-      uint32_t pred_value = 0;
-      if (!radv_cmd_buffer_upload_data(cmd_buffer, 4, 4, &pred_value, &cmd_buffer->state.cond_render.mec_inv_pred_va)) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
-      }
-   }
-
    /* Allocate the EOP fence buffer for barriers. GFX11 gfx queues don't need it because they use
     * PWS instead (which uses on-chip counters instead of memory).
     */
@@ -10928,7 +11025,8 @@ radv_end_command_buffer(struct radv_cmd_buffer *cmd_buffer)
       /* Make sure CP DMA is idle at the end of IBs because the kernel
        * doesn't wait for it.
        */
-      cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
+      if (cmd_buffer->state.dma_is_busy)
+         cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
 
       /* Execute cache flushes at the end of command buffers. */
       radv_emit_cache_flush(cmd_buffer, false);
@@ -11356,7 +11454,12 @@ radv_bind_gs_copy_shader(struct radv_cmd_buffer *cmd_buffer, struct radv_shader 
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
+   STATIC_ASSERT(MESA_VULKAN_SHADER_STAGES < 32);
    cmd_buffer->state.gs_copy_shader = gs_copy_shader;
+   if (unlikely(gs_copy_shader && gs_copy_shader->info.bc250_pgp_view_data))
+      cmd_buffer->state.bc250_pgp_view_stages |= 1u << MESA_VULKAN_SHADER_STAGES;
+   else
+      cmd_buffer->state.bc250_pgp_view_stages &= ~(1u << MESA_VULKAN_SHADER_STAGES);
 
    if (gs_copy_shader) {
       cmd_buffer->queue_state.shader_upload_seq =
@@ -11543,6 +11646,7 @@ radv_bind_shader(struct radv_cmd_buffer *cmd_buffer, struct radv_shader *shader,
    if (!shader) {
       cmd_buffer->state.shaders[stage] = NULL;
       cmd_buffer->state.active_stages &= ~mesa_to_vk_shader_stage(stage);
+      cmd_buffer->state.bc250_pgp_view_stages &= ~(1u << stage);
 
       /* Reset some dynamic states when a shader stage is unbound. */
       switch (stage) {
@@ -11615,6 +11719,10 @@ radv_bind_shader(struct radv_cmd_buffer *cmd_buffer, struct radv_shader *shader,
 
    cmd_buffer->state.shaders[stage] = shader;
    cmd_buffer->state.active_stages |= mesa_to_vk_shader_stage(stage);
+   if (unlikely(shader->info.bc250_pgp_view_data))
+      cmd_buffer->state.bc250_pgp_view_stages |= 1u << stage;
+   else
+      cmd_buffer->state.bc250_pgp_view_stages &= ~(1u << stage);
 
    if (mesa_to_vk_shader_stage(stage) & RADV_GRAPHICS_STAGE_BITS) {
       cmd_buffer->queue_state.scratch_size_per_wave_needed =
@@ -12719,7 +12827,8 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
             primary->state.flush_bits |= AC_BARRIER_SYNC_BOTTOM_OF_PIPE;
       }
       /* Make sure CP DMA is idle on primary prior to executing secondary. */
-      primary->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
+      if (primary->state.dma_is_busy)
+         primary->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
 
       /* Make sure to wait for pending query flushes on primary prior to executing secondary. */
       primary->state.flush_bits |= primary->state.pending_query_flush_bits;
@@ -14062,6 +14171,7 @@ radv_cs_begin_compute_predication(const struct radv_device *device, struct radv_
    uint64_t va = state->cond_render.user_va;
 
    if (!state->cond_render.type) {
+      assert(inv_va);
       /* Invert the condition the first time it is needed. */
       if (!state->cond_render.mec_inv_pred_emitted) {
          state->cond_render.mec_inv_pred_emitted = true;
@@ -17217,13 +17327,13 @@ radv_emit_graphics_states(struct radv_cmd_buffer *cmd_buffer, const struct radv_
    if (dynamic_states || (cmd_buffer->state.dirty & dirty_mask) || pdev->info.has_gfx9_scissor_bug) {
       radv_emit_all_graphics_states(cmd_buffer, indexed_draw, draw_vertex_count, instanced_draw, indirect_draw,
                                     count_from_stream_output, dynamic_states);
-      radv_emit_pgp_graphics_views(cmd_buffer);
-      return;
+   } else {
+      radv_emit_draw_registers(cmd_buffer, indexed_draw, draw_vertex_count, instanced_draw, indirect_draw,
+                               count_from_stream_output);
    }
 
-   radv_emit_draw_registers(cmd_buffer, indexed_draw, draw_vertex_count, instanced_draw, indirect_draw,
-                            count_from_stream_output);
-   radv_emit_pgp_graphics_views(cmd_buffer);
+   if (unlikely(cmd_buffer->state.bc250_pgp_view_stages))
+      radv_emit_pgp_graphics_views(cmd_buffer);
 }
 
 static void
@@ -17616,7 +17726,7 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
 
    const VkShaderStageFlags pc_stages = radv_must_flush_constants(cmd_buffer, stages, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (pc_stages)
-      radv_flush_constants(cmd_buffer, pc_stages, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      radv_flush_constants(cmd_buffer, pc_stages, VK_PIPELINE_BIND_POINT_GRAPHICS, false);
 
    if (userdata) {
       if (task_shader) {
@@ -18882,7 +18992,7 @@ radv_upload_compute_shader_descriptors(struct radv_cmd_buffer *cmd_buffer, VkPip
       bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR ? RADV_RT_STAGE_BITS : VK_SHADER_STAGE_COMPUTE_BIT;
    const VkShaderStageFlags pc_stages = radv_must_flush_constants(cmd_buffer, stages, bind_point);
    if (pc_stages)
-      radv_flush_constants(cmd_buffer, pc_stages, bind_point);
+      radv_flush_constants(cmd_buffer, pc_stages, bind_point, true);
 }
 
 static void
@@ -20258,6 +20368,15 @@ radv_begin_conditional_rendering(struct radv_cmd_buffer *cmd_buffer, uint64_t va
    uint64_t emulated_va = 0;
 
    radv_emit_cache_flush(cmd_buffer, false);
+
+   if (!draw_visible && !cond_render->mec_inv_pred_va &&
+       (cmd_buffer->qf == RADV_QUEUE_COMPUTE || device->vk.enabled_features.taskShader)) {
+      const uint32_t pred_value = 0;
+      if (!radv_cmd_buffer_upload_data(cmd_buffer, 4, 4, &pred_value, &cond_render->mec_inv_pred_va)) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+   }
 
    if (cmd_buffer->qf == RADV_QUEUE_GENERAL) {
       if (pdev->info.has_32bit_predication) {
