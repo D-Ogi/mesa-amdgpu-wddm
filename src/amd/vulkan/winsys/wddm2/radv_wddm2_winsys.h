@@ -308,7 +308,9 @@ struct radv_wddm2_winsys {
       int32_t disabled;   /* atomic: set if host does not support BC250_HOST_RETAG_ALLOCATION */
       uint64_t max_age_ns;
       uint64_t trim_interval_ns;
-      uint64_t trim_next_ns; /* atomic deadline for periodic age-trim in deferred_drain */
+      uint64_t trim_next_ns;          /* atomic deadline for periodic age-trim in deferred_drain */
+      uint64_t trim_gate_tick_ms;     /* atomic coarse GetTickCount64() pre-gate deadline */
+      uint64_t trim_gate_for_next_ns; /* atomic trim_next_ns token guarded by trim_gate_tick_ms */
       uint64_t hits, misses, inserts, evictions, purges;
    } bo_cache;
 
@@ -319,6 +321,8 @@ struct radv_wddm2_winsys {
       simple_mtx_t lock;   /* the writer's: one summary at a time, and the snapshots below */
       uint64_t interval_ns;
       uint64_t next_ns;
+      uint64_t gate_tick_ms;     /* atomic coarse GetTickCount64() pre-gate deadline */
+      uint64_t gate_for_next_ns; /* atomic next_ns token guarded by gate_tick_ms */
       uint64_t start_ns;
       uint32_t lines;      /* summaries written */
       /* The counters of the last lines written, in the order radv_wddm2_bo.c collects them. */

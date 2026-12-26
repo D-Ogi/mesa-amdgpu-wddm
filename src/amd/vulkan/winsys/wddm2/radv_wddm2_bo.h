@@ -193,18 +193,18 @@ extern int32_t radv_wddm2_deferred_entry_fail;
 /* The periodic summary (radv_wddm2_bo.c). due is the deadline the caller read; final writes both lines
  * now, whatever changed (teardown). */
 void radv_wddm2_summary_write(struct radv_wddm2_winsys *ws, uint64_t now, uint64_t due, bool final);
+void radv_wddm2_summary_tick_due(struct radv_wddm2_winsys *ws, uint64_t due);
 
-/* At every submission: one clock read (QueryPerformanceCounter, no kernel call), and the lines only
- * once the period has passed. */
+/* At every submission: check whether the periodic summary is enabled, and use a coarse GetTickCount64()
+ * pre-gate (radv_wddm2_bo.c) to skip QueryPerformanceCounter until the period approaches or a test
+ * mutates summary.next_ns directly. */
 static inline void
 radv_wddm2_summary_tick(struct radv_wddm2_winsys *ws)
 {
    const uint64_t due = p_atomic_read(&ws->summary.next_ns);
    if (!due)
       return;
-   const uint64_t now = os_time_get_nano();
-   if (unlikely(now >= due))
-      radv_wddm2_summary_write(ws, now, due, false);
+   radv_wddm2_summary_tick_due(ws, due);
 }
 
 /* Returns true iff a borrowed primary BO with exact (handle, primary_id) is still live. */

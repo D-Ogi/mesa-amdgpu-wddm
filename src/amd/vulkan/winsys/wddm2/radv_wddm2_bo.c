@@ -2593,6 +2593,113 @@ radv_wddm2_bo_cache_purge(struct radv_wddm2_winsys *ws, bool all)
    return radv_wddm2_bo_cache_purge_budgeted(ws, all, 0u, NULL);
 }
 
+/* Coarse GetTickCount64() pre-gate for periodic nanosecond deadlines (bo_cache age-trim and
+ * periodic summary). Avoids per-submit / per-destroy QueryPerformanceCounter calls while the
+ * deadline is well in the future, yet preserves exact QPC expiry (conservative 20 ms margin)
+ * and immediately bypasses the gate whenever a test mutates the underlying *_next_ns deadline.
+ *
+ * Require 64-bit atomic load/store support: active on all x64 builds and all clang/GCC builds
+ * (including x86-32 via USE_GCC_ATOMIC_BUILTINS); MSVC x86-32 falls back directly to QPC to
+ * avoid torn 64-bit loads/stores. */
+#if defined(_WIN32) && (defined(_WIN64) || defined(USE_GCC_ATOMIC_BUILTINS))
+#define RADV_WDDM2_HAS_COARSE_GATE 1
+#else
+#define RADV_WDDM2_HAS_COARSE_GATE 0
+#endif
+#define RADV_WDDM2_COARSE_GATE_MARGIN_MS 20ull
+
+static inline uint64_t
+radv_wddm2_coarse_tick_ms(void)
+{
+#if RADV_WDDM2_HAS_COARSE_GATE
+   return (uint64_t)GetTickCount64();
+#else
+   return 0;
+#endif
+}
+
+static inline uint64_t
+radv_wddm2_coarse_gate_deadline_ms(uint64_t base_tick_ms, uint64_t interval_ns)
+{
+#if RADV_WDDM2_HAS_COARSE_GATE
+   const uint64_t interval_ms = interval_ns / 1000000ull;
+   if (interval_ms <= RADV_WDDM2_COARSE_GATE_MARGIN_MS)
+      return 0;
+   return base_tick_ms + (interval_ms - RADV_WDDM2_COARSE_GATE_MARGIN_MS);
+#else
+   (void)base_tick_ms;
+   (void)interval_ns;
+   return 0;
+#endif
+}
+
+/* Caller must hold the owning mutex (ws->bo_cache.lock or ws->summary.lock) so concurrent writers
+ * never interleave gate updates. Re-checks *next_ns_ptr == expected_next under the lock so a stale
+ * writer never overwrites a newer deadline or a test mutation. base_tick_ms must be sampled at or
+ * before the QPC timestamp used to compute expected_next so gate_ms never overshoots expected_next. */
+static inline void
+radv_wddm2_coarse_gate_arm_locked(uint64_t *next_ns_ptr, uint64_t expected_next, uint64_t base_tick_ms,
+                                  uint64_t interval_ns, uint64_t *gate_for_next_ns, uint64_t *gate_tick_ms)
+{
+#if RADV_WDDM2_HAS_COARSE_GATE
+   if (p_atomic_read(next_ns_ptr) != expected_next)
+      return;
+   const uint64_t gate_ms = radv_wddm2_coarse_gate_deadline_ms(base_tick_ms, interval_ns);
+   if (!expected_next || !gate_ms) {
+      p_atomic_set(gate_for_next_ns, 0);
+      MemoryBarrier();
+      p_atomic_set(gate_tick_ms, 0);
+      return;
+   }
+   /* Disarm token before updating gate_tick_ms so a concurrent reader never pairs an old token
+    * with a new deadline (or vice versa). */
+   p_atomic_set(gate_for_next_ns, 0);
+   MemoryBarrier();
+   p_atomic_set(gate_tick_ms, gate_ms);
+   MemoryBarrier();
+   p_atomic_set(gate_for_next_ns, expected_next);
+#else
+   (void)next_ns_ptr;
+   (void)expected_next;
+   (void)base_tick_ms;
+   (void)interval_ns;
+   (void)gate_for_next_ns;
+   (void)gate_tick_ms;
+#endif
+}
+
+static inline bool
+radv_wddm2_coarse_gate_skip(uint64_t next, uint64_t *gate_for_next_ns, uint64_t *gate_tick_ms)
+{
+#if RADV_WDDM2_HAS_COARSE_GATE
+   if (!next)
+      return false;
+   /* Seqlock-style before/after token check prevents TOCTOU pairing of an old token with a
+    * concurrently updated gate_tick_ms. On x86/x64 TSO, load-load ordering is hardware-guaranteed
+    * and p_atomic_read() (acquire under GCC/clang atomics) prevents compiler reordering without
+    * paying two LOCK-prefixed full fences on every hot submit / BO destroy. */
+   if (p_atomic_read(gate_for_next_ns) != next)
+      return false;
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+   _ReadBarrier();
+   const uint64_t gate_ms = p_atomic_read(gate_tick_ms);
+   _ReadBarrier();
+#else
+   MemoryBarrier();
+   const uint64_t gate_ms = p_atomic_read(gate_tick_ms);
+   MemoryBarrier();
+#endif
+   if (p_atomic_read(gate_for_next_ns) != next)
+      return false;
+   return (uint64_t)GetTickCount64() < gate_ms;
+#else
+   (void)next;
+   (void)gate_for_next_ns;
+   (void)gate_tick_ms;
+   return false;
+#endif
+}
+
 static bool
 radv_wddm2_bo_cache_try_insert(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo)
 {
@@ -2645,7 +2752,9 @@ radv_wddm2_bo_cache_try_insert(struct radv_wddm2_winsys *ws, struct radv_wddm2_b
    struct list_head evict_list;
    list_inithead(&evict_list);
    simple_mtx_lock(&ws->bo_cache.lock);
-   /* Sample timestamp inside bo_cache.lock so per-bucket FIFO order is strictly monotonic. */
+   /* Sample coarse tick before QPC inside bo_cache.lock so per-bucket FIFO order is strictly
+    * monotonic and any armed coarse gate never overshoots now + interval. */
+   const uint64_t base_tick_ms = radv_wddm2_coarse_tick_ms();
    const uint64_t now = os_time_get_nano();
    for (uint8_t i = 0; i < waits; i++) {
       bo->cache_wait_trackers[i] = wait_trackers[i];
@@ -2659,7 +2768,11 @@ radv_wddm2_bo_cache_try_insert(struct radv_wddm2_winsys *ws, struct radv_wddm2_b
    if (!p_atomic_read(&ws->bo_cache.trim_next_ns)) {
       const uint64_t interval =
          ws->bo_cache.trim_interval_ns ? ws->bo_cache.trim_interval_ns : RADV_WDDM2_BO_CACHE_TRIM_INTERVAL_NS;
-      p_atomic_set(&ws->bo_cache.trim_next_ns, now + interval);
+      const uint64_t deadline = now + interval;
+      if (p_atomic_cmpxchg(&ws->bo_cache.trim_next_ns, 0ull, deadline) == 0ull) {
+         radv_wddm2_coarse_gate_arm_locked(&ws->bo_cache.trim_next_ns, deadline, base_tick_ms, interval,
+                                           &ws->bo_cache.trim_gate_for_next_ns, &ws->bo_cache.trim_gate_tick_ms);
+      }
    }
    list_addtail(&bo->pool_link, &ws->bo_cache.buckets[bucket]);
    p_atomic_set(&ws->bo_cache.count, ws->bo_cache.count + 1);
@@ -2931,6 +3044,9 @@ radv_wddm2_bo_cache_maybe_trim(struct radv_wddm2_winsys *ws, unsigned max_purges
    if (!p_atomic_read(&ws->bo_cache.count))
       return;
    const uint64_t next = p_atomic_read(&ws->bo_cache.trim_next_ns);
+   if (radv_wddm2_coarse_gate_skip(next, &ws->bo_cache.trim_gate_for_next_ns, &ws->bo_cache.trim_gate_tick_ms))
+      return;
+   const uint64_t base_tick_ms = radv_wddm2_coarse_tick_ms();
    const uint64_t now = os_time_get_nano();
    const uint64_t interval =
       ws->bo_cache.trim_interval_ns ? ws->bo_cache.trim_interval_ns : RADV_WDDM2_BO_CACHE_TRIM_INTERVAL_NS;
@@ -2939,9 +3055,22 @@ radv_wddm2_bo_cache_maybe_trim(struct radv_wddm2_winsys *ws, unsigned max_purges
       bool hit_limit = false;
       radv_wddm2_bo_cache_purge_budgeted(ws, false, max_purges, &hit_limit);
       /* When budgeted trimming stopped early with expired entries remaining, rewind only our own
-       * deadline token (avoiding 0 sentinel collision) so subsequent submits continue trimming. */
-      if (hit_limit)
-         p_atomic_cmpxchg(&ws->bo_cache.trim_next_ns, deadline, MAX2(now, 1ull));
+       * deadline token (avoiding 0 sentinel collision) and disarm the coarse gate only if our CAS
+       * succeeded, so subsequent submits continue trimming without clobbering a concurrent writer. */
+      if (hit_limit) {
+         const uint64_t rewound = MAX2(now, 1ull);
+         if (p_atomic_cmpxchg(&ws->bo_cache.trim_next_ns, deadline, rewound) == deadline) {
+            simple_mtx_lock(&ws->bo_cache.lock);
+            radv_wddm2_coarse_gate_arm_locked(&ws->bo_cache.trim_next_ns, rewound, 0, 0,
+                                              &ws->bo_cache.trim_gate_for_next_ns, &ws->bo_cache.trim_gate_tick_ms);
+            simple_mtx_unlock(&ws->bo_cache.lock);
+         }
+      } else {
+         simple_mtx_lock(&ws->bo_cache.lock);
+         radv_wddm2_coarse_gate_arm_locked(&ws->bo_cache.trim_next_ns, deadline, base_tick_ms, interval,
+                                           &ws->bo_cache.trim_gate_for_next_ns, &ws->bo_cache.trim_gate_tick_ms);
+         simple_mtx_unlock(&ws->bo_cache.lock);
+      }
    }
 }
 
@@ -3264,12 +3393,36 @@ radv_wddm2_coalesce_name(const struct radv_wddm2_winsys *ws)
    return ws->bc250_merge_signals ? (ws->bc250_drop_waits ? "on" : "signals") : (ws->bc250_drop_waits ? "waits" : "off");
 }
 
+static void radv_wddm2_summary_write_at(struct radv_wddm2_winsys *ws, uint64_t now, uint64_t base_tick_ms,
+                                        uint64_t due, bool final);
+
+void
+radv_wddm2_summary_tick_due(struct radv_wddm2_winsys *ws, uint64_t due)
+{
+   if (radv_wddm2_coarse_gate_skip(due, &ws->summary.gate_for_next_ns, &ws->summary.gate_tick_ms))
+      return;
+   const uint64_t base_tick_ms = radv_wddm2_coarse_tick_ms();
+   const uint64_t now = os_time_get_nano();
+   if (unlikely(now >= due))
+      radv_wddm2_summary_write_at(ws, now, base_tick_ms, due, false);
+}
+
 void
 radv_wddm2_summary_write(struct radv_wddm2_winsys *ws, uint64_t now, uint64_t due, bool final)
 {
+   radv_wddm2_summary_write_at(ws, now, final ? 0 : radv_wddm2_coarse_tick_ms(), due, final);
+}
+
+static void
+radv_wddm2_summary_write_at(struct radv_wddm2_winsys *ws, uint64_t now, uint64_t base_tick_ms, uint64_t due, bool final)
+{
+   uint64_t next_due = 0;
    /* One writer per period: every other submission that finds the deadline passed goes on. */
-   if (!final && p_atomic_cmpxchg(&ws->summary.next_ns, due, now + ws->summary.interval_ns) != due)
-      return;
+   if (!final) {
+      next_due = now + ws->summary.interval_ns;
+      if (p_atomic_cmpxchg(&ws->summary.next_ns, due, next_due) != due)
+         return;
+   }
 
    struct radv_wddm2_summary_deferred d;
    memset(&d, 0, sizeof(d));
@@ -3340,6 +3493,10 @@ radv_wddm2_summary_write(struct radv_wddm2_winsys *ws, uint64_t now, uint64_t du
    static const struct radv_wddm2_summary_deferred no_deferred;
    static const struct radv_wddm2_summary_submit no_submit;
    simple_mtx_lock(&ws->summary.lock);
+   if (!final) {
+      radv_wddm2_coarse_gate_arm_locked(&ws->summary.next_ns, next_due, base_tick_ms, ws->summary.interval_ns,
+                                        &ws->summary.gate_for_next_ns, &ws->summary.gate_tick_ms);
+   }
    /* Teardown writes what was ever counted; a period, what changed since its last line. */
    const bool write_d = memcmp(&d, final ? (const void *)&no_deferred : ws->summary.deferred_snapshot, sizeof(d)) != 0;
    const bool write_s = memcmp(&s, final ? (const void *)&no_submit : ws->summary.submit_snapshot, sizeof(s)) != 0;
@@ -4268,6 +4425,7 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
    }
    simple_mtx_init(&ws->summary.lock, mtx_plain);
    ws->summary.interval_ns = summary_s * 1000000000ull;
+   const uint64_t summary_base_tick_ms = radv_wddm2_coarse_tick_ms();
    ws->summary.start_ns = os_time_get_nano();
    bool deferred_log_configured = false;
    if (ws->bc250) {
@@ -4288,6 +4446,13 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
       deferred_log_configured || radv_wddm2_deferred_debugger_lines();
    ws->summary.next_ns =
       (ws->bc250 && summary_s && summary_has_sink) ? ws->summary.start_ns + ws->summary.interval_ns : 0;
+   if (ws->summary.next_ns) {
+      simple_mtx_lock(&ws->summary.lock);
+      radv_wddm2_coarse_gate_arm_locked(&ws->summary.next_ns, ws->summary.next_ns, summary_base_tick_ms,
+                                        ws->summary.interval_ns, &ws->summary.gate_for_next_ns,
+                                        &ws->summary.gate_tick_ms);
+      simple_mtx_unlock(&ws->summary.lock);
+   }
    /* The submit path (radv_wddm2_cs.c). BC250_SUBMIT_COALESCE: 1 (the default) merges the progress
     * signal into the application's signal call and leaves out the GPU waits the CPU sees complete;
     * "signals" or "waits" does only that one; 0 neither, as before. */

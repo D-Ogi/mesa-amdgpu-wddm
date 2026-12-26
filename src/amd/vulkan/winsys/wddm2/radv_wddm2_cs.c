@@ -1548,44 +1548,42 @@ bc250_cs_ibs(const struct radv_winsys_cs *cs)
    return radv_winsys_cs_num_entry_ibs(cs);
 }
 
-/* The entry IBs of a CS, in order (bc250_cs_ibs). A NULL output counts the complete submission before
- * allocating its collection.
- */
+/* Appends entry IBs of cs to out[0..out_cap-1] while *n < out_cap, and always advances *n by the
+ * total number of entry IBs in cs. Returns false only on uint32 overflow. When *n <= out_cap after
+ * a complete pass, out[0..*n-1] already holds every entry IB in a single pass. */
 static bool
-bc250_collect_cs(struct radv_winsys_cs *cs, struct bc250_submit_ib *out, unsigned *n, unsigned cap)
+bc250_collect_cs(struct radv_winsys_cs *cs, struct bc250_submit_ib *out, unsigned *n, unsigned out_cap)
 {
    const unsigned limit = cs->chain_ib ? MIN2(cs->num_ib_buffers, 1u) : cs->num_ib_buffers;
-   const unsigned count = bc250_cs_ibs(cs);
-   if (*n > cap || count > cap - *n) {
-      amdgpu_wddm_log("bc250: gather IB limit used=%u add=%u cap=%u\n", *n, count, cap);
-      return false;
-   }
-   if (out) {
-      unsigned k = 0;
-      for (unsigned i = 0; i < limit; i++) {
-         if (cs->ib_buffers[i].chained_from_prev)
-            continue;
-         out[*n + k].ib = cs->ib_buffers[i];
-         out[*n + k].calls_ib2 = cs->calls_ib2;
-         out[*n + k].chains_out = cs->ib_buffers[i].chains_out;
-         k++;
+   unsigned cur = *n;
+   for (unsigned i = 0; i < limit; i++) {
+      if (cs->ib_buffers[i].chained_from_prev)
+         continue;
+      if (cur == UINT_MAX) {
+         amdgpu_wddm_log("bc250: gather IB count overflow\n");
+         return false;
       }
-      assert(k == count);
+      if (out && cur < out_cap) {
+         out[cur].ib = cs->ib_buffers[i];
+         out[cur].calls_ib2 = cs->calls_ib2;
+         out[cur].chains_out = cs->ib_buffers[i].chains_out;
+      }
+      cur++;
    }
-   *n += count;
+   *n = cur;
    return true;
 }
 
 static bool
 bc250_collect_array(struct ac_cmdbuf **arr, unsigned count, enum amd_ip_type hw_ip,
-                    struct bc250_submit_ib *out, unsigned *n, unsigned cap)
+                    struct bc250_submit_ib *out, unsigned *n, unsigned out_cap)
 {
    unsigned i;
    for (i = 0; i < count; i++) {
       struct radv_winsys_cs *cs = radv_winsys_cs(arr[i]);
       if (cs->hw_ip != hw_ip)
          continue;
-      if (!bc250_collect_cs(cs, out, n, cap))
+      if (!bc250_collect_cs(cs, out, n, out_cap))
          return false;
    }
    return true;
@@ -1593,7 +1591,7 @@ bc250_collect_array(struct ac_cmdbuf **arr, unsigned count, enum amd_ip_type hw_
 
 static bool
 bc250_collect_continue_array(struct ac_cmdbuf **arr, unsigned count, enum amd_ip_type hw_ip,
-                             bool skip_gang_wait, struct bc250_submit_ib *out, unsigned *n, unsigned cap)
+                             bool skip_gang_wait, struct bc250_submit_ib *out, unsigned *n, unsigned out_cap)
 {
    unsigned i;
    for (i = 0; i < count; i++) {
@@ -1602,7 +1600,7 @@ bc250_collect_continue_array(struct ac_cmdbuf **arr, unsigned count, enum amd_ip
          continue;
       if (skip_gang_wait && cs->is_gang_wait_preamble)
          continue;
-      if (!bc250_collect_cs(cs, out, n, cap))
+      if (!bc250_collect_cs(cs, out, n, out_cap))
          return false;
    }
    return true;
@@ -1618,9 +1616,21 @@ bc250_first_ip_cs(const struct radv_winsys_submit_info *submit, enum amd_ip_type
    return submit->cs_count;
 }
 
+static unsigned
+bc250_preamble_ibs(const struct radv_winsys_submit_info *submit, enum amd_ip_type hw_ip)
+{
+   unsigned count = 0;
+   for (unsigned p = 0; p < submit->initial_preamble_count; p++) {
+      struct radv_winsys_cs *pre = radv_winsys_cs(submit->initial_preamble_cs[p]);
+      if (pre->hw_ip == hw_ip)
+         count += bc250_cs_ibs(pre);
+   }
+   return count;
+}
+
 static bool
 bc250_collect_submit(const struct radv_winsys_submit_info *submit, enum amd_ip_type hw_ip,
-                     struct bc250_submit_ib *ibs, unsigned *n, unsigned cap)
+                     struct bc250_submit_ib *ibs, unsigned *n, unsigned out_cap)
 {
    /* Match amdgpu winsys (radv_amdgpu_cs.c): initial preamble once at the start of the
     * submission, then every CS of hw_ip in order, then postamble once at the end.
@@ -1628,39 +1638,36 @@ bc250_collect_submit(const struct radv_winsys_submit_info *submit, enum amd_ip_t
     * (multi-batch BC2S batch_num > 0 or bc250_plan_parts part k > 0), never between CSs
     * packed into the same kernel submit.
     */
-   const unsigned first_ip = bc250_first_ip_cs(submit, hw_ip);
+   bool collected_preamble = false;
    for (unsigned i = 0; i < submit->cs_count; i++) {
       struct radv_winsys_cs *cs = radv_winsys_cs(submit->cs_array[i]);
       if (cs->hw_ip != hw_ip)
          continue;
-      if (i == first_ip &&
-          !bc250_collect_array(submit->initial_preamble_cs, submit->initial_preamble_count, hw_ip, ibs, n, cap))
-         return false;
-      if (!bc250_collect_cs(cs, ibs, n, cap))
+      if (!collected_preamble) {
+         collected_preamble = true;
+         if (!bc250_collect_array(submit->initial_preamble_cs, submit->initial_preamble_count, hw_ip, ibs, n,
+                                  out_cap))
+            return false;
+      }
+      if (!bc250_collect_cs(cs, ibs, n, out_cap))
          return false;
    }
-   if (!bc250_collect_array(submit->postamble_cs, submit->postamble_count, hw_ip, ibs, n, cap))
+   if (!bc250_collect_array(submit->postamble_cs, submit->postamble_count, hw_ip, ibs, n, out_cap))
       return false;
    return true;
 }
 
 /* BD-564: the IBs that bc250_collect_submit puts in for CS i of hw_ip (initial preamble
- * before the first CS of hw_ip only): the unit that a split never cuts. */
+ * before the first CS of hw_ip only): the unit that a split never cuts. Callers precompute
+ * first_ip and preamble_ibs once per submission to keep multi-CS batching O(N). */
 static unsigned
-bc250_unit_ibs(const struct radv_winsys_submit_info *submit, enum amd_ip_type hw_ip, unsigned i)
+bc250_unit_ibs(const struct radv_winsys_submit_info *submit, enum amd_ip_type hw_ip, unsigned first_ip,
+               unsigned preamble_ibs, unsigned i)
 {
    struct radv_winsys_cs *cs = radv_winsys_cs(submit->cs_array[i]);
    if (cs->hw_ip != hw_ip)
       return 0;
-   unsigned count = bc250_cs_ibs(cs);
-   if (i == bc250_first_ip_cs(submit, hw_ip)) {
-      for (unsigned p = 0; p < submit->initial_preamble_count; p++) {
-         struct radv_winsys_cs *pre = radv_winsys_cs(submit->initial_preamble_cs[p]);
-         if (pre->hw_ip == hw_ip)
-            count += bc250_cs_ibs(pre);
-      }
-   }
-   return count;
+   return bc250_cs_ibs(cs) + (i == first_ip ? preamble_ibs : 0u);
 }
 
 /* Whether every dword of the IB lies inside its BO. The checks subtract, so that no sum can wrap. An
@@ -2038,23 +2045,41 @@ bc250_submit_ibs(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
    D3DKMT_SUBMITCOMMAND cmd;
    if (!entries || num_ibs == 0 || num_ibs > BC250_SUBMIT_MAX_IBS)
       return STATUS_INVALID_PARAMETER;
-   memset(&blob, 0, sizeof(blob));
+   _Static_assert(offsetof(struct bc250_submit_blob, magic) == 0, "BC2S magic at offset 0");
+   _Static_assert(offsetof(struct bc250_submit_blob, version) == 4, "BC2S version at offset 4");
+   _Static_assert(offsetof(struct bc250_submit_blob, size) == 8, "BC2S size at offset 8");
    _Static_assert(offsetof(struct bc250_submit_blob, flags) == 12, "BC2S flags at offset 12");
-   _Static_assert(offsetof(struct bc250_submit_blob, ib) == 40, "BC2S prefix is 40 bytes");
-   _Static_assert(sizeof(struct bc250_ib_blob) == 32, "BC2S ib is 32 bytes");
+   _Static_assert(offsetof(struct bc250_submit_blob, ip_type) == 16, "BC2S ip_type at offset 16");
+   _Static_assert(offsetof(struct bc250_submit_blob, num_ibs) == 20, "BC2S num_ibs at offset 20");
+   _Static_assert(offsetof(struct bc250_submit_blob, fence_va) == 24, "BC2S fence_va at offset 24");
+   _Static_assert(offsetof(struct bc250_submit_blob, fence_value) == 32, "BC2S fence_value at offset 32");
+   _Static_assert(offsetof(struct bc250_submit_blob, ib) == 40, "BC2S prefix is 40 bytes with no holes");
+   _Static_assert(sizeof(struct bc250_ib_blob) == 32, "BC2S ib is 32 bytes with no holes");
+   _Static_assert(sizeof(struct bc250_submit_blob) == 40u + BC250_SUBMIT_MAX_IBS * sizeof(struct bc250_ib_blob),
+                  "BC2S blob has no padding holes");
    _Static_assert(ARRAY_SIZE(blob.ib) == BC250_SUBMIT_MAX_IBS, "BC2S ib array matches max");
+
+   /* Populate only the exact blob_size bytes passed to KMD in PrivateDriverDataSize (all header and
+    * active ib[0..num_ibs-1] fields explicitly written; no padding holes exist per asserts above). */
+   const uint32_t ip_type = queue->hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
+   const uint32_t blob_size = (uint32_t)(40u + num_ibs * sizeof(struct bc250_ib_blob));
    blob.magic = BC250_SUBMIT_MAGIC;
    blob.version = 1;
-   if (no_mem_sync)
-      blob.flags |= BC250_S_NO_MEM_SYNC;
-   blob.num_ibs = num_ibs;
+   blob.size = blob_size;
+   blob.flags = no_mem_sync ? BC250_S_NO_MEM_SYNC : 0u;
    /* bc250kmd runs a BC2S blob only on the node of its IP: GFX on node 0, COMPUTE on node 2. */
-   blob.ip_type = queue->hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
-   blob.size = (uint32_t)(40u + num_ibs * sizeof(struct bc250_ib_blob));
+   blob.ip_type = ip_type;
+   blob.num_ibs = num_ibs;
+   blob.fence_va = 0;
+   blob.fence_value = 0;
    for (unsigned i = 0; i < num_ibs; i++) {
       blob.ib[i].va_start = entries[i].va;
       blob.ib[i].ib_bytes = entries[i].bytes;
-      blob.ib[i].ip_type = blob.ip_type;
+      blob.ib[i].ip_type = ip_type;
+      blob.ib[i].ip_instance = 0;
+      blob.ib[i].ring = 0;
+      blob.ib[i].ib_flags = 0;
+      blob.ib[i].reserved = 0;
    }
 
    memset(&cmd, 0, sizeof(cmd));
@@ -2232,9 +2257,11 @@ bc250_plan_parts(struct radv_wddm2_winsys *ws, const struct radv_wddm2_queue *qu
    const bool padded = !copy_all || gpu_progress;
    const uint32_t pad_mask = ws->gpu_info.ip[queue->hw_ip].ib_pad_dw_mask;
    const uint64_t write_dw = gpu_progress ? BC250_PROGRESS_WRITE_DW : 0;
+   const unsigned first_ip = bc250_first_ip_cs(submit, queue->hw_ip);
+   const unsigned preamble_ibs = bc250_preamble_ibs(submit, queue->hw_ip);
    unsigned post = 0;
    for (unsigned c = 0; c < submit->cs_count; c++)
-      post += bc250_unit_ibs(submit, queue->hw_ip, c);
+      post += bc250_unit_ibs(submit, queue->hw_ip, first_ip, preamble_ibs, c);
    struct bc250_share cont_share = {0};
    bool cont_valid = true;
    for (unsigned i = 0; i < cont_n; i++) {
@@ -2255,7 +2282,7 @@ bc250_plan_parts(struct radv_wddm2_winsys *ws, const struct radv_wddm2_queue *qu
    bool last_chains_out = false;
    struct bc250_part part = {0};
    for (unsigned c = 0; c < submit->cs_count; c++) {
-      const unsigned end = at + bc250_unit_ibs(submit, queue->hw_ip, c);
+      const unsigned end = at + bc250_unit_ibs(submit, queue->hw_ip, first_ip, preamble_ibs, c);
       if (end == at)
          continue;
       bool unit_has_chain = false;
@@ -2530,18 +2557,19 @@ bc250_prepare_split(struct radv_wddm2_winsys *ws, struct bc250_prepared_submit *
    const struct radv_winsys_submit_markers *markers = prep->use_markers ? prep->markers : NULL;
    struct bc250_submit_ib local_cont[8];
    struct bc250_submit_ib *cont_ibs = local_cont;
-   unsigned cont_req = 0, cont_n = 0;
+   unsigned cont_n = 0;
    NTSTATUS status = STATUS_SUCCESS;
 
    if (submit->continue_preamble_count > 0) {
       if (!bc250_collect_continue_array(submit->continue_preamble_cs, submit->continue_preamble_count, queue->hw_ip,
-                                        submit->is_gang, NULL, &cont_req, UINT_MAX)) {
+                                        submit->is_gang, local_cont, &cont_n, ARRAY_SIZE(local_cont))) {
          if (markers)
             radv_wddm2_note_markers_refused(ws, "split-submit");
          p_atomic_inc(&ws->submit_stats.split_refused);
          return STATUS_INVALID_PARAMETER;
       }
-      if (cont_req > ARRAY_SIZE(local_cont)) {
+      if (cont_n > ARRAY_SIZE(local_cont)) {
+         const unsigned cont_req = cont_n;
          cont_ibs = malloc((size_t)cont_req * sizeof(*cont_ibs));
          if (!cont_ibs) {
             if (markers)
@@ -2549,15 +2577,15 @@ bc250_prepare_split(struct radv_wddm2_winsys *ws, struct bc250_prepared_submit *
             p_atomic_inc(&ws->submit_stats.split_refused);
             return STATUS_NO_MEMORY;
          }
-      }
-      if (!bc250_collect_continue_array(submit->continue_preamble_cs, submit->continue_preamble_count, queue->hw_ip,
-                                        submit->is_gang, cont_ibs, &cont_n, cont_req)) {
-         if (cont_ibs != local_cont)
+         cont_n = 0;
+         if (!bc250_collect_continue_array(submit->continue_preamble_cs, submit->continue_preamble_count, queue->hw_ip,
+                                           submit->is_gang, cont_ibs, &cont_n, cont_req)) {
             free(cont_ibs);
-         if (markers)
-            radv_wddm2_note_markers_refused(ws, "split-submit");
-         p_atomic_inc(&ws->submit_stats.split_refused);
-         return STATUS_INVALID_PARAMETER;
+            if (markers)
+               radv_wddm2_note_markers_refused(ws, "split-submit");
+            p_atomic_inc(&ws->submit_stats.split_refused);
+            return STATUS_INVALID_PARAMETER;
+         }
       }
    }
 
@@ -2662,11 +2690,17 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
    unsigned i;
    NTSTATUS status;
 
-   memset(prep, 0, sizeof(*prep));
+   /* Initialize only the common header fields (avoid ~3 KiB memset per submit; each kind branch
+    * populates every field read by bc250_commit_submit / bc250_prepare_split). */
+   prep->kind = BC250_SUBMIT_EMPTY;
    prep->queue = queue;
    prep->submit = submit;
+   prep->markers = NULL;
+   prep->history_handle = 0u;
+   prep->use_markers = false;
    prep->progress_value = progress_value;
    prep->gpu_progress = progress_value != 0;
+   prep->n = 0;
    prep->ibs = prep->local_ibs;
 
    const bool is_gang_ace = submit->is_gang && queue->hw_ip == AMD_IP_COMPUTE;
@@ -2688,10 +2722,12 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
    }
    prep->no_mem_sync = ws->bc250_no_mem_sync && has_ip_initial_preamble;
 
-   unsigned required = 0;
-   if (!bc250_collect_submit(submit, queue->hw_ip, NULL, &required, UINT_MAX))
+   /* Single-pass collection into stack-local local_ibs[16]; only overflow (>16 IBs) grows
+    * queue->bc250_ibs and runs a second pass. */
+   if (!bc250_collect_submit(submit, queue->hw_ip, prep->local_ibs, &prep->n, ARRAY_SIZE(prep->local_ibs)))
       return STATUS_INVALID_PARAMETER;
-   if (required > ARRAY_SIZE(prep->local_ibs)) {
+   if (prep->n > ARRAY_SIZE(prep->local_ibs)) {
+      const unsigned required = prep->n;
       if (required > queue->bc250_ib_capacity) {
          size_t capacity = MAX2((size_t)required, (size_t)queue->bc250_ib_capacity * 2);
          if (capacity > UINT_MAX || capacity > SIZE_MAX / sizeof(*prep->ibs))
@@ -2705,9 +2741,11 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
                  queue->bc250_ib_capacity, required);
       }
       prep->ibs = queue->bc250_ibs;
+      prep->n = 0;
+      if (!bc250_collect_submit(submit, queue->hw_ip, prep->ibs, &prep->n, required))
+         return STATUS_INVALID_PARAMETER;
+      assert(prep->n == required);
    }
-   if (!bc250_collect_submit(submit, queue->hw_ip, prep->ibs, &prep->n, required))
-      return STATUS_INVALID_PARAMETER;
    const unsigned n = prep->n;
    const struct bc250_submit_ib *ibs = prep->ibs;
    if (n == 0 && !prep->gpu_progress) {
@@ -2745,6 +2783,7 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
     * Gang submits stay on this path too: intra-submission continuation batches exclude
     * gang_wait_preamble_cs and postamble_cs sits only at [post, n) (final batch). */
    if (ws->bc250_multi_ib_submit && !ws->bc250_gather_copy && !ws->bc250_ib_dwords_cap) {
+      prep->cont_count = 0;
       unsigned non_empty = 0;
       for (i = 0; i < n; i++) {
          const struct radv_winsys_ib *ib = &ibs[i].ib;
@@ -2779,21 +2818,21 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
          if (submit->continue_preamble_count > 0) {
             struct bc250_submit_ib local_cont[BC250_SUBMIT_MAX_IBS];
             struct bc250_submit_ib *cont_ibs = local_cont;
-            unsigned cont_req = 0, cont_n = 0;
-            if (!bc250_collect_continue_array(submit->continue_preamble_cs, submit->continue_preamble_count,
-                                              queue->hw_ip, submit->is_gang, NULL, &cont_req, UINT_MAX)) {
-               p_atomic_inc(&ws->submit_stats.split_refused);
-               return STATUS_INVALID_PARAMETER;
-            }
-            if (cont_req > ARRAY_SIZE(local_cont)) {
+            unsigned cont_n = 0;
+            bool ok = bc250_collect_continue_array(submit->continue_preamble_cs, submit->continue_preamble_count,
+                                                   queue->hw_ip, submit->is_gang, local_cont, &cont_n,
+                                                   ARRAY_SIZE(local_cont));
+            if (ok && cont_n > ARRAY_SIZE(local_cont)) {
+               const unsigned cont_req = cont_n;
                cont_ibs = malloc((size_t)cont_req * sizeof(*cont_ibs));
                if (!cont_ibs) {
                   p_atomic_inc(&ws->submit_stats.split_refused);
                   return STATUS_NO_MEMORY;
                }
+               cont_n = 0;
+               ok = bc250_collect_continue_array(submit->continue_preamble_cs, submit->continue_preamble_count,
+                                                 queue->hw_ip, submit->is_gang, cont_ibs, &cont_n, cont_req);
             }
-            const bool ok = bc250_collect_continue_array(submit->continue_preamble_cs, submit->continue_preamble_count,
-                                                         queue->hw_ip, submit->is_gang, cont_ibs, &cont_n, cont_req);
             if (ok) {
                for (unsigned ci = 0; ci < cont_n; ci++) {
                   const struct radv_winsys_ib *cib = &cont_ibs[ci].ib;
@@ -2842,6 +2881,13 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
       return STATUS_SUCCESS;
    }
 
+   prep->calls = 0;
+   prep->copies = 0;
+   prep->nested = 0;
+   prep->copied_dw = 0;
+   prep->copy_all = false;
+   prep->trace_dw = NULL;
+   prep->total_dw = 0;
    prep->direct = n == 1 && !prep->gpu_progress;
    if (prep->direct) {
       if (ibs[0].ib.cdw == 0 || ibs[0].ib.cdw > G_3F3_IB_SIZE(UINT32_MAX)) {
@@ -2940,13 +2986,46 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
    }
 
    if (prep->kind == BC250_SUBMIT_MULTI_IB) {
+      if (!prep->multi_batch) {
+         struct bc250_ib_entry entries[BC250_SUBMIT_MAX_IBS];
+         unsigned entry_count = 0;
+         for (unsigned idx = 0; idx < n; idx++) {
+            const struct radv_winsys_ib *ib = &ibs[idx].ib;
+            if (!ib->cdw)
+               continue;
+            assert(entry_count < BC250_SUBMIT_MAX_IBS);
+            entries[entry_count].va = ib->va;
+            entries[entry_count].bytes = ib->cdw * 4u;
+            entry_count++;
+         }
+         if (prep->gpu_progress) {
+            assert(entry_count < BC250_SUBMIT_MAX_IBS);
+            entries[entry_count++] = prep->progress_entry;
+         }
+         status = bc250_submit_ibs(ws, queue, entries, entry_count, n, prep->no_mem_sync, prep->primaries_submit,
+                                   prep->use_markers ? prep->markers : NULL,
+                                   prep->use_markers ? prep->history_handle : 0u);
+         if (!NT_SUCCESS(status))
+            return status;
+         if (ws->bc250_trace_submits) {
+            bc250_trace_ib1(entries[0].va, entries[0].bytes, entry_count, NULL, true, 0, 0, prep->gpu_progress);
+            for (unsigned e = 0; e < entry_count; e++)
+               amdgpu_wddm_log("bc250: multi-IB[%u/%u] va=0x%" PRIx64 " %u bytes%s\n", e, entry_count, entries[e].va,
+                               entries[e].bytes, (prep->gpu_progress && e + 1u == entry_count) ? " (progress)" : "");
+         }
+         *slots_used = prep->gpu_progress ? 1u : 0u;
+         return STATUS_SUCCESS;
+      }
+
+      const unsigned first_ip = bc250_first_ip_cs(submit, queue->hw_ip);
+      const unsigned preamble_ibs = bc250_preamble_ibs(submit, queue->hw_ip);
       unsigned post = 0;
       for (unsigned c = 0; c < submit->cs_count; c++)
-         post += bc250_unit_ibs(submit, queue->hw_ip, c);
+         post += bc250_unit_ibs(submit, queue->hw_ip, first_ip, preamble_ibs, c);
       unsigned idx = 0;
       unsigned cs_idx = 0;
       unsigned unit_start = 0;
-      unsigned unit_end = submit->cs_count > 0 ? bc250_unit_ibs(submit, queue->hw_ip, 0) : 0;
+      unsigned unit_end = submit->cs_count > 0 ? bc250_unit_ibs(submit, queue->hw_ip, first_ip, preamble_ibs, 0) : 0;
       unsigned remaining = prep->non_empty;
       unsigned batch_num = 0;
       bool emitted_progress = !prep->gpu_progress;
@@ -2959,7 +3038,7 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
                cs_idx++;
                unit_start = unit_end;
                if (cs_idx < submit->cs_count)
-                  unit_end += bc250_unit_ibs(submit, queue->hw_ip, cs_idx);
+                  unit_end += bc250_unit_ibs(submit, queue->hw_ip, first_ip, preamble_ibs, cs_idx);
             }
          }
          /* Prepend continue_preamble_cs only when a continuation batch carries user CS work (idx < post),
@@ -2974,7 +3053,7 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
                cs_idx++;
                unit_start = unit_end;
                if (cs_idx < submit->cs_count)
-                  unit_end += bc250_unit_ibs(submit, queue->hw_ip, cs_idx);
+                  unit_end += bc250_unit_ibs(submit, queue->hw_ip, first_ip, preamble_ibs, cs_idx);
             }
             if (!ibs[idx].ib.cdw) {
                idx++;
@@ -3005,10 +3084,9 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
             batch_has_progress = true;
          }
          const bool is_final = (remaining == 0 && emitted_progress);
-         status = bc250_submit_ibs(ws, queue, entries, entry_count, prep->multi_batch ? entry_count : n,
+         status = bc250_submit_ibs(ws, queue, entries, entry_count, entry_count,
                                    prep->no_mem_sync, (batch_num == 0 || is_final) ? prep->primaries_submit : NULL,
-                                   (!prep->multi_batch && prep->use_markers) ? prep->markers : NULL,
-                                   (!prep->multi_batch && prep->use_markers) ? prep->history_handle : 0u);
+                                   NULL, 0u);
          if (!NT_SUCCESS(status))
             return status;
          if (ws->bc250_trace_submits) {
@@ -3019,10 +3097,8 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
          }
          batch_num++;
       }
-      if (prep->multi_batch) {
-         p_atomic_inc(&ws->submit_stats.splits);
-         p_atomic_add(&ws->submit_stats.split_parts, (uint64_t)batch_num);
-      }
+      p_atomic_inc(&ws->submit_stats.splits);
+      p_atomic_add(&ws->submit_stats.split_parts, (uint64_t)batch_num);
       *slots_used = prep->gpu_progress ? 1u : 0u;
       return STATUS_SUCCESS;
    }

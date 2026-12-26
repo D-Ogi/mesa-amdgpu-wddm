@@ -64,6 +64,10 @@
 #undef Status
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 static unsigned checks, failures;
 
 #define CHECK(cond)                                                                                                    \
@@ -1099,6 +1103,8 @@ struct gang_submit_rec {
    uint32_t num_ibs;
    uint32_t num_primaries;
    uint64_t ib_va[16];
+   uint32_t raw_blob_size;
+   uint8_t raw_blob[sizeof(struct bc250_submit_blob)];
 };
 
 struct gang_mock_host {
@@ -1219,6 +1225,9 @@ gang_mock_dispatch(void *userdata, uint32_t op, void *arg)
          memset(rec, 0, sizeof(*rec));
          rec->context_h = s->BroadcastContext[0];
          rec->num_primaries = s->NumPrimaries;
+         rec->raw_blob_size = s->PrivateDriverDataSize;
+         if (s->pPrivateDriverData && s->PrivateDriverDataSize <= sizeof(rec->raw_blob))
+            memcpy(rec->raw_blob, s->pPrivateDriverData, s->PrivateDriverDataSize);
          if (s->pPrivateDriverData && s->PrivateDriverDataSize >= 40u) {
             const struct bc250_submit_blob *blob = (const struct bc250_submit_blob *)s->pPrivateDriverData;
             CHECK(blob->magic == BC250_SUBMIT_MAGIC);
@@ -2960,6 +2969,605 @@ test_vb_stride_and_suballoc_fastpath(void)
    free(inst);
 }
 
+static ATTRIBUTE_NOINLINE void
+poison_stack_bytes(uint8_t fill)
+{
+   volatile uint8_t scratch[4096];
+   for (unsigned i = 0; i < sizeof(scratch); i++)
+      scratch[i] = fill;
+}
+
+static void
+check_exact_bc2s_blob(const struct gang_submit_rec *rec, uint32_t expect_ip, uint32_t expect_flags,
+                      unsigned expect_num_ibs, const uint64_t *expect_vas, const uint32_t *expect_bytes)
+{
+   struct bc250_submit_blob expect;
+   memset(&expect, 0, sizeof(expect));
+   const uint32_t expect_size = (uint32_t)(40u + expect_num_ibs * sizeof(struct bc250_ib_blob));
+   expect.magic = BC250_SUBMIT_MAGIC;
+   expect.version = 1;
+   expect.size = expect_size;
+   expect.flags = expect_flags;
+   expect.ip_type = expect_ip;
+   expect.num_ibs = expect_num_ibs;
+   for (unsigned i = 0; i < expect_num_ibs; i++) {
+      expect.ib[i].va_start = expect_vas[i];
+      expect.ib[i].ib_bytes = expect_bytes[i];
+      expect.ib[i].ip_type = expect_ip;
+   }
+   CHECK(rec->raw_blob_size == expect_size);
+   if (rec->raw_blob_size == expect_size)
+      CHECK(memcmp(rec->raw_blob, &expect, expect_size) == 0);
+}
+
+static uint32_t g_fake_cs_map_words[64];
+
+static void *
+fake_gather_or_cs_buffer_map(struct radeon_winsys *rws, struct radeon_winsys_bo *bo, bool is_internal, void *unused)
+{
+   void *p = fake_gather_buffer_map(rws, bo, is_internal, unused);
+   return p ? p : (void *)g_fake_cs_map_words;
+}
+
+/* Test 11: Coarse GetTickCount64() pre-gate on bo_cache trim and periodic summary, plus
+ * single-pass IB collection, zero-memset bc250_prepare_submit, single-batch fast path,
+ * legacy single-IB1/split-gather paths, and trimmed BC2S blob byte-for-byte exactness
+ * under stack poisoning. */
+static void
+test_wddm2_submit_and_bo_cache_fastpath(void)
+{
+#if defined(_WIN32) && (defined(_WIN64) || defined(USE_GCC_ATOMIC_BUILTINS))
+   /* Part A: GetTickCount64() coarse pre-gate on radv_wddm2_bo_cache_maybe_trim(). */
+   {
+      struct radv_wddm2_winsys ws;
+      struct align_mock_host mock;
+      init_align_ws(&ws, &mock, GFX11);
+      const enum radeon_bo_flag cs_flags =
+         RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC |
+         RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_READ_ONLY;
+
+      struct radeon_winsys_bo *bo1 = NULL;
+      CHECK(ws.base.buffer_create(&ws.base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                  &bo1) == VK_SUCCESS &&
+            bo1 != NULL);
+      ws.base.buffer_destroy(&ws.base, bo1);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 1);
+      const uint64_t armed_next = p_atomic_read(&ws.bo_cache.trim_next_ns);
+      CHECK(armed_next != 0);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_for_next_ns) == armed_next);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_tick_ms) > 0);
+
+      /* A1: Armed future coarse gate skips QPC even when trim_next_ns is already expired (== 1). */
+      ws.bo_cache.max_age_ns = 1;
+      Sleep(2);
+      const uint64_t future_tick = (uint64_t)GetTickCount64() + 60000ull;
+      p_atomic_set(&ws.bo_cache.trim_next_ns, 1ull);
+      p_atomic_set(&ws.bo_cache.trim_gate_for_next_ns, 1ull);
+      p_atomic_set(&ws.bo_cache.trim_gate_tick_ms, future_tick);
+      radv_wddm2_deferred_drain(&ws);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 1);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_next_ns) == 1ull);
+
+      /* A2: Test mutation trim_next_ns = 0 immediately bypasses the armed future coarse gate. */
+      const uint64_t tick_before_a2 = (uint64_t)GetTickCount64();
+      p_atomic_set(&ws.bo_cache.trim_next_ns, 0ull);
+      radv_wddm2_deferred_drain(&ws);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 0);
+      CHECK(ws.bo_cache.purges == 1);
+      const uint64_t next_after_a2 = p_atomic_read(&ws.bo_cache.trim_next_ns);
+      CHECK(next_after_a2 > 1ull);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_for_next_ns) == next_after_a2);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_tick_ms) >= tick_before_a2);
+
+      /* A3: Test mutation trim_next_ns = 1 (mismatching trim_gate_for_next_ns) bypasses immediately. */
+      struct radeon_winsys_bo *bo2 = NULL;
+      CHECK(ws.base.buffer_create(&ws.base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                  &bo2) == VK_SUCCESS &&
+            bo2 != NULL);
+      ws.base.buffer_destroy(&ws.base, bo2);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 1);
+      Sleep(2);
+      p_atomic_set(&ws.bo_cache.trim_next_ns, 1ull);
+      radv_wddm2_deferred_drain(&ws);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 0);
+      CHECK(ws.bo_cache.purges == 2);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_for_next_ns) == p_atomic_read(&ws.bo_cache.trim_next_ns));
+
+      /* A4: Expired trim_gate_tick_ms bypasses coarse gate and runs QPC trim. */
+      struct radeon_winsys_bo *bo3 = NULL;
+      CHECK(ws.base.buffer_create(&ws.base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                  &bo3) == VK_SUCCESS &&
+            bo3 != NULL);
+      ws.base.buffer_destroy(&ws.base, bo3);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 1);
+      Sleep(2);
+      p_atomic_set(&ws.bo_cache.trim_next_ns, 1ull);
+      p_atomic_set(&ws.bo_cache.trim_gate_for_next_ns, 1ull);
+      p_atomic_set(&ws.bo_cache.trim_gate_tick_ms, (uint64_t)GetTickCount64());
+      radv_wddm2_deferred_drain(&ws);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 0);
+      CHECK(ws.bo_cache.purges == 3);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_for_next_ns) == p_atomic_read(&ws.bo_cache.trim_next_ns));
+
+      /* A5: Short interval <= 20 ms margin never underflows and leaves coarse gate disarmed. */
+      ws.bo_cache.trim_interval_ns = 10000000ull;
+      p_atomic_set(&ws.bo_cache.trim_next_ns, 0ull);
+      struct radeon_winsys_bo *bo4 = NULL;
+      CHECK(ws.base.buffer_create(&ws.base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                  &bo4) == VK_SUCCESS &&
+            bo4 != NULL);
+      ws.base.buffer_destroy(&ws.base, bo4);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_tick_ms) == 0);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_for_next_ns) == 0);
+      Sleep(2);
+      p_atomic_set(&ws.bo_cache.trim_next_ns, 0ull);
+      radv_wddm2_deferred_drain(&ws);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 0);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_tick_ms) == 0);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_for_next_ns) == 0);
+
+      /* A6: Budgeted trim hit_limit rewinds trim_next_ns and disarms the coarse gate so the
+       * next submit immediately drains remaining expired entries, then re-arms the gate. */
+      ws.bo_cache.trim_interval_ns = RADV_WDDM2_BO_CACHE_TRIM_INTERVAL_NS;
+      p_atomic_set(&ws.bo_cache.trim_next_ns, 0ull);
+      struct radeon_winsys_bo *hit_bos[6] = {0};
+      for (unsigned i = 0; i < ARRAY_SIZE(hit_bos); i++) {
+         CHECK(ws.base.buffer_create(&ws.base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags, RADV_BO_PRIORITY_CS, 0, NULL,
+                                     &hit_bos[i]) == VK_SUCCESS &&
+               hit_bos[i] != NULL);
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(hit_bos); i++)
+         ws.base.buffer_destroy(&ws.base, hit_bos[i]);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 6);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_for_next_ns) == p_atomic_read(&ws.bo_cache.trim_next_ns));
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_tick_ms) > 0);
+      Sleep(2);
+      p_atomic_set(&ws.bo_cache.trim_next_ns, 1ull);
+      radv_wddm2_deferred_drain_budgeted(&ws, 4u, 4u);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 2);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_for_next_ns) == 0);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_tick_ms) == 0);
+      /* Second budgeted drain proceeds immediately without mutating trim_next_ns, and re-arms gate. */
+      radv_wddm2_deferred_drain_budgeted(&ws, 4u, 4u);
+      CHECK(p_atomic_read(&ws.bo_cache.count) == 0);
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_for_next_ns) == p_atomic_read(&ws.bo_cache.trim_next_ns));
+      CHECK(p_atomic_read(&ws.bo_cache.trim_gate_tick_ms) > 0);
+
+      finish_align_ws(&ws);
+   }
+
+   /* Part B: GetTickCount64() coarse pre-gate on radv_wddm2_summary_tick(). */
+   {
+      struct radv_wddm2_winsys ws;
+      struct align_mock_host mock;
+      init_align_ws(&ws, &mock, GFX11);
+      ws.summary.interval_ns = 30000000000ull;
+      ws.summary.start_ns = os_time_get_nano();
+      p_atomic_set(&ws.submit_stats.submits, 1ull);
+
+      /* B1: Armed future coarse gate skips QPC even when summary.next_ns is already expired (== 1). */
+      const uint64_t future_tick = (uint64_t)GetTickCount64() + 60000ull;
+      p_atomic_set(&ws.summary.next_ns, 1ull);
+      p_atomic_set(&ws.summary.gate_for_next_ns, 1ull);
+      p_atomic_set(&ws.summary.gate_tick_ms, future_tick);
+      radv_wddm2_summary_tick(&ws);
+      CHECK(ws.summary.lines == 0);
+      CHECK(p_atomic_read(&ws.summary.next_ns) == 1ull);
+
+      /* B2: Mutating summary.next_ns to a value != gate_for_next_ns bypasses immediately. */
+      const uint64_t tick_before_b2 = (uint64_t)GetTickCount64();
+      p_atomic_set(&ws.summary.next_ns, 2ull);
+      radv_wddm2_summary_tick(&ws);
+      CHECK(ws.summary.lines == 1);
+      const uint64_t next_after_b2 = p_atomic_read(&ws.summary.next_ns);
+      CHECK(next_after_b2 > 2ull);
+      CHECK(p_atomic_read(&ws.summary.gate_for_next_ns) == next_after_b2);
+      CHECK(p_atomic_read(&ws.summary.gate_tick_ms) > tick_before_b2);
+
+      /* B3: Exact summary_due_now pattern (summary.next_ns = 1) bypasses the re-armed gate. */
+      p_atomic_set(&ws.submit_stats.submits, 2ull);
+      p_atomic_set(&ws.summary.next_ns, 1ull);
+      radv_wddm2_summary_tick(&ws);
+      CHECK(ws.summary.lines == 2);
+      CHECK(p_atomic_read(&ws.summary.gate_for_next_ns) == p_atomic_read(&ws.summary.next_ns));
+
+      /* B4: Expired summary.gate_tick_ms triggers QPC and re-arms gate. */
+      p_atomic_set(&ws.submit_stats.submits, 3ull);
+      p_atomic_set(&ws.summary.next_ns, 1ull);
+      p_atomic_set(&ws.summary.gate_for_next_ns, 1ull);
+      p_atomic_set(&ws.summary.gate_tick_ms, (uint64_t)GetTickCount64());
+      radv_wddm2_summary_tick(&ws);
+      CHECK(ws.summary.lines == 3);
+      CHECK(p_atomic_read(&ws.summary.gate_for_next_ns) == p_atomic_read(&ws.summary.next_ns));
+
+      finish_align_ws(&ws);
+   }
+#endif
+
+   /* Part C: bc250_prepare_submit + bc250_commit_submit + bc250_submit_ibs byte-for-byte BC2S
+    * verification for 1 IB, max single-batch (16 IBs), empty-IB overflow to queue->bc250_ibs
+    * staying single-batch, and multi-batch overflow (>16 IBs) under 0xA5 stack poisoning. */
+   for (unsigned gpu_prog = 0; gpu_prog < 2; gpu_prog++) {
+      struct radv_wddm2_winsys ws;
+      struct gang_mock_host mock;
+      memset(&ws, 0, sizeof(ws));
+      memset(&mock, 0, sizeof(mock));
+      g_fake_gather_bo_count = 0;
+
+      mock.provide_gpu_va = gpu_prog != 0;
+      mock.auto_advance_signals = true;
+      ws.bc250 = true;
+      ws.bc250_multi_ib_submit = true;
+      ws.gpu_info.gfx_level = GFX11;
+      ws.gpu_info.family = CHIP_PHOENIX;
+      ws.gpu_info.ip[AMD_IP_GFX].num_queues = 1;
+      ws.gpu_info.ip[AMD_IP_GFX].ib_pad_dw_mask = 0x7u;
+      ws.gpu_info.ip[AMD_IP_COMPUTE].num_queues = 1;
+      ws.gpu_info.ip[AMD_IP_COMPUTE].ib_pad_dw_mask = 0x7u;
+      ws.host.dispatch = gang_mock_dispatch;
+      ws.host.userdata = &mock;
+      radv_wddm2_bo_init_functions(&ws);
+      radv_wddm2_cs_init_functions(&ws);
+      if (gpu_prog) {
+         ws.base.buffer_create = fake_gather_buffer_create;
+         ws.base.buffer_map = fake_gather_buffer_map;
+         ws.base.buffer_destroy = fake_gather_buffer_destroy;
+      }
+
+      struct radeon_winsys_ctx *rwctx = NULL;
+      int fake_cookie = 77;
+      CHECK(ws.base.ctx_create_bindable(&ws.base, RADEON_CTX_PRIORITY_MEDIUM, &rwctx) == VK_SUCCESS);
+      CHECK(ws.base.ctx_bind(rwctx, AMD_IP_GFX, &fake_cookie) == VK_SUCCESS);
+      struct radv_wddm2_ctx *wctx = (struct radv_wddm2_ctx *)rwctx;
+      struct radv_wddm2_queue *gfx_q = &wctx->per_ip[AMD_IP_GFX].queue;
+      CHECK((gfx_q->bc250_progress_va != 0) == (gpu_prog != 0));
+
+      /* C1: 1 IB without preamble (flags == 0) and with preamble (flags == BC250_S_NO_MEM_SYNC). */
+      {
+         struct radv_wddm2_cs cs0, pre0;
+         struct radv_wddm2_bo bo0, pbo0;
+         struct radv_winsys_ib ib0, pib0;
+         init_fake_cs(&cs0, &bo0, &ib0, AMD_IP_GFX, 0x110000ull, 12u);
+         init_fake_cs(&pre0, &pbo0, &pib0, AMD_IP_GFX, 0x100000ull, 8u);
+         struct ac_cmdbuf *main_arr[1] = {&cs0.base.base};
+         struct radv_winsys_submit_info s1 = {
+            .ip_type = AMD_IP_GFX,
+            .cs_count = 1,
+            .cs_array = main_arr,
+         };
+         const unsigned before = mock.submit_count;
+         poison_stack_bytes(0xA5);
+         CHECK(ws.base.cs_submit(rwctx, &s1, 0, NULL, 0, NULL) == VK_SUCCESS);
+         CHECK(mock.submit_count == before + 1);
+         CHECK(ws.submit_stats.splits == 0);
+         if (mock.submit_count == before + 1) {
+            uint64_t vas[2] = {0x110000ull, gpu_prog ? mock.submits[before].ib_va[1] : 0ull};
+            uint32_t bytes[2] = {12u * 4u, 32u};
+            check_exact_bc2s_blob(&mock.submits[before], BC250_IP_GFX, 0u, gpu_prog ? 2u : 1u, vas, bytes);
+         }
+
+         struct ac_cmdbuf *pre_arr[1] = {&pre0.base.base};
+         s1.initial_preamble_count = 1;
+         s1.initial_preamble_cs = pre_arr;
+         const unsigned before_pre = mock.submit_count;
+         poison_stack_bytes(0xA5);
+         CHECK(ws.base.cs_submit(rwctx, &s1, 0, NULL, 0, NULL) == VK_SUCCESS);
+         CHECK(mock.submit_count == before_pre + 1);
+         CHECK(ws.submit_stats.splits == 0);
+         if (mock.submit_count == before_pre + 1) {
+            uint64_t vas[3] = {0x100000ull, 0x110000ull, gpu_prog ? mock.submits[before_pre].ib_va[2] : 0ull};
+            uint32_t bytes[3] = {8u * 4u, 12u * 4u, 32u};
+            check_exact_bc2s_blob(&mock.submits[before_pre], BC250_IP_GFX, BC250_S_NO_MEM_SYNC,
+                                  gpu_prog ? 3u : 2u, vas, bytes);
+         }
+         if (gpu_prog)
+            mock.sync_vals[gfx_q->bc250_progress.handle] = gfx_q->bc250_progress.wait_value;
+      }
+
+      /* C2a: Exact max single-batch boundary (16 IBs with kernel progress; 15 + 1 progress tail with GPU progress). */
+      {
+         const unsigned user_ibs = gpu_prog ? 15u : 16u;
+         struct radv_wddm2_cs css[16];
+         struct radv_wddm2_bo bos[16];
+         struct radv_winsys_ib ibs[16];
+         struct ac_cmdbuf *arr[16];
+         uint64_t vas[16];
+         uint32_t bytes[16];
+         for (unsigned i = 0; i < user_ibs; i++) {
+            const uint64_t va = 0x200000ull + (uint64_t)i * 0x1000ull;
+            const uint32_t cdw = 8u + i;
+            init_fake_cs(&css[i], &bos[i], &ibs[i], AMD_IP_GFX, va, cdw);
+            arr[i] = &css[i].base.base;
+            vas[i] = va;
+            bytes[i] = cdw * 4u;
+         }
+         struct radv_winsys_submit_info s_max = {
+            .ip_type = AMD_IP_GFX,
+            .cs_count = user_ibs,
+            .cs_array = arr,
+         };
+         const unsigned before = mock.submit_count;
+         poison_stack_bytes(0xA5);
+         CHECK(ws.base.cs_submit(rwctx, &s_max, 0, NULL, 0, NULL) == VK_SUCCESS);
+         CHECK(mock.submit_count == before + 1);
+         CHECK(ws.submit_stats.splits == 0);
+         if (mock.submit_count == before + 1) {
+            if (gpu_prog) {
+               vas[15] = mock.submits[before].ib_va[15];
+               bytes[15] = 32u;
+            }
+            check_exact_bc2s_blob(&mock.submits[before], BC250_IP_GFX, 0u, 16u, vas, bytes);
+         }
+         if (gpu_prog)
+            mock.sync_vals[gfx_q->bc250_progress.handle] = gfx_q->bc250_progress.wait_value;
+      }
+
+      /* C2b: 18 total IBs with 4 empty (cdw == 0) overflows local_ibs[16] into queue->bc250_ibs
+       * while still fitting in a single BC2S batch (14 non-empty + optional progress <= 16). */
+      {
+         struct radv_wddm2_cs css[18];
+         struct radv_wddm2_bo bos[18];
+         struct radv_winsys_ib ibs[18];
+         struct ac_cmdbuf *arr[18];
+         uint64_t vas[16];
+         uint32_t bytes[16];
+         unsigned ne = 0;
+         for (unsigned i = 0; i < 18; i++) {
+            const bool empty = (i == 2 || i == 7 || i == 11 || i == 16);
+            const uint64_t va = 0x300000ull + (uint64_t)i * 0x1000ull;
+            const uint32_t cdw = empty ? 0u : (16u + i);
+            init_fake_cs(&css[i], &bos[i], &ibs[i], AMD_IP_GFX, va, cdw);
+            arr[i] = &css[i].base.base;
+            if (!empty) {
+               vas[ne] = va;
+               bytes[ne] = cdw * 4u;
+               ne++;
+            }
+         }
+         CHECK(ne == 14u);
+         struct radv_winsys_submit_info s_sparse = {
+            .ip_type = AMD_IP_GFX,
+            .cs_count = 18,
+            .cs_array = arr,
+         };
+         const unsigned before = mock.submit_count;
+         poison_stack_bytes(0xA5);
+         CHECK(ws.base.cs_submit(rwctx, &s_sparse, 0, NULL, 0, NULL) == VK_SUCCESS);
+         CHECK(mock.submit_count == before + 1);
+         CHECK(ws.submit_stats.splits == 0);
+         CHECK(gfx_q->bc250_ib_capacity >= 18u);
+         if (mock.submit_count == before + 1) {
+            if (gpu_prog) {
+               vas[14] = mock.submits[before].ib_va[14];
+               bytes[14] = 32u;
+            }
+            check_exact_bc2s_blob(&mock.submits[before], BC250_IP_GFX, 0u, gpu_prog ? 15u : 14u, vas, bytes);
+         }
+         if (gpu_prog)
+            mock.sync_vals[gfx_q->bc250_progress.handle] = gfx_q->bc250_progress.wait_value;
+      }
+
+      /* C3: Overflow multi-batch (>16 IBs) with initial_preamble_cs, continue_preamble_cs,
+       * postamble_cs, and a 2-chunk CS straddling the 16-IB batch boundary. */
+      {
+         struct radv_wddm2_cs pre, cont, post, css[14];
+         struct radv_wddm2_bo pre_bo, cont_bo, post_bo, bos[14], multi_bo[2];
+         struct radv_winsys_ib pre_ib, cont_ib, post_ib, ibs[14], multi_ib[2];
+         struct radv_wddm2_cs multi_cs;
+         init_fake_cs(&pre, &pre_bo, &pre_ib, AMD_IP_GFX, 0x400000ull, 8u);
+         init_fake_cs(&cont, &cont_bo, &cont_ib, AMD_IP_GFX, 0x410000ull, 12u);
+         init_fake_cs(&post, &post_bo, &post_ib, AMD_IP_GFX, 0x420000ull, 16u);
+         struct ac_cmdbuf *main_arr[15];
+         for (unsigned i = 0; i < 14; i++) {
+            init_fake_cs(&css[i], &bos[i], &ibs[i], AMD_IP_GFX, 0x500000ull + (uint64_t)i * 0x1000ull, 8u + i);
+            main_arr[i] = &css[i].base.base;
+         }
+         /* CS #14 has 2 unchained chunks: batch 0 already has 1 (pre) + 14 = 15 entries, so CS #14
+          * (2 chunks) must stay whole and move to batch 1 behind continue_preamble_cs. */
+         memset(&multi_cs, 0, sizeof(multi_cs));
+         memset(multi_bo, 0, sizeof(multi_bo));
+         memset(multi_ib, 0, sizeof(multi_ib));
+         for (unsigned k = 0; k < 2; k++) {
+            multi_bo[k].base.va = 0x600000ull + (uint64_t)k * 0x1000ull;
+            multi_bo[k].base.size = 4096u;
+            multi_ib[k].bo = &multi_bo[k].base;
+            multi_ib[k].va = multi_bo[k].base.va;
+            multi_ib[k].cdw = 24u + k * 4u;
+         }
+         multi_cs.base.hw_ip = AMD_IP_GFX;
+         multi_cs.base.num_ib_buffers = 2;
+         multi_cs.base.ib_buffers = multi_ib;
+         main_arr[14] = &multi_cs.base.base;
+
+         struct ac_cmdbuf *pre_arr[1] = {&pre.base.base};
+         struct ac_cmdbuf *cont_arr[1] = {&cont.base.base};
+         struct ac_cmdbuf *post_arr[1] = {&post.base.base};
+         struct radv_winsys_submit_info s_multi = {
+            .ip_type = AMD_IP_GFX,
+            .initial_preamble_count = 1,
+            .initial_preamble_cs = pre_arr,
+            .continue_preamble_count = 1,
+            .continue_preamble_cs = cont_arr,
+            .cs_count = 15,
+            .cs_array = main_arr,
+            .postamble_count = 1,
+            .postamble_cs = post_arr,
+         };
+         const unsigned before = mock.submit_count;
+         const uint64_t splits_before = ws.submit_stats.splits;
+         const uint64_t parts_before = ws.submit_stats.split_parts;
+         poison_stack_bytes(0xA5);
+         CHECK(ws.base.cs_submit(rwctx, &s_multi, 0, NULL, 0, NULL) == VK_SUCCESS);
+         CHECK(mock.submit_count == before + 2);
+         CHECK(ws.submit_stats.splits == splits_before + 1);
+         CHECK(ws.submit_stats.split_parts == parts_before + 2);
+         if (mock.submit_count == before + 2) {
+            /* Batch 0: initial_preamble + 14 single-chunk CSs (15 IBs). */
+            uint64_t b0_vas[15];
+            uint32_t b0_bytes[15];
+            b0_vas[0] = 0x400000ull;
+            b0_bytes[0] = 8u * 4u;
+            for (unsigned i = 0; i < 14; i++) {
+               b0_vas[1 + i] = 0x500000ull + (uint64_t)i * 0x1000ull;
+               b0_bytes[1 + i] = (8u + i) * 4u;
+            }
+            check_exact_bc2s_blob(&mock.submits[before], BC250_IP_GFX, BC250_S_NO_MEM_SYNC, 15u, b0_vas, b0_bytes);
+
+            /* Batch 1: continue_preamble + 2-chunk CS #14 + postamble (+ optional GPU progress tail). */
+            uint64_t b1_vas[5] = {
+               0x410000ull,
+               0x600000ull,
+               0x601000ull,
+               0x420000ull,
+               gpu_prog ? mock.submits[before + 1].ib_va[4] : 0ull,
+            };
+            uint32_t b1_bytes[5] = {12u * 4u, 24u * 4u, 28u * 4u, 16u * 4u, 32u};
+            check_exact_bc2s_blob(&mock.submits[before + 1], BC250_IP_GFX, BC250_S_NO_MEM_SYNC,
+                                  gpu_prog ? 5u : 4u, b1_vas, b1_bytes);
+         }
+         if (gpu_prog)
+            mock.sync_vals[gfx_q->bc250_progress.handle] = gfx_q->bc250_progress.wait_value;
+      }
+
+      CHECK(ws.base.ctx_unbind(rwctx) == VK_SUCCESS);
+      ws.base.ctx_destroy(rwctx);
+      radv_wddm2_deferred_finish(&ws);
+      radv_wddm2_bo_pool_finish(&ws);
+      simple_mtx_destroy(&ws.bo_cache.lock);
+      simple_mtx_destroy(&ws.deferred.lock);
+      simple_mtx_destroy(&ws.summary.lock);
+   }
+
+   /* C4: Legacy BC250_SUBMIT_SINGLE_IB1 (direct + gathered IB2) and BC250_SUBMIT_SPLIT_GATHER
+    * (chains_out split) under 0xA5 stack poisoning -> zero uninitialized fields or BC2S padding. */
+   {
+      struct radv_wddm2_winsys ws;
+      struct gang_mock_host mock;
+      memset(&ws, 0, sizeof(ws));
+      memset(&mock, 0, sizeof(mock));
+      memset(g_fake_cs_map_words, 0, sizeof(g_fake_cs_map_words));
+      g_fake_gather_bo_count = 0;
+
+      mock.provide_gpu_va = false;
+      mock.auto_advance_signals = true;
+      ws.bc250 = true;
+      ws.bc250_multi_ib_submit = false;
+      ws.gpu_info.gfx_level = GFX11;
+      ws.gpu_info.family = CHIP_PHOENIX;
+      ws.gpu_info.ip[AMD_IP_GFX].num_queues = 1;
+      ws.gpu_info.ip[AMD_IP_GFX].ib_pad_dw_mask = 0x7u;
+      ws.gpu_info.ip[AMD_IP_COMPUTE].num_queues = 1;
+      ws.gpu_info.ip[AMD_IP_COMPUTE].ib_pad_dw_mask = 0x7u;
+      ws.host.dispatch = gang_mock_dispatch;
+      ws.host.userdata = &mock;
+      radv_wddm2_bo_init_functions(&ws);
+      radv_wddm2_cs_init_functions(&ws);
+      ws.base.buffer_create = fake_gather_buffer_create;
+      ws.base.buffer_map = fake_gather_or_cs_buffer_map;
+      ws.base.buffer_destroy = fake_gather_buffer_destroy;
+
+      struct radeon_winsys_ctx *rwctx = NULL;
+      int fake_cookie = 88;
+      CHECK(ws.base.ctx_create_bindable(&ws.base, RADEON_CTX_PRIORITY_MEDIUM, &rwctx) == VK_SUCCESS);
+      CHECK(ws.base.ctx_bind(rwctx, AMD_IP_GFX, &fake_cookie) == VK_SUCCESS);
+
+      /* C4a: BC250_SUBMIT_SINGLE_IB1 direct (n == 1, !gpu_progress). */
+      {
+         struct radv_wddm2_cs cs0;
+         struct radv_wddm2_bo bo0;
+         struct radv_winsys_ib ib0;
+         init_fake_cs(&cs0, &bo0, &ib0, AMD_IP_GFX, 0x700000ull, 12u);
+         struct ac_cmdbuf *main_arr[1] = {&cs0.base.base};
+         struct radv_winsys_submit_info s_dir = {
+            .ip_type = AMD_IP_GFX,
+            .cs_count = 1,
+            .cs_array = main_arr,
+         };
+         const unsigned before = mock.submit_count;
+         poison_stack_bytes(0xA5);
+         CHECK(ws.base.cs_submit(rwctx, &s_dir, 0, NULL, 0, NULL) == VK_SUCCESS);
+         CHECK(mock.submit_count == before + 1);
+         if (mock.submit_count == before + 1) {
+            const uint64_t va = 0x700000ull;
+            const uint32_t bytes = 12u * 4u;
+            check_exact_bc2s_blob(&mock.submits[before], BC250_IP_GFX, 0u, 1u, &va, &bytes);
+         }
+      }
+
+      /* C4b: BC250_SUBMIT_SINGLE_IB1 gathered IB2 calls (n == 3 with initial preamble). */
+      {
+         struct radv_wddm2_cs pre, cs0, cs1;
+         struct radv_wddm2_bo pbo, bo0, bo1;
+         struct radv_winsys_ib pib, ib0, ib1;
+         init_fake_cs(&pre, &pbo, &pib, AMD_IP_GFX, 0x710000ull, 8u);
+         init_fake_cs(&cs0, &bo0, &ib0, AMD_IP_GFX, 0x720000ull, 8u);
+         init_fake_cs(&cs1, &bo1, &ib1, AMD_IP_GFX, 0x730000ull, 8u);
+         struct ac_cmdbuf *pre_arr[1] = {&pre.base.base};
+         struct ac_cmdbuf *main_arr[2] = {&cs0.base.base, &cs1.base.base};
+         struct radv_winsys_submit_info s_gath = {
+            .ip_type = AMD_IP_GFX,
+            .initial_preamble_count = 1,
+            .initial_preamble_cs = pre_arr,
+            .cs_count = 2,
+            .cs_array = main_arr,
+         };
+         const unsigned before = mock.submit_count;
+         poison_stack_bytes(0xA5);
+         CHECK(ws.base.cs_submit(rwctx, &s_gath, 0, NULL, 0, NULL) == VK_SUCCESS);
+         CHECK(mock.submit_count == before + 1);
+         if (mock.submit_count == before + 1) {
+            const uint64_t va = g_fake_gather_bos[0].base.va;
+            const uint32_t bytes = 16u * 4u; /* 3 x 4-dw IB2 calls padded to 8-dw boundary */
+            check_exact_bc2s_blob(&mock.submits[before], BC250_IP_GFX, BC250_S_NO_MEM_SYNC, 1u, &va, &bytes);
+         }
+      }
+
+      /* C4c: BC250_SUBMIT_SPLIT_GATHER triggered by chains_out on CS 0 with continue_preamble_cs. */
+      {
+         struct radv_wddm2_cs cont, cs0, cs1;
+         struct radv_wddm2_bo cbo, bo0, bo1;
+         struct radv_winsys_ib cib, ib0, ib1;
+         init_fake_cs(&cont, &cbo, &cib, AMD_IP_GFX, 0x740000ull, 8u);
+         init_fake_cs(&cs0, &bo0, &ib0, AMD_IP_GFX, 0x750000ull, 8u);
+         init_fake_cs(&cs1, &bo1, &ib1, AMD_IP_GFX, 0x760000ull, 12u);
+         ib0.chains_out = true;
+         struct ac_cmdbuf *cont_arr[1] = {&cont.base.base};
+         struct ac_cmdbuf *main_arr[2] = {&cs0.base.base, &cs1.base.base};
+         struct radv_winsys_submit_info s_split = {
+            .ip_type = AMD_IP_GFX,
+            .continue_preamble_count = 1,
+            .continue_preamble_cs = cont_arr,
+            .cs_count = 2,
+            .cs_array = main_arr,
+         };
+         const unsigned before = mock.submit_count;
+         const uint64_t splits_before = ws.submit_stats.splits;
+         const uint64_t parts_before = ws.submit_stats.split_parts;
+         poison_stack_bytes(0xA5);
+         CHECK(ws.base.cs_submit(rwctx, &s_split, 0, NULL, 0, NULL) == VK_SUCCESS);
+         CHECK(mock.submit_count == before + 2);
+         CHECK(ws.submit_stats.splits == splits_before + 1);
+         CHECK(ws.submit_stats.split_parts == parts_before + 2);
+         if (mock.submit_count == before + 2) {
+            const uint64_t p0_va = g_fake_gather_bos[1].base.va;
+            const uint64_t p1_va = g_fake_gather_bos[2].base.va;
+            const uint32_t p0_bytes = 8u * 4u;  /* copied 8-dw chains_out CS 0 */
+            const uint32_t p1_bytes = 8u * 4u;  /* 4-dw cont IB2 call + 4-dw CS 1 IB2 call */
+            check_exact_bc2s_blob(&mock.submits[before], BC250_IP_GFX, 0u, 1u, &p0_va, &p0_bytes);
+            check_exact_bc2s_blob(&mock.submits[before + 1], BC250_IP_GFX, 0u, 1u, &p1_va, &p1_bytes);
+         }
+      }
+
+      CHECK(ws.base.ctx_unbind(rwctx) == VK_SUCCESS);
+      ws.base.ctx_destroy(rwctx);
+      radv_wddm2_deferred_finish(&ws);
+      radv_wddm2_bo_pool_finish(&ws);
+      simple_mtx_destroy(&ws.bo_cache.lock);
+      simple_mtx_destroy(&ws.deferred.lock);
+      simple_mtx_destroy(&ws.summary.lock);
+   }
+}
+
 int
 main(void)
 {
@@ -2974,6 +3582,7 @@ main(void)
    test_gfx11_gang_ace_pacing_and_cs_reuse();
    test_gfx11_task_ring_preamble_flush_and_selection();
    test_vb_stride_and_suballoc_fastpath();
+   test_wddm2_submit_and_bo_cache_fastpath();
 
    printf("radv_wddm2_gfx11_prep_test: %u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;
