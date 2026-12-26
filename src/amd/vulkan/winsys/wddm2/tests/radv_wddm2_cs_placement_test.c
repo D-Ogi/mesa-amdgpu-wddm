@@ -65,6 +65,16 @@ test_refusals(void)
    CHECK(!radv_wddm2_cs_vram_fits(true, true, 0, 0));
 }
 
+static void
+test_uc_gtt_policy(void)
+{
+   /* GFX11+ BC250/Phoenix routes CS and upload BOs to MTYPE_UC GTT; BC-250 GFX10 and non-bc250 stay untouched. */
+   CHECK(radv_wddm2_cs_use_uc_gtt(true, true));
+   CHECK(!radv_wddm2_cs_use_uc_gtt(true, false));
+   CHECK(!radv_wddm2_cs_use_uc_gtt(false, true));
+   CHECK(!radv_wddm2_cs_use_uc_gtt(false, false));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -72,6 +82,7 @@ main(int argc, char **argv)
    test_reserve();
    test_fits();
    test_refusals();
+   test_uc_gtt_policy();
    printf("radv_wddm2_cs_placement_test%s: checks=%d, failures=%d\n", invert ? " (negative control)" : "", checks,
           failures);
    if (invert)

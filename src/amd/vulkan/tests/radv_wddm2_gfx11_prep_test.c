@@ -37,14 +37,17 @@
 #include "radv_shader.h"
 #include "radv_shader_graphics.h"
 #include "tools/radv_debug.h"
+#include "util/bc250_env.h"
 #include "util/bc250_host_bootstrap.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "vk_dx_adapter_info.h"
 #include "vk_wddm2_dispatch_table.h"
 #include "winsys/common/radv_winsys_cs.h"
 #include "winsys/wddm2/radv_wddm2_bc250.h"
 #include "winsys/wddm2/radv_wddm2_bo.h"
 #include "winsys/wddm2/radv_wddm2_cs.h"
+#include "winsys/wddm2/radv_wddm2_cs_placement.h"
 #include "winsys/wddm2/radv_wddm2_winsys.h"
 #include "winsys/wddm2/radv_wddm2_winsys_public.h"
 
@@ -115,6 +118,8 @@ struct align_mock_host {
 
    uint64_t last_free_va_base;
    uint64_t last_free_va_size;
+   uint32_t last_alloc_heap;
+   uint64_t last_alloc_gem_flags;
 
    bool fail_next_map;
    bool fail_next_resident;
@@ -170,6 +175,15 @@ align_mock_dispatch(void *userdata, uint32_t op, void *arg)
       struct alloc_rec *a = &m->allocs[m->alloc_count++];
       a->handle = ++m->next_handle;
       a->live = true;
+      if (ca->pAllocationInfo2[0].pPrivateDriverData &&
+          ca->pAllocationInfo2[0].PrivateDriverDataSize >= sizeof(struct bc250_alloc_blob)) {
+         struct bc250_alloc_blob blob;
+         memcpy(&blob, ca->pAllocationInfo2[0].pPrivateDriverData, sizeof(blob));
+         if (blob.magic == BC250_ALLOC_MAGIC) {
+            m->last_alloc_heap = blob.preferred_heap;
+            m->last_alloc_gem_flags = blob.gem_flags;
+         }
+      }
       ca->pAllocationInfo2[0].hAllocation = a->handle;
       return STATUS_SUCCESS;
    }
@@ -459,8 +473,9 @@ test_aligned_va_reservation(void)
    CHECK(align_live_reserves(&mock) == 0);
    CHECK(align_live_allocs(&mock) == 0);
 
-   /* 1f. BC-250 / R1 fast-path regression guards:
-    * - 64 KiB VRAM CS BO with caller alignment=4096 stays R1 (no reservation) and enters BO cache.
+   /* 1f. R1 fast-path regression guards:
+    * - On GFX11, a 64 KiB CS BO with caller alignment=4096 is routed to MTYPE_UC GTT, stays R1
+    *   (no reservation), and still enters the BO cache.
     * - 64-bit BO with caller alignment=65536 (BC-250 vkAllocateMemory R1 fast path; bc250kmd honors
     *   BC2A.phys_alignment / info->Alignment up to 1 MiB) stays R1 with no reservation.
     * - Small 64-bit buffer (< 256 KiB) passing GFX11 max_alignment=262144 stays R1 with no reservation.
@@ -477,7 +492,8 @@ test_aligned_va_reservation(void)
    CHECK(res == VK_SUCCESS && cs_vram != NULL);
    CHECK(mock.reserve_calls == res_before_bc250);
    if (cs_vram) {
-      CHECK(cs_vram->initial_domain == RADEON_DOMAIN_VRAM);
+      CHECK(cs_vram->initial_domain == RADEON_DOMAIN_GTT);
+      CHECK(mock.last_alloc_heap == BC250_HEAP_GTT);
       CHECK(radv_wddm2_bo(cs_vram)->reserved_va == 0);
       ws.base.buffer_destroy(&ws.base, cs_vram);
       CHECK(p_atomic_read(&ws.bo_cache.count) == 1);
@@ -1057,6 +1073,7 @@ test_gfx11_ngg_culling(void)
 struct gang_submit_rec {
    uint32_t context_h;
    uint32_t ip_type;
+   uint32_t flags;
    uint32_t num_ibs;
    uint32_t num_primaries;
    uint64_t ib_va[16];
@@ -1181,6 +1198,7 @@ gang_mock_dispatch(void *userdata, uint32_t op, void *arg)
             const struct bc250_submit_blob *blob = (const struct bc250_submit_blob *)s->pPrivateDriverData;
             CHECK(blob->magic == BC250_SUBMIT_MAGIC);
             rec->ip_type = blob->ip_type;
+            rec->flags = blob->flags;
             rec->num_ibs = blob->num_ibs;
             for (unsigned i = 0; i < blob->num_ibs && i < ARRAY_SIZE(rec->ib_va); i++)
                rec->ib_va[i] = blob->ib[i].va_start;
@@ -1527,6 +1545,227 @@ test_gfx11_mesh_shader_and_gang_submit(void)
    simple_mtx_destroy(&ws.summary.lock);
 }
 
+/* ------------------------------------------------------------------ *
+ * Test 7: GFX11 MTYPE_UC GTT placement for GL2_BYPASS & host-visible
+ *         BOs + opt-in BC2S BC250_S_NO_MEM_SYNC flag
+ * ------------------------------------------------------------------ */
+
+static void
+check_bo_domain(struct radv_wddm2_winsys *ws, struct align_mock_host *mock, uint64_t size, unsigned align,
+                enum radeon_bo_domain req_domain, enum radeon_bo_flag flags, unsigned priority,
+                enum radeon_bo_domain expect_domain, uint32_t expect_heap)
+{
+   struct radeon_winsys_bo *bo = NULL;
+   mock->last_alloc_heap = 0;
+   mock->last_alloc_gem_flags = 0;
+   VkResult res = ws->base.buffer_create(&ws->base, size, align, req_domain, flags, priority, 0, NULL, &bo);
+   CHECK(res == VK_SUCCESS && bo != NULL);
+   if (bo) {
+      CHECK(bo->initial_domain == expect_domain);
+      if (!(flags & RADEON_FLAG_VIRTUAL))
+         CHECK(mock->last_alloc_heap == expect_heap);
+      ws->base.buffer_destroy(&ws->base, bo);
+   }
+}
+
+static void
+test_gfx11_uc_gtt_placement_and_no_mem_sync(void)
+{
+   /* Part A: GFX11 ws->bc250 BO domain placement vs BC-250 GFX10 invariance. */
+   struct radv_wddm2_winsys ws11, ws10;
+   struct align_mock_host mock11, mock10;
+   init_align_ws(&ws11, &mock11, GFX11);
+   radv_wddm2_cs_init_functions(&ws11);
+   ws11.gpu_info.all_vram_visible = true;
+   ws11.deferred.enabled = false; /* keep bo_cache off so every CreateAllocation2 hits mock */
+
+   /* cs_domain() always returns GTT on GFX11 ws->bc250 even with all_vram_visible == true. */
+   CHECK(ws11.base.cs_domain(&ws11.base) == RADEON_DOMAIN_GTT);
+
+   const enum radeon_bo_flag cs_flags =
+      RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GTT_WC |
+      RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_READ_ONLY;
+   const enum radeon_bo_flag upload_flags =
+      RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_32BIT;
+   const enum radeon_bo_flag event_dev_only_flags =
+      RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_NO_CPU_ACCESS;
+   const enum radeon_bo_flag gang_sem_flags =
+      RADEON_FLAG_INTERNAL | RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_NO_INTERPROCESS_SHARING;
+   const enum radeon_bo_flag dev_coherent_flags =
+      RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_GL2_BYPASS;
+   const enum radeon_bo_flag app_host_vis_flags =
+      RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO | RADEON_FLAG_CPU_ACCESS;
+   const enum radeon_bo_flag app_dev_local_flags =
+      RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO | RADEON_FLAG_NO_CPU_ACCESS;
+   const enum radeon_bo_flag shader_flags =
+      RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT | RADEON_FLAG_READ_ONLY;
+   const enum radeon_bo_flag desc_pool_flags =
+      RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT | RADEON_FLAG_READ_ONLY;
+   const enum radeon_bo_flag task_rings_flags =
+      RADEON_FLAG_INTERNAL | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_CPU_ACCESS;
+
+   /* GFX11: GL2_BYPASS, CS IB1, CPU upload, VkEvent (device-only & host), gang_sem,
+    * DEVICE_COHERENT_AMD, and app HOST_VISIBLE BOs MUST land in MTYPE_UC GTT. */
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, cs_flags, RADV_BO_PRIORITY_CS,
+                   RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, upload_flags, RADV_BO_PRIORITY_UPLOAD_BUFFER,
+                   RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
+   check_bo_domain(&ws11, &mock11, 4096, 4096, RADEON_DOMAIN_VRAM, event_dev_only_flags, RADV_BO_PRIORITY_FENCE,
+                   RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
+   check_bo_domain(&ws11, &mock11, 4096, 4096, RADEON_DOMAIN_VRAM, gang_sem_flags, RADV_BO_PRIORITY_SCRATCH,
+                   RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, dev_coherent_flags, 0,
+                   RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, app_host_vis_flags, 0,
+                   RADEON_DOMAIN_GTT, BC250_HEAP_GTT);
+   /* App DEVICE_LOCAL | HOST_VISIBLE redirected to GTT keeps GTT_USWC clear -> Cached WB + SNOOPED. */
+   CHECK((mock11.last_alloc_gem_flags & (1ull << 0)) != 0);
+   CHECK((mock11.last_alloc_gem_flags & (1ull << 2)) == 0);
+
+   /* GFX11: DEVICE_LOCAL-only, shader arenas, descriptor pools, and internal GPU task_rings_bo
+    * MUST stay in Segment 1 VRAM (MTYPE_NC GL2-cached). */
+   check_bo_domain(&ws11, &mock11, 65536, 65536, RADEON_DOMAIN_VRAM, app_dev_local_flags, 0,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, shader_flags, RADV_BO_PRIORITY_SHADER,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, desc_pool_flags, RADV_BO_PRIORITY_DESCRIPTOR,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   check_bo_domain(&ws11, &mock11, 65536, 4096, RADEON_DOMAIN_VRAM, task_rings_flags, RADV_BO_PRIORITY_SCRATCH,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   /* Read-only internal CPU-init BOs (descriptor_bo, border_color_data.bo) also stay in MTYPE_NC VRAM. */
+   check_bo_domain(&ws11, &mock11, 4096, 4096, RADEON_DOMAIN_VRAM,
+                   task_rings_flags | RADEON_FLAG_READ_ONLY, RADV_BO_PRIORITY_DESCRIPTOR,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   check_bo_domain(&ws11, &mock11, 4096, 4096, RADEON_DOMAIN_VRAM,
+                   task_rings_flags | RADEON_FLAG_READ_ONLY, RADV_BO_PRIORITY_SHADER,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   /* Virtual BO keeps its requested domain untouched. */
+   check_bo_domain(&ws11, &mock11, 65536, 65536, RADEON_DOMAIN_VRAM, RADEON_FLAG_VIRTUAL, RADV_BO_PRIORITY_VIRTUAL,
+                   RADEON_DOMAIN_VRAM, 0);
+
+   /* BC-250 GFX10: 100% untouched - VRAM requests stay in VRAM. */
+   init_align_ws(&ws10, &mock10, GFX10);
+   radv_wddm2_cs_init_functions(&ws10);
+   ws10.deferred.enabled = false;
+   check_bo_domain(&ws10, &mock10, 65536, 4096, RADEON_DOMAIN_VRAM, cs_flags, RADV_BO_PRIORITY_CS,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   check_bo_domain(&ws10, &mock10, 65536, 4096, RADEON_DOMAIN_VRAM, upload_flags, RADV_BO_PRIORITY_UPLOAD_BUFFER,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   check_bo_domain(&ws10, &mock10, 4096, 4096, RADEON_DOMAIN_VRAM, event_dev_only_flags, RADV_BO_PRIORITY_FENCE,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+   check_bo_domain(&ws10, &mock10, 65536, 4096, RADEON_DOMAIN_VRAM, app_host_vis_flags, 0,
+                   RADEON_DOMAIN_VRAM, BC250_HEAP_VRAM);
+
+   finish_align_ws(&ws10);
+   finish_align_ws(&ws11);
+
+   /* Part B: BC2S BC250_S_NO_MEM_SYNC (0x4) emission on GFX11 (both GFX & ACE), absence on
+    * BC-250 GFX10, and opt-out via RADV_BC250_NO_MEM_SYNC=0 / bc250_no_mem_sync=false. */
+   _putenv_s("RADV_BC250_NO_MEM_SYNC", "0");
+   CHECK(BC250_ENV_BOOL_LAB(RADV_BC250_NO_MEM_SYNC, true) == false);
+   _putenv_s("RADV_BC250_NO_MEM_SYNC", "1");
+   CHECK(BC250_ENV_BOOL_LAB(RADV_BC250_NO_MEM_SYNC, true) == true);
+   _putenv_s("RADV_BC250_NO_MEM_SYNC", "");
+   CHECK(BC250_ENV_BOOL_LAB(RADV_BC250_NO_MEM_SYNC, true) == true);
+
+   struct radv_wddm2_winsys ws;
+   struct gang_mock_host mock;
+   memset(&ws, 0, sizeof(ws));
+   memset(&mock, 0, sizeof(mock));
+   mock.auto_advance_signals = true;
+   ws.bc250 = true;
+   ws.bc250_multi_ib_submit = true;
+   ws.bc250_gather_slots = 8;
+   ws.gpu_info.gfx_level = GFX11;
+   ws.gpu_info.family = CHIP_PHOENIX;
+   ws.gpu_info.ip[AMD_IP_GFX].num_queues = 1;
+   ws.gpu_info.ip[AMD_IP_COMPUTE].num_queues = 1;
+   ws.host.dispatch = gang_mock_dispatch;
+   ws.host.userdata = &mock;
+   radv_wddm2_bo_init_functions(&ws);
+   radv_wddm2_cs_init_functions(&ws);
+   CHECK(ws.bc250_no_mem_sync == true);
+
+   struct radeon_winsys_ctx *rwctx = NULL;
+   int fake_cookie = 99;
+   CHECK(ws.base.ctx_create_bindable(&ws.base, RADEON_CTX_PRIORITY_MEDIUM, &rwctx) == VK_SUCCESS);
+   CHECK(ws.base.ctx_bind(rwctx, AMD_IP_GFX, &fake_cookie) == VK_SUCCESS);
+
+   struct radv_wddm2_cs ace_cs, gfx_cs;
+   struct radv_wddm2_bo ace_bo, gfx_bo;
+   struct radv_winsys_ib ace_ib, gfx_ib;
+   init_fake_cs(&ace_cs, &ace_bo, &ace_ib, AMD_IP_COMPUTE, 0x600000ull, 16u);
+   init_fake_cs(&gfx_cs, &gfx_bo, &gfx_ib, AMD_IP_GFX, 0x610000ull, 16u);
+   struct ac_cmdbuf *gang_arr[2] = {&ace_cs.base.base, &gfx_cs.base.base};
+   struct radv_winsys_submit_info gang_sub = {
+      .ip_type = AMD_IP_GFX,
+      .is_gang = true,
+      .cs_count = 2,
+      .cs_array = gang_arr,
+   };
+
+   /* GFX11 default: both ACE (Node 2) and GFX (Node 0) carry BC250_S_NO_MEM_SYNC (0x4). */
+   CHECK(ws.base.cs_submit(rwctx, &gang_sub, 0, NULL, 0, NULL) == VK_SUCCESS);
+   CHECK(mock.submit_count == 2);
+   if (mock.submit_count == 2) {
+      CHECK(mock.submits[0].ip_type == BC250_IP_COMPUTE &&
+            (mock.submits[0].flags & BC250_S_NO_MEM_SYNC) == BC250_S_NO_MEM_SYNC);
+      CHECK(mock.submits[1].ip_type == BC250_IP_GFX &&
+            (mock.submits[1].flags & BC250_S_NO_MEM_SYNC) == BC250_S_NO_MEM_SYNC);
+   }
+
+   /* Opt-out (RADV_BC250_NO_MEM_SYNC=0 in lab flavour, or bc250_no_mem_sync=false): bit clear on both rings. */
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   _putenv_s("RADV_BC250_NO_MEM_SYNC", "0");
+   radv_wddm2_cs_init_functions(&ws);
+   _putenv_s("RADV_BC250_NO_MEM_SYNC", "");
+   CHECK(ws.bc250_no_mem_sync == false);
+#else
+   ws.bc250_no_mem_sync = false;
+#endif
+   CHECK(ws.base.cs_submit(rwctx, &gang_sub, 0, NULL, 0, NULL) == VK_SUCCESS);
+   CHECK(mock.submit_count == 4);
+   if (mock.submit_count == 4) {
+      CHECK(mock.submits[2].ip_type == BC250_IP_COMPUTE && (mock.submits[2].flags & BC250_S_NO_MEM_SYNC) == 0u);
+      CHECK(mock.submits[3].ip_type == BC250_IP_GFX && (mock.submits[3].flags & BC250_S_NO_MEM_SYNC) == 0u);
+   }
+   CHECK(ws.base.ctx_unbind(rwctx) == VK_SUCCESS);
+   ws.base.ctx_destroy(rwctx);
+   finish_align_ws(&ws);
+
+   /* BC-250 GFX10: bc250_no_mem_sync defaults false and BC2S never sets BC250_S_NO_MEM_SYNC. */
+   struct radv_wddm2_winsys ws_bc250;
+   struct gang_mock_host mock_bc250;
+   memset(&ws_bc250, 0, sizeof(ws_bc250));
+   memset(&mock_bc250, 0, sizeof(mock_bc250));
+   mock_bc250.auto_advance_signals = true;
+   ws_bc250.bc250 = true;
+   ws_bc250.bc250_multi_ib_submit = true;
+   ws_bc250.bc250_gather_slots = 8;
+   ws_bc250.gpu_info.gfx_level = GFX10;
+   ws_bc250.gpu_info.family = CHIP_GFX1013;
+   ws_bc250.gpu_info.ip[AMD_IP_GFX].num_queues = 1;
+   ws_bc250.host.dispatch = gang_mock_dispatch;
+   ws_bc250.host.userdata = &mock_bc250;
+   radv_wddm2_bo_init_functions(&ws_bc250);
+   radv_wddm2_cs_init_functions(&ws_bc250);
+   CHECK(ws_bc250.bc250_no_mem_sync == false);
+   struct radeon_winsys_ctx *ctx10 = NULL;
+   CHECK(ws_bc250.base.ctx_create_bindable(&ws_bc250.base, RADEON_CTX_PRIORITY_MEDIUM, &ctx10) == VK_SUCCESS);
+   CHECK(ws_bc250.base.ctx_bind(ctx10, AMD_IP_GFX, &fake_cookie) == VK_SUCCESS);
+   struct ac_cmdbuf *gfx_only[1] = {&gfx_cs.base.base};
+   struct radv_winsys_submit_info sub10 = {
+      .ip_type = AMD_IP_GFX,
+      .cs_count = 1,
+      .cs_array = gfx_only,
+   };
+   CHECK(ws_bc250.base.cs_submit(ctx10, &sub10, 0, NULL, 0, NULL) == VK_SUCCESS);
+   CHECK(mock_bc250.submit_count == 1 && (mock_bc250.submits[0].flags & BC250_S_NO_MEM_SYNC) == 0u);
+   CHECK(ws_bc250.base.ctx_unbind(ctx10) == VK_SUCCESS);
+   ws_bc250.base.ctx_destroy(ctx10);
+   finish_align_ws(&ws_bc250);
+}
+
 int
 main(void)
 {
@@ -1536,6 +1775,7 @@ main(void)
    test_phoenix_caps_parity();
    test_gfx11_ngg_culling();
    test_gfx11_mesh_shader_and_gang_submit();
+   test_gfx11_uc_gtt_placement_and_no_mem_sync();
 
    printf("radv_wddm2_gfx11_prep_test: %u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;

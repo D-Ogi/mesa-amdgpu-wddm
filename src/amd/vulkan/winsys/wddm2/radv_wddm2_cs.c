@@ -1095,7 +1095,7 @@ radv_wddm2_cs_domain(const struct radeon_winsys *_ws)
 {
    struct radv_wddm2_winsys *ws = radv_wddm2_winsys((struct radeon_winsys *)_ws);
 
-   if (!ws->gpu_info.all_vram_visible)
+   if (!ws->gpu_info.all_vram_visible || radv_wddm2_cs_use_uc_gtt(ws->bc250, ws->gpu_info.gfx_level >= GFX11))
       return RADEON_DOMAIN_GTT;
    const uint64_t now = os_time_get_nano();
    const uint64_t checked = p_atomic_read(&ws->cs_domain_checked_ns);
@@ -2029,11 +2029,14 @@ bc250_submit_ibs(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
    if (!entries || num_ibs == 0 || num_ibs > BC250_SUBMIT_MAX_IBS)
       return STATUS_INVALID_PARAMETER;
    memset(&blob, 0, sizeof(blob));
+   _Static_assert(offsetof(struct bc250_submit_blob, flags) == 12, "BC2S flags at offset 12");
    _Static_assert(offsetof(struct bc250_submit_blob, ib) == 40, "BC2S prefix is 40 bytes");
    _Static_assert(sizeof(struct bc250_ib_blob) == 32, "BC2S ib is 32 bytes");
    _Static_assert(ARRAY_SIZE(blob.ib) == BC250_SUBMIT_MAX_IBS, "BC2S ib array matches max");
    blob.magic = BC250_SUBMIT_MAGIC;
    blob.version = 1;
+   if (ws->bc250_no_mem_sync)
+      blob.flags |= BC250_S_NO_MEM_SYNC;
    blob.num_ibs = num_ibs;
    /* bc250kmd runs a BC2S blob only on the node of its IP: GFX on node 0, COMPUTE on node 2. */
    blob.ip_type = queue->hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
@@ -3772,6 +3775,8 @@ radv_wddm2_wait_is_signaled(struct radeon_winsys *rws, const struct vk_sync_wait
 void
 radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
 {
+   ws->bc250_no_mem_sync =
+      ws->bc250 && ws->gpu_info.gfx_level >= GFX11 && BC250_ENV_BOOL(RADV_BC250_NO_MEM_SYNC, true);
    if (ws->bc250) {
 #if defined(AMDGPU_WDDM_LAB_FLAVOUR)
       const char *nocopy = BC250_GETENV(BC250_IB_NOCOPY);

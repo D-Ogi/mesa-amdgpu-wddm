@@ -21,6 +21,12 @@
 #define BC250_CAPS_F_MULTI_IB_SUBMIT 0x00000010u /* KMD accepts 1..16 IBs in BC2S */
 #define BC250_SUBMIT_MAX_IBS         16u
 
+/* bc250_umd_submit_private::flags (offset 12) */
+#define BC250_S_PREAMBLE_FIRST        0x00000001u
+#define BC250_S_NEED_CTX_SWITCH       0x00000002u
+#define BC250_S_NO_MEM_SYNC           0x00000004u /* UMD guarantees GL2_BYPASS & CPU-coherent BOs are MTYPE_UC GTT */
+#define BC250_SUBMIT_FLAG_NO_MEM_SYNC BC250_S_NO_MEM_SYNC
+
 #define BC250_HEAP_GTT  0x2u
 #define BC250_HEAP_VRAM 0x4u
 #define BC250_IP_GFX    0u

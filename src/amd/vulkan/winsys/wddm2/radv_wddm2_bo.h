@@ -206,6 +206,38 @@ radv_wddm2_summary_tick(struct radv_wddm2_winsys *ws)
 /* Returns true iff a borrowed primary BO with exact (handle, primary_id) is still live. */
 bool radv_wddm2_primary_is_active(struct radv_wddm2_winsys *ws, uint32_t handle, uint64_t primary_id);
 
+/* On GFX11+ BC250/Phoenix APUs, Phoenix KMD maps all system/GTT leaf PTEs as MTYPE_UC
+ * (hardware GL2 bypass + SNOOPED) in the same physical LPDDR5X DRAM as VRAM, while Segment 1
+ * VRAM keeps MTYPE_NC (GL2-cached). Route GL2_BYPASS BOs (CS IB1/IB2, gang_sem_bo, VkEvent,
+ * DEVICE_COHERENT_AMD, prime blit), CS/upload BOs, and non-internal HOST_VISIBLE BOs to GTT so
+ * CP fetches and CPU writes never observe stale GL2 lines when KMD elides per-submit MEM_SYNC,
+ * while keeping DEVICE_LOCAL-only allocations (render targets, textures, depth, static geometry,
+ * BVH), shaders, descriptors, and internal GPU rings (task_rings_bo, ge_rings_bo, scratch) in
+ * MTYPE_NC VRAM. BC-250 (GFX10) and non-bc250 adapters are untouched. */
+static inline bool
+radv_wddm2_bo_needs_uc_gtt(const struct radv_wddm2_winsys *ws, enum radeon_bo_domain initial_domain,
+                           enum radeon_bo_flag flags, unsigned priority)
+{
+   if (!ws->bc250 || ws->gpu_info.gfx_level < GFX11)
+      return false;
+   if (initial_domain == RADEON_DOMAIN_GTT || (flags & (RADEON_FLAG_VIRTUAL | RADEON_FLAG_ENCRYPTED)))
+      return false;
+   if (flags & RADEON_FLAG_GL2_BYPASS)
+      return true;
+   if (flags & RADEON_FLAG_NO_CPU_ACCESS)
+      return false;
+   if (!(flags & RADEON_FLAG_CPU_ACCESS))
+      return false;
+   if (!(flags & RADEON_FLAG_INTERNAL))
+      return true;
+   /* Note: RADV_BO_PRIORITY_SCRATCH == _SHADER == _CS (31) and RADV_BO_PRIORITY_FENCE ==
+    * _DESCRIPTOR == _UPLOAD_BUFFER (30). CS IB BOs carry RADEON_FLAG_GL2_BYPASS (handled above);
+    * disambiguate 32-bit transient CPU upload BOs from read-only descriptor_bo / border_color_bo
+    * and GPU-active task_rings_bo using the same flag signature as radv_wddm2_bo_cache_key(). */
+   return priority == RADV_BO_PRIORITY_UPLOAD_BUFFER && (flags & RADEON_FLAG_32BIT) &&
+          !(flags & RADEON_FLAG_READ_ONLY);
+}
+
 void radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws);
 
 #endif /* RADV_WDDM2_BO_H */

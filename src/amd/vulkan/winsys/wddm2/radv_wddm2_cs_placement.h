@@ -46,4 +46,14 @@ radv_wddm2_cs_vram_fits(bool all_vram_visible, bool queried, uint64_t budget, ui
    return budget - usage >= radv_wddm2_cs_vram_reserve(budget);
 }
 
+/* On GFX11+ BC250/Phoenix APUs, system/GTT leaf PTEs carry hardware MTYPE_UC (GL2 bypass + SNOOPED)
+ * in the same physical DRAM as VRAM, whereas Segment 1 VRAM is MTYPE_NC (GL2-cached). Keep CS and
+ * CPU upload BOs in GTT so CP IB fetches and CPU writes never see stale GL2 lines when KMD elides
+ * per-submit MEM_SYNC. BC-250 (GFX10) keeps BD-226 local-segment placement untouched. */
+static inline bool
+radv_wddm2_cs_use_uc_gtt(bool bc250, bool gfx11_or_newer)
+{
+   return bc250 && gfx11_or_newer;
+}
+
 #endif /* RADV_WDDM2_CS_PLACEMENT_H */

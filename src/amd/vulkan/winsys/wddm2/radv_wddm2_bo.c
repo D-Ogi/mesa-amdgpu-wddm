@@ -4096,6 +4096,8 @@ radv_wddm2_bo_create_placed(struct radeon_winsys *_ws, uint64_t size, unsigned a
                             uint64_t address, struct radv_image *image, struct radeon_winsys_bo **out_bo)
 {
    struct radv_wddm2_winsys *ws = radv_wddm2_winsys(_ws);
+   if (radv_wddm2_bo_needs_uc_gtt(ws, initial_domain, flags, priority))
+      initial_domain = RADEON_DOMAIN_GTT;
    if (!radv_wddm2_cs_vram_bo(initial_domain, flags, priority))
       return radv_wddm2_bo_create(_ws, size, alignment, initial_domain, flags, priority, address, image, out_bo);
 

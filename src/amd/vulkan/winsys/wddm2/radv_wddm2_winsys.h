@@ -115,6 +115,9 @@ struct radv_wddm2_winsys {
    unsigned make_resident_flags_internal;
    bool bc250; /* caps blob was ours; allocate/context/submit use the BC2* contract */
    bool bc250_multi_ib_submit; /* KMD advertises BC250_CAPS_F_MULTI_IB_SUBMIT (1..16 IBs in BC2S) */
+   /* GFX11+ BC250/Phoenix: opt into BC250_S_NO_MEM_SYNC on BC2S submits when all GL2_BYPASS,
+    * CS/upload, and application HOST_VISIBLE BOs are routed to MTYPE_UC GTT. */
+   bool bc250_no_mem_sync;
    /* bc250 submission of several IBs: false (the default) writes IB2 calls into the gather
     * slot, true copies every IB into it (BC250_IB_NOCOPY=0, or BC250_IB_DWORDS set). */
    bool bc250_gather_copy;
