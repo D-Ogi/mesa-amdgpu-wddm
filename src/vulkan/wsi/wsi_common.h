@@ -174,6 +174,11 @@ struct wsi_device {
       VkResult (*check_blit_image)(VkDevice device, VkImage image, VkDeviceMemory memory);
       /* true: CreateSwapChainForHwnd. false: CreateSwapChainForComposition with a DComp target. */
       bool hwnd_target;
+      /* true: Stage 1B same-queue direct Vulkan copy from OPTIMAL+DCC app images into imported
+       * linear DXGI backbuffers, synchronized via shared ID3D12Fence timelines with zero D3D12
+       * ExecuteCommandLists. Falls back cleanly to D3D12 CopyResource if import/setup fails.
+       */
+      bool direct_dxgi_copy;
       /* One line per swapchain: the route it took and why. */
       void (*route_log)(VkDevice device, const char *line);
       /* Set by wsi_win32_init_wsi when it could not set up the DXGI runtime: the step that

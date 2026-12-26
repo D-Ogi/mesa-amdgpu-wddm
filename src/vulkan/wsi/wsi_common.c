@@ -527,10 +527,19 @@ wsi_swapchain_init(const struct wsi_device *wsi,
    chain->blit.type = get_blit_type(wsi, image_params, _device);
    /* wsi_device::blit belongs to the DXGI image path (wsi_common_win32.cpp). A swapchain of another
     * image type on the same device, such as a CPU-image swapchain that a DXGI-capable device falls
-    * back to, runs the common blit and signals its own fences.
+    * back to, runs the common blit and signals its own fences. Stage 1B direct-copy DXGI chains
+    * execute vkCmdCopyImage on the application's own Vulkan queue and do not use wsi_device::blit.
     */
+   bool dxgi_direct_copy = false;
+#ifdef _WIN32
+   if (image_params->image_type == WSI_IMAGE_TYPE_DXGI) {
+      const struct wsi_dxgi_image_params *dxgi_params =
+         container_of(image_params, const struct wsi_dxgi_image_params, base);
+      dxgi_direct_copy = dxgi_params->direct_copy;
+   }
+#endif
    chain->blit.use_device_hook =
-      wsi->blit != NULL && image_params->image_type == WSI_IMAGE_TYPE_DXGI;
+      wsi->blit != NULL && image_params->image_type == WSI_IMAGE_TYPE_DXGI && !dxgi_direct_copy;
    /* The CPU reads a CPU image at present, so the present waits for the GPU first. A software
     * device always does; a GPU device does when one of its swapchains falls back to CPU images.
     */
@@ -594,7 +603,7 @@ wsi_swapchain_init(const struct wsi_device *wsi,
       }
    }
 
-   if (chain->blit.queue != NULL || wsi->blit != NULL) {
+   if (chain->blit.queue != NULL || wsi->blit != NULL || dxgi_direct_copy) {
       chain->blit.semaphores = vk_zalloc(pAllocator,
                                          sizeof (*chain->blit.semaphores) * num_images,
                                          sizeof (*chain->blit.semaphores),
@@ -2533,9 +2542,11 @@ wsi_common_queue_present(const struct wsi_device *wsi,
       }
    }
 
-   /* Gather up all the semaphores we need to wait on */
+   /* Gather up all the semaphores we need to wait on (plus optional per-swapchain
+    * cross-device present-done waits from prepare_present_blit). */
    STACK_ARRAY(VkSemaphoreSubmitInfo, semaphore_wait_infos,
-               pPresentInfo->waitSemaphoreCount);
+               pPresentInfo->waitSemaphoreCount + pPresentInfo->swapchainCount);
+   uint32_t wait_semaphore_count = pPresentInfo->waitSemaphoreCount;
    for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; i++) {
       semaphore_wait_infos[i] = (VkSemaphoreSubmitInfo) {
          .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
@@ -2747,7 +2758,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                   pPresentInfo->swapchainCount * 2);
       STACK_ARRAY(VkSemaphoreSubmitInfo, signal_semaphore_infos,
                   pPresentInfo->swapchainCount *
-                  ARRAY_SIZE(image_signal_infos[0].semaphore_infos));
+                  (ARRAY_SIZE(image_signal_infos[0].semaphore_infos) + 1));
       STACK_ARRAY(VkFence, fences,
                   pPresentInfo->swapchainCount *
                   ARRAY_SIZE(image_signal_infos[0].fences));
@@ -2761,6 +2772,45 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 
          bool separate_queue_blit = swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT &&
                                     (swapchain->blit.queue != NULL || swapchain->blit.use_device_hook);
+
+         if (results[i] == VK_SUCCESS && !separate_queue_blit && swapchain->prepare_present_blit) {
+            VkCommandBuffer direct_cmd = VK_NULL_HANDLE;
+            VkSemaphoreSubmitInfo direct_wait = { 0 };
+            VkSemaphoreSubmitInfo direct_signal = { 0 };
+
+            results[i] = swapchain->prepare_present_blit(swapchain, image_index,
+                                                         queue->queue_family_index,
+                                                         &direct_cmd,
+                                                         &direct_wait,
+                                                         &direct_signal);
+            if (results[i] != VK_SUCCESS)
+               continue;
+
+            if (direct_wait.semaphore != VK_NULL_HANDLE)
+               semaphore_wait_infos[wait_semaphore_count++] = direct_wait;
+            if (direct_signal.semaphore != VK_NULL_HANDLE)
+               signal_semaphore_infos[signal_semaphore_count++] = direct_signal;
+            if (direct_cmd != VK_NULL_HANDLE) {
+               command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                  .commandBuffer = direct_cmd,
+               };
+            }
+            for (uint32_t j = 0; j < image_signal_infos[i].semaphore_count; j++) {
+               signal_semaphore_infos[signal_semaphore_count++] =
+                     image_signal_infos[i].semaphore_infos[j];
+            }
+            for (uint32_t j = 0; j < image_signal_infos[i].fence_count; j++)
+               fences[fence_count++] = image_signal_infos[i].fences[j];
+
+            if (needs_timing_command_buffer) {
+               command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+                  .commandBuffer = image->timestamp_cmd_buffers[queue->queue_family_index],
+               };
+            }
+            continue;
+         }
 
          /* For TIMING_QUEUE_FULL_EXT, ensure sync objects are signaled,
           * but don't do any real work. */
@@ -2823,7 +2873,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 
       const VkSubmitInfo2 submit_info = {
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-         .waitSemaphoreInfoCount = pPresentInfo->waitSemaphoreCount,
+         .waitSemaphoreInfoCount = wait_semaphore_count,
          .pWaitSemaphoreInfos = semaphore_wait_infos,
          .commandBufferInfoCount = command_buffer_count,
          .pCommandBufferInfos = command_buffer_infos,

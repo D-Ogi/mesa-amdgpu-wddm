@@ -76,6 +76,7 @@ struct wsi_drm_image_params {
 struct wsi_dxgi_image_params {
    struct wsi_base_image_params base;
    bool storage_image;
+   bool direct_copy;
 };
 
 typedef uint32_t (*wsi_memory_type_select_cb)(const struct wsi_device *wsi,
@@ -318,6 +319,16 @@ struct wsi_swapchain {
                              uint32_t image_index,
                              uint64_t present_id,
                              const VkPresentRegionKHR *damage);
+   /* Optional per-present preparation hook for same-queue direct-copy backends (Win32 DXGI
+    * Stage 1B). Selects the pre-recorded copy command buffer for the current backbuffer and
+    * optional cross-device timeline wait/signal semaphore infos for the single QueueSubmit2.
+    */
+   VkResult (*prepare_present_blit)(struct wsi_swapchain *swap_chain,
+                                    uint32_t image_index,
+                                    uint32_t queue_family_index,
+                                    VkCommandBuffer *out_cmd_buffer,
+                                    VkSemaphoreSubmitInfo *out_wait_sem,
+                                    VkSemaphoreSubmitInfo *out_signal_sem);
    VkResult (*wait_for_present)(struct wsi_swapchain *swap_chain,
                                 uint64_t present_id,
                                 uint64_t timeout);

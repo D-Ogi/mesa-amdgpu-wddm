@@ -146,6 +146,17 @@ struct wsi_win32_image {
        * cmd_lists[b] copies THIS image into back buffer b.
        */
       ID3D12GraphicsCommandList *cmd_lists[WSI_IFLIP_BUFFERS_MAX];
+      /* Stage 1B direct copy: pre-recorded Vulkan copy command buffers per (backbuffer, qf).
+       * direct_copy_cmds[b] has wsi->queue_family_count entries and copies THIS OPTIMAL+DCC
+       * app image into chain->images[b].base.blit.image (imported LINEAR DXGI backbuffer b).
+       */
+      VkCommandBuffer *direct_copy_cmds[WSI_IFLIP_BUFFERS_MAX];
+      /* Stage 1B per-present handoff from prepare_present_blit to queue_present_dxgi. */
+      uint32_t pending_backbuffer;
+      uint64_t pending_signal_value;
+      /* Stage 1B last presented backbuffer and its expected D3D12 present-done fence value. */
+      uint32_t last_backbuffer;
+      uint64_t last_present_done;
    } dxgi;
    struct {
       HBITMAP bmp;
@@ -192,6 +203,17 @@ struct wsi_win32_swapchain {
    bool is_dxgi;
    bool hwnd_target;
    bool detached;
+   /* Stage 1B direct copy: app images stay OPTIMAL+DCC and vkCmdCopyImage copies directly into
+    * imported linear DXGI backbuffers on the application's own Vulkan queue, synchronized with
+    * d3d12_queue via shared ID3D12Fence timelines with zero D3D12 ExecuteCommandLists.
+    */
+   bool direct_copy;
+   /* Indexed by DXGI backbuffer b (0..WSI_IFLIP_BUFFERS_MAX-1) when direct_copy is true:
+    * direct_timeline_values[b]: highest timeline value ever submitted on F[b] (Vulkan or D3D12).
+    * direct_present_done[b]: highest V+1 value accepted by d3d12_queue->Signal after Present1.
+    */
+   uint64_t direct_timeline_values[WSI_IFLIP_BUFFERS_MAX];
+   uint64_t direct_present_done[WSI_IFLIP_BUFFERS_MAX];
    /* A bounded drain of the presenter's queue could not prove that the queue stopped referencing
     * this chain's resources (WSI_WIN32_FLUSH_UNPROVEN, V5). Nothing the queue may still name is
     * released while this is set: not the back buffers, not the copy command lists, not the imported
@@ -928,7 +950,9 @@ wsi_win32_retire_blit_waits(struct wsi_win32_swapchain *chain,
 
    for (uint32_t i = 0; i < chain->base.image_count; i++) {
       const VkSemaphore semaphore = chain->base.blit.semaphores[i];
-      const uint64_t want_present = chain->base.blit.timeline_values[i];
+      const uint64_t want_present = chain->direct_copy
+         ? (i < WSI_IFLIP_BUFFERS_MAX ? chain->direct_present_done[i] : 0)
+         : chain->base.blit.timeline_values[i];
       /* Whether that value is the presenter's at all. A blit that failed left the application's own
        * pending value there, and nothing of ours waits for it. The question is asked about THIS
        * value: a debt recorded against an older one (the entry moves to W+1 for the application's
@@ -1195,6 +1219,157 @@ wsi_dxgi_create_blit_context(struct wsi_win32_swapchain *chain,
    return VK_SUCCESS;
 }
 
+static void
+wsi_win32_image_release_direct_copy_cmds(struct wsi_win32_image *image)
+{
+   struct wsi_win32_swapchain *chain = image->chain;
+   const struct wsi_device *wsi = chain ? chain->base.wsi : NULL;
+
+   for (unsigned buffer = 0; buffer < WSI_IFLIP_BUFFERS_MAX; buffer++) {
+      VkCommandBuffer *cmds = image->dxgi.direct_copy_cmds[buffer];
+      if (!cmds)
+         continue;
+      if (chain && wsi && chain->base.cmd_pools) {
+         for (uint32_t qf = 0; qf < wsi->queue_family_count; qf++) {
+            if (chain->base.cmd_pools[qf] && cmds[qf] != VK_NULL_HANDLE) {
+               wsi->FreeCommandBuffers(chain->base.device, chain->base.cmd_pools[qf],
+                                       1, &cmds[qf]);
+            }
+         }
+      }
+      if (chain)
+         vk_free(&chain->base.alloc, cmds);
+      image->dxgi.direct_copy_cmds[buffer] = NULL;
+   }
+}
+
+static VkResult
+wsi_dxgi_record_direct_copy(struct wsi_win32_swapchain *chain,
+                            struct wsi_win32_image *src_image)
+{
+   const struct wsi_device *wsi = chain->base.wsi;
+   const unsigned buffers = chain->iflip.buffer_count;
+   const uint32_t qf_count = wsi->queue_family_count;
+
+   if (!buffers || buffers > WSI_IFLIP_BUFFERS_MAX || !chain->base.cmd_pools || !qf_count)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   for (unsigned buffer = 0; buffer < buffers; buffer++) {
+      VkImage dst_image = chain->images[buffer].base.blit.image;
+      if (dst_image == VK_NULL_HANDLE) {
+         wsi_win32_image_release_direct_copy_cmds(src_image);
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+
+      VkCommandBuffer *cmds = (VkCommandBuffer *)vk_zalloc(
+         &chain->base.alloc, sizeof(VkCommandBuffer) * qf_count, 8,
+         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!cmds) {
+         wsi_win32_image_release_direct_copy_cmds(src_image);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      src_image->dxgi.direct_copy_cmds[buffer] = cmds;
+
+      for (uint32_t qf = 0; qf < qf_count; qf++) {
+         if (!chain->base.cmd_pools[qf])
+            continue;
+
+         const VkCommandBufferAllocateInfo alloc_info = {
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            NULL,
+            chain->base.cmd_pools[qf],
+            VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            1,
+         };
+         VkCommandBuffer cmd = VK_NULL_HANDLE;
+         VkResult result = wsi->AllocateCommandBuffers(chain->base.device, &alloc_info, &cmd);
+         if (result != VK_SUCCESS) {
+            wsi_win32_image_release_direct_copy_cmds(src_image);
+            return result;
+         }
+         cmds[qf] = cmd;
+
+         const VkCommandBufferBeginInfo begin_info = {
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            NULL,
+            0,
+            NULL,
+         };
+         result = wsi->BeginCommandBuffer(cmd, &begin_info);
+         if (result != VK_SUCCESS) {
+            wsi_win32_image_release_direct_copy_cmds(src_image);
+            return result;
+         }
+
+         VkImageMemoryBarrier barriers[2] = {
+            {
+               VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               NULL,
+               0,
+               VK_ACCESS_TRANSFER_READ_BIT,
+               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               VK_QUEUE_FAMILY_IGNORED,
+               VK_QUEUE_FAMILY_IGNORED,
+               src_image->base.image,
+               { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+            {
+               VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+               NULL,
+               0,
+               VK_ACCESS_TRANSFER_WRITE_BIT,
+               VK_IMAGE_LAYOUT_UNDEFINED,
+               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_QUEUE_FAMILY_IGNORED,
+               VK_QUEUE_FAMILY_IGNORED,
+               dst_image,
+               { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+            },
+         };
+         wsi->CmdPipelineBarrier(cmd,
+                                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, NULL, 0, NULL, 2, barriers);
+
+         const VkImageCopy region = {
+            { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            { 0, 0, 0 },
+            { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            { 0, 0, 0 },
+            { chain->extent.width, chain->extent.height, 1 },
+         };
+         wsi->CmdCopyImage(cmd,
+                           src_image->base.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           dst_image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &region);
+
+         barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+         barriers[0].dstAccessMask = 0;
+         barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+         barriers[0].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+         barriers[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         barriers[1].dstAccessMask = 0;
+         barriers[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+         barriers[1].newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+         wsi->CmdPipelineBarrier(cmd,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0, 0, NULL, 0, NULL, 2, barriers);
+
+         result = wsi->EndCommandBuffer(cmd);
+         if (result != VK_SUCCESS) {
+            wsi_win32_image_release_direct_copy_cmds(src_image);
+            return result;
+         }
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
 /* M15.14: the copies of every image into every back buffer, recorded once the whole chain exists.
  * Until this runs no image has a copy list, and wsi_dxgi_blit presents without one, so this pass
  * must come before the chain is handed to the application.
@@ -1204,6 +1379,15 @@ wsi_dxgi_record_blits(struct wsi_win32_swapchain *chain)
 {
    if (!chain->is_dxgi || chain->base.blit.type == WSI_SWAPCHAIN_NO_BLIT)
       return VK_SUCCESS;
+
+   if (chain->direct_copy) {
+      for (uint32_t image = 0; image < chain->base.image_count; image++) {
+         VkResult result = wsi_dxgi_record_direct_copy(chain, &chain->images[image]);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      return VK_SUCCESS;
+   }
 
    for (uint32_t image = 0; image < chain->base.image_count; image++) {
       if (!chain->images[image].dxgi.blit_res)
@@ -1355,6 +1539,114 @@ wsi_dxgi_blit(struct wsi_swapchain *drv_chain, uint32_t image_index)
    return VK_SUCCESS;
 }
 
+/* Stage 1B direct copy: export DXGI backbuffer swapchain_res as an NT handle, import it into
+ * Vulkan as a dedicated linear scanout image (image->blit.image / image->blit.memory), verify its
+ * LB7A layout matches, and immediately close the NT handle. Any failure returns an error so the
+ * caller can fall back cleanly to the D3D12 CopyResource path with zero leaks.
+ */
+static VkResult
+wsi_dxgi_import_backbuffer(struct wsi_win32_swapchain *chain,
+                           const struct wsi_image_info *info,
+                           struct wsi_win32_image *win32_image,
+                           uint32_t image_idx)
+{
+   const struct wsi_device *wsi = chain->base.wsi;
+   struct wsi_image *image = &win32_image->base;
+   ID3D12Device *d3d12_device =
+      (ID3D12Device *)wsi->win32.get_d3d12_device(chain->base.device);
+
+   if (!d3d12_device || !win32_image->dxgi.swapchain_res)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   struct wsi_image_create_info blit_wsi = {
+      VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA,
+      NULL,
+      true,  /* scanout: marks imported BO as WDDM2 WrittenPrimary */
+      false, /* blit_src */
+   };
+   VkExternalMemoryImageCreateInfo blit_ext_mem = {
+      VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      &blit_wsi,
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT,
+   };
+   const VkImageUsageFlags2CreateInfoKHR blit_usage2 = {
+      VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+      &blit_ext_mem,
+      VK_IMAGE_USAGE_2_TRANSFER_DST_BIT_KHR | VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR,
+   };
+
+   VkImageCreateInfo create = info->create;
+   create.pNext = &blit_usage2;
+   create.flags &= VK_IMAGE_CREATE_PROTECTED_BIT;
+   create.tiling = VK_IMAGE_TILING_LINEAR;
+   create.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+   create.queueFamilyIndexCount = 0;
+   create.pQueueFamilyIndices = NULL;
+   create.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+   VkResult result = wsi->CreateImage(chain->base.device, &create,
+                                      &chain->base.alloc, &image->blit.image);
+   if (result != VK_SUCCESS)
+      return result;
+
+   HANDLE nt_handle = NULL;
+   HRESULT hr = d3d12_device->CreateSharedHandle(
+      (ID3D12DeviceChild *)win32_image->dxgi.swapchain_res,
+      NULL, GENERIC_ALL, NULL, &nt_handle);
+   if (FAILED(hr) || !nt_handle) {
+      wsi_win32_route_log(chain, "chain %p: back buffer %u CreateSharedHandle failed hr=0x%08lx",
+                          (void *)chain, image_idx, (unsigned long)hr);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   VkMemoryRequirements reqs;
+   wsi->GetImageMemoryRequirements(chain->base.device, image->blit.image, &reqs);
+
+   VkImportMemoryWin32HandleInfoKHR import_info = {
+      VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
+      NULL,
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT,
+      nt_handle,
+      NULL,
+   };
+   VkMemoryDedicatedAllocateInfo dedicated_info = {
+      VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+      &import_info,
+      image->blit.image,
+      VK_NULL_HANDLE,
+   };
+   VkMemoryAllocateInfo mem_info = {
+      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      &dedicated_info,
+      reqs.size,
+      info->select_blit_dst_memory_type(wsi, reqs.memoryTypeBits),
+   };
+
+   result = wsi->AllocateMemory(chain->base.device, &mem_info,
+                                &chain->base.alloc, &image->blit.memory);
+   /* Win32 import retains its own reference; close our NT handle immediately on both outcomes. */
+   CloseHandle(nt_handle);
+   if (result != VK_SUCCESS) {
+      wsi_win32_route_log(chain, "chain %p: back buffer %u Vulkan D3D12_RESOURCE import failed (%d)",
+                          (void *)chain, image_idx, (int)result);
+      return result;
+   }
+
+   result = wsi->BindImageMemory(chain->base.device, image->blit.image, image->blit.memory, 0);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (wsi->win32.check_blit_image) {
+      result = wsi->win32.check_blit_image(chain->base.device, image->blit.image,
+                                           image->blit.memory);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
                           const struct wsi_image_info *info,
@@ -1385,7 +1677,11 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
-   if (wsi->win32.create_image_memory) {
+   if (chain->direct_copy) {
+      VkResult result = wsi_dxgi_import_backbuffer(chain, info, win32_image, image_idx);
+      if (result != VK_SUCCESS)
+         return result;
+   } else if (wsi->win32.create_image_memory) {
       VkResult result =
          wsi->win32.create_image_memory(chain->base.device,
                                         win32_image->dxgi.swapchain_res,
@@ -1457,7 +1753,7 @@ wsi_create_dxgi_image_mem(const struct wsi_swapchain *drv_chain,
       info->select_image_memory_type(wsi, reqs.memoryTypeBits),
    };
 
-   if (!wsi->win32.create_image_memory)
+   if (!chain->direct_copy && !wsi->win32.create_image_memory)
       __vk_append_struct(&memory_info, &import_memory_info);
 
    const VkResult result = wsi->AllocateMemory(chain->base.device, &memory_info,
@@ -1514,14 +1810,16 @@ wsi_dxgi_configure_image(const struct wsi_swapchain *chain,
       wsi_configure_image_blit_image(chain, info);
       info->select_image_memory_type = wsi_select_device_memory_type;
       info->select_blit_dst_memory_type = wsi_select_device_memory_type;
-      if (!wsi->win32.create_image_memory)
+      if (params->direct_copy)
+         info->finish_create = NULL;
+      else if (!wsi->win32.create_image_memory)
          info->finish_create = wsi_dxgi_finish_create_image;
    }
 
-   /* The application renders straight into the D3D12 shared resource. A driver whose D3D12 side
-    * shares such a resource as a linear surface asks for a linear Vulkan image over it.
+   /* Stage 1B direct copy keeps app images OPTIMAL+DCC and imports DXGI backbuffers as linear
+    * blit destinations. Legacy D3D12 CopyResource path aliases a linear D3D12 shared resource.
     */
-   if (wsi->win32.linear_blit_image && !wsi->win32.create_image_memory)
+   if (!params->direct_copy && wsi->win32.linear_blit_image && !wsi->win32.create_image_memory)
       info->create.tiling = VK_IMAGE_TILING_LINEAR;
 
    return VK_SUCCESS;
@@ -1685,13 +1983,56 @@ wsi_win32_flush_d3d12_queue(struct wsi_win32_swapchain *chain)
    return result;
 }
 
-/* Releases what ties an image to the DXGI swap chain's buffers: the back buffer and the command
- * list that copies into it. The D3D12 queue must be idle.
+/* Bounded wait for any in-flight Stage 1B Vulkan copy submissions before destroying or
+ * detaching imported DXGI backbuffers. Returns false if a queued image's fence did not retire.
+ */
+static bool
+wsi_win32_drain_direct_copy_fences(struct wsi_win32_swapchain *chain)
+{
+   const struct wsi_device *wsi = chain->base.wsi;
+
+   if (!chain->direct_copy || !chain->base.fences)
+      return true;
+   for (uint32_t i = 0; i < chain->base.image_count; i++) {
+      if (chain->images[i].state != WSI_IMAGE_QUEUED ||
+          chain->base.fences[i] == VK_NULL_HANDLE)
+         continue;
+      if (wsi->GetFenceStatus &&
+          wsi->GetFenceStatus(chain->base.device, chain->base.fences[i]) == VK_SUCCESS)
+         continue;
+      VkResult res = wsi->WaitForFences(chain->base.device, 1, &chain->base.fences[i],
+                                        true, WSI_WIN32_ROUTE_DEADLINE_NS);
+      if (res != VK_SUCCESS) {
+         wsi_win32_route_log(chain, "chain %p: direct-copy fence of image %u did not retire (%d)",
+                             (void *)chain, i, (int)res);
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Releases what ties an image to the DXGI swap chain's buffers: the back buffer, its D3D12 copy
+ * command lists, and in Stage 1B direct-copy mode the pre-recorded Vulkan copy command buffers
+ * and imported backbuffer VkImage/VkDeviceMemory. Both queues must be idle.
  */
 static void
 wsi_win32_image_release_dxgi_buffers(struct wsi_win32_image *image)
 {
    wsi_win32_image_release_dxgi_lists(image);
+   wsi_win32_image_release_direct_copy_cmds(image);
+   if (image->chain && image->chain->direct_copy) {
+      const struct wsi_device *wsi = image->chain->base.wsi;
+      if (image->base.blit.image != VK_NULL_HANDLE) {
+         wsi->DestroyImage(image->chain->base.device, image->base.blit.image,
+                           &image->chain->base.alloc);
+         image->base.blit.image = VK_NULL_HANDLE;
+      }
+      if (image->base.blit.memory != VK_NULL_HANDLE) {
+         wsi->FreeMemory(image->chain->base.device, image->base.blit.memory,
+                         &image->chain->base.alloc);
+         image->base.blit.memory = VK_NULL_HANDLE;
+      }
+   }
    if (image->dxgi.swapchain_res) {
       image->dxgi.swapchain_res->Release();
       image->dxgi.swapchain_res = NULL;
@@ -1735,8 +2076,11 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
     * and nothing below releases any of it: the chain and every reference in it are pinned and the
     * function returns. One leaked swapchain against a release of memory a live queue is reading.
     */
-   const enum wsi_win32_flush_result flushed =
+   enum wsi_win32_flush_result flushed =
       chain->is_dxgi ? wsi_win32_flush_d3d12_queue(chain) : WSI_WIN32_FLUSH_DRAINED;
+   if (chain->direct_copy && wsi_win32_flush_releases(flushed) &&
+       !wsi_win32_drain_direct_copy_fences(chain))
+      flushed = WSI_WIN32_FLUSH_UNPROVEN;
    if (!wsi_win32_flush_releases(flushed)) {
       chain->resources_pinned = true;
       /* The application's own waits are still released where that is proved safe: they are waits on
@@ -2028,11 +2372,16 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
        *                      image did not signal: the wait on our side is the defect.
        */
       if (chain->d3d12_blit_fences && chain->base.blit.timeline_values) {
-         ID3D12Fence *fence = chain->d3d12_blit_fences[index];
-         wsi_win32_route_log(chain, "chain %p: image %u blit fence have %" PRIu64 " want %" PRIu64
-                             ", queued present image %u value %" PRIu64, (void *)chain, index,
-                             fence ? fence->GetCompletedValue() : 0,
-                             chain->base.blit.timeline_values[index],
+         const uint32_t fence_idx = chain->direct_copy ?
+            chain->images[index].dxgi.last_backbuffer : index;
+         const uint64_t want = chain->direct_copy ?
+            chain->images[index].dxgi.last_present_done :
+            chain->base.blit.timeline_values[index];
+         ID3D12Fence *fence = fence_idx < chain->base.image_count ?
+            chain->d3d12_blit_fences[fence_idx] : NULL;
+         wsi_win32_route_log(chain, "chain %p: image %u blit fence[%u] have %" PRIu64 " want %" PRIu64
+                             ", queued present %u value %" PRIu64, (void *)chain, index, fence_idx,
+                             fence ? fence->GetCompletedValue() : 0, want,
                              chain->pending_present_image, chain->pending_present_value);
       }
       /* have == UINT64_MAX above is the documented answer of GetCompletedValue for a REMOVED device
@@ -2070,13 +2419,18 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
     * might never lift the deadlines on a route that works.
     */
    if (!presented && chain->d3d12_blit_fences && chain->base.blit.timeline_values) {
-      const uint64_t want = chain->base.blit.timeline_values[index];
-      ID3D12Fence *fence = chain->d3d12_blit_fences[index];
+      const uint32_t fence_idx = chain->direct_copy ?
+         chain->images[index].dxgi.last_backbuffer : index;
+      const uint64_t want = chain->direct_copy ?
+         chain->images[index].dxgi.last_present_done :
+         chain->base.blit.timeline_values[index];
+      ID3D12Fence *fence = fence_idx < chain->base.image_count ?
+         chain->d3d12_blit_fences[fence_idx] : NULL;
       const uint64_t done = fence ? fence->GetCompletedValue() : 0;
       if (wsi_win32_route_note_acquired(&chain->wsi->route, want, done))
-         wsi_win32_route_log(chain, "chain %p: route presented: blit fence of image %u reached %"
+         wsi_win32_route_log(chain, "chain %p: route presented: blit fence %u of image %u reached %"
                              PRIu64 " (wanted %" PRIu64 ") and the acquire of that image returned; "
-                             "deadlines off", (void *)chain, index, done, want);
+                             "deadlines off", (void *)chain, fence_idx, index, done, want);
    }
 
    *image_index = index;
@@ -2210,8 +2564,10 @@ wsi_win32_limit_frame_latency(struct wsi_win32_swapchain *chain, uint32_t image_
       }
       return;
    }
-   wsi_win32_latency_push(&chain->latency, image_index,
-                          chain->base.blit.timeline_values[image_index]);
+   const uint64_t push_val = chain->direct_copy
+      ? (image_index < WSI_IFLIP_BUFFERS_MAX ? chain->direct_present_done[image_index] : 0)
+      : chain->base.blit.timeline_values[image_index];
+   wsi_win32_latency_push(&chain->latency, image_index, push_val);
    if (!wsi_win32_latency_target(&chain->latency, latency, &image, &value) ||
        image >= chain->base.image_count || !chain->d3d12_blit_fences[image])
       return;
@@ -2241,6 +2597,85 @@ wsi_win32_limit_frame_latency(struct wsi_win32_swapchain *chain, uint32_t image_
    }
 }
 
+/* Stage 1B direct copy: called inside wsi_common_queue_present before the single Vulkan
+ * QueueSubmit2. Picks the pre-recorded vkCmdCopyImage command buffer targeting DXGI's current
+ * backbuffer b, plus the timeline wait on F[b] >= direct_present_done[b] (so we never overwrite
+ * backbuffer b while DWM/Present1 is still consuming it) and the timeline signal F[b] = V (so
+ * d3d12_queue->Wait(F[b], V) orders Present1 strictly after our Vulkan copy).
+ */
+static VkResult
+wsi_win32_prepare_present_blit(struct wsi_swapchain *drv_chain,
+                               uint32_t image_index,
+                               uint32_t queue_family_index,
+                               VkCommandBuffer *out_cmd_buffer,
+                               VkSemaphoreSubmitInfo *out_wait_sem,
+                               VkSemaphoreSubmitInfo *out_signal_sem)
+{
+   struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)drv_chain;
+   struct wsi_win32_image *win32_image = &chain->images[image_index];
+
+   *out_cmd_buffer = VK_NULL_HANDLE;
+   memset(out_wait_sem, 0, sizeof(*out_wait_sem));
+   memset(out_signal_sem, 0, sizeof(*out_signal_sem));
+
+   if (!chain->direct_copy)
+      return VK_SUCCESS;
+
+   /* Detached chain: retire app wait semaphores and image fence normally; queue_present_dxgi
+    * returns VK_ERROR_OUT_OF_DATE_KHR without touching DXGI.
+    */
+   if (chain->detached || !chain->dxgi) {
+      win32_image->dxgi.pending_signal_value = 0;
+      return VK_SUCCESS;
+   }
+
+   const UINT buffer = chain->dxgi->GetCurrentBackBufferIndex();
+   const unsigned b = wsi_iflip_list_index(buffer, chain->iflip.buffer_count);
+   if (b == WSI_IFLIP_LIST_NONE) {
+      wsi_win32_route_log(chain, "chain %p: direct-copy back buffer index %u outside %u buffers",
+                          (void *)chain, (unsigned)buffer, chain->iflip.buffer_count);
+      wsi_win32_route_failed(chain, "IDXGISwapChain3::GetCurrentBackBufferIndex", E_UNEXPECTED,
+                             image_index);
+      return VK_ERROR_DEVICE_LOST;
+   }
+
+   if (queue_family_index >= chain->base.wsi->queue_family_count ||
+       !win32_image->dxgi.direct_copy_cmds[b] ||
+       win32_image->dxgi.direct_copy_cmds[b][queue_family_index] == VK_NULL_HANDLE ||
+       !chain->base.blit.semaphores ||
+       chain->base.blit.semaphores[b] == VK_NULL_HANDLE) {
+      return VK_ERROR_DEVICE_LOST;
+   }
+
+   *out_cmd_buffer = win32_image->dxgi.direct_copy_cmds[b][queue_family_index];
+
+   const uint64_t wait_val = chain->direct_present_done[b];
+   if (wait_val > 0) {
+      *out_wait_sem = (VkSemaphoreSubmitInfo){
+         VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+         NULL,
+         chain->base.blit.semaphores[b],
+         wait_val,
+         VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         0,
+      };
+   }
+
+   const uint64_t signal_val = chain->direct_timeline_values[b] + 1;
+   *out_signal_sem = (VkSemaphoreSubmitInfo){
+      VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      NULL,
+      chain->base.blit.semaphores[b],
+      signal_val,
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+      0,
+   };
+
+   win32_image->dxgi.pending_backbuffer = b;
+   win32_image->dxgi.pending_signal_value = signal_val;
+   return VK_SUCCESS;
+}
+
 static VkResult
 wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
                              uint32_t image_index,
@@ -2262,6 +2697,36 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
    image->state = WSI_IMAGE_QUEUED;
    /* M15.14: which queued image is the oldest, for the acquire fallback (wsi_iflip_pick_queued). */
    image->queued_serial = ++chain->present_serial;
+
+   /* Stage 1B direct copy: our single Vulkan QueueSubmit2 just copied OPTIMAL+DCC image_index into
+    * imported DXGI backbuffer b and signaled F[b] = signal_val. Enqueue GPU Wait(F[b], signal_val)
+    * on d3d12_queue BEFORE Present1, and Signal(F[b], signal_val + 1) AFTER Present1 — zero
+    * ExecuteCommandLists, zero CopyResource, zero cross-context GPU drains.
+    */
+   ID3D12CommandQueue *direct_queue = NULL;
+   uint32_t direct_b = 0;
+   uint64_t direct_sig = 0;
+   if (chain->direct_copy) {
+      direct_b = image->dxgi.pending_backbuffer;
+      direct_sig = image->dxgi.pending_signal_value;
+      image->dxgi.pending_signal_value = 0;
+      if (direct_sig != 0) {
+         chain->direct_timeline_values[direct_b] = direct_sig;
+         wsi_win32_image_debt_reset(&chain->images[direct_b].debt);
+         direct_queue = (ID3D12CommandQueue *)
+            chain->wsi->wsi->win32.get_d3d12_command_queue(chain->base.device);
+         if (!direct_queue || !chain->d3d12_blit_fences || !chain->d3d12_blit_fences[direct_b])
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         wsi_win32_stage_log(chain, WSI_WIN32_STAGE_FENCE_WAIT);
+         HRESULT wait_hr = direct_queue->Wait(chain->d3d12_blit_fences[direct_b], direct_sig);
+         if (FAILED(wait_hr)) {
+            wsi_win32_route_failed(chain, "ID3D12CommandQueue::Wait (direct copy)", wait_hr,
+                                   direct_b);
+            return VK_ERROR_DEVICE_LOST;
+         }
+      }
+   }
+
    /* FIFO: one present per vertical blank. MAILBOX: interval 0, and the newest frame replaces a
     * queued one at composition or flip. IMMEDIATE: interval 0, and tearing only when this chain
     * carries ALLOW_TEARING, which its plan gave it (wsi_win32_set_present_mode); without the flag,
@@ -2291,6 +2756,22 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
       break;
    }
 
+   if (chain->direct_copy && direct_sig != 0) {
+      const uint64_t done_val = direct_sig + 1;
+      wsi_win32_stage_log(chain, WSI_WIN32_STAGE_SIGNAL);
+      HRESULT sig_hr = direct_queue->Signal(chain->d3d12_blit_fences[direct_b], done_val);
+      if (FAILED(sig_hr)) {
+         wsi_win32_route_failed(chain, "ID3D12CommandQueue::Signal (direct copy)", sig_hr,
+                                direct_b);
+         return VK_ERROR_DEVICE_LOST;
+      }
+      chain->direct_timeline_values[direct_b] = done_val;
+      chain->direct_present_done[direct_b] = done_val;
+      wsi_win32_image_debt_note_signalled(&chain->images[direct_b].debt, done_val);
+      image->dxgi.last_backbuffer = direct_b;
+      image->dxgi.last_present_done = done_val;
+   }
+
    if (!chain->hwnd_target && chain->surface->current_swapchain != chain) {
       chain->surface->visual->SetContent(chain->dxgi);
       chain->wsi->dxgi.dcomp->Commit();
@@ -2298,7 +2779,7 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
    }
 
    wsi_iflip_after_present(chain);
-   wsi_win32_limit_frame_latency(chain, image_index);
+   wsi_win32_limit_frame_latency(chain, chain->direct_copy ? direct_b : image_index);
 
    /* Present1 took the frame. That is a QUEUED present and nothing more: neither the GPU copy this
     * route asked for before it nor the flip need have run, so the route is not proved here and the
@@ -2307,9 +2788,10 @@ wsi_win32_queue_present_dxgi(struct wsi_win32_swapchain *chain,
     * expired-acquire line to print. The proof of the route is read from the acquired image's own
     * timeline value, not from this pair.
     */
-   chain->pending_present_image = image_index;
-   chain->pending_present_value = chain->base.blit.timeline_values ?
-      chain->base.blit.timeline_values[image_index] : 0;
+   chain->pending_present_image = chain->direct_copy ? direct_b : image_index;
+   chain->pending_present_value = chain->direct_copy
+      ? chain->direct_present_done[direct_b]
+      : (chain->base.blit.timeline_values ? chain->base.blit.timeline_values[image_index] : 0);
 
    /* The common completion path publishes status under acquire_mutex. */
    return VK_SUCCESS;
@@ -2604,7 +3086,10 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
        * as well: completion waits in wait_for_present.
        */
       if (chain->present_log)
-         wsi_win32_present_log(chain, chain->hwnd_target ? "dxgi" : "dxgi-composition",
+         wsi_win32_present_log(chain,
+                               chain->direct_copy
+                                  ? (chain->hwnd_target ? "dxgi-direct" : "dxgi-direct-composition")
+                                  : (chain->hwnd_target ? "dxgi" : "dxgi-composition"),
                                present_id, t_enter, t_enter, t_blit, t_blit, result);
       return wsi_win32_submit_present(chain, present_id, result);
    }
@@ -2694,7 +3179,10 @@ wsi_win32_take_old_dxgi(struct wsi_win32_swapchain *old_chain, HWND hwnd)
     * swapchain the application asked for then takes CPU images, which is the fallback this route has
     * for every other failure too.
     */
-   const enum wsi_win32_flush_result flushed = wsi_win32_flush_d3d12_queue(old_chain);
+   enum wsi_win32_flush_result flushed = wsi_win32_flush_d3d12_queue(old_chain);
+   if (old_chain->direct_copy && wsi_win32_flush_releases(flushed) &&
+       !wsi_win32_drain_direct_copy_fences(old_chain))
+      flushed = WSI_WIN32_FLUSH_UNPROVEN;
    if (!wsi_win32_flush_releases(flushed)) {
       old_chain->resources_pinned = true;
       wsi_win32_route_wait_expired(&old_chain->wsi->route);
@@ -3207,11 +3695,8 @@ wsi_win32_surface_create_swapchain_dxgi(
    if (!d3d12_device)
       return VK_ERROR_INITIALIZATION_FAILED;
 
-   /* One fence per image when using the device blit hook, which is the chain's own count and not
-    * the application's minimum: the plan may have given the chain more buffers than the
-    * application asked images for.
-    */
-   if (chain->base.blit.use_device_hook) {
+   /* One fence per image/backbuffer when using the device blit hook or Stage 1B direct copy. */
+   if (chain->base.blit.use_device_hook || chain->direct_copy) {
       chain->d3d12_blit_fences = (ID3D12Fence**)vk_zalloc(&chain->base.alloc,
             chain->base.image_count * sizeof(ID3D12Fence *),
             8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -3229,10 +3714,12 @@ wsi_win32_surface_create_swapchain_dxgi(
    }
 
    wsi_win32_route_log(chain, "chain %p: %s swap chain %ux%u format %u images %u flags 0x%x "
-                       "color space %u%s", (void *)chain,
+                       "color space %u copy=%s%s", (void *)chain,
                        chain->hwnd_target ? "window" : "composition", desc.Width, desc.Height,
                        (unsigned)desc.Format, desc.BufferCount, desc.Flags,
-                       (unsigned)chain->color_space, reused ? " (taken over from oldSwapchain)" : "");
+                       (unsigned)chain->color_space,
+                       chain->direct_copy ? "vk-direct" : "d3d12-blit",
+                       reused ? " (taken over from oldSwapchain)" : "");
 
    /* M15.14, the self-check of the chain: every eligibility input this route controls, what DXGI
     * answered about the chain it made (GetDesc1, so a reuse through ResizeBuffers is reported as
@@ -3335,6 +3822,7 @@ wsi_win32_create_chain(wsi_win32_surface *surface,
                        const VkAllocationCallbacks *allocator,
                        struct wsi_win32_swapchain *old_chain,
                        bool use_dxgi,
+                       bool direct_copy,
                        const char *route_reason,
                        struct wsi_swapchain **swapchain_out)
 {
@@ -3354,6 +3842,7 @@ wsi_win32_create_chain(wsi_win32_surface *surface,
       { WSI_IMAGE_TYPE_DXGI },
    };
    dxgi_image_params.storage_image = (image_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+   dxgi_image_params.direct_copy = use_dxgi && direct_copy;
 
    /* Whether this chain will really have the route's own copy lists, which is what allows more
     * than two buffers: the blit type decides that (wsi_dxgi_record_blits returns at once for
@@ -3410,6 +3899,7 @@ wsi_win32_create_chain(wsi_win32_surface *surface,
    /* Set before wsi_swapchain_init: the image configuration reads them through the chain. */
    chain->is_dxgi = use_dxgi;
    chain->hwnd_target = hwnd_target;
+   chain->direct_copy = dxgi_image_params.direct_copy;
    chain->iflip = plan;
    /* A GDI chain has no back buffers, and its image count is the application's own
     * (num_images above). buffer_count is the DXGI buffer count and the image count of a DXGI
@@ -3457,7 +3947,7 @@ wsi_win32_create_chain(wsi_win32_surface *surface,
                  "chain,path,present_id,enter_us,copy_us,blit_us,dwmflush_us,result\n",
                  (void *)chain, create_info->imageExtent.width,
                  create_info->imageExtent.height, (unsigned)create_info->imageFormat,
-                 num_images, use_dxgi ? "dxgi" : "gdi",
+                 num_images, use_dxgi ? (chain->direct_copy ? "dxgi-direct" : "dxgi") : "gdi",
                  (unsigned)chain->base.present_mode,
                  !use_dxgi ? "gdi" : chain->hwnd_target ? "window" : "composition",
                  route_reason ? route_reason : "-");
@@ -3470,6 +3960,8 @@ wsi_win32_create_chain(wsi_win32_surface *surface,
    chain->base.acquire_next_image = wsi_win32_acquire_next_image;
    chain->base.release_images = wsi_win32_release_images;
    chain->base.queue_present = wsi_win32_queue_present;
+   if (chain->direct_copy)
+      chain->base.prepare_present_blit = wsi_win32_prepare_present_blit;
    chain->base.wait_for_present = wsi_win32_wait_for_present;
    chain->base.wait_for_present2 = wsi_win32_wait_for_present;
    chain->base.set_present_mode = wsi_win32_set_present_mode;
@@ -3582,8 +4074,28 @@ wsi_win32_surface_create_swapchain(
 
    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
    if (use_dxgi) {
+      if (wsi_device->win32.direct_dxgi_copy) {
+         result = wsi_win32_create_chain(surface, device, wsi_device, create_info, allocator,
+                                         old_chain, true, true, "ok", swapchain_out);
+         if (result == VK_SUCCESS)
+            return result;
+         if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_DEVICE_LOST)
+            return result;
+         if (wsi_device->win32.route_log) {
+            char line[192];
+            snprintf(line, sizeof(line),
+                     "swapchain %ux%u format %u: direct DXGI copy setup failed (%d), "
+                     "falling back to D3D12 CopyResource blit",
+                     create_info->imageExtent.width, create_info->imageExtent.height,
+                     (unsigned)create_info->imageFormat, (int)result);
+            wsi_device->win32.route_log(device, line);
+         }
+      }
       result = wsi_win32_create_chain(surface, device, wsi_device, create_info, allocator,
-                                      old_chain, true, "ok", swapchain_out);
+                                      old_chain, true, false,
+                                      wsi_device->win32.direct_dxgi_copy ? "direct-copy-fallback"
+                                                                         : "ok",
+                                      swapchain_out);
       if (result == VK_SUCCESS)
          return result;
       if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_DEVICE_LOST)
@@ -3603,7 +4115,7 @@ wsi_win32_surface_create_swapchain(
       return use_dxgi ? result : VK_ERROR_INITIALIZATION_FAILED;
 
    return wsi_win32_create_chain(surface, device, wsi_device, create_info, allocator,
-                                 old_chain, false, reason, swapchain_out);
+                                 old_chain, false, false, reason, swapchain_out);
 }
 
 static IDXGIFactory4 *

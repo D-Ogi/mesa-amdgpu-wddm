@@ -577,6 +577,16 @@ radv_wddm2_wsi_read_route(void)
    return radv_wddm2_wsi_route_choose(env, reg_value);
 }
 
+static bool
+radv_wddm2_wsi_direct_copy_disabled(void)
+{
+   const char *env = getenv("RADV_WDDM2_WSI_NO_DIRECT_COPY");
+   return env && env[0] && strcmp(env, "0") != 0 &&
+          !radv_wddm2_wsi_ascii_ieq(env, "false") &&
+          !radv_wddm2_wsi_ascii_ieq(env, "off") &&
+          !radv_wddm2_wsi_ascii_ieq(env, "no");
+}
+
 void
 radv_wddm2_wsi_init(struct radeon_winsys *_ws, struct wsi_device *wsi)
 {
@@ -598,6 +608,7 @@ radv_wddm2_wsi_init(struct radeon_winsys *_ws, struct wsi_device *wsi)
       const struct radv_wddm2_wsi_route_choice choice = radv_wddm2_wsi_read_route();
       const bool dxgi_ready = !wsi->sw; /* wsi_win32_init_wsi made the DXGI factory and DComp device */
       const bool dxgi = dxgi_ready && choice.route != RADV_WDDM2_WSI_ROUTE_GDI;
+      const bool direct_copy = dxgi && !radv_wddm2_wsi_direct_copy_disabled();
 
       ws->wsi.route = dxgi ? (int)choice.route : (int)RADV_WDDM2_WSI_ROUTE_GDI;
       {
@@ -610,12 +621,13 @@ radv_wddm2_wsi_init(struct radeon_winsys *_ws, struct wsi_device *wsi)
                               : wsi->win32.init_failure  ? wsi->win32.init_failure
                                                          : "dxgi-runtime";
          amdgpu_wddm_log("BC250 WSI: route=%s asked=%s source=%s%s reason=%s hr=0x%08lx "
-                         "app-local=%s%s\n",
+                         "direct-copy=%s app-local=%s%s\n",
                          radv_wddm2_wsi_route_name((enum radv_wddm2_wsi_route)ws->wsi.route),
                          radv_wddm2_wsi_route_name(choice.route),
                          radv_wddm2_wsi_route_source_name(choice.source),
                          choice.invalid ? " (invalid value)" : "", reason,
                          dxgi_ready ? 0ul : (unsigned long)wsi->win32.init_hr,
+                         direct_copy ? "on" : "off",
                          radv_wddm2_wsi_app_local_text(loaded, files, local, sizeof(local)),
                          (loaded | files) ? " bound=System32" : "");
       }
@@ -635,6 +647,7 @@ radv_wddm2_wsi_init(struct radeon_winsys *_ws, struct wsi_device *wsi)
       wsi->win32.linear_blit_image = true;
       wsi->win32.check_blit_image = radv_wddm2_wsi_check_blit_image;
       wsi->win32.hwnd_target = choice.route == RADV_WDDM2_WSI_ROUTE_DXGI;
+      wsi->win32.direct_dxgi_copy = direct_copy;
       wsi->win32.route_log = radv_wddm2_wsi_route_log;
       return;
    }
