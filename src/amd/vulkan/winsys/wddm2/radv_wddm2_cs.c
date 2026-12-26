@@ -421,11 +421,12 @@ radv_wddm2_queue_release(struct radv_wddm2_queue *queue, bool in_scope, bool *re
 
 /* BC250_PROGRESS_FENCE=gpu: the address the queue's IB1s write their progress value to, or 0 when
  * the kernel signals the fence instead. The write is a 64-bit RELEASE_MEM (8-byte aligned, a 48-bit
- * GFX10 address; bc250_gfx_emit_fence refuses the same). BC250_IB_DWORDS may cut the IB1 short of
- * its end, and with it the write, so it keeps the kernel signal. The choice holds for the queue's
- * life: a fence written by both the GPU and the kernel could see a kernel signal of an older value
- * land after a newer GPU write. The fence is the queue's own, created without Shared or
- * NtSecuritySharing, so every waiter is in this process, where dxgkrnl's scan at each DMA buffer
+ * GFX10/GFX11 address; bc250_gfx_emit_fence and Linux gfx_v11_0_ring_emit_fence emit the identical
+ * packet on both GFX and COMPUTE rings, while GFX12 changed GCR_CNTL and stays on the kernel signal).
+ * BC250_IB_DWORDS may cut the IB1 short of its end, and with it the write, so it keeps the kernel signal.
+ * The choice holds for the queue's life: a fence written by both the GPU and the kernel could see a kernel
+ * signal of an older value land after a newer GPU write. The fence is the queue's own, created without
+ * Shared or NtSecuritySharing, so every waiter is in this process, where dxgkrnl's scan at each DMA buffer
  * completion wakes it (context-monitoring.md); the application's fences, imported and shared ones
  * among them, stay with the kernel signal. */
 static uint64_t
@@ -436,8 +437,8 @@ radv_wddm2_progress_gpu_va(struct radv_wddm2_winsys *ws, enum amd_ip_type hw_ip,
       return 0;
    if (hw_ip != AMD_IP_GFX && hw_ip != AMD_IP_COMPUTE)
       why = "RELEASE_MEM progress write is GFX/COMPUTE only";
-   else if (ws->gpu_info.gfx_level != GFX10 && ws->gpu_info.gfx_level != GFX10_3)
-      why = "GFX10 RELEASE_MEM packet unsupported on this GPU generation";
+   else if (ws->gpu_info.gfx_level < GFX10 || ws->gpu_info.gfx_level > GFX11_5)
+      why = "GFX10/GFX11 RELEASE_MEM packet unsupported on this GPU generation";
    else if (ws->bc250_ib_dwords_cap) /* BC250_IB_DWORDS: only a lab build sets it */
       why = "the IB dword cap may cut the write off";
    else if (!va)
@@ -1701,7 +1702,8 @@ bc250_ib_bytes(struct radv_wddm2_winsys *ws, const struct radv_winsys_ib *ib)
 
 /* The progress write that ends an IB1 with BC250_PROGRESS_FENCE=gpu: a RELEASE_MEM of the 64-bit value to
  * the progress fence's FenceValueGPUVirtualAddress, bit for bit the KMD's own ring fence
- * (driver/shim/bc250_gfx.c:1544-1561, gfx_v10_0_ring_emit_fence upstream): event
+ * (driver/shim/bc250_gfx.c:1544-1561, gfx_v10_0_ring_emit_fence and gfx_v11_0_ring_emit_fence upstream
+ * using nvd.h on both GFX and COMPUTE rings): event
  * CACHE_FLUSH_AND_INV_TS at index 5 (end of pipe, after every earlier draw and dispatch of the queue),
  * GLM write-back and invalidate, GL2 write-back, SEQ 1, cache policy 3 (bypass), then DATA_SEL 2 (the
  * 64-bit value), INT_SEL 0 (no interrupt) and DST_SEL 0 (memory). The lab's positive control

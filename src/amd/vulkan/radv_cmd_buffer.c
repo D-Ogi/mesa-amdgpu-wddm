@@ -8969,14 +8969,18 @@ can_skip_buffer_l2_flushes(struct radv_device *device)
  *   flushes, radv_cp_dma_wait_for_stages waits for CP DMA, and a buffer marker written at the end of the
  *   pipe (vkCmdWriteMarkerToMemoryAMD, a transfer write), which neither of those waits for, sets
  *   state.xfer_eop_pending (alongside xfer_l2_inv) for a bottom-of-pipe wait until a flush that waits there.
- * GFX11 is left out: its flushes may defer their wait (PWS acquire at PRE_DEPTH), which clearing the
- * flags when a flush is emitted does not model. */
+ * GFX11 and GFX11_5 are included (GFX12 stays out: everything is L2-coherent there). On GFX11+ graphics
+ * queues, an EOP flush with PWS acquire at PRE_DEPTH defers the wait past ME/VS/CS/CP-DMA, so
+ * radv_emit_cache_flush leaves the five tracking flags set whenever pws_deferred is true rather than
+ * forcing every PRE_DEPTH barrier back to ME: fragment draws still overlap vertex/pre-depth work, while
+ * any later ME/VS/CS/CP-DMA barrier, vkCmdExecuteCommands, or vkEndCommandBuffer (pws_defer_allowed=false)
+ * drains synchronously at ME and clears the flags. */
 bool
 radv_barrier_track(const struct radv_device *device)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
-   return device->ws->barrier_track && pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level < GFX11 &&
+   return device->ws->barrier_track && pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level <= GFX11_5 &&
           !pdev->info.tcc_rb_non_coherent;
 }
 
@@ -19990,20 +19994,30 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
 
    /* bc250: what radv_barrier_track tracks is clean after a flush and invalidation of the block (the CB with
     * its metadata); the CB and DB writes to misaligned attachments after one of CB, CB metadata, DB and L2
-    * together, which writes the CB and DB back before L2 (the event before the RELEASE_MEM's GCR). */
-   const enum ac_barrier_flags cb_inv = AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META;
-   const enum ac_barrier_flags rb_l2_inv = cb_inv | AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_L2;
-   if ((cmd_buffer->state.flush_bits & cb_inv) == cb_inv)
-      cmd_buffer->state.xfer_cb_inv = false;
-   if (cmd_buffer->state.flush_bits & AC_BARRIER_SYNC_AND_INV_DB)
-      cmd_buffer->state.xfer_db_inv = false;
-   if ((cmd_buffer->state.flush_bits & rb_l2_inv) == rb_l2_inv)
-      cmd_buffer->state.rb_misaligned_dirty = false;
-   if (cmd_buffer->state.flush_bits &
-       (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_SYNC_BOTTOM_OF_PIPE))
-      cmd_buffer->state.xfer_eop_pending = false;
-   if ((cmd_buffer->state.flush_bits & AC_BARRIER_INV_L2) && !cmd_buffer->state.xfer_eop_pending)
-      cmd_buffer->state.xfer_l2_inv = false;
+    * together, which writes the CB and DB back before L2 (the event before the RELEASE_MEM's GCR).
+    * On GFX11+ graphics queues, an EOP flush whose PWS acquire point is PRE_DEPTH defers the wait past
+    * ME/VS/CS/CP-DMA (ac_gfx10_emit_barrier emits RELEASE_MEM_PWS + ACQUIRE_MEM_PWS at PRE_DEPTH), so the
+    * five tracking flags stay set until a non-deferred (ME/PFP) EOP flush runs. Non-EOP flushes do not use
+    * PWS and execute synchronously at ME, so they clear xfer_l2_inv normally. */
+   const bool has_eop =
+      (cmd_buffer->state.flush_bits &
+       (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_SYNC_BOTTOM_OF_PIPE)) != 0;
+   const bool pws_deferred =
+      pdev->info.gfx_level >= GFX11 && !is_compute && has_eop && pws_acquire_point == AC_PWS_ACQUIRE_POINT_PRE_DEPTH;
+   if (!pws_deferred) {
+      const enum ac_barrier_flags cb_inv = AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META;
+      const enum ac_barrier_flags rb_l2_inv = cb_inv | AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_L2;
+      if ((cmd_buffer->state.flush_bits & cb_inv) == cb_inv)
+         cmd_buffer->state.xfer_cb_inv = false;
+      if (cmd_buffer->state.flush_bits & AC_BARRIER_SYNC_AND_INV_DB)
+         cmd_buffer->state.xfer_db_inv = false;
+      if ((cmd_buffer->state.flush_bits & rb_l2_inv) == rb_l2_inv)
+         cmd_buffer->state.rb_misaligned_dirty = false;
+      if (has_eop)
+         cmd_buffer->state.xfer_eop_pending = false;
+      if ((cmd_buffer->state.flush_bits & AC_BARRIER_INV_L2) && !cmd_buffer->state.xfer_eop_pending)
+         cmd_buffer->state.xfer_l2_inv = false;
+   }
 
    /* Clear the caches that have been flushed to avoid syncing too much
     * when there is some pending active queries.

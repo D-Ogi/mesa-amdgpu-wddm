@@ -4328,11 +4328,11 @@ radv_wddm2_bo_init_functions(struct radv_wddm2_winsys *ws)
     * redirect and the BC2S BC250_S_NO_MEM_SYNC flag for 1:1 Wave 2 vs Wave 3 A/B comparison. */
    ws->bc250_no_mem_sync =
       ws->bc250 && ws->gpu_info.gfx_level >= GFX11 && BC250_ENV_BOOL(RADV_BC250_NO_MEM_SYNC, true);
-   /* BC250_PROGRESS_FENCE: "gpu" (the default on GFX10/GFX10_3) has each queue's IB1 end with the
+   /* BC250_PROGRESS_FENCE: "gpu" (the default on GFX10..GFX11_5) has each queue's IB1 end with the
     * GPU's write of its progress value (radv_wddm2_cs.c, bc250_emit_progress_write), so that fence
-    * takes no kernel signal; "kernel" (the default on GFX11+) signals it through
-    * SignalSynchronizationObjectFromGpu2, avoiding an extra EOP drain and gather slot per submit. */
-   ws->bc250_progress_gpu = ws->gpu_info.gfx_level < GFX11;
+    * takes no kernel signal on either GFX or COMPUTE (including GFX11 gang ACE); "kernel" (the
+    * default on GFX9/GFX12/unknown) signals it through SignalSynchronizationObjectFromGpu2. */
+   ws->bc250_progress_gpu = ws->gpu_info.gfx_level >= GFX10 && ws->gpu_info.gfx_level <= GFX11_5;
    if (bc250_host_policy_has(policy, BC250_HOST_POLICY_HAS_PROGRESS_GPU)) {
       ws->bc250_progress_gpu = policy->progress_gpu != 0;
       progress_from = "host";

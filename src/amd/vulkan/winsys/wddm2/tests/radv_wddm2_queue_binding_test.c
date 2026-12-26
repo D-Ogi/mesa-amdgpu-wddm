@@ -5556,9 +5556,9 @@ test_progress_gpu_fallback(void)
       contract();
    }
 
-   /* Per-IP guard: BC250_PROGRESS_RM_DW1 is a GFX10/GFX10_3 GFX/COMPUTE RELEASE_MEM packet. Non-GFX10
-    * generations (GFX9, GFX11, GFX12, CLASS_UNKNOWN) and non-GFX/COMPUTE IPs fall back to kernel signals,
-    * while GFX10_3 retains the GPU write. */
+   /* Per-IP guard: BC250_PROGRESS_RM_DW1 is a GFX10..GFX11_5 GFX/COMPUTE RELEASE_MEM packet. Unsupported
+    * generations (GFX9, GFX12, CLASS_UNKNOWN) and non-GFX/COMPUTE IPs fall back to kernel signals,
+    * while GFX10_3, GFX11, and GFX11_5 retain the GPU write on both GFX and COMPUTE queues. */
    {
       static const struct {
          enum amd_gfx_level level;
@@ -5566,7 +5566,6 @@ test_progress_gpu_fallback(void)
       } ip_fallbacks[] = {
          {CLASS_UNKNOWN, "CLASS_UNKNOWN"},
          {GFX9, "GFX9"},
-         {GFX11, "GFX11"},
          {GFX12, "GFX12"},
       };
       for (unsigned k = 0; k < ARRAY_SIZE(ip_fallbacks); k++) {
@@ -5581,7 +5580,7 @@ test_progress_gpu_fallback(void)
             return;
          }
          check(ws->bc250_progress_gpu && !q->bc250_progress_va && ws->submit_stats.kernel_queues == 1,
-               "%s: GFX10 RELEASE_MEM refused, queue falls back to kernel signal", ip_fallbacks[k].name);
+               "%s: GFX10/GFX11 RELEASE_MEM refused, queue falls back to kernel signal", ip_fallbacks[k].name);
          check(mixed_submissions(ws, c, bo, false), "%s: every value signalled by the kernel, no write in any IB1",
                ip_fallbacks[k].name);
          retire(q->bc250_progress.handle, q->bc250_progress.wait_value);
@@ -5591,27 +5590,37 @@ test_progress_gpu_fallback(void)
             ws->base.buffer_destroy(&ws->base, bo[i]);
          contract();
       }
-      ws = make_gpu_ws(1);
-      ws->gpu_info.gfx_level = GFX10_3;
-      ws->gpu_info.ip[AMD_IP_COMPUTE].num_queues = 1;
-      c = new_ctx(ws);
-      bind(ws, c, cookie);
-      struct radv_wddm2_queue *q103 = gfx(c);
-      check(q103->bc250_progress_va && q103->bc250_progress_va == fence_va(q103->bc250_progress.handle) &&
-            !ws->submit_stats.kernel_queues,
-            "GFX10_3 GFX queue keeps GPU progress write");
-      void *const cookie_c = (void *)(uintptr_t)0xA1;
-      struct radeon_winsys_ctx *c2 = new_ctx(ws);
-      check(bind_ip(ws, c2, AMD_IP_COMPUTE, cookie_c) == VK_SUCCESS, "GFX10_3 COMPUTE bind");
-      struct radv_wddm2_queue *q103c = &radv_wddm2_ctx(c2)->per_ip[AMD_IP_COMPUTE].queue;
-      check(q103c->bc250_progress_va && q103c->bc250_progress_va == fence_va(q103c->bc250_progress.handle) &&
-            !ws->submit_stats.kernel_queues,
-            "GFX10_3 COMPUTE queue keeps GPU progress write");
-      unbind(ws, c2, cookie_c);
-      ws->base.ctx_destroy(c2);
-      unbind(ws, c, cookie);
-      ws->base.ctx_destroy(c);
-      contract();
+      static const struct {
+         enum amd_gfx_level level;
+         const char *name;
+      } ip_supported[] = {
+         {GFX10_3, "GFX10_3"},
+         {GFX11, "GFX11"},
+         {GFX11_5, "GFX11_5"},
+      };
+      for (unsigned k = 0; k < ARRAY_SIZE(ip_supported); k++) {
+         ws = make_gpu_ws(1);
+         ws->gpu_info.gfx_level = ip_supported[k].level;
+         ws->gpu_info.ip[AMD_IP_COMPUTE].num_queues = 1;
+         c = new_ctx(ws);
+         bind(ws, c, cookie);
+         struct radv_wddm2_queue *qg = gfx(c);
+         check(qg->bc250_progress_va && qg->bc250_progress_va == fence_va(qg->bc250_progress.handle) &&
+               !ws->submit_stats.kernel_queues,
+               "%s GFX queue keeps GPU progress write", ip_supported[k].name);
+         void *const cookie_c = (void *)(uintptr_t)(0xA1u + k);
+         struct radeon_winsys_ctx *c2 = new_ctx(ws);
+         check(bind_ip(ws, c2, AMD_IP_COMPUTE, cookie_c) == VK_SUCCESS, "%s COMPUTE bind", ip_supported[k].name);
+         struct radv_wddm2_queue *qc = &radv_wddm2_ctx(c2)->per_ip[AMD_IP_COMPUTE].queue;
+         check(qc->bc250_progress_va && qc->bc250_progress_va == fence_va(qc->bc250_progress.handle) &&
+               !ws->submit_stats.kernel_queues,
+               "%s COMPUTE queue keeps GPU progress write", ip_supported[k].name);
+         unbind(ws, c2, cookie_c);
+         ws->base.ctx_destroy(c2);
+         unbind(ws, c, cookie);
+         ws->base.ctx_destroy(c);
+         contract();
+      }
    }
 
    /* The mode is fixed per binding: a queue on the GPU write keeps it through submissions of every shape,

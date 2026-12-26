@@ -22,8 +22,10 @@
  *   6. radv_CmdExecuteCommands flushes primary xfer_l2_inv (and xfer_eop_pending) before executing
  *      secondaries BOTH outside and inside an active render pass.
  *   7. MEC compute queue (is_mec = true) tracks xfer_l2_inv identically.
- *   8. Negative controls: barrier_track = false and GFX11 keep radv_barrier_track() == false
- *      and do not inject extra pre-write L2 flushes in radv_update_memory_cp.
+ *   8. GFX11/GFX11_5 PWS deferred acquire (PRE_DEPTH) vs ME/PFP, non-EOP L2 invalidation,
+ *      steady-state buffer barrier skip, and compute queue tracking.
+ *   9. Negative controls: barrier_track = false, tcc_rb_non_coherent = true, and GFX12 keep
+ *      radv_barrier_track() == false and do not inject extra pre-write L2 flushes.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -548,23 +550,145 @@ test_mec_compute_queue(void)
 }
 
 static void
-test_negative_controls_untracked_and_gfx11(void)
+test_gfx11_pws_deferred_and_barrier_track(void)
 {
-   struct test_harness h_off, h_gfx11;
+   /* 1. GFX11 and GFX11_5 enable radv_barrier_track when coherent. */
+   struct test_harness h11, h115;
+   init_harness(&h11, GFX11, true, RADV_QUEUE_GENERAL);
+   init_harness(&h115, GFX11_5, true, RADV_QUEUE_GENERAL);
+   CHECK(radv_barrier_track(&h11.device));
+   CHECK(radv_barrier_track(&h115.device));
+
+   /* 2. PWS deferred acquire (PRE_DEPTH) with EOP flush MUST keep all 5 tracking flags set
+    *    so later ME/VS/CS/CP-DMA barriers or vkEndCommandBuffer still drain synchronously at ME. */
+   h11.cmd.state.xfer_cb_inv = true;
+   h11.cmd.state.xfer_db_inv = true;
+   h11.cmd.state.rb_misaligned_dirty = true;
+   h11.cmd.state.xfer_eop_pending = true;
+   h11.cmd.state.xfer_l2_inv = true;
+   h11.cmd.state.flush_bits = AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META |
+                              AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_SYNC_BOTTOM_OF_PIPE |
+                              AC_BARRIER_INV_L2;
+   h11.cmd.state.pws_acquire_point = AC_PWS_ACQUIRE_POINT_PRE_DEPTH;
+   radv_emit_cache_flush(&h11.cmd, true /* pws_defer_allowed */);
+   CHECK(h11.cmd.state.xfer_cb_inv);
+   CHECK(h11.cmd.state.xfer_db_inv);
+   CHECK(h11.cmd.state.rb_misaligned_dirty);
+   CHECK(h11.cmd.state.xfer_eop_pending);
+   CHECK(h11.cmd.state.xfer_l2_inv);
+   CHECK(h11.cmd.state.flush_bits == 0);
+   CHECK(h11.cmd.state.pws_acquire_point == AC_PWS_ACQUIRE_POINT_NONE);
+
+   /* 3. Same flush with pws_defer_allowed = false (e.g. vkEndCommandBuffer / vkCmdExecuteCommands)
+    *    clamps PRE_DEPTH -> ME and clears all 5 tracking flags. */
+   h11.cmd.state.flush_bits = AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META |
+                              AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_SYNC_BOTTOM_OF_PIPE |
+                              AC_BARRIER_INV_L2;
+   h11.cmd.state.pws_acquire_point = AC_PWS_ACQUIRE_POINT_PRE_DEPTH;
+   radv_emit_cache_flush(&h11.cmd, false);
+   CHECK(!h11.cmd.state.xfer_cb_inv);
+   CHECK(!h11.cmd.state.xfer_db_inv);
+   CHECK(!h11.cmd.state.rb_misaligned_dirty);
+   CHECK(!h11.cmd.state.xfer_eop_pending);
+   CHECK(!h11.cmd.state.xfer_l2_inv);
+
+   /* 4. Explicit ME acquire (e.g. TRANSFER_WRITE -> COMPUTE_SHADER) clears flags even when
+    *    pws_defer_allowed = true. */
+   h11.cmd.state.xfer_cb_inv = true;
+   h11.cmd.state.xfer_db_inv = true;
+   h11.cmd.state.rb_misaligned_dirty = true;
+   h11.cmd.state.xfer_eop_pending = true;
+   h11.cmd.state.xfer_l2_inv = true;
+   h11.cmd.state.flush_bits = AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_CB_META |
+                              AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_INV_L2;
+   h11.cmd.state.pws_acquire_point = AC_PWS_ACQUIRE_POINT_ME;
+   radv_emit_cache_flush(&h11.cmd, true);
+   CHECK(!h11.cmd.state.xfer_cb_inv);
+   CHECK(!h11.cmd.state.xfer_db_inv);
+   CHECK(!h11.cmd.state.rb_misaligned_dirty);
+   CHECK(!h11.cmd.state.xfer_eop_pending);
+   CHECK(!h11.cmd.state.xfer_l2_inv);
+
+   /* 5. Steady-state GFX11 buffer barrier (all flags clean) skips AC_BARRIER_INV_L2, CB, and DB. */
+   h11.cmd.state.flush_bits = 0;
+   emit_transfer_memory_barrier(&h11);
+   CHECK((h11.cmd.state.flush_bits &
+          (AC_BARRIER_INV_L2 | AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB)) == 0);
+   h11.cmd.state.flush_bits = 0;
+
+   /* 6. Non-EOP L2 invalidation on GFX11 with PRE_DEPTH (no CB/DB/BOTTOM_OF_PIPE) runs synchronously
+    *    via ACQUIRE_MEM at ME, so xfer_l2_inv clears cleanly even with pws_defer_allowed = true. */
+   const uint32_t v = 0x11u;
+   const uint32_t dw_cp = h11.cs.base.cdw;
+   radv_update_memory_cp(&h11.cmd, 0x20000500ULL, &v, sizeof(v));
+   CHECK(cs_find_gl2_wb_inv(&h11, dw_cp) >= 0);
+   CHECK(h11.cmd.state.xfer_l2_inv);
+   CHECK(!h11.cmd.state.xfer_eop_pending);
+   emit_memory_barrier(&h11, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+   CHECK((h11.cmd.state.flush_bits & AC_BARRIER_INV_L2) != 0);
+   CHECK((h11.cmd.state.flush_bits &
+          (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB | AC_BARRIER_SYNC_BOTTOM_OF_PIPE)) == 0);
+   CHECK(h11.cmd.state.pws_acquire_point == AC_PWS_ACQUIRE_POINT_PRE_DEPTH);
+   radv_emit_cache_flush(&h11.cmd, true);
+   CHECK(!h11.cmd.state.xfer_l2_inv);
+
+   /* 7. End-to-end EOP marker -> PRE_DEPTH fragment barrier -> vkEndCommandBuffer:
+    *    the PRE_DEPTH draw flush must NOT clear xfer_eop_pending or xfer_l2_inv, so
+    *    vkEndCommandBuffer still drains EOP + L2 synchronously at ME. */
+   const VkMemoryMarkerInfoAMD eop_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_MARKER_INFO_AMD,
+      .stage = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+      .dstRange = { .address = 0x30000020ULL, .size = 4u },
+      .marker = 0x11223344u,
+   };
+   radv_CmdWriteMarkerToMemoryAMD(radv_cmd_buffer_to_handle(&h11.cmd), &eop_info);
+   CHECK(h11.cmd.state.xfer_eop_pending && h11.cmd.state.xfer_l2_inv);
+   emit_memory_barrier(&h11, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+   CHECK((h11.cmd.state.flush_bits & (AC_BARRIER_SYNC_BOTTOM_OF_PIPE | AC_BARRIER_INV_L2)) ==
+         (AC_BARRIER_SYNC_BOTTOM_OF_PIPE | AC_BARRIER_INV_L2));
+   CHECK(h11.cmd.state.pws_acquire_point == AC_PWS_ACQUIRE_POINT_PRE_DEPTH);
+   radv_emit_cache_flush(&h11.cmd, true);
+   CHECK(h11.cmd.state.xfer_eop_pending && h11.cmd.state.xfer_l2_inv);
+   radv_EndCommandBuffer(radv_cmd_buffer_to_handle(&h11.cmd));
+   CHECK(!h11.cmd.state.xfer_eop_pending && !h11.cmd.state.xfer_l2_inv);
+
+   /* 8. GFX11 MEC compute queue never uses PWS PRE_DEPTH deferral: EOP flush clears flags even with
+    *    pws_defer_allowed = true and pws_acquire_point = PRE_DEPTH. */
+   struct test_harness h11c;
+   init_harness(&h11c, GFX11, true, RADV_QUEUE_COMPUTE);
+   CHECK(radv_barrier_track(&h11c.device));
+   h11c.cmd.state.xfer_eop_pending = true;
+   h11c.cmd.state.xfer_l2_inv = true;
+   h11c.cmd.state.flush_bits = AC_BARRIER_SYNC_BOTTOM_OF_PIPE | AC_BARRIER_INV_L2;
+   h11c.cmd.state.pws_acquire_point = AC_PWS_ACQUIRE_POINT_PRE_DEPTH;
+   radv_emit_cache_flush(&h11c.cmd, true);
+   CHECK(!h11c.cmd.state.xfer_eop_pending);
+   CHECK(!h11c.cmd.state.xfer_l2_inv);
+}
+
+static void
+test_negative_controls_untracked_and_gfx12(void)
+{
+   struct test_harness h_off, h_noncoh, h_gfx12;
    init_harness(&h_off, GFX10, false, RADV_QUEUE_GENERAL);
-   init_harness(&h_gfx11, GFX11, true, RADV_QUEUE_GENERAL);
+   init_harness(&h_noncoh, GFX11, true, RADV_QUEUE_GENERAL);
+   h_noncoh.pdev.info.tcc_rb_non_coherent = true;
+   init_harness(&h_gfx12, GFX12, true, RADV_QUEUE_GENERAL);
 
    CHECK(!radv_barrier_track(&h_off.device));
-   CHECK(!radv_barrier_track(&h_gfx11.device));
+   CHECK(!radv_barrier_track(&h_noncoh.device));
+   CHECK(!radv_barrier_track(&h_gfx12.device));
 
    const uint32_t v = 5u;
    const uint32_t dw_off = h_off.cs.base.cdw;
    radv_update_memory_cp(&h_off.cmd, 0x20000400ULL, &v, sizeof(v));
    CHECK(cs_find_gl2_wb_inv(&h_off, dw_off) < 0);
 
-   const uint32_t dw_g11 = h_gfx11.cs.base.cdw;
-   radv_update_memory_cp(&h_gfx11.cmd, 0x20000404ULL, &v, sizeof(v));
-   CHECK(cs_find_gl2_wb_inv(&h_gfx11, dw_g11) < 0);
+   const uint32_t dw_g12 = h_gfx12.cs.base.cdw;
+   radv_update_memory_cp(&h_gfx12.cmd, 0x20000404ULL, &v, sizeof(v));
+   CHECK(cs_find_gl2_wb_inv(&h_gfx12, dw_g12) < 0);
 }
 
 int
@@ -576,7 +700,8 @@ main(void)
    test_rtas_tools_visualization_size_cp_write();
    test_execute_commands_boundary_outside_and_inside_rp();
    test_mec_compute_queue();
-   test_negative_controls_untracked_and_gfx11();
+   test_gfx11_pws_deferred_and_barrier_track();
+   test_negative_controls_untracked_and_gfx12();
 
    printf("radv_barrier_track_cp_write_test: %u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;
