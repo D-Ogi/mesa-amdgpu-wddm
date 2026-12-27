@@ -358,8 +358,12 @@ scan_cs_packets(const struct test_harness *h, struct write_data_record *writes,
    while (i < h->cs.base.cdw) {
       const uint32_t hdr = h->cs.words[i];
       CHECK(PKT_TYPE_G(hdr) == 3u);
+      if (PKT_TYPE_G(hdr) != 3u)
+         break;
       const uint32_t pkt_len = PKT_COUNT_G(hdr) + 2u;
       CHECK(i + pkt_len <= h->cs.base.cdw);
+      if (i + pkt_len > h->cs.base.cdw)
+         break;
 
       const uint32_t op = PKT3_IT_OPCODE_G(hdr);
       if (op == PKT3_WRITE_DATA && pkt_len >= 4u) {
@@ -581,7 +585,7 @@ test_mixed_omm_and_blas(enum amd_gfx_level gfx_level, bool omm_first,
 
    /* 3. Inspect RADV PM4 packets emitted by radv_init_scratch, radv_encode_as,
     *    radv_init_header, and radv_init_geometry_infos. */
-   struct write_data_record writes[16];
+   struct write_data_record writes[16] = {0};
    unsigned write_count = 0;
    unsigned dispatch_direct_count = 0;
    scan_cs_packets(&h, writes, ARRAY_SIZE(writes), &write_count, &dispatch_direct_count);
@@ -594,22 +598,24 @@ test_mixed_omm_and_blas(enum amd_gfx_level gfx_level, bool omm_first,
     *   [1] radv_init_geometry_infos write to BLAS AS + sizeof(radv_accel_struct_header)
     * Neither may touch OMM scratch or OMM destination VA. */
    CHECK(write_count == 2);
-   for (unsigned i = 0; i < write_count; i++) {
+   for (unsigned i = 0; i < write_count && i < ARRAY_SIZE(writes); i++) {
       CHECK(!va_in_range(writes[i].dst_va, OMM_SCRATCH_VA));
       CHECK(!va_in_range(writes[i].dst_va, OMM_AS_VA));
    }
 
-   CHECK(writes[0].dst_va == BLAS_SCRATCH_VA);
-   CHECK(writes[0].dword_count == sizeof(struct vk_ir_header) / sizeof(uint32_t));
+   if (write_count >= 2) {
+      CHECK(writes[0].dst_va == BLAS_SCRATCH_VA);
+      CHECK(writes[0].dword_count == sizeof(struct vk_ir_header) / sizeof(uint32_t));
 
-   CHECK(writes[1].dst_va == BLAS_AS_VA + sizeof(struct radv_accel_struct_header));
-   CHECK(writes[1].dword_count == sizeof(struct radv_accel_struct_geometry_info) / sizeof(uint32_t));
-   struct radv_accel_struct_geometry_info geom_info;
-   memcpy(&geom_info, writes[1].first_dwords, sizeof(geom_info));
-   CHECK(geom_info.primitive_count == 3);
-   CHECK(geom_info.first_primitive == 0);
-   CHECK(geom_info.type == VK_GEOMETRY_TYPE_TRIANGLES_KHR);
-   CHECK(geom_info.flags == VK_GEOMETRY_OPAQUE_BIT_KHR);
+      CHECK(writes[1].dst_va == BLAS_AS_VA + sizeof(struct radv_accel_struct_header));
+      CHECK(writes[1].dword_count == sizeof(struct radv_accel_struct_geometry_info) / sizeof(uint32_t));
+      struct radv_accel_struct_geometry_info geom_info;
+      memcpy(&geom_info, writes[1].first_dwords, sizeof(geom_info));
+      CHECK(geom_info.primitive_count == 3);
+      CHECK(geom_info.first_primitive == 0);
+      CHECK(geom_info.type == VK_GEOMETRY_TYPE_TRIANGLES_KHR);
+      CHECK(geom_info.flags == VK_GEOMETRY_OPAQUE_BIT_KHR);
+   }
 
    /* 4. radv_init_header must upload exactly ONE radv_header_init_data entry for the BLAS. */
    CHECK(h.cmd.linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].offset ==
