@@ -105,6 +105,7 @@ struct mock_host {
    unsigned wait_rec_count;
 
    unsigned signal_calls;
+   unsigned fail_after_submits;
    unsigned fail_next_submits;
 };
 
@@ -253,7 +254,9 @@ mock_dispatch(void *userdata, uint32_t op, void *arg)
       return STATUS_SUCCESS;
 
    case BC250_HOST_SubmitCommand: {
-      if (m->fail_next_submits > 0) {
+      if (m->fail_after_submits > 0) {
+         m->fail_after_submits--;
+      } else if (m->fail_next_submits > 0) {
          m->fail_next_submits--;
          return STATUS_DEVICE_REMOVED;
       }
@@ -1095,6 +1098,65 @@ test_failure_safety_and_defensive_fallback(void)
    ws->base.cs_destroy(good_cs);
    ws->base.ctx_destroy(ctx);
    destroy_mock_winsys(ws, &m);
+
+   /* Multi-batch partial commit failure (H1): 2-batch BC250_SUBMIT_MULTI_IB with has_head_wait=true
+    * where batch 0 succeeds (referencing slot->bo->va) and batch 1 fails must retire that gather slot
+    * against next_value so it is never overwritten while batch 0 is still in flight. */
+   {
+      struct mock_host m2;
+      struct radv_wddm2_winsys *ws2 = create_mock_winsys(&m2, GFX11, true);
+      CHECK(ws2 != NULL);
+      if (ws2) {
+         struct radeon_winsys_ctx *ctx2 = NULL;
+         CHECK(ws2->base.ctx_create(&ws2->base, RADEON_CTX_PRIORITY_MEDIUM, &ctx2) == VK_SUCCESS && ctx2 != NULL);
+         struct radv_wddm2_ctx *wctx2 = radv_wddm2_ctx(ctx2);
+         struct radv_wddm2_queue *gfx_q2 = &wctx2->per_ip[AMD_IP_GFX].queue;
+
+         struct ac_cmdbuf *pre2 = make_test_cs(ws2, AMD_IP_GFX, 8);
+         struct ac_cmdbuf *ibs2[14];
+         for (unsigned i = 0; i < 14; i++)
+            ibs2[i] = make_test_cs(ws2, AMD_IP_GFX, 8);
+
+         struct radv_winsys_submit_info prime2 = {
+            .ip_type = AMD_IP_GFX,
+            .cs_count = 1,
+            .cs_array = &ibs2[0],
+            .bc250_pipeline_sync = true,
+         };
+         CHECK(ws2->base.cs_submit(ctx2, &prime2, 0, NULL, 0, NULL) == VK_SUCCESS);
+         CHECK(gfx_q2->bc250_progress.wait_value == 1u);
+
+         const unsigned slot_idx = gfx_q2->bc250_gather_index;
+         CHECK(gfx_q2->bc250_gather[slot_idx].retire_value == 0u);
+
+         struct ac_cmdbuf *pre2_arr[1] = { pre2 };
+         struct radv_winsys_submit_info split2 = {
+            .ip_type = AMD_IP_GFX,
+            .cs_count = 14,
+            .cs_array = ibs2,
+            .initial_preamble_count = 1,
+            .initial_preamble_cs = pre2_arr,
+            .bc250_pipeline_sync = true,
+         };
+         /* Batch 0 (head_wait + pre2 + 14 CS = 16 IBs) succeeds; Batch 1 (progress) fails. */
+         m2.fail_after_submits = 1;
+         m2.fail_next_submits = 1;
+         mock_reset_records(&m2);
+         CHECK(ws2->base.cs_submit(ctx2, &split2, 0, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST);
+         CHECK(m2.submit_rec_count == 1u);
+         CHECK(gfx_q2->bc250_progress_repaired == true);
+         CHECK(gfx_q2->bc250_progress.wait_value == 1u);
+         CHECK(gfx_q2->bc250_gather[slot_idx].retire_value == 2u);
+
+         retire_all_fences(&m2, wctx2);
+         for (unsigned i = 0; i < 14; i++)
+            ws2->base.cs_destroy(ibs2[i]);
+         ws2->base.cs_destroy(pre2);
+         ws2->base.ctx_destroy(ctx2);
+         destroy_mock_winsys(ws2, &m2);
+      }
+   }
+
    printf("ok  test_failure_safety_and_defensive_fallback\n");
 }
 

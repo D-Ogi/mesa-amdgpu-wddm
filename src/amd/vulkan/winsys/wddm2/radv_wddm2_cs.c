@@ -3181,8 +3181,11 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
          status = bc250_submit_ibs(ws, queue, entries, entry_count, entry_count,
                                    prep->no_mem_sync, (batch_num == 0 || is_final) ? prep->primaries_submit : NULL,
                                    NULL, 0u);
-         if (!NT_SUCCESS(status))
+         if (!NT_SUCCESS(status)) {
+            if (batch_num > 0 && prep->has_head_wait)
+               *slots_used = 1u;
             return status;
+         }
          if (ws->bc250_trace_submits) {
             bc250_trace_ib1(entries[0].va, entries[0].bytes, entry_count, NULL, true, 0, 0, batch_has_progress);
             for (unsigned e = 0; e < entry_count; e++)
