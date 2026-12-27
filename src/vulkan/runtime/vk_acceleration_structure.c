@@ -973,6 +973,8 @@ pair_triangles(VkCommandBuffer commandBuffer, struct vk_device *device,
       commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 
    for (uint32_t i = 0; i < build_count; i++) {
+      if (states[i].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
+         continue;
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if ((states[i].config.build_flags & VK_PAIR_TRIANGLES_BUILD_FLAGS) != build_flags)
@@ -1038,6 +1040,8 @@ id_prefix_sum(VkCommandBuffer commandBuffer, struct vk_device *device,
       commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 
    for (uint32_t i = 0; i < build_count; i++) {
+      if (states[i].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
+         continue;
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if ((states[i].config.build_flags & VK_ID_PREFIX_SUM_BUILD_FLAGS) != build_flags)
@@ -1360,6 +1364,8 @@ vk_build_stage(vk_build_stage_cb cb, VkCommandBuffer commandBuffer, struct vk_de
          return result;
 
       for (uint32_t j = i + 1; j < build_count; j++) {
+         if (states[j].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
+            continue;
          if ((states[j].config.build_flags & build_flags_mask) == build_flags)
             states[j].processed = true;
       }
@@ -1439,6 +1445,14 @@ vk_cmd_build_acceleration_structures(VkCommandBuffer commandBuffer,
       }
    }
 
+   if (!batch_state.any_lbvh && !batch_state.any_ploc && !batch_state.any_hploc && !batch_state.any_update) {
+      if (args->emit_markers)
+         device->as_build_ops->end_debug_marker(commandBuffer, &top_marker);
+
+      free(states);
+      return;
+   }
+
    if (args->emit_markers) {
       struct vk_acceleration_structure_build_marker marker = {
          .step = VK_ACCELERATION_STRUCTURE_BUILD_STEP_INIT_SCRATCH,
@@ -1447,6 +1461,9 @@ vk_cmd_build_acceleration_structures(VkCommandBuffer commandBuffer,
    }
    if (batch_state.any_lbvh || batch_state.any_ploc || batch_state.any_hploc) {
       for (uint32_t i = 0; i < infoCount; ++i) {
+         if (states[i].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
+            continue;
+
          if (states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
             device->cmd_fill_buffer_addr(commandBuffer, pInfos[i].scratchData.deviceAddress + states[i].scratch.sort_internal_offset,
                                          sizeof(struct morton_ready_count) * states[i].morton_sort_passes, 0x0);

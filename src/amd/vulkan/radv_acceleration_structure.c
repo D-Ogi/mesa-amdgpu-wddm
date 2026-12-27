@@ -149,12 +149,20 @@ struct update_scratch_layout {
    uint32_t size;
 };
 
+static inline bool
+radv_is_micromap_build(const struct vk_acceleration_structure_build_state *state)
+{
+   return state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR;
+}
+
 static void
 radv_get_acceleration_structure_layout(struct radv_device *device,
                                        const struct vk_acceleration_structure_build_state *state,
                                        struct acceleration_structure_layout *accel_struct)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   assert(!radv_is_micromap_build(state));
 
    memset(accel_struct, 0, sizeof(*accel_struct));
 
@@ -484,6 +492,11 @@ radv_update_memory_batch_init(struct radv_update_memory_batch *batch, struct rad
 
    batch->update_count = count;
 
+   if (count == 0) {
+      batch->use_cpdma = true;
+      return;
+   }
+
    batch->use_cpdma = size * count < RADV_BUFFER_UPDATE_THRESHOLD;
    if (batch->use_cpdma)
       return;
@@ -599,7 +612,7 @@ radv_get_update_memory_pipeline(struct radv_device *device, uint32_t dword_count
 static void
 radv_update_memory_batch_finish(struct radv_update_memory_batch *batch, struct radv_cmd_buffer *cmd_buffer)
 {
-   if (batch->use_cpdma)
+   if (!batch->update_count || batch->use_cpdma)
       return;
 
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
@@ -627,11 +640,15 @@ radv_init_scratch(VkCommandBuffer commandBuffer, const struct vk_acceleration_st
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
+   bool has_update = false;
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
 
+      has_update = true;
       uint64_t scratch = state->build_info->scratchData.deviceAddress;
 
       struct update_scratch_layout layout;
@@ -647,6 +664,8 @@ radv_init_scratch(VkCommandBuffer commandBuffer, const struct vk_acceleration_st
    uint32_t total_geometry_update_count = 0;
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
          total_header_update_count++;
          continue;
@@ -657,6 +676,9 @@ radv_init_scratch(VkCommandBuffer commandBuffer, const struct vk_acceleration_st
          total_geometry_update_count += state->build_info->geometryCount;
    }
 
+   if (!has_update && total_header_update_count == 0 && total_geometry_update_count == 0)
+      return;
+
    struct radv_update_memory_batch header_batch;
    radv_update_memory_batch_init(&header_batch, cmd_buffer, sizeof(struct vk_ir_header), total_header_update_count);
 
@@ -666,6 +688,8 @@ radv_init_scratch(VkCommandBuffer commandBuffer, const struct vk_acceleration_st
 
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
 
@@ -704,6 +728,8 @@ radv_init_scratch(VkCommandBuffer commandBuffer, const struct vk_acceleration_st
    uint32_t fill_flush_bits = 0;
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
          struct vk_ir_header header = VK_IR_HEADER_INIT;
 
@@ -772,6 +798,8 @@ radv_update_as(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struc
 
    for (uint32_t i = 0; i < build_count; i++) {
       struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if ((state->config.build_flags & RADV_UPDATE_BUILD_FLAGS) != build_flags)
@@ -833,6 +861,8 @@ radv_update_as_gfx12(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
 
    for (uint32_t i = 0; i < build_count; i++) {
       struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if ((state->config.build_flags & RADV_UPDATE_GFX12_BUILD_FLAGS) != build_flags)
@@ -898,6 +928,8 @@ radv_encode_as(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struc
 
    for (uint32_t i = 0; i < build_count; i++) {
       struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if ((state->config.build_flags & RADV_ENCODE_BUILD_FLAGS) != build_flags)
@@ -956,6 +988,8 @@ radv_encode_as_gfx12(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
 
    for (uint32_t i = 0; i < build_count; i++) {
       struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if ((state->config.build_flags & RADV_ENCODE_GFX12_BUILD_FLAGS) != build_flags)
@@ -1017,6 +1051,8 @@ radv_encode_triangles_gfx12(VkCommandBuffer commandBuffer, struct vk_device *vk_
 
    for (uint32_t i = 0; i < build_count; i++) {
       struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if ((state->config.build_flags & RADV_ENCODE_TRIANGLES_GFX12_BUILD_FLAGS) != build_flags)
@@ -1082,6 +1118,8 @@ radv_encode_triangles_retry_gfx12(VkCommandBuffer commandBuffer, struct vk_devic
 
    for (uint32_t i = 0; i < build_count; i++) {
       struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if ((state->config.build_flags & RADV_ENCODE_TRIANGLES_GFX12_BUILD_FLAGS) != build_flags)
@@ -1133,14 +1171,11 @@ radv_init_header(VkCommandBuffer commandBuffer, struct vk_device *vk_device, str
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
 
-   if (vk_args->emit_markers) {
-      vk_accel_struct_cmd_begin_debug_marker_formatted(commandBuffer, "init_header(build_flags=0x%x)", build_flags);
-      radv_utrace_begin_init_header(cmd_buffer, build_flags);
-   }
-
    uint32_t invocation_count = 0;
    for (uint32_t i = 0; i < build_count; i++) {
       struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if ((state->config.build_flags & RADV_HEADER_BUILD_FLAGS) != build_flags)
@@ -1148,9 +1183,17 @@ radv_init_header(VkCommandBuffer commandBuffer, struct vk_device *vk_device, str
       invocation_count++;
    }
 
+   if (invocation_count == 0)
+      return VK_SUCCESS;
+
+   if (vk_args->emit_markers) {
+      vk_accel_struct_cmd_begin_debug_marker_formatted(commandBuffer, "init_header(build_flags=0x%x)", build_flags);
+      radv_utrace_begin_init_header(cmd_buffer, build_flags);
+   }
+
    uint64_t data_addr = 0;
    void *data = NULL;
-   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, build_count * sizeof(struct radv_header_init_data),
+   if (!radv_cmd_buffer_upload_alloc(cmd_buffer, invocation_count * sizeof(struct radv_header_init_data),
                                      alignof(struct radv_header_init_data), &data_addr, &data))
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -1159,6 +1202,8 @@ radv_init_header(VkCommandBuffer commandBuffer, struct vk_device *vk_device, str
    invocation_count = 0;
    for (uint32_t i = 0; i < build_count; i++) {
       struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if ((state->config.build_flags & RADV_HEADER_BUILD_FLAGS) != build_flags)
@@ -1214,7 +1259,7 @@ radv_init_geometry_infos(VkCommandBuffer commandBuffer, const struct vk_accelera
    VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
 
-   if (state->build_info->geometryCount == 0)
+   if (radv_is_micromap_build(state) || !state->build_range_infos || state->build_info->geometryCount == 0)
       return;
 
    struct acceleration_structure_layout layout;
@@ -1259,6 +1304,8 @@ radv_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struct v
    bool flushed_compute = false;
    for (uint32_t i = 0; i < build_count; i++) {
       struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE) {
          has_update = true;
       } else {
@@ -1277,6 +1324,8 @@ radv_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struct v
       /* Copy acceleration structure metadata if the update is not in place. */
       for (uint32_t i = 0; i < build_count; i++) {
          struct vk_acceleration_structure_build_state *state = &states[i];
+         if (radv_is_micromap_build(state))
+            continue;
          if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
             continue;
 
@@ -1335,6 +1384,8 @@ radv_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struct v
       struct radv_cmd_stream *cs = cmd_buffer->cs;
       for (uint32_t i = 0; i < build_count; i++) {
          struct vk_acceleration_structure_build_state *state = &states[i];
+         if (radv_is_micromap_build(state))
+            continue;
          if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
             continue;
          if (!(state->config.build_flags & RADV_BUILD_FLAG_BATCH_COMPRESS_TRIANGLES))
@@ -1369,6 +1420,8 @@ radv_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struct v
 
    for (uint32_t i = 0; i < build_count; i++) {
       struct vk_acceleration_structure_build_state *state = &states[i];
+      if (radv_is_micromap_build(state))
+         continue;
       if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
          continue;
       if (!device->rra_trace.accel_structs &&
@@ -1427,8 +1480,10 @@ radv_build_micromaps(VkCommandBuffer commandBuffer, uint32_t build_count,
       }
    }
 
-   if (!has_micromap)
+   if (!has_micromap) {
+      STACK_ARRAY_FINISH(layouts);
       return;
+   }
 
    /* Wait for update scratch initialization to finish. */
    cmd_buffer->state.flush_bits |= fill_flush_bits | AC_BARRIER_SYNC_CS |
