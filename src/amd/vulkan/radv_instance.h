@@ -208,6 +208,10 @@ radv_bc250_query_history_buffer_support(VkDevice _device, struct bc250_history_b
 VKAPI_ATTR VkResult VKAPI_CALL
 radv_bc250_query_physical_device_history_buffer_support(VkPhysicalDevice _physical_device,
                                                         struct bc250_history_buffer_support *out);
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_query_pipeline_sync_support(VkPhysicalDevice _physical_device, uint32_t *pSupported);
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_set_queue_pipeline_sync(VkQueue _queue, VkBool32 enable);
 
 static const char *
 radv_bvh_stats_file()

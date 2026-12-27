@@ -32,6 +32,7 @@
 #include "radv_bc250.h"
 #include "radv_bc250_dgc.h"
 #include "radv_bc250_history.h"
+#include "radv_bc250_pipeline_sync.h"
 #include "radv_bc250_pipeline_plan.h"
 #include "radv_cs.h"
 #include "radv_device.h"
@@ -923,6 +924,10 @@ radv_GetDeviceProcAddr(VkDevice _device, const char *pName)
 {
    if (_device && pName && !strcmp(pName, BC250_HISTORY_BUFFER_SUPPORT_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_query_history_buffer_support;
+   if (_device && pName && !strcmp(pName, BC250_PIPELINE_SYNC_SUPPORT_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_query_pipeline_sync_support;
+   if (_device && pName && !strcmp(pName, BC250_SET_QUEUE_PIPELINE_SYNC_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_set_queue_pipeline_sync;
    return vk_common_GetDeviceProcAddr(_device, pName);
 }
 

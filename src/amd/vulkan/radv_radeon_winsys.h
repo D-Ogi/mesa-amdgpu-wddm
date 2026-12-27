@@ -251,6 +251,10 @@ struct radv_winsys_submit_info {
    struct ac_cmdbuf **postamble_cs;
    bool uses_shadow_regs;
    bool secure;
+   /* Per-VkQueue opt-in (Design B): when true on a WDDM2 GFX/COMPUTE queue, serialize this
+    * submission behind the queue's prior GPU submission via head WAIT_REG_MEM on bc250_progress_va
+    * before initial_preamble_cs (elided when the prior submission has already retired). */
+   bool bc250_pipeline_sync;
    const struct radv_winsys_submit_markers *bc250_markers;
 };
 
@@ -558,6 +562,11 @@ struct radeon_winsys {
     * BC-250 packet submission without HWS queue handles), so the signalling waves have already
     * drained. NULL means conservative (treat every wait as pending). */
    bool (*wait_is_signaled)(struct radeon_winsys *ws, const struct vk_sync_wait *wait);
+
+   /* Optional (WDDM2, Design B): true when this winsys supports per-VkQueue inter-submit pipeline
+    * sync via head WAIT_REG_MEM on the queue's GPU-written progress fence before
+    * initial_preamble_cs. NULL means unsupported. */
+   bool (*supports_queue_pipeline_sync)(const struct radeon_winsys *ws, enum amd_gfx_level gfx_level);
 
    void (*cs_add_buffer)(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo);
 

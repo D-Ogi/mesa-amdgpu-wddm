@@ -2519,13 +2519,19 @@ test_gfx11_task_ring_preamble_flush_and_selection(void)
          (AC_BARRIER_INV_L2 | AC_BARRIER_PFP_SYNC_ME));
    CHECK((gfx11_cont_task & (AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS | AC_BARRIER_SYNC_VS)) == 0);
 
-   /* Negative controls: non-task continue preamble has zero flush; GFX10 omits PFP_SYNC_ME. */
+   /* Negative controls: non-task continue preamble has zero flush; GFX10 folds PFP_SYNC_ME into
+    * ACQUIRE_MEM (without SYNC_PS/SYNC_CS), while GFX9 omits PFP_SYNC_ME. */
    CHECK(radv_queue_preamble_flush_bits(RADV_QUEUE_GENERAL, GFX11, 2, false) == 0);
    CHECK(radv_queue_preamble_flush_bits(RADV_QUEUE_COMPUTE, GFX11, 2, false) == 0);
    const enum ac_barrier_flags gfx10_init_task =
       radv_queue_preamble_flush_bits(RADV_QUEUE_GENERAL, GFX10, 1, true);
-   CHECK((gfx10_init_task & AC_BARRIER_INV_L2) != 0);
-   CHECK((gfx10_init_task & (AC_BARRIER_PFP_SYNC_ME | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS)) == 0);
+   CHECK((gfx10_init_task & (AC_BARRIER_INV_L2 | AC_BARRIER_PFP_SYNC_ME)) ==
+         (AC_BARRIER_INV_L2 | AC_BARRIER_PFP_SYNC_ME));
+   CHECK((gfx10_init_task & (AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS)) == 0);
+   const enum ac_barrier_flags gfx9_init_task =
+      radv_queue_preamble_flush_bits(RADV_QUEUE_GENERAL, GFX9, 1, true);
+   CHECK((gfx9_init_task & AC_BARRIER_INV_L2) != 0);
+   CHECK((gfx9_init_task & (AC_BARRIER_PFP_SYNC_ME | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_CS)) == 0);
 
    /* Positive control: ACE compute preambles with task_rings MUST keep AC_BARRIER_SYNC_CS. */
    for (unsigned idx = 0; idx < 3; idx++) {

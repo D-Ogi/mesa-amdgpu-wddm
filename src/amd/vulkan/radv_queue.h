@@ -103,6 +103,9 @@ struct radv_queue {
 
    uint64_t last_shader_upload_seq;
    bool sqtt_present;
+   /* Per-VkQueue opt-in (Design B, bc250SetQueuePipelineSync): emit head WAIT_REG_MEM on this
+    * queue's GPU progress fence before initial_preamble_cs. Strictly per-queue, false by default. */
+   bool bc250_pipeline_sync;
 
    VkCommandPool utrace_command_pool;
 };

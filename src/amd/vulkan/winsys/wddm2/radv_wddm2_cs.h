@@ -109,6 +109,9 @@ struct radv_wddm2_queue {
    struct bc250_gather_slot bc250_gather_spare[BC250_GATHER_SPARES_MAX];
    unsigned bc250_gather_spare_count;
    bool bc250_submit_failed;
+   /* Set when radv_wddm2_progress_repair queued a kernel signal on bc250_progress after a failed
+    * submit: a pipeline-sync queue must not emit WAIT_REG_MEM(EQUAL) against a repaired fence. */
+   bool bc250_progress_repaired;
    struct bc250_submit_ib *bc250_ibs;
    unsigned bc250_ib_capacity;
    struct vk_wddm2_fence bc250_progress;

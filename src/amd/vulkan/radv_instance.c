@@ -29,6 +29,7 @@
 #include "radv_pgp_view.h"
 #include "radv_pgp_so.h"
 #include "radv_bc250_history.h"
+#include "radv_bc250_pipeline_sync.h"
 #include "radv_bc250_memory.h"
 #include "radv_bc250_surface.h"
 #include "radv_rtas_tools_vis.h"
@@ -766,6 +767,21 @@ radv_bc250_query_physical_device_history_buffer_support(VkPhysicalDevice _physic
    return radv_bc250_fill_history_buffer_support(pdev, out);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_query_pipeline_sync_support(VkPhysicalDevice _physical_device, uint32_t *pSupported)
+{
+   if (pSupported)
+      *pSupported = 0u;
+   if (!_physical_device || !pSupported)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   VK_FROM_HANDLE(radv_physical_device, pdev, _physical_device);
+   const bool supported =
+      pdev->ws && pdev->ws->supports_queue_pipeline_sync &&
+      pdev->ws->supports_queue_pipeline_sync(pdev->ws, pdev->info.gfx_level);
+   *pSupported = supported ? 1u : 0u;
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
 {
@@ -773,6 +789,10 @@ radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_query_history_buffer_support;
    if (pName && !strcmp(pName, BC250_PHYSICAL_DEVICE_HISTORY_BUFFER_SUPPORT_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_query_physical_device_history_buffer_support;
+   if (pName && !strcmp(pName, BC250_PIPELINE_SYNC_SUPPORT_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_query_pipeline_sync_support;
+   if (pName && !strcmp(pName, BC250_SET_QUEUE_PIPELINE_SYNC_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_set_queue_pipeline_sync;
    if (!_instance && pName && !strcmp(pName, BC250_MEMORY_ALLOCATION_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_memory_allocation;
    if (!_instance && pName && !strcmp(pName, BC250_PGP_SO_QUERY_NAME))

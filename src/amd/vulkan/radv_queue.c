@@ -11,6 +11,7 @@
 #include "radv_queue.h"
 #include "radv_bc250.h"
 #include "radv_bc250_history.h"
+#include "radv_bc250_pipeline_sync.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
@@ -1026,11 +1027,12 @@ radv_queue_preamble_flush_bits(enum radv_queue_family qf, enum amd_gfx_level gfx
    enum ac_barrier_flags flush_bits = AC_BARRIER_INV_ICACHE | AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM |
                                       AC_BARRIER_INV_L2 | AC_BARRIER_PIPELINESTAT_START;
 
-   if (qf == RADV_QUEUE_GENERAL && gfx_level >= GFX11) {
+   if (qf == RADV_QUEUE_GENERAL && gfx_level >= GFX10) {
       /* Fold PFP_SYNC_ME into the existing PKT3_ACQUIRE_MEM (S_581A_ENGINE_SEL(PFP),
        * zero extra packets) so CP PFP waits for GL2_INV before reading CPU-updated
        * DEVICE_LOCAL | HOST_VISIBLE (MTYPE_NC VRAM) indirect-draw / predication buffers
-       * when KMD elides per-submit MEM_SYNC. */
+       * when KMD elides per-submit MEM_SYNC or when inter-submit pipeline sync drains
+       * prior work before initial_preamble_cs. */
       flush_bits |= AC_BARRIER_PFP_SYNC_ME;
    }
 
@@ -2190,6 +2192,7 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
       .postamble_cs = postambles,
       .uses_shadow_regs = queue->state.uses_shadow_regs,
       .secure = submission->is_protected,
+      .bc250_pipeline_sync = queue->bc250_pipeline_sync,
       .bc250_markers = bc250_markers,
    };
 
@@ -2517,6 +2520,7 @@ radv_queue_internal_submit(struct radv_queue *queue, struct ac_cmdbuf *cs)
       .queue_index = queue->vk.index_in_family,
       .cs_array = &cs,
       .cs_count = 1,
+      .bc250_pipeline_sync = queue->bc250_pipeline_sync,
    };
 
    if (radv_queue_is_unbound(queue))
@@ -2863,6 +2867,37 @@ radv_bc250_bind_queue(void *vk_queue, void *cookie)
    }
    vk_queue_unlock(&queue->vk);
    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_set_queue_pipeline_sync(VkQueue _queue, VkBool32 enable)
+{
+   if (!_queue)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   VK_FROM_HANDLE(radv_queue, queue, _queue);
+   struct radv_device *device = radv_queue_device(queue);
+   if (!device || !device->vk.physical || !device->ws)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   if (vk_queue_is_emulated(&queue->vk))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (queue->state.qf != RADV_QUEUE_GENERAL && queue->state.qf != RADV_QUEUE_COMPUTE)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   const enum amd_ip_type ip = radv_queue_family_to_ring(pdev, queue->state.qf);
+   if (ip != AMD_IP_GFX && ip != AMD_IP_COMPUTE)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   if (!device->ws->supports_queue_pipeline_sync ||
+       !device->ws->supports_queue_pipeline_sync(device->ws, pdev->info.gfx_level))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   vk_queue_lock(&queue->vk);
+   queue->bc250_pipeline_sync = (enable != VK_FALSE);
+   vk_queue_unlock(&queue->vk);
+   return VK_SUCCESS;
 }
 
 int32_t
