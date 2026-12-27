@@ -25,6 +25,10 @@
  * 10. GFX10 (gfx1013) initial_preamble_cs sets AC_BARRIER_PFP_SYNC_ME (ENGINE_SEL=PFP in
  *     PKT3_ACQUIRE_MEM, 0 extra packets).
  */
+#undef VK_USE_PLATFORM_WAYLAND_KHR
+#undef VK_USE_PLATFORM_XLIB_KHR
+#undef VK_USE_PLATFORM_XLIB_XRANDR_EXT
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -43,12 +47,12 @@
 #include "radv_radeon_winsys.h"
 #include "util/bc250_host_bootstrap.h"
 #include "util/macros.h"
-#include "vk_wddm2_monitored_fence.h"
 #include "winsys/common/radv_winsys_cs.h"
 #include "winsys/wddm2/radv_wddm2_bc250.h"
 #include "winsys/wddm2/radv_wddm2_bo.h"
 #include "winsys/wddm2/radv_wddm2_cs.h"
 #include "winsys/wddm2/radv_wddm2_winsys.h"
+#include "vk_wddm2_monitored_fence.h"
 
 extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 
@@ -425,12 +429,20 @@ test_cap_query_and_per_queue_opt_in(void)
 {
    struct mock_host m;
    struct radv_wddm2_winsys *ws = create_mock_winsys(&m, GFX11, true);
+   struct radv_instance *inst = calloc(1, sizeof(*inst));
    struct radv_physical_device *pdev = calloc(1, sizeof(*pdev));
    struct radv_device *device = calloc(1, sizeof(*device));
-   CHECK(ws && pdev && device);
-   if (!ws || !pdev || !device)
+   CHECK(ws && inst && pdev && device);
+   if (!ws || !inst || !pdev || !device) {
+      free(device);
+      free(pdev);
+      free(inst);
+      if (ws)
+         destroy_mock_winsys(ws, &m);
       return;
+   }
 
+   pdev->vk.instance = &inst->vk;
    pdev->ws = &ws->base;
    pdev->info = ws->gpu_info;
    device->vk.physical = &pdev->vk;
@@ -442,6 +454,9 @@ test_cap_query_and_per_queue_opt_in(void)
    PFN_bc250_query_pipeline_sync_support q_icd =
       (PFN_bc250_query_pipeline_sync_support)vk_icdGetInstanceProcAddr(VK_NULL_HANDLE,
                                                                        BC250_PIPELINE_SYNC_SUPPORT_QUERY_NAME);
+   PFN_bc250_query_pipeline_sync_support q_nonnull_inst =
+      (PFN_bc250_query_pipeline_sync_support)radv_GetInstanceProcAddr(radv_instance_to_handle(inst),
+                                                                      BC250_PIPELINE_SYNC_SUPPORT_QUERY_NAME);
    PFN_bc250_query_pipeline_sync_support q_dev =
       (PFN_bc250_query_pipeline_sync_support)radv_GetDeviceProcAddr(radv_device_to_handle(device),
                                                                     BC250_PIPELINE_SYNC_SUPPORT_QUERY_NAME);
@@ -454,7 +469,9 @@ test_cap_query_and_per_queue_opt_in(void)
    PFN_bc250_set_queue_pipeline_sync s_dev =
       (PFN_bc250_set_queue_pipeline_sync)radv_GetDeviceProcAddr(radv_device_to_handle(device),
                                                                 BC250_SET_QUEUE_PIPELINE_SYNC_NAME);
-   CHECK(q_inst != NULL && q_inst == q_icd && q_inst == q_dev);
+   CHECK(q_inst != NULL && q_inst == q_icd);
+   CHECK(q_nonnull_inst == NULL);
+   CHECK(q_dev == NULL);
    CHECK(s_inst != NULL && s_inst == s_icd && s_inst == s_dev);
 
    uint32_t supported = 99u;
@@ -557,6 +574,7 @@ test_cap_query_and_per_queue_opt_in(void)
 
    free(device);
    free(pdev);
+   free(inst);
    destroy_mock_winsys(ws, &m);
    printf("ok  test_cap_query_and_per_queue_opt_in\n");
 }
@@ -1185,7 +1203,7 @@ test_gfx10_initial_preamble_pfp_sync_me(void)
    for (unsigned i = 0; i < cmd.cdw;) {
       const uint32_t hdr = pm4_buf[i];
       const uint32_t op = PKT3_IT_OPCODE_G(hdr);
-      const uint32_t len = PKT3_COUNT_G(hdr) + 2u;
+      const uint32_t len = (hdr == PKT3_NOP_PAD) ? 1u : (PKT_COUNT_G(hdr) + 2u);
       if (op == PKT3_ACQUIRE_MEM && i + 1 < cmd.cdw) {
          if (G_581A_ENGINE_SEL(pm4_buf[i + 1]) == V_581A_PREFETCH_PARSER)
             found_acquire_pfp = true;

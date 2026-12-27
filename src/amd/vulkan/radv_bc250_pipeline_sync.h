@@ -6,9 +6,11 @@
  * COMPUTE VkQueues into it so the winsys emits a head WAIT_REG_MEM on the queue's GPU-written
  * progress fence before initial_preamble_cs, eliminating a separate barrier command buffer.
  *
- * Entrypoints (resolved via vk_icdGetInstanceProcAddr / vkGetInstanceProcAddr, and also via
- * vkGetDeviceProcAddr):
+ * Entrypoints:
  *   bc250QueryPipelineSyncSupport(physicalDevice, pSupported)
+ *     Resolved via vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, ...) /
+ *     radv_GetInstanceProcAddr(VK_NULL_HANDLE, ...) ONLY (never via a non-NULL instance or
+ *     vkGetDeviceProcAddr, so the Vulkan loader never passes a trampoline VkPhysicalDevice).
  *     VK_SUCCESS                      *pSupported is 1 when the winsys is WDDM2 with the BC250
  *                                     KMD contract, GPU progress fence writes are active, no IB
  *                                     dword cap is active, and the GPU generation is supported
@@ -17,6 +19,7 @@
  *     VK_ERROR_INITIALIZATION_FAILED  physicalDevice or pSupported is NULL.
  *
  *   bc250SetQueuePipelineSync(queue, enable)
+ *     Resolved via vkGetDeviceProcAddr or vk_icdGetInstanceProcAddr / radv_GetInstanceProcAddr.
  *     VK_SUCCESS                      updated the per-VkQueue inter-submit pipeline sync opt-in.
  *     VK_ERROR_INITIALIZATION_FAILED  queue is NULL or has no valid device/physical device.
  *     VK_ERROR_FEATURE_NOT_PRESENT    queue is not an unemulated GFX/COMPUTE queue or the device

@@ -924,8 +924,6 @@ radv_GetDeviceProcAddr(VkDevice _device, const char *pName)
 {
    if (_device && pName && !strcmp(pName, BC250_HISTORY_BUFFER_SUPPORT_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_query_history_buffer_support;
-   if (_device && pName && !strcmp(pName, BC250_PIPELINE_SYNC_SUPPORT_QUERY_NAME))
-      return (PFN_vkVoidFunction)radv_bc250_query_pipeline_sync_support;
    if (_device && pName && !strcmp(pName, BC250_SET_QUEUE_PIPELINE_SYNC_NAME))
       return (PFN_vkVoidFunction)radv_bc250_set_queue_pipeline_sync;
    return vk_common_GetDeviceProcAddr(_device, pName);

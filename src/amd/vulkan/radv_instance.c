@@ -789,10 +789,10 @@ radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_query_history_buffer_support;
    if (pName && !strcmp(pName, BC250_PHYSICAL_DEVICE_HISTORY_BUFFER_SUPPORT_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_query_physical_device_history_buffer_support;
-   if (pName && !strcmp(pName, BC250_PIPELINE_SYNC_SUPPORT_QUERY_NAME))
-      return (PFN_vkVoidFunction)radv_bc250_query_pipeline_sync_support;
    if (pName && !strcmp(pName, BC250_SET_QUEUE_PIPELINE_SYNC_NAME))
       return (PFN_vkVoidFunction)radv_bc250_set_queue_pipeline_sync;
+   if (!_instance && pName && !strcmp(pName, BC250_PIPELINE_SYNC_SUPPORT_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_query_pipeline_sync_support;
    if (!_instance && pName && !strcmp(pName, BC250_MEMORY_ALLOCATION_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_memory_allocation;
    if (!_instance && pName && !strcmp(pName, BC250_PGP_SO_QUERY_NAME))
