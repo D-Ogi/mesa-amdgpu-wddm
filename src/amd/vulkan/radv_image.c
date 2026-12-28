@@ -17,6 +17,7 @@
 #include "ac_drm_fourcc.h"
 #include "ac_formats.h"
 #include "radv_android.h"
+#include "radv_bc250_surface.h"
 #include "radv_buffer.h"
 #include "radv_buffer_view.h"
 #include "radv_device_memory.h"
@@ -1603,6 +1604,41 @@ radv_select_modifier(const struct radv_device *dev, VkFormat format,
    return VK_ERROR_UNKNOWN;
 }
 
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR) && defined(_WIN64) && defined(__x86_64__)
+/* Keep the hosted window policy local to one image. A temporary image for
+ * GetDeviceImageMemoryRequirements passes through the same entry.
+ */
+static bool
+radv_window_image_request(const VkImageCreateInfo *info)
+{
+   const VkBaseInStructure *first = info->pNext;
+   if (!first || first->sType != BC250_WINDOW_IMAGE_TYPE)
+      return false;
+
+   const struct bc250_window_image *request = info->pNext;
+   if (request->revision != 1 || request->size != sizeof(*request))
+      return false;
+
+   const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   if (info->flags != VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT || info->usage != usage ||
+       info->imageType != VK_IMAGE_TYPE_2D || info->tiling != VK_IMAGE_TILING_OPTIMAL ||
+       info->sharingMode != VK_SHARING_MODE_EXCLUSIVE || info->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
+       !info->extent.width || !info->extent.height || info->extent.depth != 1 || info->arrayLayers != 1 ||
+       info->mipLevels != 1 || info->samples != VK_SAMPLE_COUNT_1_BIT)
+      return false;
+
+   /* No external memory, DRM modifiers, WSI, or other layout overrides. */
+   const VkImageFormatListCreateInfo *views = request->pNext;
+   if (!views || views->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO || views->pNext ||
+       views->viewFormatCount != 2 || !views->pViewFormats || views->pViewFormats[0] != info->format)
+      return false;
+
+   return (info->format == VK_FORMAT_B8G8R8A8_UNORM && views->pViewFormats[1] == VK_FORMAT_B8G8R8A8_SRGB) ||
+          (info->format == VK_FORMAT_R8G8B8A8_UNORM && views->pViewFormats[1] == VK_FORMAT_R8G8B8A8_SRGB);
+}
+#endif
+
 VkResult
 radv_image_init_layout(struct radv_device *device, struct radv_image_create_info create_info, uint64_t modifier,
                        const struct VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_info,
@@ -1617,6 +1653,17 @@ radv_image_init_layout(struct radv_device *device, struct radv_image_create_info
       image->planes[plane].surface.flags = radv_get_surface_flags(device, image, plane, pCreateInfo, format);
       image->planes[plane].surface.modifier = modifier;
    }
+
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR) && defined(_WIN64) && defined(__x86_64__)
+   if (device->vk.bc250_host.dispatch && pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level <= GFX11 &&
+       !create_info.bo_metadata && !create_info.scanout && !create_info.prime_blit_src &&
+       modifier == DRM_FORMAT_MOD_INVALID && !mod_info && !profile_list && plane_count == 1 &&
+       radv_window_image_request(pCreateInfo)) {
+      image->planes[0].surface.flags |= RADEON_SURF_SHAREABLE;
+      create_info.no_metadata_planes = true;
+      image->window_image_v1 = true;
+   }
+#endif
 
    return radv_image_create_layout(device, create_info, mod_info, profile_list, image);
 }

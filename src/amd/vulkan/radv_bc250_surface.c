@@ -162,6 +162,30 @@ radv_bc250_get_image_surface(VkDevice _device, VkImage _image, struct bc250_imag
    return radv_bc250_fill_image_plane_surface(device, image, 0, out);
 }
 
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR) && defined(_WIN64) && defined(__x86_64__)
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_bc250_get_window_image_surface(VkDevice _device, VkImage _image, struct bc250_image_surface *out)
+{
+   if (!_device || !_image || !out || out->revision != BC250_SURFACE_REVISION || out->size != sizeof(*out))
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   VK_FROM_HANDLE(radv_device, device, _device);
+   VK_FROM_HANDLE(radv_image, image, _image);
+   if (image->vk.base.device != &device->vk || !image->window_image_v1 || image->plane_count != 1 ||
+       !(image->planes[0].surface.flags & RADEON_SURF_SHAREABLE))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   VkResult result = radv_bc250_get_image_surface(_device, _image, out);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (!out->swizzle_mode || out->tile_swizzle || out->metadata || out->surface_offset)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   return VK_SUCCESS;
+}
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL
 radv_bc250_get_image_plane_surface(VkDevice _device, VkImage _image, uint32_t plane, uint32_t *out_plane_count,
                                    struct bc250_image_surface *out)

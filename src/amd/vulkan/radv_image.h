@@ -54,6 +54,9 @@ struct radv_image {
    bool support_image_fast_clear;
    bool support_attachment_fast_clear;
    bool support_comp_to_single;
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR) && defined(_WIN64) && defined(__x86_64__)
+   bool window_image_v1;
+#endif
 
    struct radv_image_binding bindings[3];
    bool tc_compatible_cmask;

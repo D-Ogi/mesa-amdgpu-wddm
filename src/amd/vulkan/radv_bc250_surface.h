@@ -148,6 +148,31 @@ typedef VkResult (VKAPI_PTR *PFN_bc250_get_image_plane_surface)(VkDevice device,
                                                                 uint32_t *out_plane_count,
                                                                 struct bc250_image_surface *out);
 
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR) && defined(_WIN64) && defined(__x86_64__)
+/* Private x64 hosted contract. Prepend the same node to the image description
+ * for creation and the device memory query. A successful surface query is
+ * required on each image before sharing. Ordinary creation is not a receipt.
+ */
+#define BC250_WINDOW_IMAGE_TYPE ((VkStructureType)0x7fbc2526)
+#define BC250_WINDOW_IMAGE_QUERY_NAME "bc250GetWindowImageSurfaceV1"
+
+struct bc250_window_image {
+   VkStructureType sType;
+   const void *pNext;
+   uint32_t revision;
+   uint32_t size;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct bc250_window_image) == 24, "window image request size");
+#else
+_Static_assert(sizeof(struct bc250_window_image) == 24, "window image request size");
+#endif
+
+VKAPI_ATTR VkResult VKAPI_CALL radv_bc250_get_window_image_surface(VkDevice device, VkImage image,
+                                                                    struct bc250_image_surface *out);
+#endif
+
 /* RADV's entries (radv_bc250_surface.c), which radv_GetInstanceProcAddr gives for the three names. */
 VKAPI_ATTR VkResult VKAPI_CALL radv_bc250_get_surface_equations(VkPhysicalDevice physical_device,
                                                                 struct bc250_surface_equations *info,

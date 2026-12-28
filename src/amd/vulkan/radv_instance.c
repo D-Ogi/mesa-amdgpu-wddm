@@ -807,6 +807,10 @@ radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_get_host_contract;
    if (!_instance && pName && !strcmp(pName, BC250_SURFACE_EQUATIONS_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_surface_equations;
+#if defined(AMDGPU_WDDM_LAB_FLAVOUR) && defined(_WIN64) && defined(__x86_64__)
+   if (!_instance && pName && !strcmp(pName, BC250_WINDOW_IMAGE_QUERY_NAME))
+      return (PFN_vkVoidFunction)radv_bc250_get_window_image_surface;
+#endif
    if (!_instance && pName && !strcmp(pName, BC250_IMAGE_SURFACE_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_get_image_surface;
    if (!_instance && pName && !strcmp(pName, BC250_IMAGE_PLANE_SURFACE_QUERY_NAME))
