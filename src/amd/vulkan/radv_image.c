@@ -170,10 +170,13 @@ radv_surface_has_scanout(struct radv_device *device, const struct radv_image_cre
    return info->scanout;
 }
 
+/* A 32-bit color slice at this limit occupies 1 MiB. */
+#define RADV_SMALL_COLOR_PIXEL_LIMIT (512u * 512u)
+
 static bool
 radv_image_use_fast_clear_for_image_early(const struct radv_image *image)
 {
-   if (image->vk.samples <= 1 && image->vk.extent.width * image->vk.extent.height <= 512 * 512) {
+   if (image->vk.samples <= 1 && image->vk.extent.width * image->vk.extent.height <= RADV_SMALL_COLOR_PIXEL_LIMIT) {
       /* Do not enable CMASK or DCC for small surfaces where the cost
        * of the eliminate pass can be higher than the benefit of fast
        * clear. RadeonSI does this, but the image threshold is
@@ -254,6 +257,31 @@ radv_formats_is_atomic_allowed(struct radv_device *device, const void *pNext, Vk
    return false;
 }
 
+/* On Phoenix with WDDM, use the same byte limit for sampled 64-bit
+ * color slices. Leave the CMASK decision unchanged.
+ */
+static bool
+radv_use_dcc_for_wide_color(const struct radv_physical_device *pdev, const struct radv_image *image, VkFormat format)
+{
+#ifndef _WIN32
+   return false;
+#else
+   if (pdev->info.gfx_level != GFX11 || pdev->info.family != CHIP_PHOENIX)
+      return false;
+
+   const VkImageUsageFlags2KHR usage = VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR | VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR;
+   const VkImageUsageFlags2KHR excluded = VK_IMAGE_USAGE_2_STORAGE_BIT_KHR | VK_IMAGE_USAGE_2_HOST_TRANSFER_BIT_KHR;
+
+   return image->exclusive && image->vk.image_type == VK_IMAGE_TYPE_2D &&
+          image->vk.tiling == VK_IMAGE_TILING_OPTIMAL && image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+          image->vk.mip_levels == 1 && !image->vk.external_handle_types &&
+          !(image->vk.create_flags & ~VK_IMAGE_CREATE_2_CUBE_COMPATIBLE_BIT_KHR) &&
+          (image->vk.usage & usage) == usage && !(image->vk.usage & excluded) &&
+          vk_format_get_blocksizebits(format) == 64 && !vk_format_is_compressed(format) &&
+          (uint64_t)image->vk.extent.width * image->vk.extent.height > RADV_SMALL_COLOR_PIXEL_LIMIT / 2;
+#endif
+}
+
 static bool
 radv_use_dcc_for_image_early(struct radv_device *device, struct radv_image *image, const VkImageCreateInfo *pCreateInfo,
                              VkFormat format, bool *sign_reinterpret)
@@ -295,7 +323,8 @@ radv_use_dcc_for_image_early(struct radv_device *device, struct radv_image *imag
         image->vk.usage & (VK_IMAGE_USAGE_2_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_2_VIDEO_ENCODE_SRC_BIT_KHR)))
       return false;
 
-   if (!radv_image_use_fast_clear_for_image_early(image) && image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+   if (image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && !radv_image_use_fast_clear_for_image_early(image) &&
+       !radv_use_dcc_for_wide_color(pdev, image, format))
       return false;
 
    /* Do not enable DCC for mipmapped arrays because performance is worse. */

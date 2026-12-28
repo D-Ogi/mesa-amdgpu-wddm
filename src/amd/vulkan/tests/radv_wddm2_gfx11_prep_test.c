@@ -29,12 +29,14 @@
 
 #include "ac_barrier.h"
 #include "ac_gpu_info.h"
+#include "ac_surface.h"
 #include "common/ac_linux_drm.h"
 #include "common/amd_family.h"
 #include "nir.h"
 #include "radv_cmd_buffer.h"
 #include "radv_device.h"
 #include "radv_entrypoints.h"
+#include "radv_image.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
 #include "radv_pipeline_graphics.h"
@@ -928,6 +930,8 @@ build_phoenix_caps_blob(uint8_t blob[1472], uint64_t virtual_address_max)
    wr32(blob, 1344u, 16);          /* max_submitted_ibs[GFX] */
 }
 
+static void test_phoenix_dcc(struct radeon_winsys *rws);
+
 static void
 test_phoenix_caps_parity(void)
 {
@@ -980,6 +984,7 @@ test_phoenix_caps_parity(void)
       /* Without Node 2 compute open (submittable_node_mask == 0), gang submit stays off. */
       CHECK(info->ip[AMD_IP_COMPUTE].num_queues == 0u);
       CHECK(rws->no_gang_submit == true);
+      test_phoenix_dcc(rws);
       rws->destroy(rws);
    }
 
@@ -3572,6 +3577,143 @@ test_wddm2_submit_and_bo_cache_fastpath(void)
       simple_mtx_destroy(&ws.deferred.lock);
       simple_mtx_destroy(&ws.summary.lock);
    }
+}
+
+/* Exercise both the DCC eligibility decision and the AddrLib layout for Phoenix. */
+static void
+test_phoenix_dcc(struct radeon_winsys *rws)
+{
+   struct radv_instance *inst = calloc(1, sizeof(*inst));
+   struct radv_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct radv_device *dev = calloc(1, sizeof(*dev));
+   CHECK(inst && pdev && dev);
+   if (!inst || !pdev || !dev)
+      goto free_objects;
+
+   const VkAllocationCallbacks alloc = {
+      .pfnAllocation = gang_reuse_alloc,
+      .pfnReallocation = gang_reuse_realloc,
+      .pfnFree = gang_reuse_free,
+   };
+   vk_object_base_instance_init(&inst->vk, &inst->vk.base, VK_OBJECT_TYPE_INSTANCE);
+   inst->vk.alloc = alloc;
+   list_inithead(&inst->vk.debug_utils.instance_callbacks);
+   list_inithead(&inst->vk.debug_utils.callbacks);
+   list_inithead(&inst->vk.debug_report.callbacks);
+   vk_object_base_instance_init(&inst->vk, &pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   pdev->vk.instance = &inst->vk;
+   pdev->info = *rws->query_info(rws);
+   pdev->ws = rws;
+   pdev->use_hiz = true;
+   pdev->dcc_msaa_allowed = true;
+   pdev->vk_queue_to_radv[0] = RADV_QUEUE_GENERAL;
+   pdev->vk_queue_to_radv[1] = RADV_QUEUE_COMPUTE;
+   pdev->addrlib = ac_addrlib_create(&pdev->info, &pdev->info.max_alignment);
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = alloc;
+   dev->ws = rws;
+   dev->memory_types_allowed = ~0u;
+   CHECK(pdev->addrlib != NULL);
+   if (!pdev->addrlib)
+      goto finish;
+
+   const VkDevice device = radv_device_to_handle(dev);
+   const VkFormat hdr = VK_FORMAT_R16G16B16A16_SFLOAT;
+   const VkImageUsageFlags sampled = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   const VkImageUsageFlags ds = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   const uint32_t queues[] = {0, 1};
+   const struct {
+      const char *name;
+      uint32_t width, height, layers, levels;
+      VkFormat format;
+      VkImageUsageFlags usage;
+      VkImageCreateFlags flags;
+      bool concurrent, disable_dcc, dcc;
+   } cases[] = {
+      {"bloom720", 640, 360, 1, 1, hdr, sampled, 0, false, false, true},
+      {"bloom1600", 1280, 800, 1, 1, hdr, sampled, 0, false, false, true},
+      {"cube", 384, 384, 6, 1, hdr, sampled, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, false, false, true},
+      {"array", 448, 320, 3, 1, hdr, sampled, 0, false, false, true},
+      {"single", 480, 320, 1, 1, hdr, sampled, 0, false, false, true},
+      {"limit", 512, 256, 1, 1, hdr, sampled, 0, false, false, false},
+      {"above", 512, 257, 1, 1, hdr, sampled, 0, false, false, true},
+      {"below", 512, 255, 1, 1, hdr, sampled, 0, false, false, false},
+      {"old-limit", 512, 512, 1, 1, hdr, sampled, 0, false, false, true},
+      {"small", 256, 256, 6, 1, hdr, sampled, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, false, false, false},
+      {"large", 640, 480, 1, 1, hdr, sampled, 0, false, false, true},
+      {"rgba8", 384, 384, 6, 1, VK_FORMAT_R8G8B8A8_UNORM, sampled, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, false, false, false},
+      {"storage", 384, 384, 1, 1, hdr, sampled | VK_IMAGE_USAGE_STORAGE_BIT, 0, false, false, false},
+      {"texture", 384, 384, 1, 1, hdr, VK_IMAGE_USAGE_SAMPLED_BIT, 0, false, false, false},
+      {"color", 384, 384, 1, 1, hdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, false, false, false},
+      {"mips", 384, 384, 1, 3, hdr, sampled, 0, false, false, false},
+      {"concurrent", 384, 384, 1, 1, hdr, sampled, 0, true, false, false},
+      {"alias", 384, 384, 1, 1, hdr, sampled, VK_IMAGE_CREATE_ALIAS_BIT, false, false, false},
+      {"disabled", 384, 384, 1, 1, hdr, sampled, 0, false, true, false},
+      {"depth", 384, 384, 1, 1, VK_FORMAT_D32_SFLOAT, ds, 0, false, false, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      const VkImageCreateInfo ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = cases[i].flags,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = cases[i].format,
+         .extent = {cases[i].width, cases[i].height, 1},
+         .mipLevels = cases[i].levels,
+         .arrayLayers = cases[i].layers,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = cases[i].usage,
+         .sharingMode = cases[i].concurrent ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+         .queueFamilyIndexCount = cases[i].concurrent ? 2 : 0,
+         .pQueueFamilyIndices = cases[i].concurrent ? queues : NULL,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      VkImage handle = VK_NULL_HANDLE;
+      pdev->drirc.debug.disable_dcc = cases[i].disable_dcc;
+      VkResult res = radv_CreateImage(device, &ci, NULL, &handle);
+      CHECK(res == VK_SUCCESS && handle != VK_NULL_HANDLE);
+      if (res != VK_SUCCESS || handle == VK_NULL_HANDLE)
+         continue;
+      const struct radv_image *img = radv_image_from_handle(handle);
+      const struct radeon_surf *surf = &img->planes[0].surface;
+      const bool dcc = radv_image_has_dcc(img);
+      const unsigned mask = BITFIELD_BIT(RADV_QUEUE_GENERAL);
+      if (dcc != cases[i].dcc)
+         fprintf(stderr, "Unexpected DCC layout for %s\n", cases[i].name);
+      CHECK(dcc == cases[i].dcc);
+      CHECK(radv_dcc_enabled(img, 0) == dcc);
+      CHECK(radv_layout_dcc_compressed(dev, img, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, mask) == dcc);
+      CHECK(radv_layout_dcc_compressed(dev, img, 0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, mask) == dcc);
+      CHECK(!radv_layout_dcc_compressed(dev, img, 0, VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, mask));
+      if (dcc) {
+         CHECK(surf->meta_size > 0 && surf->meta_offset > 0);
+         CHECK(surf->meta_offset <= img->size && surf->meta_size <= img->size - surf->meta_offset);
+      }
+      radv_DestroyImage(device, handle, NULL);
+
+      /* Change only the family selector. Keep the same GFX11 layout inputs. */
+      if (!strcmp(cases[i].name, "bloom720")) {
+         pdev->info.family = CHIP_NAVI31;
+         handle = VK_NULL_HANDLE;
+         res = radv_CreateImage(device, &ci, NULL, &handle);
+         CHECK(res == VK_SUCCESS && handle != VK_NULL_HANDLE);
+         if (res == VK_SUCCESS && handle != VK_NULL_HANDLE) {
+            CHECK(!radv_image_has_dcc(radv_image_from_handle(handle)));
+            radv_DestroyImage(device, handle, NULL);
+         }
+         pdev->info.family = CHIP_PHOENIX;
+      }
+   }
+   ac_addrlib_destroy(pdev->addrlib);
+finish:
+   vk_object_base_finish(&dev->vk.base);
+   vk_object_base_finish(&pdev->vk.base);
+   vk_object_base_finish(&inst->vk.base);
+free_objects:
+   free(dev);
+   free(pdev);
+   free(inst);
 }
 
 /* Both WDDM2 enumeration paths expose one physical adapter per LUID.
