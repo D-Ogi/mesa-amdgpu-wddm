@@ -2329,6 +2329,11 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
       goto fail;
 
    device->pbb_allowed = pdev->info.gfx_level >= GFX9 && !RADV_DEBUG(instance, NOBINNING);
+#ifdef _WIN32
+   /* On Phoenix, small batches can cost more to bin than they save in memory traffic. */
+   if (pdev->info.gfx_level == GFX11 && pdev->info.family == CHIP_PHOENIX)
+      device->pbb_allowed = false;
+#endif
 
    /* The maximum number of scratch waves. Scratch space isn't divided
     * evenly between CUs. The number is only a function of the number of CUs.
