@@ -3671,8 +3671,9 @@ test_cs_add_buffer_and_drain_fastpath(void)
    struct radv_wddm2_bo bo;
    struct radeon_winsys mock_ws;
    struct radeon_winsys_bo *cached_bo = NULL;
-   const enum radeon_bo_flag cs_flags =
-      RADEON_FLAG_GTT_WC | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_INTERNAL;
+   const enum radeon_bo_flag cs_flags = RADEON_FLAG_GTT_WC | RADEON_FLAG_CPU_ACCESS |
+                                        RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_INTERNAL |
+                                        RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_READ_ONLY;
    uint64_t future_ns;
    uint64_t future_tick_ms;
 
