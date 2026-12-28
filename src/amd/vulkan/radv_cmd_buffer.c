@@ -1691,7 +1691,18 @@ radv_cmd_buffer_resize_linear_suballoc_buf(struct radv_cmd_buffer *cmd_buffer,
       return false;
    }
 
-   radv_cs_add_buffer(device->ws, cs->b, bo);
+   /* Keep the last usable allocation until the replacement is ready.
+    * A reset retains the current BO and rewinds only its offset. */
+   uint8_t *cpu_map = NULL;
+   if (bo_flags & RADEON_FLAG_CPU_ACCESS) {
+      cpu_map = radv_buffer_map(device->ws, bo);
+      if (!cpu_map) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         radv_bo_destroy(device, &cmd_buffer->vk.base, bo);
+         return false;
+      }
+   }
+
    if (suballoc->bo) {
       saved_suballoc = malloc(sizeof(*saved_suballoc));
 
@@ -1705,19 +1716,13 @@ radv_cmd_buffer_resize_linear_suballoc_buf(struct radv_cmd_buffer *cmd_buffer,
       list_add(&saved_suballoc->list, &suballoc->list);
    }
 
+   radv_cs_add_buffer(device->ws, cs->b, bo);
    suballoc->bc250_sample_chain = 0;
    suballoc->bo = bo;
    suballoc->size = new_size;
    suballoc->offset = 0;
 
-   if (bo_flags & RADEON_FLAG_CPU_ACCESS) {
-      suballoc->cpu_map = radv_buffer_map(device->ws, bo);
-
-      if (!suballoc->cpu_map) {
-         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return false;
-      }
-   }
+   suballoc->cpu_map = cpu_map;
 
    radv_rmv_log_command_buffer_bo_create(device, suballoc->bo, 0, suballoc->size, 0);
 
