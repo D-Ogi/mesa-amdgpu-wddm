@@ -7077,7 +7077,7 @@ test_split_compute_limit(void)
  * state of an IB carries over to the next. A CS of five IBs of 0x33333 dwords, 0xFFFFF in all, is one IB1. With
  * one dword more it cannot go: the submission fails before the kernel sees any of it and before any signal. No
  * SubmitCommand, no signal of the application's fence, no publication, the gather slot not taken, split_refused
- * counted; the repair signal (R6) gives the published progress value its writer. */
+ * counted. Preparation failed before the tracker could publish a new value. */
 static void
 test_split_single_cs(void)
 {
@@ -7106,7 +7106,7 @@ test_split_single_cs(void)
          "one CS of five IBs, 0xFFFFF dwords: one IB1, the five copies in order, no split (result %d)", control);
 
    const unsigned index = q->bc250_gather_index;
-   const uint64_t last = q->bc250_progress.wait_value, value = last + 1, retire = q->bc250_gather[index].retire_value;
+   const uint64_t last = q->bc250_progress.wait_value, retire = q->bc250_gather[index].retire_value;
    const struct vk_sync_signal signal2 = {.sync = &f1.base, .signal_value = 2};
    cdw[4] = fifth + 1;
    cs = fake_cs_n(&f, bo[0], 5, cdw);
@@ -7127,10 +7127,9 @@ test_split_single_cs(void)
    check(find_naming(mark, SIGNAL, f1.handle) < 0 && find_op(mark, BC250_HOST_PUBLISH_PROGRESS, 0) < 0 &&
             q->bc250_progress.wait_value == last,
          "no signal of the application's fence, no publication; the queue's last value stays %" PRIu64, last);
-   const int repair = find_naming(mark, SIGNAL, q->bc250_progress.handle);
-   check(count_op(mark, SIGNAL) == 1 && event_names(repair, q->bc250_progress.handle, value) &&
-            h.ev[repair].context == q->context_h,
-         "the one signal call is the repair of progress %" PRIu64 " on the node 2 context", value);
+   check(!count_op(mark, SIGNAL) && !q->bc250_progress_repaired && q->bc250_tracker &&
+            q->bc250_tracker->published == last,
+         "prepare failed before publication: the tracker stays at %" PRIu64 " and no signal repairs it", last);
    check(q->bc250_gather_index == index && q->bc250_gather[index].retire_value == retire,
          "the gather slot is not taken: the ring index and the slot's retirement value stay");
    compute_end(ws, c, 1, bo);
@@ -7484,7 +7483,7 @@ test_split_slot_refused(void)
    app_fence(&f1);
    const struct vk_sync_signal signal1 = {.sync = &f1.base, .signal_value = 1};
    const unsigned index = q->bc250_gather_index;
-   const uint64_t last = q->bc250_progress.wait_value, value = last + 1;
+   const uint64_t last = q->bc250_progress.wait_value;
    const uint64_t retire = q->bc250_gather[index].retire_value;
 
    h.fail_op = BC250_HOST_CreateAllocation2;
@@ -7503,9 +7502,9 @@ test_split_slot_refused(void)
    check(find_naming(mark, SIGNAL, f1.handle) < 0 && find_op(mark, BC250_HOST_PUBLISH_PROGRESS, 0) < 0 &&
             q->bc250_progress.wait_value == last,
          "no signal of the application's fence, no publication; the queue's last value stays %" PRIu64, last);
-   const int repair = find_naming(mark, SIGNAL, q->bc250_progress.handle);
-   check(count_op(mark, SIGNAL) == 1 && event_names(repair, q->bc250_progress.handle, value),
-         "the one signal call is the repair of progress %" PRIu64, value);
+   check(!count_op(mark, SIGNAL) && !q->bc250_progress_repaired && q->bc250_tracker &&
+            q->bc250_tracker->published == last,
+         "prepare failed before publication: the tracker stays at %" PRIu64 " and no signal repairs it", last);
    check(q->bc250_gather_index == index && q->bc250_gather[index].retire_value == retire,
          "no slot is taken: the ring index and the retirement value of its slot stay");
    compute_end(ws, c, 3, bo);
@@ -9377,13 +9376,7 @@ test_bc250_multi_ib_submit(void)
    cf0.cs.ib_buffers[0].chains_out = true;
    const uint64_t splits0 = cws->submit_stats.splits;
    mark = h.n_ev;
-   struct radv_winsys_submit_info cinfo = {
-      .ip_type = AMD_IP_COMPUTE,
-      .queue_index = 0,
-      .cs_array = ccs,
-      .cs_count = 2,
-   };
-   check(cws->base.cs_submit(cc, &cinfo, 0, NULL, 0, NULL) == VK_SUCCESS,
+   check(submit_ip(cws, cc, AMD_IP_COMPUTE, 2, ccs, 0, NULL, 0, NULL) == VK_SUCCESS,
          "compute multi-IB with chains_out succeeds");
    const unsigned cprog_slot = (cq->bc250_gather_index + cws->bc250_gather_slots - 1) % cws->bc250_gather_slots;
    check(cq->bc250_progress_va != 0 && count_op(mark, BC250_HOST_SubmitCommand) == 1 &&
