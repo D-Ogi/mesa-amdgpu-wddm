@@ -2173,7 +2173,7 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
       /* Vulkan 1.1 */
       .driverID = VK_DRIVER_ID_MESA_RADV,
       .deviceLUIDValid = pdev->info.valid_luid,
-      .deviceNodeMask = 0,
+      .deviceNodeMask = pdev->info.valid_luid ? 1u : 0u,
       .subgroupSize = RADV_SUBGROUP_SIZE,
       .subgroupSupportedStages =
          VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT | taskmesh_stages | rt_stages,

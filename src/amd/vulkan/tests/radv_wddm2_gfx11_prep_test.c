@@ -3574,9 +3574,71 @@ test_wddm2_submit_and_bo_cache_fastpath(void)
    }
 }
 
+/* Both WDDM2 enumeration paths expose one physical adapter per LUID.
+ * The graphics and compute engines do not represent linked adapters.
+ */
+static void
+test_wddm2_adapter_ids(void)
+{
+   struct radv_instance *instance = calloc(1, sizeof(*instance));
+   struct radeon_winsys *ws = calloc(1, sizeof(*ws));
+   struct radv_physical_device *pdev = calloc(1, sizeof(*pdev));
+   CHECK(instance && ws && pdev);
+   if (!instance || !ws || !pdev) {
+      free(pdev);
+      free(ws);
+      free(instance);
+      return;
+   }
+
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->vk.instance = &instance->vk;
+   pdev->ws = ws;
+   pdev->info.gfx_level = GFX11;
+   pdev->info.family = CHIP_PHOENIX;
+   pdev->info.has_graphics = true;
+   pdev->info.ip[AMD_IP_GFX].num_queues = 1;
+   pdev->info.ip[AMD_IP_COMPUTE].num_queues = 1;
+   pdev->drirc.debug.force_vk_devicename = (char *)"";
+   ac_fill_compiler_info(&pdev->info, NULL, false);
+
+   VkPhysicalDevice handle = radv_physical_device_to_handle(pdev);
+   const uint8_t zero[VK_LUID_SIZE] = {0};
+   for (unsigned i = 0; i < 3; i++) {
+      const bool valid = i != 1;
+      const uint32_t mask = valid ? 1u : 0u;
+      uint8_t luid[VK_LUID_SIZE] = {0x81, 2, 3, 4, 5, 6, 7, (uint8_t)(0xf0 + i)};
+      pdev->info.valid_luid = valid;
+      memcpy(pdev->info.luid, luid, sizeof(luid));
+      radv_physical_device_get_properties(pdev);
+
+      VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+      VkPhysicalDeviceVulkan11Properties core = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
+      VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+      id.deviceNodeMask = core.deviceNodeMask = UINT32_MAX;
+      id.deviceLUIDValid = core.deviceLUIDValid = !valid;
+      memset(id.deviceLUID, 0x55, VK_LUID_SIZE);
+      memset(core.deviceLUID, 0xaa, VK_LUID_SIZE);
+      vk_common_GetPhysicalDeviceProperties2(handle, &props);
+      props.pNext = &core;
+      vk_common_GetPhysicalDeviceProperties2(handle, &props);
+      CHECK(id.deviceLUIDValid == valid && core.deviceLUIDValid == valid);
+      CHECK(memcmp(id.deviceLUID, valid ? luid : zero, VK_LUID_SIZE) == 0);
+      CHECK(memcmp(core.deviceLUID, valid ? luid : zero, VK_LUID_SIZE) == 0);
+      CHECK(id.deviceNodeMask == mask);
+      CHECK(core.deviceNodeMask == mask);
+   }
+
+   free(pdev);
+   free(ws);
+   free(instance);
+}
+
 int
 main(void)
 {
+   test_wddm2_adapter_ids();
    test_aligned_va_reservation();
    test_transform_feedback_gating();
    test_progress_gpu_default();
