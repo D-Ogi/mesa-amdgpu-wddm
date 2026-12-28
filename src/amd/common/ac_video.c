@@ -701,6 +701,9 @@ ac_fill_video_info(struct radeon_info *info, struct ac_drm_device *dev)
       vpe_caps(info);
    }
 
+   if (!dev)
+      return;
+
    struct amdgpu_codec_cap {
       uint32_t valid;
       uint32_t max_width;

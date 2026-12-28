@@ -556,7 +556,7 @@ test_env_init(struct test_env *e, bool witness)
    build_bc250_test_blob(blob);
    memset(&amd_dev, 0, sizeof(amd_dev));
    memset(&amd_mem, 0, sizeof(amd_mem));
-   if (!radv_wddm2_parse_bc250_caps_blob(blob, false, false, (uint32_t)(RADV_WDDM2_32BIT_HEAP_START >> 32), 0u,
+   if (!radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, false, (uint32_t)(RADV_WDDM2_32BIT_HEAP_START >> 32), 0u,
                                          &amd_dev, &amd_mem, &ws->gpu_info, &multi_ib))
       return false;
 

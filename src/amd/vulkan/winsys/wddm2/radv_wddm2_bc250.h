@@ -31,14 +31,25 @@
 #define BC250_S_NO_MEM_SYNC           0x00000004u /* UMD guarantees GL2_BYPASS & CPU-coherent BOs are MTYPE_UC GTT */
 #define BC250_SUBMIT_FLAG_NO_MEM_SYNC BC250_S_NO_MEM_SYNC
 
-#define BC250_HEAP_GTT  0x2u
-#define BC250_HEAP_VRAM 0x4u
-#define BC250_IP_GFX    0u
-#define BC250_IP_COMPUTE 1u /* AMDGPU_HW_IP_COMPUTE */
+#define BC250_HEAP_GTT       0x2u
+#define BC250_HEAP_VRAM      0x4u
+#define BC250_IP_GFX         0u
+#define BC250_IP_COMPUTE     1u /* AMDGPU_HW_IP_COMPUTE */
+#define BC250_IP_VCN_UNIFIED 7u /* AMDGPU_HW_IP_VCN_ENC (unified queue) */
 
 /* WDDM node 2: bc250kmd's compute node, one MEC queue. It takes BC2C and BC2S blobs
- * of BC250_IP_COMPUTE only, and node 0 takes BC250_IP_GFX only. */
+ * of BC250_IP_COMPUTE only, and node 0 takes BC250_IP_GFX only.
+ * WDDM node 3: bc250kmd's VCN unified video node (decode + encode, BC250_IP_VCN_UNIFIED). */
 #define BC250_COMPUTE_NODE 2u
+#define BC250_VCN_NODE     3u
+
+/* BC25 caps v4 VCN extension (exact wire offsets inside the 1472-byte struct). */
+#define BC250_UMD_PRIVATE_VERSION_VCN 4u
+#define BC250_OFF_VCN_FW_VERSION      1412u
+#define BC250_OFF_VCN_DEC_VERSION     1416u
+#define BC250_OFF_VCN_ENC_VERSION     1420u
+#define BC250_OFF_VCN_UNIFIED_QUEUES  1424u
+#define BC250_OFF_VCN_NODE_ORDINAL    1428u
 
 #define BC250_A_EXACT_VA                   0x01u
 #define BC250_A_SHARED                     0x08u

@@ -15,6 +15,7 @@
 
 #include "ac_gpu_info.h"
 #include "ac_linux_drm.h"
+#include "ac_video.h"
 #include "addrlib/src/amdgpu_asic_addr.h"
 #include "amd_family.h"
 #include "radv_wddm2_bc250.h"
@@ -52,13 +53,13 @@ bc250_rd64(const uint8_t *p, uint32_t off)
    return v;
 }
 
-/* Parse a 1472-byte KMD v3 caps blob into Mesa's radeon_info for any AMD family
+/* Parse a 1472-byte KMD v3 or v4 caps blob into Mesa's radeon_info for any AMD family
  * served by the BC25 WDDM2 KMD contract (Cyan Skillfish, Phoenix, and newer).
  * When has_os_gtt is true, mem->gtt.total_heap_size already holds the OS query
  * result and is preserved (including zero).
  */
 static inline bool
-radv_wddm2_parse_bc250_caps_blob(const uint8_t blob[1472], bool has_os_gtt,
+radv_wddm2_parse_bc250_caps_blob(const uint8_t *blob, size_t capacity, bool has_os_gtt,
                                  bool compiler_compat_mode, uint32_t address32_hi,
                                  uint32_t prt_wa_control_bit,
                                  struct drm_amdgpu_info_device *dev,
@@ -71,10 +72,11 @@ radv_wddm2_parse_bc250_caps_blob(const uint8_t blob[1472], bool has_os_gtt,
 
    _Static_assert(sizeof(*dev) == 448, "BC-250 device blob is the kernel's 448-byte structure");
 
-   if (!blob || !dev || !mem || !info)
+   if (!blob || capacity < 1472u || !dev || !mem || !info)
       return false;
 
-   if (bc250_rd32(blob, 0) != BC250_CAPS_MAGIC || bc250_rd32(blob, 4) < 3)
+   const uint32_t version = bc250_rd32(blob, 4);
+   if (bc250_rd32(blob, 0) != BC250_CAPS_MAGIC || version < 3)
       return false;
 
    memcpy(dev, blob + BC250_OFF_DEVICE, sizeof(*dev));
@@ -93,7 +95,20 @@ radv_wddm2_parse_bc250_caps_blob(const uint8_t blob[1472], bool has_os_gtt,
    /* Bit 2 of submittable_node_mask: node 2 (compute) is open. Apply this gate
     * across every family on this KMD contract so compute queues are never exposed
     * before node 2 is submittable. */
-   info->has_bc250_compute_node = (bc250_rd32(blob, BC250_OFF_NODE_MASK) & (1u << BC250_COMPUTE_NODE)) != 0;
+   const uint32_t node_mask = bc250_rd32(blob, BC250_OFF_NODE_MASK);
+   info->has_bc250_compute_node = (node_mask & (1u << BC250_COMPUTE_NODE)) != 0;
+   /* The video extension is optional. Reject inconsistent fields before
+    * deriving IP state. Graphics and compute use the existing v3 fields. */
+   const uint32_t blob_size = bc250_rd32(blob, 8);
+   const uint32_t vcn_ibs = bc250_rd32(blob, BC250_OFF_MAX_IBS + AMD_IP_VCN_ENC * 4u);
+   const uint32_t vcn_fw_version = bc250_rd32(blob, BC250_OFF_VCN_FW_VERSION);
+   const bool has_bc250_vcn_node =
+      version == BC250_UMD_PRIVATE_VERSION_VCN && blob_size >= 1432u && blob_size <= 1472u &&
+      dev->family == FAMILY_PHX && ASICREV_IS(dev->external_rev, PHOENIX1) &&
+      vcn_fw_version != 0u && vcn_ibs > 0u && vcn_ibs <= BC250_SUBMIT_MAX_IBS &&
+      bc250_rd32(blob, BC250_OFF_VCN_UNIFIED_QUEUES) == 1u &&
+      bc250_rd32(blob, BC250_OFF_VCN_NODE_ORDINAL) == BC250_VCN_NODE &&
+      (node_mask & (1u << BC250_VCN_NODE)) != 0u;
    if (out_multi_ib_submit)
       *out_multi_ib_submit = (bc250_rd32(blob, 12u) & BC250_CAPS_F_MULTI_IB_SUBMIT) != 0;
 
@@ -106,6 +121,10 @@ radv_wddm2_parse_bc250_caps_blob(const uint8_t blob[1472], bool has_os_gtt,
       if (i == AMD_IP_COMPUTE && !info->has_bc250_compute_node &&
           !(dev->family == FAMILY_NV && ASICREV_IS(dev->external_rev, GFX1013)))
          continue;
+      if (i == AMD_IP_VCN_DEC || i == AMD_IP_VCN_JPEG)
+         continue;
+      if (i == AMD_IP_VCN_ENC && !has_bc250_vcn_node)
+         continue;
       base = BC250_OFF_HW_IP + i * 40u;
       memset(&ip, 0, sizeof(ip));
       ip.hw_ip_version_major = bc250_rd32(blob, base + 0);
@@ -115,6 +134,11 @@ radv_wddm2_parse_bc250_caps_blob(const uint8_t blob[1472], bool has_os_gtt,
       ip.ib_size_alignment = bc250_rd32(blob, base + 20);
       ip.available_rings = bc250_rd32(blob, base + 24);
       ip.ip_discovery_version = bc250_rd32(blob, base + 28);
+      if (i == AMD_IP_VCN_ENC &&
+          (ip.hw_ip_version_major != 4u || ip.hw_ip_version_minor != 0u ||
+           ip.ip_discovery_version != 0x040002u || ip.available_rings != 1u ||
+           bc250_rd32(blob, BC250_OFF_HW_IP_INST + i * 4u) != 1u))
+         continue;
       if (ac_fill_hw_ip_info(info, dev, i, &ip))
          info->ip[i].num_instances = bc250_rd32(blob, BC250_OFF_HW_IP_INST + i * 4);
    }
@@ -145,6 +169,15 @@ radv_wddm2_parse_bc250_caps_blob(const uint8_t blob[1472], bool has_os_gtt,
    ac_fill_compiler_info(info, dev, compiler_compat_mode);
    if (info->max_submitted_ibs[AMD_IP_GFX] == 0)
       ac_get_default_max_submitted_ibs(info);
+   /* Generic defaults can replace an explicit limit of one. */
+   info->max_submitted_ibs[AMD_IP_VCN_ENC] = info->ip[AMD_IP_VCN_ENC].num_queues ? vcn_ibs : 0;
+   if (info->ip[AMD_IP_VCN_ENC].num_queues) {
+      info->vcn_dec_version = (vcn_fw_version & 0x0F000000u) >> 24;
+      info->vcn_enc_major_version = (vcn_fw_version & 0x00F00000u) >> 20;
+      info->vcn_enc_minor_version = (vcn_fw_version & 0x000FF000u) >> 12;
+      info->vcn_fw_revision = vcn_fw_version & 0x00000FFFu;
+      ac_fill_video_info(info, NULL);
+   }
    /* Required on GFX11+ (e.g. Phoenix GC 11.0.1) so radv_queue_init allocates a non-zero
     * attribute ring; strict no-op on GFX10 (Cyan Skillfish). */
    ac_fill_attribute_ring_info(info);

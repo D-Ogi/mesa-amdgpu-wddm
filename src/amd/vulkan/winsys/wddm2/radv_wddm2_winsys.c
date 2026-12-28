@@ -171,14 +171,14 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
                      struct drm_amdgpu_memory_info *mem, NTSTATUS segment_status, bool compiler_compat_mode)
 {
    struct radeon_info *info = &ws->gpu_info;
-   uint8_t blob[1472];
+   uint8_t blob[1472] = {0};
    NTSTATUS status;
 
    status = query_adapter_info(ws, KMTQAITYPE_UMDRIVERPRIVATE, blob, sizeof(blob));
    if (!NT_SUCCESS(status))
       return false;
 
-   if (!radv_wddm2_parse_bc250_caps_blob(blob, NT_SUCCESS(segment_status), compiler_compat_mode,
+   if (!radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), NT_SUCCESS(segment_status), compiler_compat_mode,
                                          (uint32_t)(RADV_WDDM2_32BIT_HEAP_START >> 32),
                                          RADV_WDDM2_PRT_CONTROL_BIT,
                                          dev, mem, info, &ws->bc250_multi_ib_submit)) {

@@ -214,7 +214,8 @@ test_phoenix_gfx1103_caps(void)
    memset(&dev, 0, sizeof(dev));
    memset(&mem, 0, sizeof(mem));
    memset(&info, 0, sizeof(info));
-   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, &multi_ib));
+   CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob) - 1, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, &multi_ib));
    CHECK(multi_ib);
    CHECK(info.family == CHIP_PHOENIX);
    CHECK(info.gfx_level == GFX11);
@@ -237,7 +238,7 @@ test_phoenix_gfx1103_caps(void)
    memset(&dev, 0, sizeof(dev));
    memset(&mem, 0, sizeof(mem));
    memset(&info, 0, sizeof(info));
-   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, &multi_ib));
+   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, &multi_ib));
    CHECK(info.family == CHIP_PHOENIX);
    CHECK(info.gfx_level == GFX11);
    CHECK(info.ip[AMD_IP_COMPUTE].num_queues == 1u);
@@ -251,14 +252,14 @@ test_phoenix_gfx1103_caps(void)
    memset(&mem, 0, sizeof(mem));
    memset(&info, 0, sizeof(info));
    mem.gtt.total_heap_size = 6ull * 1024ull * 1024ull * 1024ull;
-   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, true, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), true, true, 1u, 46u, &dev, &mem, &info, NULL));
    CHECK(mem.gtt.total_heap_size == 6ull * 1024ull * 1024ull * 1024ull);
 
    memset(&dev, 0, sizeof(dev));
    memset(&mem, 0, sizeof(mem));
    memset(&info, 0, sizeof(info));
    mem.gtt.total_heap_size = 0ull;
-   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, true, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), true, true, 1u, 46u, &dev, &mem, &info, NULL));
    CHECK(mem.gtt.total_heap_size == 0ull);
 }
 
@@ -275,7 +276,7 @@ test_phoenix_negative_controls(void)
    memset(&dev, 0, sizeof(dev));
    memset(&mem, 0, sizeof(mem));
    memset(&info, 0, sizeof(info));
-   bool ok = radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL);
+   bool ok = radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL);
    CHECK(!ok);
    CHECK(info.ip[AMD_IP_GFX].ver_major == 0u);
    CHECK(info.gfx_level != GFX11);
@@ -285,17 +286,17 @@ test_phoenix_negative_controls(void)
    memset(&dev, 0, sizeof(dev));
    memset(&mem, 0, sizeof(mem));
    memset(&info, 0, sizeof(info));
-   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL));
    CHECK(info.l2_cache_size == 0u);
    CHECK(info.attribute_ring_size_per_se == 0u);
 
    /* Negative 3: bad magic or version < 3 rejected cleanly. */
    build_phoenix_blob(blob, false, false, false, 0x0b0001u);
    wr32(blob, 0, 0x12345678u);
-   CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL));
    wr32(blob, 0, BC250_CAPS_MAGIC);
    wr32(blob, 4, 2u);
-   CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL));
 }
 
 static void
@@ -311,7 +312,7 @@ test_bc250_invariance_and_marketing_name(void)
    memset(&dev, 0, sizeof(dev));
    memset(&mem, 0, sizeof(mem));
    memset(&info, 0, sizeof(info));
-   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL));
    CHECK(info.family == CHIP_GFX1013);
    CHECK(info.gfx_level == GFX10);
    CHECK(info.pci_id == 0x13feu);
@@ -323,7 +324,7 @@ test_bc250_invariance_and_marketing_name(void)
    memset(&dev, 0, sizeof(dev));
    memset(&mem, 0, sizeof(mem));
    memset(&info, 0, sizeof(info));
-   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL));
    CHECK(info.family == CHIP_GFX1013);
    CHECK(info.ip[AMD_IP_COMPUTE].num_queues == 0u);
    CHECK(info.max_submitted_ibs[AMD_IP_COMPUTE] == 0u);
