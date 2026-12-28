@@ -112,6 +112,8 @@ struct radv_wddm2_queue {
    /* Set when radv_wddm2_progress_repair queued a kernel signal on bc250_progress after a failed
     * submit: a pipeline-sync queue must not emit WAIT_REG_MEM(EQUAL) against a repaired fence. */
    bool bc250_progress_repaired;
+   /* Lazy open failed before any submission. Release can still retry a failed destroy. */
+   bool bc250_init_failed;
    struct bc250_submit_ib *bc250_ibs;
    unsigned bc250_ib_capacity;
    struct vk_wddm2_fence bc250_progress;

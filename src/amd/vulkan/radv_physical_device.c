@@ -210,7 +210,8 @@ radv_video_decode_queue_enabled(const struct radv_physical_device *pdev)
 {
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
-   return pdev->video_decode_enabled && pdev->info.ip[pdev->vid_decode_ip].num_queues > 0 &&
+   return !radv_bound_queues_enabled(pdev) && pdev->video_decode_enabled &&
+          pdev->info.ip[pdev->vid_decode_ip].num_queues > 0 &&
           !(instance->queue_disable_flags & RADV_QUEUE_DISABLE_VIDEO_DEC);
 }
 
@@ -219,7 +220,8 @@ radv_video_encode_queue_enabled(const struct radv_physical_device *pdev)
 {
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
 
-   return pdev->video_encode_enabled && pdev->info.ip[AMD_IP_VCN_ENC].num_queues > 0 &&
+   return !radv_bound_queues_enabled(pdev) && pdev->video_encode_enabled &&
+          pdev->info.ip[AMD_IP_VCN_ENC].num_queues > 0 &&
           !(instance->queue_disable_flags & RADV_QUEUE_DISABLE_VIDEO_ENC);
 }
 

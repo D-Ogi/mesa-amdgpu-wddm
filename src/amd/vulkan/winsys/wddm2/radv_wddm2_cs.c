@@ -488,6 +488,11 @@ radv_wddm2_queue_init(struct radv_wddm2_ctx *ctx, enum amd_ip_type hw_ip, struct
       node = 2;
 #endif
       break;
+   case AMD_IP_VCN_ENC:
+      if (!ws->bc250)
+         return VK_SUCCESS;
+      node = BC250_VCN_NODE;
+      break;
    default:
       /* Not supported */
       return VK_SUCCESS;
@@ -504,21 +509,31 @@ radv_wddm2_queue_init(struct radv_wddm2_ctx *ctx, enum amd_ip_type hw_ip, struct
    UINT private_size = sizeof(create_context_data);
 
    if (ws->bc250) {
-      /* GFX on node 0 and COMPUTE on node 2, the compute node, which the
-       * caps offer (has_bc250_compute_node); ac_fill_hw_ip_info keeps the
-       * COMPUTE IP only then. Node 1 is not a UMD queue. */
-      if (hw_ip != AMD_IP_GFX && hw_ip != AMD_IP_COMPUTE)
+      /* GFX on node 0, COMPUTE on node 2 (has_bc250_compute_node), and VCN
+       * unified on node 3 when the caps offer VCN (BC25 v4). Node 1 is not a
+       * UMD queue. */
+      if (hw_ip != AMD_IP_GFX && hw_ip != AMD_IP_COMPUTE && hw_ip != AMD_IP_VCN_ENC)
          return VK_SUCCESS;
       /* A gang ACE queue (parent set) is a hardware queue under the GFX context, and
        * bc250kmd has no hardware-queue DDIs: no context for it. */
       if (hw_ip == AMD_IP_COMPUTE && (parent || !ws->gpu_info.ip[AMD_IP_COMPUTE].num_queues))
          return VK_SUCCESS;
-      node = hw_ip == AMD_IP_COMPUTE ? BC250_COMPUTE_NODE : 0;
+      if (hw_ip == AMD_IP_VCN_ENC && (parent || !ws->gpu_info.ip[AMD_IP_VCN_ENC].num_queues))
+         return VK_SUCCESS;
+      if (hw_ip == AMD_IP_VCN_ENC) {
+         node = BC250_VCN_NODE;
+         bc250_ctx.ip_type = BC250_IP_VCN_UNIFIED;
+      } else if (hw_ip == AMD_IP_COMPUTE) {
+         node = BC250_COMPUTE_NODE;
+         bc250_ctx.ip_type = BC250_IP_COMPUTE;
+      } else {
+         node = 0;
+         bc250_ctx.ip_type = BC250_IP_GFX;
+      }
       bc250_ctx.magic = BC250_CONTEXT_MAGIC;
       bc250_ctx.version = 2;
       bc250_ctx.size = sizeof(bc250_ctx);
       _Static_assert(sizeof(bc250_ctx) == 80, "BC2C versions 2 and 3 are 80 bytes");
-      bc250_ctx.ip_type = hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
       bc250_ctx.node_ordinal = node;
       /* The host compares the entire v2 request at bind. Only standalone
        * COMPUTE opts in. A graphics gang uses the same IP and node for
@@ -581,6 +596,8 @@ radv_wddm2_queue_init(struct radv_wddm2_ctx *ctx, enum amd_ip_type hw_ip, struct
          goto failed;
       queue->bc250_progress.handle = create_progress.hSyncObject;
       queue->bc250_progress.value_map = create_progress.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+      if (hw_ip == AMD_IP_VCN_ENC && (!queue->bc250_progress.handle || !queue->bc250_progress.value_map))
+         goto failed;
       queue->bc250_progress_va = radv_wddm2_progress_gpu_va(
          ws, hw_ip, queue->context_h, create_progress.Info.MonitoredFence.FenceValueGPUVirtualAddress);
       /* Deferred destruction waits on this fence from now on (radv_wddm2_bo.c). */
@@ -603,6 +620,8 @@ radv_wddm2_queue_init(struct radv_wddm2_ctx *ctx, enum amd_ip_type hw_ip, struct
          goto failed;
       queue->vm_fence.handle = create_progress.hSyncObject;
       queue->vm_fence.value_map = create_progress.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+      if (hw_ip == AMD_IP_VCN_ENC && (!queue->vm_fence.handle || !queue->vm_fence.value_map))
+         goto failed;
       return VK_SUCCESS;
    }
 
@@ -677,11 +696,11 @@ radv_wddm2_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority priori
    ctx->priority = priority;
 
    for (uint32_t ip = 0; ip < AMD_NUM_IP_TYPES; ip++) {
-      /* bc250: the node 2 context comes with the first COMPUTE submission
-       * (radv_wddm2_cs_submit). A device that never uses the compute family
-       * holds no node 2 context, and a closed or faulted node 2 cannot fail
-       * the creation of a device that renders on node 0 only. */
-      if (ws->bc250 && ip == AMD_IP_COMPUTE) {
+      /* bc250: the node 2 (COMPUTE) and node 3 (VCN unified) contexts come with
+       * their first submission (radv_wddm2_cs_submit). A device that never uses
+       * those families holds no node 2 / node 3 context, so 3D apps and DWM never
+       * wake VCN, and a closed or faulted node cannot fail a GFX-only device. */
+      if (ws->bc250 && (ip == AMD_IP_COMPUTE || ip == AMD_IP_VCN_ENC)) {
          ctx->per_ip[ip].queue.hw_ip = ip;
          ctx->per_ip[ip].queue.bc250_ws = ws;
          util_dynarray_init(&ctx->per_ip[ip].queue.sparse_ops, NULL);
@@ -1125,7 +1144,7 @@ static bool
 radv_wddm2_cs_needs_cpu_read(const struct radeon_winsys *_ws, enum amd_ip_type ip_type, UNUSED bool is_secondary)
 {
    const struct radv_wddm2_winsys *ws = radv_wddm2_winsys((struct radeon_winsys *)_ws);
-   if (!ws->bc250)
+   if (!ws->bc250 || ip_type == AMD_IP_VCN_ENC)
       return false;
    /* Legacy single-IB BC2S gather-copies every AMD_IP_COMPUTE CS (and every CS when bc250_gather_copy is set),
     * and capped multi-IB BC2S still gather-copies when bc250_ib_dwords_cap is active. Native multi-IB BC2S
@@ -2104,13 +2123,20 @@ bc250_submit_ibs(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue,
 
    /* Populate only the exact blob_size bytes passed to KMD in PrivateDriverDataSize (all header and
     * active ib[0..num_ibs-1] fields explicitly written; no padding holes exist per asserts above). */
-   const uint32_t ip_type = queue->hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
+   uint32_t ip_type;
+   if (queue->hw_ip == AMD_IP_VCN_ENC)
+      ip_type = BC250_IP_VCN_UNIFIED;
+   else if (queue->hw_ip == AMD_IP_COMPUTE)
+      ip_type = BC250_IP_COMPUTE;
+   else
+      ip_type = BC250_IP_GFX;
    const uint32_t blob_size = (uint32_t)(40u + num_ibs * sizeof(struct bc250_ib_blob));
    blob.magic = BC250_SUBMIT_MAGIC;
    blob.version = 1;
    blob.size = blob_size;
    blob.flags = no_mem_sync ? BC250_S_NO_MEM_SYNC : 0u;
-   /* bc250kmd runs a BC2S blob only on the node of its IP: GFX on node 0, COMPUTE on node 2. */
+   /* bc250kmd runs a BC2S blob only on the node of its IP: GFX on node 0, COMPUTE on node 2,
+    * VCN unified on node 3. */
    blob.ip_type = ip_type;
    blob.num_ibs = num_ibs;
    blob.fence_va = 0;
@@ -2588,6 +2614,7 @@ struct bc250_prepared_submit {
    struct bc250_submit_ib *ibs;
    /* BC250_SUBMIT_MULTI_IB */
    unsigned non_empty;
+   unsigned batch_max;
    bool multi_batch;
    struct bc250_ib_entry cont_entries[BC250_SUBMIT_MAX_IBS];
    unsigned cont_count;
@@ -2777,6 +2804,9 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
    prep->n = 0;
    prep->ibs = prep->local_ibs;
 
+   if (queue->hw_ip == AMD_IP_VCN_ENC && (progress_value != 0 || head_wait_value != 0))
+      return STATUS_INVALID_PARAMETER;
+
    const bool is_gang_ace = submit->is_gang && queue->hw_ip == AMD_IP_COMPUTE;
    prep->primaries_submit = is_gang_ace ? NULL : submit;
    /* Non-GL2_BYPASS application ReBAR BOs (DEVICE_LOCAL | HOST_VISIBLE), shader arenas
@@ -2785,7 +2815,7 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
     * initial_preamble_cs emitting AC_BARRIER_INV_L2 before shaders/TC/SQC run. Only opt into
     * BC250_S_NO_MEM_SYNC when this ring actually carries an IP-matching initial_preamble_cs
     * (never on radv_queue_internal_submit() where initial_preamble_count == 0 or gang-wait-only
-    * preambles). */
+    * preambles, and never on VCN unified queues). */
    bool has_ip_initial_preamble = false;
    for (unsigned p = 0; p < submit->initial_preamble_count; p++) {
       const struct radv_winsys_cs *pre = radv_winsys_cs(submit->initial_preamble_cs[p]);
@@ -2794,7 +2824,7 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
          break;
       }
    }
-   prep->no_mem_sync = ws->bc250_no_mem_sync && has_ip_initial_preamble;
+   prep->no_mem_sync = queue->hw_ip != AMD_IP_VCN_ENC && ws->bc250_no_mem_sync && has_ip_initial_preamble;
 
    /* Single-pass collection into stack-local local_ibs[16]; only overflow (>16 IBs) grows
     * queue->bc250_ibs and runs a second pass. */
@@ -2855,8 +2885,13 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
     * ring before the next BC2S entry executes, and > 15 IBs chunk into consecutive native batches
     * using 0 gather slots for non-final batches and at most 1 gather slot for the final progress tail.
     * Gang submits stay on this path too: intra-submission continuation batches exclude
-    * gang_wait_preamble_cs and postamble_cs sits only at [post, n) (final batch). */
-   if (ws->bc250_multi_ib_submit && !ws->bc250_gather_copy && !ws->bc250_ib_dwords_cap) {
+    * gang_wait_preamble_cs and postamble_cs sits only at [post, n) (final batch).
+    * VCN unified queues (AMD_IP_VCN_ENC) ALWAYS take native BC2S multi-IB so no PM4 IB2 gather or
+    * PM4 NOP padding is ever emitted into a VCN command stream. */
+   const bool use_multi_ib =
+      queue->hw_ip == AMD_IP_VCN_ENC ||
+      (ws->bc250_multi_ib_submit && !ws->bc250_gather_copy && !ws->bc250_ib_dwords_cap);
+   if (use_multi_ib) {
       prep->cont_count = 0;
       unsigned non_empty = 0;
       for (i = 0; i < n; i++) {
@@ -2883,8 +2918,16 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
          return STATUS_INVALID_PARAMETER;
       }
 
+      unsigned batch_max = ws->bc250_multi_ib_submit ? BC250_SUBMIT_MAX_IBS : 1u;
+      if (submit->ip_type == AMD_IP_VCN_ENC) {
+         const unsigned limit = ws->gpu_info.max_submitted_ibs[AMD_IP_VCN_ENC];
+         if (!limit || limit > BC250_SUBMIT_MAX_IBS)
+            return STATUS_INVALID_PARAMETER;
+         batch_max = MIN2(batch_max, limit);
+      }
       const unsigned extra_ibs = (prep->has_head_wait ? 1u : 0u) + (prep->gpu_progress ? 1u : 0u);
-      const bool multi_batch = (non_empty + extra_ibs) > BC250_SUBMIT_MAX_IBS;
+      const bool multi_batch = (non_empty + extra_ibs) > batch_max;
+      prep->batch_max = batch_max;
       if (multi_batch) {
          if (prep->use_markers) {
             radv_wddm2_note_markers_refused(ws, "split-submit");
@@ -2914,7 +2957,7 @@ bc250_prepare_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *queue,
                   if (!cib->cdw)
                      continue;
                   if (cib->cdw > G_3F3_IB_SIZE(UINT32_MAX) || cib->va == 0 || (cib->va & 3ull) != 0 ||
-                      !bc250_ib_in_bo(cib) || prep->cont_count >= BC250_SUBMIT_MAX_IBS - 1u) {
+                      !bc250_ib_in_bo(cib) || prep->cont_count >= batch_max - 1u) {
                      if (cont_ibs != local_cont)
                         free(cont_ibs);
                      p_atomic_inc(&ws->submit_stats.split_refused);
@@ -3078,24 +3121,25 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
    }
 
    if (prep->kind == BC250_SUBMIT_MULTI_IB) {
+      const unsigned batch_max = prep->batch_max ? prep->batch_max : (ws->bc250_multi_ib_submit ? BC250_SUBMIT_MAX_IBS : 1u);
       if (!prep->multi_batch) {
          struct bc250_ib_entry entries[BC250_SUBMIT_MAX_IBS];
          unsigned entry_count = 0;
          if (prep->has_head_wait) {
-            assert(entry_count < BC250_SUBMIT_MAX_IBS);
+            assert(entry_count < batch_max);
             entries[entry_count++] = prep->head_wait_entry;
          }
          for (unsigned idx = 0; idx < n; idx++) {
             const struct radv_winsys_ib *ib = &ibs[idx].ib;
             if (!ib->cdw)
                continue;
-            assert(entry_count < BC250_SUBMIT_MAX_IBS);
+            assert(entry_count < batch_max);
             entries[entry_count].va = ib->va;
             entries[entry_count].bytes = ib->cdw * 4u;
             entry_count++;
          }
          if (prep->gpu_progress) {
-            assert(entry_count < BC250_SUBMIT_MAX_IBS);
+            assert(entry_count < batch_max);
             entries[entry_count++] = prep->progress_entry;
          }
          status = bc250_submit_ibs(ws, queue, entries, entry_count, n, prep->no_mem_sync, prep->primaries_submit,
@@ -3151,7 +3195,7 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
                entries[entry_count++] = prep->cont_entries[ci];
          }
          const unsigned batch_base = entry_count;
-         while (idx < n && entry_count < BC250_SUBMIT_MAX_IBS) {
+         while (idx < n && entry_count < batch_max) {
             while (cs_idx < submit->cs_count && idx >= unit_end) {
                cs_idx++;
                unit_start = unit_end;
@@ -3170,8 +3214,8 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
                   if (ibs[u].ib.cdw)
                      unit_ne++;
                }
-               if (unit_ne <= BC250_SUBMIT_MAX_IBS - prep->cont_count &&
-                   entry_count + unit_ne > BC250_SUBMIT_MAX_IBS)
+               if (unit_ne <= batch_max - prep->cont_count &&
+                   entry_count + unit_ne > batch_max)
                   break;
             }
             const struct radv_winsys_ib *ib = &ibs[idx++].ib;
@@ -3181,7 +3225,7 @@ bc250_commit_submit(struct radv_wddm2_winsys *ws, const struct bc250_prepared_su
             remaining--;
          }
          bool batch_has_progress = false;
-         if (remaining == 0 && !emitted_progress && entry_count < BC250_SUBMIT_MAX_IBS) {
+         if (remaining == 0 && !emitted_progress && entry_count < batch_max) {
             entries[entry_count++] = prep->progress_entry;
             emitted_progress = true;
             batch_has_progress = true;
@@ -3422,6 +3466,23 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
          return VK_ERROR_DEVICE_LOST;
       }
       amdgpu_wddm_log("bc250: compute queue context 0x%x on node %u\n", queue->context_h, BC250_COMPUTE_NODE);
+   }
+
+   if (ws->bc250 && submit->ip_type == AMD_IP_VCN_ENC) {
+      if (queue->bc250_init_failed || queue->bc250_submit_failed)
+         return VK_ERROR_DEVICE_LOST;
+      if (!queue->context_h) {
+         if (radv_wddm2_queue_init(ctx, AMD_IP_VCN_ENC, NULL, queue, false, NULL) != VK_SUCCESS ||
+             !queue->context_h) {
+            /* The init path releases partial objects before any work. A failed
+             * destroy keeps its handle for teardown. Do not retry on this queue. */
+            if (!radv_wddm2_queue_holds(queue))
+               radv_wddm2_queue_reset_unbound(ws, AMD_IP_VCN_ENC, queue);
+            queue->bc250_init_failed = true;
+            return VK_ERROR_DEVICE_LOST;
+         }
+         amdgpu_wddm_log("bc250: VCN queue context 0x%x on node %u\n", queue->context_h, BC250_VCN_NODE);
+      }
    }
 
    /* Destroy a bounded slice of retired BOs and expired cache entries per submit so render/submit

@@ -2276,8 +2276,12 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
 #endif
    }
 
-   /* Use extra context to allow use of both VCN instances for transcoding. */
-   if (video_dec_queue && video_enc_queue && pdev->info.ip[AMD_IP_VCN_ENC].num_instances > 1) {
+   /* Use extra context to allow use of both VCN instances for transcoding.
+    * On WDDM2, also allocate a separate context when both video decode and encode
+    * queues are created on a single VCN instance so concurrent decode and encode
+    * VkQueues do not race unsynchronized on one per_ip[AMD_IP_VCN_ENC] context. */
+   if (video_dec_queue && video_enc_queue &&
+       (pdev->info.ip[AMD_IP_VCN_ENC].num_instances > 1 || device->ws->get_wddm2_handle)) {
       result = device->ws->ctx_create(device->ws, RADEON_CTX_PRIORITY_MEDIUM, &device->hw_vcn_enc_ctx);
       if (result != VK_SUCCESS)
          goto fail;

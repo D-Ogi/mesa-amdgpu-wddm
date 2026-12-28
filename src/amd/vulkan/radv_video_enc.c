@@ -71,7 +71,7 @@ radv_probe_video_encode(struct radv_physical_device *pdev)
 
    pdev->video_encode_enabled = false;
 
-   if (RADV_DEBUG(instance, NO_VIDEO))
+   if (RADV_DEBUG(instance, NO_VIDEO) || radv_bound_queues_enabled(pdev))
       return;
 
    /* WRITE_MEMORY is needed for SetEvent and is required to pass CTS */
