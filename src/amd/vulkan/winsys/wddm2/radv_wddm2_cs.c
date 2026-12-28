@@ -461,10 +461,10 @@ radv_wddm2_progress_gpu_va(struct radv_wddm2_winsys *ws, enum amd_ip_type hw_ip,
  * named by cookie; everything else is created the same way.
  */
 static VkResult
-radv_wddm2_queue_init(struct radv_wddm2_winsys *ws, enum amd_ip_type hw_ip,
-                      enum radeon_ctx_priority priority, struct radv_wddm2_queue *parent,
+radv_wddm2_queue_init(struct radv_wddm2_ctx *ctx, enum amd_ip_type hw_ip, struct radv_wddm2_queue *parent,
                       struct radv_wddm2_queue *queue, bool queue_context, void *cookie)
 {
+   struct radv_wddm2_winsys *ws = ctx->ws;
    NTSTATUS status;
    uint32_t node;
 
@@ -517,9 +517,18 @@ radv_wddm2_queue_init(struct radv_wddm2_winsys *ws, enum amd_ip_type hw_ip,
       bc250_ctx.magic = BC250_CONTEXT_MAGIC;
       bc250_ctx.version = 2;
       bc250_ctx.size = sizeof(bc250_ctx);
-      _Static_assert(sizeof(bc250_ctx) == 80, "BC2C version 2 is 80 bytes");
+      _Static_assert(sizeof(bc250_ctx) == 80, "BC2C versions 2 and 3 are 80 bytes");
       bc250_ctx.ip_type = hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
       bc250_ctx.node_ordinal = node;
+      /* The host compares the entire v2 request at bind. Only standalone
+       * COMPUTE opts in. A graphics gang uses the same IP and node for
+       * its ACE partner, but a different queue slot. */
+      if (!queue_context && hw_ip == AMD_IP_COMPUTE && queue == &ctx->per_ip[AMD_IP_COMPUTE].queue &&
+          ws->gpu_info.family == CHIP_GFX1013 && ws->gpu_info.pci_id == 0x13fe &&
+          ws->gpu_info.has_bc250_compute_node) {
+         bc250_ctx.version = BC250_CONTEXT_VERSION_COMPUTE;
+         bc250_ctx.flags = BC250_C_COMPUTE;
+      }
       private_data = &bc250_ctx;
       private_size = sizeof(bc250_ctx);
    } else if (hw_ip == AMD_IP_GFX) {
@@ -678,7 +687,7 @@ radv_wddm2_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority priori
          util_dynarray_init(&ctx->per_ip[ip].queue.sparse_ops, NULL);
          continue;
       }
-      result = radv_wddm2_queue_init(ws, ip, priority, NULL, &ctx->per_ip[ip].queue, false, NULL);
+      result = radv_wddm2_queue_init(ctx, ip, NULL, &ctx->per_ip[ip].queue, false, NULL);
       if (result != VK_SUCCESS)
          goto fail_contexts;
    }
@@ -770,7 +779,7 @@ radv_wddm2_ctx_bind(struct radeon_winsys_ctx *rwctx, enum amd_ip_type ip, void *
    memset(&ctx->per_ip[ip].last_submission, 0, sizeof(ctx->per_ip[ip].last_submission));
    ctx->bound_ip = ip;
 
-   VkResult result = radv_wddm2_queue_init(ws, ip, ctx->priority, NULL, queue, true, cookie);
+   VkResult result = radv_wddm2_queue_init(ctx, ip, NULL, queue, true, cookie);
    if (result != VK_SUCCESS) {
       if (radv_wddm2_queue_holds(queue))
          ctx->kept = true;
@@ -3406,7 +3415,7 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
     * submits COMPUTE work on this context, under the queue's external
     * synchronization, so no other thread makes it at the same time. */
    if (ws->bc250 && submit->ip_type == AMD_IP_COMPUTE && !queue->context_h) {
-      if (radv_wddm2_queue_init(ws, AMD_IP_COMPUTE, ctx->priority, NULL, queue, false, NULL) != VK_SUCCESS ||
+      if (radv_wddm2_queue_init(ctx, AMD_IP_COMPUTE, NULL, queue, false, NULL) != VK_SUCCESS ||
           !queue->context_h) {
          radv_wddm2_queue_reset_unbound(ws, AMD_IP_COMPUTE, queue);
          amdgpu_wddm_log("bc250: no context on the compute node: the compute queue is lost\n");
@@ -3429,8 +3438,7 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
           ace_queue->bc250_submit_failed)
          return VK_ERROR_DEVICE_LOST;
       if (!ace_queue->context_h) {
-         if (radv_wddm2_queue_init(ws, AMD_IP_COMPUTE, ctx->priority, NULL, ace_queue, ctx->bindable, NULL) !=
-                VK_SUCCESS ||
+         if (radv_wddm2_queue_init(ctx, AMD_IP_COMPUTE, NULL, ace_queue, ctx->bindable, NULL) != VK_SUCCESS ||
              !ace_queue->context_h || !ace_queue->bc250_progress.value_map) {
             if (radv_wddm2_queue_holds(ace_queue)) {
                ace_queue->bc250_submit_failed = true;
@@ -3448,7 +3456,7 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
          return VK_ERROR_DEVICE_LOST;
    } else if (!ws->bc250 && submit->is_gang && ace_queue->handle == 0) {
       assert(submit->ip_type == AMD_IP_GFX);
-      radv_wddm2_queue_init(ctx->ws, AMD_IP_COMPUTE, 0, queue, ace_queue, false, NULL);
+      radv_wddm2_queue_init(ctx, AMD_IP_COMPUTE, queue, ace_queue, false, NULL);
       if (ace_queue->handle == 0)
          return VK_ERROR_DEVICE_LOST;
    }

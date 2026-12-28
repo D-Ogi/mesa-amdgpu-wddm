@@ -210,6 +210,7 @@ static struct {
    D3DKMT_HANDLE submit_primaries[16];
    /* The device-level CreateContextVirtual calls (the compute cases): the node and the BC2C blob of
     * each context made. A node in refuse_nodes is refused; context_calls counts those calls too. */
+   struct bc250_context_blob last_context;
    uint32_t ctx_node[8], ctx_blob_ip[8], ctx_blob_node[8];
    unsigned context_calls, contexts_made, refuse_nodes;
    /* The last CREATE_QUEUE_CONTEXT (a bind): its node and its BC2C blob. */
@@ -482,6 +483,8 @@ fake_dispatch(void *userdata, uint32_t op, void *arg)
          h.unexpected++;
       const struct bc250_context_blob *b = c->pPrivateDriverData;
       const bool blob_ok = b && c->PrivateDriverDataSize >= sizeof(*b) && b->magic == BC250_CONTEXT_MAGIC;
+      if (blob_ok)
+         h.last_context = *b;
       h.qctx_node = c->NodeOrdinal;
       h.qctx_blob_ip = blob_ok ? b->ip_type : UINT32_MAX;
       h.qctx_blob_node = blob_ok ? b->node_ordinal : UINT32_MAX;
@@ -508,6 +511,8 @@ fake_dispatch(void *userdata, uint32_t op, void *arg)
    case BC250_HOST_CreateContextVirtual: {
       D3DKMT_CREATECONTEXTVIRTUAL *c = arg;
       const struct bc250_context_blob *b = c->pPrivateDriverData;
+      if (b && c->PrivateDriverDataSize == sizeof(*b))
+         h.last_context = *b;
       h.device_contexts++;
       h.context_calls++;
       if (c->NodeOrdinal < 32 && (h.refuse_nodes & (1u << c->NodeOrdinal))) {
@@ -6764,6 +6769,74 @@ submit_compute_one(struct radv_wddm2_winsys *ws, struct radeon_winsys_ctx *ctx)
    return submit_ip(ws, ctx, AMD_IP_COMPUTE, 1, &cs, 0, NULL, 0, NULL);
 }
 
+static void
+check_context_intent(uint32_t ip, bool compute)
+{
+   const struct bc250_context_blob expected = {
+      .magic = BC250_CONTEXT_MAGIC,
+      .version = compute ? 3 : 2,
+      .size = 80,
+      .flags = compute ? 4 : 0,
+      .ip_type = ip,
+      .node_ordinal = ip == BC250_IP_COMPUTE ? BC250_COMPUTE_NODE : 0,
+   };
+   check(!memcmp(&expected, &h.last_context, sizeof(expected)), "BC2C IP %u compute intent %u", ip, (unsigned)compute);
+}
+
+static void
+test_compute_intent(void)
+{
+   static const struct {
+      enum radeon_family family;
+      uint32_t pci_id;
+      bool node, marked;
+   } cases[] = {
+      {CHIP_GFX1013, 0x13fe, true, true},
+      {CHIP_GFX1013, 0x13fe, false, false},
+      {CHIP_GFX1013, 0x15bf, true, false},
+      {CHIP_PHOENIX, 0x13fe, true, false},
+      {CHIP_PHOENIX, 0x15bf, true, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct radv_wddm2_winsys *ws = make_compute_ws();
+      ws->gpu_info.family = cases[i].family;
+      ws->gpu_info.pci_id = cases[i].pci_id;
+      ws->gpu_info.has_bc250_compute_node = cases[i].node;
+
+      void *cookie = (void *)(uintptr_t)0xe8;
+      struct radeon_winsys_ctx *bound = new_ctx(ws);
+      check(bind(ws, bound, cookie) == VK_SUCCESS, "bind GENERAL");
+      check_context_intent(BC250_IP_GFX, false);
+      check(unbind(ws, bound, cookie) == VK_SUCCESS, "unbind GENERAL");
+      check(bind_ip(ws, bound, AMD_IP_COMPUTE, cookie) == VK_SUCCESS, "bind COMPUTE");
+      check_context_intent(BC250_IP_COMPUTE, false);
+      check(unbind(ws, bound, cookie) == VK_SUCCESS, "unbind COMPUTE");
+      ws->base.ctx_destroy(bound);
+      contract();
+
+      struct radeon_winsys_ctx *c = device_ctx(ws);
+      check_context_intent(BC250_IP_GFX, false);
+      check(!compute(c)->context_h, "COMPUTE still lazy");
+      check(submit_compute_one(ws, c) == VK_SUCCESS, "first COMPUTE submit");
+      check_context_intent(BC250_IP_COMPUTE, cases[i].marked);
+
+      /* Inspect the gang partner at context creation. Refuse it before any gang work. */
+      struct fake_cs f;
+      struct ac_cmdbuf *cs = fake_cs(&f, NULL, 0x100000, 8);
+      const struct radv_winsys_submit_info gang = {
+         .ip_type = AMD_IP_GFX,
+         .is_gang = true,
+         .cs_count = 1,
+         .cs_array = &cs,
+      };
+      h.refuse_nodes = 1u << BC250_COMPUTE_NODE;
+      memset(&h.last_context, 0, sizeof(h.last_context));
+      check(ws->base.cs_submit(c, &gang, 0, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST, "refuse the gang partner");
+      check_context_intent(BC250_IP_COMPUTE, false);
+      compute_end(ws, c, 0, NULL);
+   }
+}
+
 /* The first COMPUTE submission of an unbound device makes the node 2 context; the IBs of COMPUTE
  * submissions are copied into the IB1, while GFX streams are called as IB2. */
 static void
@@ -10021,6 +10094,7 @@ static const struct {
    {"barrier_track", test_barrier_track},
    {"cs_create_failure", test_cs_create_failure},
    {"flavour_defaults", test_flavour_defaults},
+   {"compute_intent", test_compute_intent},
    {"compute_unbound", test_compute_unbound},
    {"compute_refused", test_compute_refused},
    {"compute_bound", test_compute_bound},

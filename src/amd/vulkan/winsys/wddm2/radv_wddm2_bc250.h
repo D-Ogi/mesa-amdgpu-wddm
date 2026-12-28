@@ -21,6 +21,10 @@
 #define BC250_CAPS_F_MULTI_IB_SUBMIT 0x00000010u /* KMD accepts 1..16 IBs in BC2S */
 #define BC250_SUBMIT_MAX_IBS         16u
 
+/* bc250_umd_context_private::flags. Version 3 keeps the version 2 layout. */
+#define BC250_CONTEXT_VERSION_COMPUTE 3u
+#define BC250_C_COMPUTE               0x00000004u
+
 /* bc250_umd_submit_private::flags (offset 12) */
 #define BC250_S_PREAMBLE_FIRST        0x00000001u
 #define BC250_S_NEED_CTX_SWITCH       0x00000002u
