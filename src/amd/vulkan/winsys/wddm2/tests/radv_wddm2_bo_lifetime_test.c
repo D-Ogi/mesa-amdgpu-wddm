@@ -2461,6 +2461,66 @@ parker_thread(void *arg)
    return 0;
 }
 
+/* A VRAM buffer that can fill a large page lies on one, and no other buffer pays for a reservation of its own.
+ * The first small buffer moves the next free address of the mock off 2 MiB. */
+static void
+test_large_page_address(void)
+{
+   const uint64_t large = 0x200000;
+   const enum radeon_bo_flag plain = PLAIN_FLAGS;
+   const enum radeon_bo_flag cs = RADEON_FLAG_GTT_WC | RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
+                                  RADEON_FLAG_INTERNAL | RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_READ_ONLY;
+   const struct {
+      const char *name;
+      enum radeon_family family;
+      uint64_t size;
+      unsigned alignment;
+      enum radeon_bo_domain domain;
+      enum radeon_bo_flag flags;
+      uint64_t on; /* 0: the OS picks the address */
+      unsigned priority;
+   } cases[] = {
+      {"2 MiB of VRAM", CHIP_PHOENIX, large, 4096, RADEON_DOMAIN_VRAM, plain, large},
+      {"5 MiB of VRAM", CHIP_PHOENIX, 5 * 1048576ull, 262144, RADEON_DOMAIN_VRAM, plain, large},
+      {"VRAM that asks for 4 MiB", CHIP_PHOENIX, 2 * large, 2 * large, RADEON_DOMAIN_VRAM, plain, 2 * large},
+      {"one page less than 2 MiB", CHIP_PHOENIX, large - 4096, 4096, RADEON_DOMAIN_VRAM, plain, 0},
+      {"system memory", CHIP_PHOENIX, large, 4096, RADEON_DOMAIN_GTT, plain, 0},
+      {"a shared buffer", CHIP_PHOENIX, large, 4096, RADEON_DOMAIN_VRAM,
+       plain & ~RADEON_FLAG_NO_INTERPROCESS_SHARING, 0},
+      {"the 32-bit heap", CHIP_PHOENIX, large, 4096, RADEON_DOMAIN_VRAM, plain | RADEON_FLAG_32BIT, 0},
+      {"BC-250", CHIP_GFX1013, large, 4096, RADEON_DOMAIN_VRAM, plain, 0},
+      {"a command buffer for the reuse cache", CHIP_PHOENIX, large, 4096, RADEON_DOMAIN_VRAM, cs, 0,
+       RADV_BO_PRIORITY_CS},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      struct radv_wddm2_winsys *ws = make_ws();
+      ws->gpu_info.family = cases[i].family;
+      struct radeon_winsys_bo *first = new_bo(ws, 65536), *bo = NULL;
+      const VkResult result = ws->base.buffer_create(&ws->base, cases[i].size, cases[i].alignment, cases[i].domain,
+                                                     cases[i].flags, cases[i].priority, 0, NULL, &bo);
+      check(result == VK_SUCCESS && bo, "large_page: %s: created (%d)", cases[i].name, (int)result);
+      if (bo) {
+         const struct radv_wddm2_bo *w = radv_wddm2_bo(bo);
+         if (cases[i].on)
+            check(w->reserved_va && bo->va % cases[i].on == 0 && bo->va >= w->reserved_va &&
+                     bo->va + bo->size <= w->reserved_va + w->reserved_size,
+                  "large_page: %s: 0x%" PRIx64 " lies on 0x%" PRIx64 " inside its reservation", cases[i].name, bo->va,
+                  cases[i].on);
+         else
+            check(!w->reserved_va && bo->va % large != 0, "large_page: %s: the OS picked 0x%" PRIx64, cases[i].name,
+                  bo->va);
+         ws->base.buffer_destroy(&ws->base, bo);
+         check(ws->bo_cache.count == (cases[i].priority ? 1u : 0u), "large_page: %s: %u kept for reuse", cases[i].name,
+               ws->bo_cache.count);
+      }
+      ws->base.buffer_destroy(&ws->base, first);
+      radv_wddm2_deferred_finish(ws);
+      radv_wddm2_bo_pool_finish(ws);
+      contract();
+      free(ws);
+   }
+}
+
 static void
 test_handoff_race(void)
 {
@@ -3770,6 +3830,7 @@ static const struct {
    {"lost_proof", test_lost_proof},
    {"failed_submit", test_failed_submit},
    {"virtual_bo", test_virtual_bo},
+   {"large_page_address", test_large_page_address},
    {"handoff_race", test_handoff_race},
    {"wait_budget", test_wait_budget},
    {"create_sweep", test_create_sweep},

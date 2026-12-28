@@ -781,6 +781,27 @@ static bool radv_wddm2_bo_cache_try_acquire(struct radv_wddm2_winsys *ws, uint64
                                             enum radeon_bo_flag flags, unsigned priority,
                                             struct radeon_winsys_bo **out_bo);
 static bool radv_wddm2_bo_cache_purge(struct radv_wddm2_winsys *ws, bool all);
+static int radv_wddm2_bo_cache_key(struct radv_wddm2_winsys *ws, uint64_t phys_size,
+                                   enum radeon_bo_domain initial_domain, enum radeon_bo_flag flags, unsigned priority,
+                                   uint32_t *out_cache_flags);
+
+/* The rule of the Linux winsys (virt_alignment in radv_amdgpu_bo.c): a buffer that can fill a large page gets an
+ * address on one. The OS maps a large page only where the memory and the address both lie on it. bc250kmd places
+ * such an allocation on 2 MiB of the VRAM segment, but the OS picks a 64 KiB address for it.
+ * VRAM on Phoenix only: system memory has 4 KiB pages, and BC-250 starts without large pages.
+ * Not for a command buffer that the reuse cache can keep: it takes no BO with a reservation of its own. */
+static unsigned
+radv_wddm2_va_alignment(struct radv_wddm2_winsys *ws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
+                        enum radeon_bo_flag flags, unsigned priority)
+{
+   uint32_t cache_flags;
+   if (!ws->bc250 || ws->gpu_info.family != CHIP_PHOENIX || !(domain & RADEON_DOMAIN_VRAM) ||
+       !(flags & RADEON_FLAG_NO_INTERPROCESS_SHARING) || (flags & RADEON_FLAG_32BIT) ||
+       size < ws->gpu_info.pte_fragment_size ||
+       radv_wddm2_bo_cache_key(ws, align64(size, 4096), domain, flags, priority, &cache_flags) >= 0)
+      return alignment;
+   return MAX2(alignment, ws->gpu_info.pte_fragment_size);
+}
 
 static VkResult
 radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned alignment,
@@ -827,11 +848,12 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
     * 1 MiB and BC-250 keeps ordinary device memory out of R2 deferred holds.
     * Replay-phase BOs (address != 0) already pass their exact BaseAddress; capture-phase
     * RADEON_FLAG_REPLAYABLE BOs (address == 0) take aligned reservation here as well. */
+   const unsigned va_align = radv_wddm2_va_alignment(ws, size, alignment, initial_domain, flags, priority);
    const bool need_aligned_va =
       !address &&
-      (((flags & RADEON_FLAG_32BIT) && alignment > 4096u) ||
-       (alignment > 65536u && size >= alignment));
-   if (need_aligned_va && ((alignment & (alignment - 1u)) != 0 || size == 0))
+      (((flags & RADEON_FLAG_32BIT) && va_align > 4096u) ||
+       (va_align > 65536u && size >= va_align));
+   if (need_aligned_va && ((va_align & (va_align - 1u)) != 0 || size == 0))
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    uint32_t phys_alignment = MAX2(alignment, 0x1000);
@@ -986,7 +1008,7 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
        * VirtualAddress return guarantees [aligned_va, aligned_va + phys_size) fits inside
        * the reservation. */
       const uint64_t granularity = 65536ull;
-      const uint64_t va_alignment = MAX2((uint64_t)alignment, granularity);
+      const uint64_t va_alignment = MAX2((uint64_t)va_align, granularity);
       if (!phys_size || (phys_size & 4095ull) != 0 || phys_size > UINT64_MAX - (granularity - 1ull)) {
          status = STATUS_INVALID_PARAMETER;
          result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
