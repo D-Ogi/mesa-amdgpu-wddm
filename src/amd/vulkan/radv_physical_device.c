@@ -2675,6 +2675,9 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
       snprintf(p->deviceName, sizeof(p->deviceName), "%s", pdev->drirc.debug.force_vk_devicename);
    } else {
       strcpy(p->deviceName, pdev->marketing_name);
+#ifdef _WIN32
+      radv_wddm2_append_icd_name(pdev->ws, p->deviceName, sizeof(p->deviceName));
+#endif
    }
    memcpy(p->pipelineCacheUUID, pdev->cache_uuid, VK_UUID_SIZE);
 

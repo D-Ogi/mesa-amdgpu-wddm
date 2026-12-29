@@ -29,6 +29,7 @@
 #define RADV_WDDM2_WINSYS_PUBLIC_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <vulkan/vulkan_core.h>
 #include "util/bitset.h"
@@ -43,6 +44,8 @@ VkResult radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
                                   const BITSET_WORD *debug_flags, const struct bc250_host *host,
                                   const struct bc250_host_policy_values *policy, bool adapter_query,
                                   struct radeon_winsys **winsys);
+
+void radv_wddm2_append_icd_name(struct radeon_winsys *rws, char *name, size_t capacity);
 
 /* The sync types of a device whose queues the host binds (NATIVE timeline mode, IMMEDIATE submit
  * mode), or NULL for a winsys without a host. */

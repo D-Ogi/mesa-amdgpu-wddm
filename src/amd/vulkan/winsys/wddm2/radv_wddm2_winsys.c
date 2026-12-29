@@ -535,6 +535,29 @@ radv_wddm2_winsys_query_info(struct radeon_winsys *rws)
    return &ws->gpu_info;
 }
 
+void
+radv_wddm2_append_icd_name(struct radeon_winsys *rws, char *name, size_t capacity)
+{
+   /* Property queries can also use a plain radeon_winsys. Check the backend before the downcast. */
+   if (!rws || rws->query_info != radv_wddm2_winsys_query_info)
+      return;
+
+   /* bc250 identifies the parsed KMD contract across GPU families. */
+   const struct radv_wddm2_winsys *ws = radv_wddm2_winsys(rws);
+   if (!ws->bc250 || ws->cache_hosted || ws->host.dispatch || ws->adapter_query)
+      return;
+
+   static const char suffix[] = " (Nagyu amdgpu-wddm)";
+   if (!name || capacity < sizeof(suffix))
+      return;
+
+   char *end = memchr(name, '\0', capacity);
+   if (!end || end == name || (size_t)(end - name) > capacity - sizeof(suffix) || strstr(name, suffix))
+      return;
+
+   memcpy(end, suffix, sizeof(suffix));
+}
+
 static uint64_t
 radv_wddm2_winsys_query_value(struct radeon_winsys *_ws, enum radeon_value_id value)
 {

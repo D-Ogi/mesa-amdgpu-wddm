@@ -932,6 +932,101 @@ build_phoenix_caps_blob(uint8_t blob[1472], uint64_t virtual_address_max)
    wr32(blob, 1344u, 16);          /* max_submitted_ibs[GFX] */
 }
 
+#ifdef _WIN32
+static void
+test_icd_device_name(struct radeon_winsys *rws)
+{
+   struct radv_wddm2_winsys routes = {0};
+   struct radeon_winsys plain = {0};
+   static const char base[] = "AMD Radeon Graphics (RADV PHOENIX)";
+   static const char want[] = "AMD Radeon Graphics (RADV PHOENIX) (Nagyu amdgpu-wddm)";
+   char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+
+   strcpy(name, base);
+   radv_wddm2_append_icd_name(&plain, name, sizeof(name));
+   CHECK(!strcmp(name, base));
+   routes.base.query_info = rws->query_info;
+   for (unsigned i = 0; i < 16; ++i) {
+      routes.bc250 = (i & 1) != 0;
+      routes.cache_hosted = (i & 2) != 0;
+      routes.host.dispatch = (i & 4) ? align_mock_dispatch : NULL;
+      routes.adapter_query = (i & 8) != 0;
+      strcpy(name, base);
+      radv_wddm2_append_icd_name(&routes.base, name, sizeof(name));
+      CHECK(!strcmp(name, i == 1 ? want : base));
+   }
+
+   static const char tag[] = " (Nagyu amdgpu-wddm)";
+   CHECK(sizeof(name) == 256 && sizeof(tag) == 21);
+   for (size_t len = 234; len < sizeof(name); ++len) {
+      char expected[sizeof(name)];
+      memset(name, 'a', sizeof(name));
+      if (len >= 2) {
+         name[len - 2] = '\xc3';
+         name[len - 1] = '\xa9';
+      }
+      name[len] = '\0';
+      memcpy(expected, name, sizeof(name));
+      if (len <= 235)
+         memcpy(expected + len, tag, sizeof(tag));
+      radv_wddm2_append_icd_name(rws, name, sizeof(name));
+      CHECK(!memcmp(name, expected, sizeof(name)));
+   }
+   static const char *const other[] = {"AMD BC-250 (RADV GFX1013)", "AMD Oberon GPU (RADV GFX1013)"};
+   for (unsigned i = 0; i < ARRAY_SIZE(other); ++i) {
+      strcpy(name, other[i]);
+      radv_wddm2_append_icd_name(rws, name, sizeof(name));
+      radv_wddm2_append_icd_name(rws, name, sizeof(name));
+      CHECK(!strncmp(name, other[i], strlen(other[i])));
+      CHECK(!strcmp(name + strlen(other[i]), " (Nagyu amdgpu-wddm)"));
+   }
+
+   struct radv_instance *instance = calloc(1, sizeof(*instance));
+   struct radv_physical_device *pdev = calloc(1, sizeof(*pdev));
+   CHECK(instance && pdev);
+   if (!instance || !pdev)
+      goto out;
+
+   const struct vk_physical_device_dispatch_table dispatch = {0};
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   VkResult result = vk_physical_device_init(&pdev->vk, &instance->vk, NULL, NULL, NULL, &dispatch);
+   CHECK(result == VK_SUCCESS);
+   if (result != VK_SUCCESS)
+      goto out;
+
+   pdev->ws = rws;
+   pdev->info = *rws->query_info(rws);
+   strcpy(pdev->marketing_name, base);
+   pdev->drirc.debug.force_vk_devicename = (char *)"";
+   radv_physical_device_get_properties(pdev);
+
+   VkPhysicalDevice handle = radv_physical_device_to_handle(pdev);
+   VkPhysicalDeviceProperties props;
+   VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+   vk_common_GetPhysicalDeviceProperties(handle, &props);
+   vk_common_GetPhysicalDeviceProperties2(handle, &props2);
+   CHECK(!strcmp(props.deviceName, want));
+   CHECK(!strcmp(props2.properties.deviceName, want));
+   CHECK(!strcmp(pdev->marketing_name, base));
+   CHECK(props.deviceID == 0x15bf && props.vendorID == 0x1002);
+   CHECK(!strcmp(pdev->vk.properties.driverName, "radv"));
+
+   pdev->drirc.debug.force_vk_devicename = (char *)"Explicit name";
+   radv_physical_device_get_properties(pdev);
+   vk_common_GetPhysicalDeviceProperties(handle, &props);
+   CHECK(!strcmp(props.deviceName, "Explicit name"));
+   pdev->drirc.debug.force_vk_devicename = (char *)base;
+   radv_physical_device_get_properties(pdev);
+   vk_common_GetPhysicalDeviceProperties2(handle, &props2);
+   CHECK(!strcmp(props2.properties.deviceName, base));
+   vk_physical_device_finish(&pdev->vk);
+
+out:
+   free(pdev);
+   free(instance);
+}
+#endif
+
 static void test_phoenix_dcc(struct radeon_winsys *rws);
 
 static void
@@ -974,6 +1069,9 @@ test_phoenix_caps_parity(void)
       const struct radeon_info *info = rws->query_info(rws);
       CHECK(ws->bc250 == true);
       CHECK(info->family == CHIP_PHOENIX);
+#ifdef _WIN32
+      test_icd_device_name(rws);
+#endif
       CHECK(info->gfx_level == GFX11);
       CHECK(info->compiler_info.has_smem_with_null_prt_bug == 1);
       CHECK(info->address_prt_wa_control_bit == RADV_WDDM2_PRT_CONTROL_BIT);
