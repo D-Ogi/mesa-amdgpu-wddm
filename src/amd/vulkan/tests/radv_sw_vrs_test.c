@@ -31,6 +31,7 @@
 #include "nir_builder.h"
 #include "radv_bc250_vrs.h"
 #include "radv_constants.h"
+#include "radv_device.h"
 #include "radv_physical_device.h"
 #include "radv_query.h"
 #include "radv_shader.h"
@@ -38,6 +39,7 @@
 #include "radv_shader_graphics.h"
 #include "radv_shader_info.h"
 #include "ac_gpu_info.h"
+#include "ac_nir.h"
 
 extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 
@@ -1572,6 +1574,99 @@ test_layer_viewport_no_phantom_param_exports(void)
    }
 }
 
+static void
+test_ps_input_slot_order_prim_id_before_viewport(void)
+{
+   /* Standalone regression test: an FS reading BOTH VARYING_SLOT_PRIMITIVE_ID (21) and
+    * VARYING_SLOT_VIEWPORT (23) gets driver_location(PRIMITIVE_ID) < driver_location(VIEWPORT)
+    * from ac_nir_assign_fs_input_locations(). radv_precompute_ps_inputs() must emit them in
+    * that exact slot order. */
+   struct radeon_info gpu;
+   memset(&gpu, 0, sizeof(gpu));
+   gpu.gfx_level = GFX10;
+   gpu.family = CHIP_GFX1013;
+   gpu.pc_lines = 64;
+   ac_fill_compiler_info(&gpu, NULL, false);
+
+   struct radv_compiler_info ci;
+   memset(&ci, 0, sizeof(ci));
+   ci.ac = &gpu.compiler_info;
+   ci.key.ps_wave_size = 64;
+   ci.key.ge_wave_size = 64;
+   ci.key.use_ngg = 1;
+   ci.debug.family = CHIP_GFX1013;
+   radv_init_ps_epilog_format_infos(&ci);
+   radv_get_nir_options(&ci);
+
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &ci.nir_options[MESA_SHADER_FRAGMENT], "pid_vp_order_fs");
+   nir_variable *v0 = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "v0");
+   v0->data.location = VARYING_SLOT_VAR0;
+   v0->data.interpolation = INTERP_MODE_SMOOTH;
+   nir_variable *pid = nir_variable_create(b.shader, nir_var_shader_in, glsl_uint_type(), "pid");
+   pid->data.location = VARYING_SLOT_PRIMITIVE_ID;
+   pid->data.interpolation = INTERP_MODE_FLAT;
+   nir_variable *vp = nir_variable_create(b.shader, nir_var_shader_in, glsl_uint_type(), "vp");
+   vp->data.location = VARYING_SLOT_VIEWPORT;
+   vp->data.interpolation = INTERP_MODE_FLAT;
+
+   nir_def *sum = nir_fadd(&b, nir_channel(&b, nir_load_var(&b, v0), 0),
+                           nir_u2f32(&b, nir_iadd(&b, nir_load_var(&b, pid), nir_load_var(&b, vp))));
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "out");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, nir_vec4(&b, sum, sum, sum, sum), 0xf);
+
+   radv_nir_lower_io(b.shader);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   ac_nir_assign_fs_input_locations(b.shader);
+
+   unsigned pid_base = 99, vp_base = 99, v0_base = 99;
+   nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_input &&
+             intr->intrinsic != nir_intrinsic_load_interpolated_input)
+            continue;
+         const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+         if (loc == VARYING_SLOT_VAR0)
+            v0_base = nir_intrinsic_base(intr);
+         else if (loc == VARYING_SLOT_PRIMITIVE_ID)
+            pid_base = nir_intrinsic_base(intr);
+         else if (loc == VARYING_SLOT_VIEWPORT)
+            vp_base = nir_intrinsic_base(intr);
+      }
+   }
+   CHECK(v0_base == 0 && pid_base == 1 && vp_base == 2);
+
+   struct radv_physical_device pdev;
+   memset(&pdev, 0, sizeof(pdev));
+   pdev.info = gpu;
+   struct radv_device fake_dev;
+   memset(&fake_dev, 0, sizeof(fake_dev));
+   fake_dev.vk.physical = &pdev.vk;
+
+   struct radv_shader fake_fs;
+   memset(&fake_fs, 0, sizeof(fake_fs));
+   radv_nir_shader_info_init(MESA_SHADER_FRAGMENT, MESA_SHADER_NONE, &fake_fs.info);
+   struct radv_graphics_state_key gfx_state;
+   radv_graphics_state_key_init(&ci, &gfx_state);
+   struct radv_shader_layout layout = {0};
+   struct radv_shader_stage_key skey = {0};
+   radv_nir_shader_info_pass(&ci, b.shader, &layout, &skey, &gfx_state, false, &fake_fs.info);
+   radv_precompute_registers_hw_fs(&fake_dev, &fake_fs);
+
+   const struct radv_ps_inputs_regs *in = &fake_fs.regs.ps.inputs;
+   CHECK(in->num == 3);
+   CHECK(in->slot[v0_base] == VARYING_SLOT_VAR0);
+   CHECK(in->slot[pid_base] == VARYING_SLOT_PRIMITIVE_ID);
+   CHECK(in->slot[vp_base] == VARYING_SLOT_VIEWPORT);
+   CHECK(in->prim_id_index == pid_base);
+   CHECK(in->viewport_index == vp_base);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1589,6 +1684,7 @@ main(void)
    test_quad_math_invariants();
    test_lazy_sw_vrs_specialization();
    test_layer_viewport_no_phantom_param_exports();
+   test_ps_input_slot_order_prim_id_before_viewport();
 
    glsl_type_singleton_decref();
 

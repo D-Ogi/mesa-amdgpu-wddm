@@ -831,15 +831,16 @@ radv_precompute_ps_inputs(const struct radv_physical_device *pdev, struct radv_s
    u_foreach_bit (i, info->ps.input_mask)
       radv_ps_add_input(in, VARYING_SLOT_VAR0 + i, radv_ps_input_type_bits(pdev->info.gfx_level, info, in->num, flat_bits));
 
-   /* Potentially per-primitive PS inputs, decided at emit time. */
-   if (info->ps.viewport_index_input) {
-      in->viewport_index = in->num;
-      radv_ps_add_input(in, VARYING_SLOT_VIEWPORT, flat_bits);
-   }
-
+   /* Potentially per-primitive PS inputs, decided at emit time.
+    * Match ac_nir_assign_io_locations.c slot order: PRIMITIVE_ID (21) < VIEWPORT (23). */
    if (info->ps.prim_id_input) {
       in->prim_id_index = in->num;
       radv_ps_add_input(in, VARYING_SLOT_PRIMITIVE_ID, flat_bits);
+   }
+
+   if (info->ps.viewport_index_input) {
+      in->viewport_index = in->num;
+      radv_ps_add_input(in, VARYING_SLOT_VIEWPORT, flat_bits);
    }
 
    /* Per-primitive PS inputs: the HW needs these to be last. */
