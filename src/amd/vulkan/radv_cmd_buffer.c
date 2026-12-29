@@ -20454,6 +20454,9 @@ radv_begin_conditional_rendering(struct radv_cmd_buffer *cmd_buffer, uint64_t va
    unsigned pred_op = PREDICATION_OP_BOOL32;
    uint64_t emulated_va = 0;
 
+   radv_bc250_split_batch_close(cmd_buffer);
+   radv_bc250_idx_batch_close(cmd_buffer, false);
+
    radv_emit_cache_flush(cmd_buffer, false);
 
    if (!draw_visible && !cond_render->mec_inv_pred_va &&
@@ -20473,8 +20476,6 @@ radv_begin_conditional_rendering(struct radv_cmd_buffer *cmd_buffer, uint64_t va
 
          /* From the Vulkan spec 1.1.107:
           *
-   radv_bc250_split_batch_close(cmd_buffer);
-   radv_bc250_idx_batch_close(cmd_buffer, false);
           * "If the 32-bit value at offset in buffer memory is zero,
           *  then the rendering commands are discarded, otherwise they
           *  are executed as normal. If the value of the predicate in

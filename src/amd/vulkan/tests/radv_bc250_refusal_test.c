@@ -47,6 +47,7 @@
 #include "radv_device.h"
 #include "radv_entrypoints.h"
 #include "radv_physical_device.h"
+#include "sid.h"
 #include "tools/radv_rmv.h"
 #include "tools/radv_sqtt.h"
 
@@ -512,6 +513,168 @@ test_hotpath_wrappers(void)
    free(cmd);
 }
 
+static unsigned cond_merge_calls;
+static uint32_t cond_merge_main_cdw;
+
+static void
+cond_cs_grow(struct ac_cmdbuf *cs, size_t min_size)
+{
+   (void)cs;
+   (void)min_size;
+}
+
+static void
+cond_cs_add_buffer(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
+{
+   (void)cs;
+   (void)bo;
+}
+
+static void
+cond_cs_merge_buffers(struct ac_cmdbuf *dst, struct ac_cmdbuf *src)
+{
+   (void)src;
+   cond_merge_calls++;
+   cond_merge_main_cdw = dst->cdw;
+}
+
+static int
+cond_find_pkt3(const uint32_t *words, uint32_t ndw, uint32_t target_op)
+{
+   uint32_t i = 0;
+   while (i < ndw) {
+      const uint32_t hdr = words[i];
+      if (PKT_TYPE_G(hdr) != 3u)
+         return -1;
+      const uint32_t pkt_len = PKT_COUNT_G(hdr) + 2u;
+      if (i + pkt_len > ndw)
+         return -1;
+      if (PKT3_IT_OPCODE_G(hdr) == target_op)
+         return (int)i;
+      i += pkt_len;
+   }
+   return -1;
+}
+
+static void
+check_begin_cond_render_closes_batches(enum amd_gfx_level gfx_level, enum radeon_family family,
+                                       bool has_32bit_predication)
+{
+   struct radv_instance *local_inst = calloc(1, sizeof(*local_inst));
+   struct radv_physical_device *local_pdev = calloc(1, sizeof(*local_pdev));
+   struct radv_device *local_dev = calloc(1, sizeof(*local_dev));
+   struct radeon_winsys local_ws;
+   memset(&local_ws, 0, sizeof(local_ws));
+   local_ws.cs_grow = cond_cs_grow;
+   local_ws.cs_add_buffer = cond_cs_add_buffer;
+   local_ws.cs_merge_buffers = cond_cs_merge_buffers;
+
+   local_pdev->vk.instance = &local_inst->vk;
+   local_pdev->ws = &local_ws;
+   local_pdev->info.gfx_level = gfx_level;
+   local_pdev->info.family = family;
+   local_pdev->info.smem_cache_line_size = 64;
+   local_pdev->info.has_32bit_predication = has_32bit_predication;
+   local_pdev->info.ip[AMD_IP_GFX].ib_pad_dw_mask = 7;
+
+   local_dev->vk.physical = &local_pdev->vk;
+   local_dev->ws = &local_ws;
+
+   struct radv_cmd_buffer *cmd = fake_cmd_buffer_of(local_dev);
+   cmd->qf = RADV_QUEUE_GENERAL;
+
+   uint32_t main_words[256];
+   uint32_t side_words[256];
+   uint32_t body_words[256];
+   uint8_t upload_mem[256];
+   memset(main_words, 0, sizeof(main_words));
+   memset(side_words, 0, sizeof(side_words));
+   memset(body_words, 0, sizeof(body_words));
+   memset(upload_mem, 0, sizeof(upload_mem));
+
+   struct ac_cmdbuf main_buf = {.buf = main_words, .cdw = 0, .max_dw = ARRAY_SIZE(main_words)};
+   struct ac_cmdbuf side_buf = {.buf = side_words, .cdw = 0, .max_dw = ARRAY_SIZE(side_words)};
+   struct radv_cmd_stream main_cs = {.b = &main_buf, .hw_ip = AMD_IP_GFX};
+   struct radv_cmd_stream side_cs = {.b = &side_buf, .hw_ip = AMD_IP_GFX};
+   cmd->cs = &main_cs;
+
+   /* Seed main stream with a 2-dword NOP before cond render begins, and side stream with a marker NOP. */
+   main_words[0] = PKT3(PKT3_NOP, 0, 0);
+   main_words[1] = 0x11111111u;
+   main_buf.cdw = 2;
+
+   side_words[0] = PKT3(PKT3_NOP, 0, 0);
+   side_words[1] = 0x22222222u;
+   side_buf.cdw = 2;
+   const uint32_t side_initial_cdw = side_buf.cdw;
+
+   struct radeon_winsys_bo upload_bo;
+   memset(&upload_bo, 0, sizeof(upload_bo));
+   upload_bo.va = 0x50000000ull;
+   cmd->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].bo = &upload_bo;
+   cmd->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].cpu_map = upload_mem;
+   cmd->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].offset = 0;
+   cmd->linear_suballocators[RADV_SUBALLOCATOR_CPU_UPLOAD].size = sizeof(upload_mem);
+
+   /* Open both a split batch and an index batch prior to radv_begin_conditional_rendering. */
+   uint32_t split_list[4] = {1, 1, 1, 0};
+   uint32_t size_word = S_3F3_IB_SIZE(ARRAY_SIZE(body_words));
+   uint32_t setup_list[4] = {1, 0, 0, 0};
+
+   cmd->bc250_split_batch = split_list;
+   cmd->bc250_split_batch_va = 0x60000000ull;
+   cmd->bc250_split_batch_used = 1u;
+
+   cmd->bc250_idx_batch = &side_cs;
+   cmd->bc250_idx_batch_size = &size_word;
+   cmd->bc250_idx_batch_body = body_words;
+   cmd->bc250_idx_batch_buf = side_words;
+   cmd->bc250_idx_batch_capacity = ARRAY_SIZE(body_words);
+   cmd->bc250_idx_setup_list = setup_list;
+   cmd->bc250_idx_setup_list_va = 0x61000000ull;
+   cmd->bc250_idx_batch_stored = true;
+
+   cond_merge_calls = 0;
+   cond_merge_main_cdw = UINT32_MAX;
+
+   radv_begin_conditional_rendering(cmd, 0x70000000ull, true, false);
+
+   CHECK(cmd->vk.record_result == VK_SUCCESS);
+   CHECK(cmd->state.cond_render.enabled);
+
+   /* Both open batches MUST be closed before SET_PREDICATION is emitted. */
+   CHECK(cmd->bc250_split_batch == NULL && cmd->bc250_split_batch_va == 0 && cmd->bc250_split_batch_used == 0);
+   CHECK(cmd->bc250_idx_batch == NULL && cmd->bc250_idx_batch_size == NULL && cmd->bc250_idx_setup_list == NULL);
+   CHECK(cond_merge_calls == 1u);
+   CHECK(side_buf.cdw > side_initial_cdw);
+   CHECK(body_words[0] == side_words[0] && body_words[1] == side_words[1]);
+   const uint32_t expected_exec_dw = align(side_buf.cdw, local_pdev->info.ip[AMD_IP_GFX].ib_pad_dw_mask + 1u);
+   CHECK(G_3F3_IB_SIZE(size_word) == expected_exec_dw);
+
+   const int pred_pos = cond_find_pkt3(main_words, main_buf.cdw, PKT3_SET_PREDICATION);
+   CHECK(pred_pos >= 0);
+   if (pred_pos >= 0)
+      CHECK(cond_merge_main_cdw <= (uint32_t)pred_pos);
+   if (!has_32bit_predication) {
+      const int copy_pos = cond_find_pkt3(main_words, main_buf.cdw, PKT3_COPY_DATA);
+      CHECK(copy_pos >= 0 && copy_pos < pred_pos);
+      if (copy_pos >= 0)
+         CHECK(cond_merge_main_cdw <= (uint32_t)copy_pos);
+   }
+
+   free(cmd);
+   free(local_dev);
+   free(local_pdev);
+   free(local_inst);
+}
+
+static void
+test_begin_conditional_rendering_closes_batches(void)
+{
+   check_begin_cond_render_closes_batches(GFX10, CHIP_GFX1013, false);
+   check_begin_cond_render_closes_batches(GFX11, CHIP_PHOENIX, true);
+}
+
 int
 main(void)
 {
@@ -538,6 +701,7 @@ main(void)
    test_other_device();
    test_end_budget();
    test_hotpath_wrappers();
+   test_begin_conditional_rendering_closes_batches();
 
    if (failures) {
       fprintf(stderr, "radv_bc250_refusal_test: %u/%u checks failed\n", failures, checks);
