@@ -3186,6 +3186,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
       BC250_ENV_BOOL(RADV_BC250_VRS_NOOP, false);
    pdev->bc250_sw_vrs = radv_bc250_family(pdev->info.family) && !pdev->use_llvm &&
       !pdev->bc250_vrs_noop && BC250_ENV_BOOL(RADV_BC250_SW_VRS, true);
+   pdev->bc250_sw_vrs_tier2 = false;
    if (pdev->bc250_native_mesh) {
       assert(radv_bc250_family(pdev->info.family));
       assert(pdev->info.gfx_level == GFX10);

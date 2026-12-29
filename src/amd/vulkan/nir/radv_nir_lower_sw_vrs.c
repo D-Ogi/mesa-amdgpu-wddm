@@ -5,6 +5,7 @@
  */
 
 #include "radv_nir.h"
+#include "radv_nir_sw_vrs_tile.h"
 #include "nir_builder.h"
 #include "nir_control_flow.h"
 #include "util/hash_table.h"
@@ -796,10 +797,16 @@ emit_epilogue_discard_and_outputs(nir_builder *b, struct sw_vrs_state *s)
 }
 
 static void
-emit_common_prologue(nir_builder *b, struct sw_vrs_state *s)
+emit_common_prologue(nir_builder *b, struct sw_vrs_state *s, bool tier2)
 {
-   /* 1. Wave-uniform 2-bit shading rate from PS_STATE. */
-   s->rate = nir_load_bc250_sw_vrs_rate_amd(b);
+   /* Normalize both encodings to the Tier 1 layout used by the quad helpers. */
+   if (tier2) {
+      nir_def *ctrl = nir_load_bc250_sw_vrs_control_amd(b);
+      nir_def *vk = radv_bc250_vrs_effective_rate(b, ctrl, nir_imm_int(b, 0));
+      s->rate = nir_ior(b, nir_ushr_imm(b, vk, 2), nir_ishl_imm(b, nir_iand_imm(b, vk, 1), 1));
+   } else {
+      s->rate = nir_load_bc250_sw_vrs_rate_amd(b);
+   }
    s->rate_x = nir_ine_imm(b, nir_iand_imm(b, s->rate, 1), 0);
    s->rate_y = nir_ine_imm(b, nir_iand_imm(b, s->rate, 2), 0);
    s->is_coarse = nir_ine_imm(b, s->rate, 0);
@@ -847,13 +854,15 @@ emit_common_prologue(nir_builder *b, struct sw_vrs_state *s)
    s->need_v = nir_ine_imm(b, nir_iand_imm(b, diff, 2), 0);
 
    /* 3. Exact PSInvocations delta counter (offset 56 in shader_query_buf / GDS):
-    *    Wave-uniform branch -> zero overhead when no PS pipeline-stat query is active or rate == 1x1.
+    *    Keep the query branch uniform when the rate varies across a wave.
     *    Elect strictly an active skipped lane via find_lsb(ballot(skipped_lane)) so the chosen lane
     *    is guaranteed non-helper (in exact_mask) even when lane 0 is a helper, and zero-add waves
     *    skip the atomic entirely (find_lsb(0) == -1 != subgroup_invocation).
     */
    nir_def *qbuf_lo = nir_load_bc250_ps_query_buf_va_amd(b);
-   nir_def *track_skipped = nir_iand(b, nir_ine_imm(b, qbuf_lo, 0), s->is_coarse);
+   nir_def *track_skipped = nir_ine_imm(b, qbuf_lo, 0);
+   if (!tier2)
+      track_skipped = nir_iand(b, track_skipped, s->is_coarse);
    nir_push_if(b, track_skipped);
    {
       nir_def *skipped_lane = nir_iand(b, s->active, nir_inot(b, s->is_leader));
@@ -1178,7 +1187,7 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
 }
 
 bool
-radv_nir_lower_sw_vrs(nir_shader *nir)
+radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2)
 {
    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
 
@@ -1225,7 +1234,7 @@ radv_nir_lower_sw_vrs(nir_shader *nir)
    }
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
-   emit_common_prologue(&b, &s);
+   emit_common_prologue(&b, &s, tier2);
 
    if (s.has_discard) {
       s.discarded_var = nir_local_variable_create(impl, glsl_uint_type(), "sw_vrs_discarded");

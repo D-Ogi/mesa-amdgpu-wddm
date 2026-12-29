@@ -36,6 +36,7 @@
 #include "radv_radeon_winsys.h"
 #include "radv_sdma.h"
 #include "radv_shader.h"
+#include "radv_bc250_vrs_state.h"
 #include "radv_shader_object.h"
 #include "radv_tracepoints.h"
 #include "sid.h"
@@ -9151,6 +9152,12 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 
 
    dst_flags = vk_expand_dst_access_flags2(dst_stages, dst_flags);
 
+   /* Software rate attachments use texture fetches. Include the same L2 and
+    * metadata invalidations as for an application sample.
+    */
+   if (pdev->bc250_sw_vrs_tier2 && (dst_flags & VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR))
+      dst_flags |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+
    if (image) {
       if (!(image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR)) {
          flush_CB = false;
@@ -11410,7 +11417,8 @@ radv_bind_pre_rast_shader(struct radv_cmd_buffer *cmd_buffer, const struct radv_
       if (cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT] &&
           (cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT]->info.ps.selects_frag_coord_xy_dynamically ||
            cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT]->info.ps.selects_quad_pos_dynamically ||
-           cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT]->info.ps.selects_sample_mask_in_dynamically) &&
+           cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT]->info.ps.selects_sample_mask_in_dynamically ||
+           cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs) &&
           (!cmd_buffer->state.last_vgt_shader ||
            /* We just want to know whether the VRS output changes between enabled and disabled. */
            (cmd_buffer->state.last_vgt_shader->info.outinfo.writes_primitive_shading_rate ||
@@ -15510,12 +15518,62 @@ radv_emit_msrtss_input_attachments(struct radv_cmd_buffer *cmd_buffer)
    radv_emit_userdata_address(device, cmd_buffer->cs, ps, AC_UD_PS_MSRTSS_INPUTS, va);
 }
 
+static bool
+radv_bc250_sw_vrs_force_fine(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *ps)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
+   return !pdev->bc250_sw_vrs || !ps || ps->info.ps.force_disable_vrs || radv_hw_rast_samples(cmd_buffer) > 4 ||
+          cmd_buffer->state.no16_draw != RADV_NO16_DRAW_DEFAULT || radv_is_sample_shading_enabled(cmd_buffer, NULL);
+}
+
+static bool
+radv_bc250_has_primitive_rate(const struct radv_cmd_buffer *cmd_buffer)
+{
+   const struct radv_shader *last = cmd_buffer->state.last_vgt_shader;
+   return last && (last->info.outinfo.writes_primitive_shading_rate ||
+                   last->info.outinfo.writes_primitive_shading_rate_per_primitive);
+}
+
+static uint32_t
+radv_bc250_draw_rate(const struct vk_fragment_shading_rate_state *fsr)
+{
+   return (fsr->fragment_size.width >= 2 ? 4u : 0u) | (fsr->fragment_size.height >= 2 ? 1u : 0u);
+}
+
+static bool
+radv_bc250_emit_sw_vrs_state(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *ps)
+{
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
+   const struct radv_image_view *view = cmd_buffer->state.render.vrs_att.iview;
+   const VkExtent2D tile = cmd_buffer->state.render.vrs_texel_size;
+   if (view && (tile.width != 8 || tile.height != 8)) {
+      radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT, "Invalid software VRS tile size");
+      return false;
+   }
+
+   struct radv_bc250_sw_vrs_state_buf state = {0};
+   if (!radv_bc250_sw_vrs_force_fine(cmd_buffer, ps)) {
+      radv_bc250_vrs_set_state(&state, radv_bc250_draw_rate(fsr), fsr->combiner_ops[0], fsr->combiner_ops[1],
+                              radv_bc250_has_primitive_rate(cmd_buffer), view ? view->descriptor.plane0_descriptor : NULL,
+                              view && view->image->vk.array_layers > 1);
+   }
+
+   uint64_t va;
+   if (!radv_cmd_buffer_upload_data(cmd_buffer, sizeof(state), 16, &state, &va))
+      return false;
+   if ((va >> 32) != device->compiler_info.hw.address32_hi || (va & 15)) {
+      radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT, "Invalid software VRS state address");
+      return false;
+   }
+   radv_emit_userdata_address(device, cmd_buffer->cs, ps, AC_UD_PS_SW_VRS_STATE, va);
+   return true;
+}
+
 static uint32_t
 radv_bc250_compute_sw_vrs_rate(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *ps)
 {
-   const struct radv_physical_device *pdev = radv_device_physical(radv_cmd_buffer_device(cmd_buffer));
-   if (!pdev->bc250_sw_vrs || !ps || ps->info.ps.force_disable_vrs || radv_hw_rast_samples(cmd_buffer) > 4 ||
-       cmd_buffer->state.no16_draw != RADV_NO16_DRAW_DEFAULT || radv_is_sample_shading_enabled(cmd_buffer, NULL))
+   if (radv_bc250_sw_vrs_force_fine(cmd_buffer, ps))
       return 0;
 
    const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
@@ -15548,6 +15606,10 @@ radv_emit_ps_state(struct radv_cmd_buffer *cmd_buffer)
       radeon_end();
       return;
    }
+
+   if (ps->info.ps.uses_bc250_sw_vrs && device->compiler_info.bc250x.sw_vrs_tier2 &&
+       !radv_bc250_emit_sw_vrs_state(cmd_buffer, ps))
+      return;
 
    uint32_t spi_ps_input_ena = ps->config.spi_ps_input_ena;
    bool vrs_enabled = false;
@@ -17345,9 +17407,18 @@ radv_bc250_update_sw_vrs_fs(struct radv_cmd_buffer *cmd_buffer)
    if (!fast_fs)
       return;
 
-   const uint32_t rate = radv_bc250_compute_sw_vrs_rate(cmd_buffer, fast_fs);
+   bool coarse;
+   if (device->compiler_info.bc250x.sw_vrs_tier2) {
+      const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
+      coarse = radv_bc250_vrs_may_be_coarse(radv_bc250_draw_rate(fsr), fsr->combiner_ops[0], fsr->combiner_ops[1],
+                                             radv_bc250_has_primitive_rate(cmd_buffer),
+                                             cmd_buffer->state.render.vrs_att.iview != NULL,
+                                             radv_bc250_sw_vrs_force_fine(cmd_buffer, fast_fs));
+   } else {
+      coarse = radv_bc250_compute_sw_vrs_rate(cmd_buffer, fast_fs) != 0;
+   }
    struct radv_shader *target_fs = fast_fs;
-   if (rate != 0) {
+   if (coarse) {
       struct radv_shader *sw_vrs_fs = radv_graphics_pipeline_get_sw_vrs_fs(device, graphics_pipeline);
       if (sw_vrs_fs)
          target_fs = sw_vrs_fs;
@@ -17376,6 +17447,8 @@ radv_emit_graphics_states(struct radv_cmd_buffer *cmd_buffer, const struct radv_
       const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
       const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
       if (unlikely(fsr->fragment_size.width > 1 || fsr->fragment_size.height > 1 ||
+                   (device->compiler_info.bc250x.sw_vrs_tier2 &&
+                    (cmd_buffer->state.render.vrs_att.iview || radv_bc250_has_primitive_rate(cmd_buffer))) ||
                    (ps && ps->info.ps.uses_bc250_sw_vrs)))
          radv_bc250_update_sw_vrs_fs(cmd_buffer);
    }

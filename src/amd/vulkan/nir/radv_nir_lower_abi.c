@@ -9,6 +9,7 @@
 #include "nir_builder.h"
 #include "radv_constants.h"
 #include "radv_nir.h"
+#include "radv_nir_sw_vrs_tile_abi.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
 #include "radv_shader_graphics.h"
@@ -524,6 +525,17 @@ lower_abi_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       replacement =
          nir_ishr_imm(b, ac_nir_load_arg(b, &s->args->ac, s->args->ps_state), PS_STATE_FRONT_FACE_SELECT__SHIFT);
       break;
+   case nir_intrinsic_load_bc250_sw_vrs_control_amd:
+   case nir_intrinsic_load_bc250_sw_vrs_tile_amd: {
+      assert(s->args->ps_sw_vrs_state.used);
+      nir_def *ptr = nir_pack_64_2x32_split(b, ac_nir_load_arg(b, &s->args->ac, s->args->ps_sw_vrs_state),
+                                            nir_imm_int(b, s->address32_hi));
+      if (intrin->intrinsic == nir_intrinsic_load_bc250_sw_vrs_control_amd)
+         replacement = ac_nir_load_smem(b, 1, ptr, nir_imm_int(b, 0), 16, 0);
+      else
+         replacement = radv_bc250_vrs_tile_abi(b, ptr, intrin->src[0].ssa);
+      break;
+   }
    case nir_intrinsic_load_bc250_sw_vrs_rate_amd:
       replacement = GET_SGPR_FIELD_NIR(s->args->ps_state, PS_STATE_SW_VRS_RATE);
       break;

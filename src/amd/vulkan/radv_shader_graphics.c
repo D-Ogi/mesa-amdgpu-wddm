@@ -3395,7 +3395,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
 
       if (gfx_state->vrs_may_be_enabled && sw_vrs_eligible) {
          bool sw_vrs_progress = false;
-         NIR_PASS(sw_vrs_progress, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_sw_vrs);
+         NIR_PASS(sw_vrs_progress, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_sw_vrs, compiler_info->bc250x.sw_vrs_tier2);
          if (sw_vrs_progress) {
             NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_lower_vars_to_ssa);
             NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_dce);
@@ -3608,7 +3608,7 @@ radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_in
    }
 
    bool sw_vrs_progress = false;
-   NIR_PASS(sw_vrs_progress, nir, radv_nir_lower_sw_vrs);
+   NIR_PASS(sw_vrs_progress, nir, radv_nir_lower_sw_vrs, compiler_info->bc250x.sw_vrs_tier2);
    if (!sw_vrs_progress) {
       ralloc_free(nir);
       return NULL;

@@ -375,6 +375,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_ps_iter_mask_amd:
    case nir_intrinsic_load_use_sample_mask_in_amd:
    case nir_intrinsic_load_front_face_select_amd:
+   case nir_intrinsic_load_bc250_sw_vrs_control_amd:
    case nir_intrinsic_load_bc250_sw_vrs_rate_amd:
    case nir_intrinsic_load_bc250_ps_query_buf_va_amd:
    case nir_intrinsic_load_tcs_mem_attrib_stride:
@@ -1033,6 +1034,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_frag_coord_w:
    case nir_intrinsic_load_frag_coord_w_rcp:
    case nir_intrinsic_load_frag_coord_unscaled_ir3:
+   case nir_intrinsic_load_bc250_sw_vrs_tile_amd:
    case nir_intrinsic_load_pixel_coord:
    case nir_intrinsic_load_pixel_coord_intel:
    case nir_intrinsic_load_fully_covered:

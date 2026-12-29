@@ -2500,6 +2500,9 @@ intrinsic("atomic_add_bc250_mesh_hw_wg_count_amd", [1])
 # load_bc250_sw_vrs_rate_amd: 2-bit wave-uniform rate from PS_STATE (bit 0 = rate_x, bit 1 = rate_y).
 # load_bc250_ps_query_buf_va_amd: wave-uniform low 32-bit VA of shader_query_buf (or non-zero GDS query flag), 0 when inactive.
 # atomic_add_bc250_ps_vrs_skipped_amd: src[] = { skipped_fine_invocations }.
+# The control word is uniform. Tile reads are guarded and use framebuffer coordinates.
+intrinsic("load_bc250_sw_vrs_control_amd", dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+intrinsic("load_bc250_sw_vrs_tile_amd", src_comp=[0], dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE])
 intrinsic("load_bc250_sw_vrs_rate_amd", dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
 intrinsic("load_bc250_ps_query_buf_va_amd", dest_comp=1, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
 intrinsic("atomic_add_bc250_ps_vrs_skipped_amd", [1])

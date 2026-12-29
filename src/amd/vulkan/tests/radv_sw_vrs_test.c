@@ -372,7 +372,7 @@ test_nir_basic_pos_bary_and_abi(void)
                     .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
-   CHECK(radv_nir_lower_sw_vrs(b.shader));
+   CHECK(radv_nir_lower_sw_vrs(b.shader, false));
    CHECK(b.shader->info.fs.require_full_quads);
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs basic");
    nir_lower_vars_to_ssa(b.shader);
@@ -582,7 +582,7 @@ test_nir_derivs_and_implicit_tex(void)
                     .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
-   CHECK(radv_nir_lower_sw_vrs(b.shader));
+   CHECK(radv_nir_lower_sw_vrs(b.shader, false));
    CHECK(b.shader->info.fs.require_full_quads);
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs tex_deriv");
    nir_lower_vars_to_ssa(b.shader);
@@ -625,7 +625,7 @@ test_nir_discard_propagation(void)
                     .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
-   CHECK(radv_nir_lower_sw_vrs(b.shader));
+   CHECK(radv_nir_lower_sw_vrs(b.shader, false));
    CHECK(b.shader->info.fs.require_full_quads);
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs discard");
 
@@ -687,7 +687,7 @@ test_nir_uav_only_zero_io(void)
    nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), nir_imm_int(&b, 1),
                    .atomic_op = nir_atomic_op_iadd);
 
-   CHECK(radv_nir_lower_sw_vrs(b.shader));
+   CHECK(radv_nir_lower_sw_vrs(b.shader, false));
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs uav_only");
    nir_lower_vars_to_ssa(b.shader);
    nir_opt_dce(b.shader);
@@ -732,7 +732,7 @@ test_nir_fallback_impure_deriv(void)
                     .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
-   CHECK(radv_nir_lower_sw_vrs(b.shader));
+   CHECK(radv_nir_lower_sw_vrs(b.shader, false));
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs fallback");
    nir_lower_vars_to_ssa(b.shader);
    nir_opt_dce(b.shader);
@@ -782,7 +782,7 @@ test_nir_fallback_with_discard_and_global_load(void)
                        .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                        .io_semantics.location = FRAG_RESULT_DATA0);
 
-      CHECK(radv_nir_lower_sw_vrs(b.shader));
+      CHECK(radv_nir_lower_sw_vrs(b.shader, false));
       nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs fb_discard");
       bool has_fb_discard_var = false;
       nir_foreach_function_temp_variable (var, nir_shader_get_entrypoint(b.shader)) {
@@ -816,7 +816,7 @@ test_nir_fallback_with_discard_and_global_load(void)
                        .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                        .io_semantics.location = FRAG_RESULT_DATA0);
 
-      CHECK(radv_nir_lower_sw_vrs(b.shader));
+      CHECK(radv_nir_lower_sw_vrs(b.shader, false));
       nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs bda_nospec");
       CHECK(count_intrinsic(b.shader, nir_intrinsic_ddx) == 1);
       ralloc_free(b.shader);
@@ -832,7 +832,7 @@ test_nir_fallback_with_discard_and_global_load(void)
                        .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                        .io_semantics.location = FRAG_RESULT_DATA0);
 
-      CHECK(radv_nir_lower_sw_vrs(b.shader));
+      CHECK(radv_nir_lower_sw_vrs(b.shader, false));
       nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs bda_spec");
       CHECK(count_intrinsic(b.shader, nir_intrinsic_ddx) == 0);
       ralloc_free(b.shader);
@@ -1237,8 +1237,26 @@ test_lazy_sw_vrs_specialization(void)
       CHECK(!sw_vrs_bin->info.ps.force_disable_vrs);
       CHECK(sw_vrs_bin->info.user_sgprs_locs.shader_data[AC_UD_PS_STATE].sgpr_idx >= 0);
       CHECK(sw_vrs_bin->info.user_sgprs_locs.shader_data[AC_UD_PS_QUERY_BUF_VA].sgpr_idx >= 0);
+      CHECK(sw_vrs_bin->info.user_sgprs_locs.shader_data[AC_UD_PS_SW_VRS_STATE].sgpr_idx < 0);
       CHECK(binary_has_gfx10_exec_wqm(sw_vrs_bin));
       free(sw_vrs_bin);
+   }
+
+   /* The new state pointer belongs only to a Tier 2 variant. Compile the
+    * same retained shader with both variants. Do not change device caps.
+    */
+   struct radv_compiler_info tier2_ci = ci;
+   tier2_ci.bc250x.sw_vrs_tier2 = 1;
+   struct radv_shader_debug_info tier2_debug = {0};
+   struct radv_shader_binary *tier2_bin = radv_compile_bc250_sw_vrs_fs_binary(&tier2_ci, &lazy_in, &tier2_debug);
+   CHECK(tier2_bin != NULL);
+   if (tier2_bin) {
+      CHECK(tier2_bin->info.ps.uses_bc250_sw_vrs);
+      CHECK(!tier2_bin->info.ps.force_disable_vrs);
+      CHECK(tier2_bin->info.user_sgprs_locs.shader_data[AC_UD_PS_SW_VRS_STATE].sgpr_idx >= 0);
+      CHECK(tier2_bin->info.user_sgprs_locs.shader_data[AC_UD_PS_QUERY_BUF_VA].sgpr_idx >= 0);
+      CHECK(binary_has_gfx10_exec_wqm(tier2_bin));
+      free(tier2_bin);
    }
 
    free(binaries[MESA_SHADER_FRAGMENT]);
@@ -1413,7 +1431,7 @@ test_lazy_sw_vrs_specialization(void)
       nir_store_output(&bfb, nir_fadd(&bfb, dx, el), nir_imm_int(&bfb, 0),
                        .base = 0, .write_mask = 0x1, .src_type = nir_type_float32,
                        .io_semantics.location = FRAG_RESULT_DATA0);
-      CHECK(!radv_nir_lower_sw_vrs(bfb.shader));
+      CHECK(!radv_nir_lower_sw_vrs(bfb.shader, false));
       CHECK(count_intrinsic(bfb.shader, nir_intrinsic_load_bc250_sw_vrs_rate_amd) == 0);
       nir_validate_shader(bfb.shader, "after sw_vrs fallback elect bailout");
       ralloc_free(bfb.shader);

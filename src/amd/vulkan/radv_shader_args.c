@@ -952,6 +952,9 @@ declare_shader_args(const struct radv_compiler_info *compiler_info, struct radv_
       if (info->ps.reads_msrtss_inputs)
          RADV_ADD_UD_ARG(state, 1, AC_ARG_CONST_ADDR, ps_msrtss_inputs, AC_UD_PS_MSRTSS_INPUTS);
 
+      if (info->ps.uses_bc250_sw_vrs && compiler_info->bc250x.sw_vrs_tier2)
+         RADV_ADD_UD_ARG(state, 1, AC_ARG_CONST_ADDR, ps_sw_vrs_state, AC_UD_PS_SW_VRS_STATE);
+
       if (info->ps.uses_bc250_sw_vrs && use_shader_query_buf)
          RADV_ADD_UD_ARG(state, 1, AC_ARG_VALUE, ps_query_buf_va, AC_UD_PS_QUERY_BUF_VA);
 

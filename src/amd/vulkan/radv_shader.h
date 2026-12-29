@@ -866,7 +866,7 @@ struct radv_compiler_info {
       uint8_t bc250_mesh_safe_pieces : 1;
    } key;
 
-   /* BC-250 Mesh route switches added after the key and hw words filled up. Included in the cache hash
+   /* BC-250 switches added after the key and hw words filled up. Included in the cache hash
     * only when non-zero, so the hash with all of them off is unchanged (radv_device_init_cache_key). */
    struct {
       /* RADV_BC250_TASK_GRID_FOLD: a Task launch count without a compile-time bound folds the split
@@ -906,7 +906,9 @@ struct radv_compiler_info {
       /* RADV_BC250_MESH_CORNER_ALIAS: unchanged, valid primitive streams
        * reuse the original connectivity buffer as their corner source map. */
       uint32_t corner_alias : 1;
-      uint32_t padding : 17;
+      /* Software VRS with the fragment shading rate attachment and combiner state. */
+      uint32_t sw_vrs_tier2 : 1;
+      uint32_t padding : 16;
    } bc250x;
 
    /* Debug/tracing */

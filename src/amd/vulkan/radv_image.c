@@ -776,9 +776,12 @@ radv_get_surface_flags(struct radv_device *device, struct radv_image *image, uns
     * keeps the surface it has without the usage (vkd3d-proton adds the usage to every single-mip
     * R8_UINT texture when attachment rates are exposed).
     */
-   if ((image->vk.usage & VK_IMAGE_USAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR) && !pdev->bc250_vrs_noop)
+   const bool rate_image = image->vk.usage & VK_IMAGE_USAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+   /* The software path fetches the image as a texture even with attachment-only usage. */
+   const bool rate_texture = rate_image && pdev->bc250_sw_vrs_tier2;
+   if (rate_image && !pdev->bc250_vrs_noop && !rate_texture)
       flags |= RADEON_SURF_VRS_RATE | (pdev->info.gfx_level < GFX12 ? RADEON_SURF_DISABLE_DCC : 0);
-   if (!(image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR | VK_IMAGE_USAGE_2_STORAGE_BIT_KHR)))
+   if (!rate_texture && !(image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR | VK_IMAGE_USAGE_2_STORAGE_BIT_KHR)))
       flags |= RADEON_SURF_NO_TEXTURE;
    if (image->vk.usage & (VK_IMAGE_USAGE_2_VIDEO_DECODE_DPB_BIT_KHR | VK_IMAGE_USAGE_2_VIDEO_ENCODE_DPB_BIT_KHR) &&
        !(image->vk.usage & (VK_IMAGE_USAGE_2_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_2_VIDEO_ENCODE_DST_BIT_KHR)))

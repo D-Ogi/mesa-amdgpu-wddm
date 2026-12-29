@@ -1794,6 +1794,7 @@ radv_device_init_compiler_info(struct radv_device *device)
    radv_get_nir_options(&info);
 
    const bool bc250_mesh = pdev->bc250_native_mesh && radv_bc250_family(pdev->info.family);
+   info.bc250x.sw_vrs_tier2 = pdev->bc250_sw_vrs_tier2;
    info.bc250x.task_grid_fold = bc250_mesh && BC250_ENV_BOOL_P(RADV_BC250_TASK_GRID_FOLD, false);
    info.bc250x.safe_pieces_ext = bc250_mesh && BC250_ENV_BOOL_P(RADV_BC250_MESH_SAFE_PIECES_EXT, false);
    info.bc250x.pp_share = bc250_mesh && BC250_ENV_BOOL_P(RADV_BC250_MESH_PP_SHARE, false);

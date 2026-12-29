@@ -278,6 +278,8 @@ gather_intrinsic_info(const nir_shader *nir, const nir_intrinsic_instr *instr, s
    case nir_intrinsic_load_provoking_last:
       info->ps.load_provoking_last = true;
       break;
+   case nir_intrinsic_load_bc250_sw_vrs_control_amd:
+   case nir_intrinsic_load_bc250_sw_vrs_tile_amd:
    case nir_intrinsic_load_bc250_sw_vrs_rate_amd:
    case nir_intrinsic_load_bc250_ps_query_buf_va_amd:
    case nir_intrinsic_atomic_add_bc250_ps_vrs_skipped_amd:
@@ -1033,6 +1035,8 @@ bc250_sw_vrs_nir_requires_fine_lanes(const struct nir_shader *nir)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             switch (intr->intrinsic) {
+            case nir_intrinsic_load_bc250_sw_vrs_control_amd:
+            case nir_intrinsic_load_bc250_sw_vrs_tile_amd:
             case nir_intrinsic_load_bc250_sw_vrs_rate_amd:
             case nir_intrinsic_load_bc250_ps_query_buf_va_amd:
             case nir_intrinsic_atomic_add_bc250_ps_vrs_skipped_amd:

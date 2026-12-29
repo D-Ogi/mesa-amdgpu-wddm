@@ -45,6 +45,7 @@ enum radv_ud_index {
    AC_UD_PS_STATE,
    AC_UD_PS_MSRTSS_INPUTS,
    AC_UD_PS_QUERY_BUF_VA,
+   AC_UD_PS_SW_VRS_STATE,
    AC_UD_PS_MAX_UD,
    AC_UD_CS_GRID_SIZE = AC_UD_SHADER_START,
    AC_UD_CS_SBT_DESCRIPTORS,
@@ -139,6 +140,7 @@ struct radv_shader_args {
    struct ac_arg ps_state;
    struct ac_arg ps_msrtss_inputs;
    struct ac_arg ps_query_buf_va;
+   struct ac_arg ps_sw_vrs_state;
 
    struct ac_arg prolog_inputs;
    struct ac_arg vs_inputs[MAX_VERTEX_ATTRIBS];

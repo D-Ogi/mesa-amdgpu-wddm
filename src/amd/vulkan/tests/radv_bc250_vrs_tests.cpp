@@ -122,4 +122,42 @@ TEST_F(radv_bc250_vrs_test, reserved_rates_and_forced_fine)
    EXPECT_EQ(vm.outputs[0], 10u);
    EXPECT_EQ(vm.outputs[4], 0u);
 }
+
+TEST_F(radv_bc250_vrs_test, activation_bound)
+{
+   unsigned cases = 0, coarse = 0, initially_fine = 0, unnecessary = 0;
+   for (rate d : rates) {
+      for (unsigned i = 0; i < 5; i++) {
+         for (unsigned j = 0; j < 5; j++) {
+            for (unsigned sources = 0; sources < 4; sources++) {
+               const bool prim = sources & 1;
+               const bool image = sources & 2;
+               bool required = false;
+               for (rate p : rates) {
+                  for (rate a : rates) {
+                     unsigned w = linear(i, d.w, prim ? p.w : 1);
+                     unsigned h = linear(i, d.h, prim ? p.h : 1);
+                     required |= linear(j, w, image ? a.w : 1) > 1 || linear(j, h, image ? a.h : 1) > 1;
+                  }
+               }
+
+               SCOPED_TRACE(cases);
+               EXPECT_EQ(radv_bc250_vrs_may_be_coarse(d.encoded, i, j, prim, image, false), required);
+               EXPECT_FALSE(radv_bc250_vrs_may_be_coarse(d.encoded, i, j, prim, image, true));
+               cases++;
+               coarse += required;
+               /* Negative controls. Draw size alone misses coarse primitives or
+                * tiles. Source presence alone misses the effect of the operations.
+                */
+               initially_fine += required && !d.encoded;
+               unnecessary += !required && (prim || image);
+            }
+         }
+      }
+   }
+   EXPECT_EQ(cases, 400u);
+   EXPECT_EQ(coarse, 255u);
+   EXPECT_EQ(initially_fine, 45u);
+   EXPECT_EQ(unnecessary, 72u);
+}
 } // namespace

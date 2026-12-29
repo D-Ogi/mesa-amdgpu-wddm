@@ -136,6 +136,8 @@ struct radv_physical_device {
     * and !bc250_vrs_noop): exposes pipelineFragmentShadingRate only ({1x1, 1x2, 2x1, 2x2} up to
     * 4x MSAA) via radv_nir_lower_sw_vrs inside hardware 2x2 quads. */
    bool bc250_sw_vrs;
+   /* Requires bc250_sw_vrs. Keep disabled until both rate sources are supported. */
+   bool bc250_sw_vrs_tier2;
    /* RADV_BC250_EXPOSE_FAST_BINDING (opt-in): VK_EXT_descriptor_buffer stays exposed
     * with hybrid Task, and the BC250 Mesh/Task pipeline paths accept descriptor
     * buffer pipelines (radv_bc250_prepare_task). */
