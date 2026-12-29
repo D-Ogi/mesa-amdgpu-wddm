@@ -730,6 +730,8 @@ radv_bc250_query_vrs_provenance(VkPhysicalDevice physical_device)
       return BC250_VRS_MODE_NATIVE_HW;
    if (pdev->bc250_vrs_noop)
       return BC250_VRS_MODE_NOOP_STUB;
+   if (pdev->bc250_sw_vrs && pdev->bc250_sw_vrs_tier2)
+      return BC250_VRS_MODE_SOFTWARE_TIER2;
    if (pdev->bc250_sw_vrs)
       return BC250_VRS_MODE_SOFTWARE_TIER1;
    return BC250_VRS_MODE_NONE;

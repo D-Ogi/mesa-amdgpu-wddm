@@ -61,6 +61,15 @@ radv_hash_graphics_spirv_to_nir(blake3_hash hash, const struct radv_compiler_inf
       static const char tag[] = "radv-ms-wave32";
       _mesa_blake3_update(&ctx, tag, sizeof(tag));
    }
+   /* BC-250 SW-VRS Tier 2 preserves raw 4-bit PrimitiveShadingRateKHR during
+    * SPIR-V to NIR translation (skipping HW rate lowering in radv_shader.c).
+    * Separate Tier 2 pre-raster NIR entries without changing Tier 1 or FS keys. */
+   if (compiler_info->bc250x.sw_vrs_tier2 &&
+       (stage->stage == MESA_SHADER_VERTEX || stage->stage == MESA_SHADER_GEOMETRY ||
+        stage->stage == MESA_SHADER_MESH)) {
+      static const char tag[] = "bc250-sw-vrs-t2";
+      _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   }
    _mesa_blake3_final(&ctx, hash);
 }
 

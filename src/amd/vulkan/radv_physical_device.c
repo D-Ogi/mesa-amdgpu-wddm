@@ -1085,7 +1085,8 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .EXT_shader_image_atomic_int64 = true,
       .EXT_shader_long_vector = true,
       .EXT_shader_module_identifier = true,
-      .EXT_shader_object = !radv_bc250_task_strict_ext(pdev) && !pdev->use_llvm && !(RADV_DEBUG(instance, NO_ESO)),
+      .EXT_shader_object = !radv_bc250_task_strict_ext(pdev) && !pdev->use_llvm && !pdev->bc250_sw_vrs_tier2 &&
+                           !(RADV_DEBUG(instance, NO_ESO)),
       .EXT_shader_replicated_composites = true,
       .EXT_shader_split_barrier = radv_split_barrier_enabled(pdev),
       .EXT_shader_stencil_export = true,
@@ -1411,8 +1412,9 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
 
       /* VK_KHR_fragment_shading_rate */
       .pipelineFragmentShadingRate = true,
-      .primitiveFragmentShadingRate = !pdev->bc250_sw_vrs,
-      .attachmentFragmentShadingRate = !pdev->bc250_sw_vrs && (radv_vrs_attachment_enabled(pdev) || pdev->bc250_vrs_noop),
+      .primitiveFragmentShadingRate = !pdev->bc250_sw_vrs || pdev->bc250_sw_vrs_tier2,
+      .attachmentFragmentShadingRate =
+         pdev->bc250_sw_vrs_tier2 || (!pdev->bc250_sw_vrs && (radv_vrs_attachment_enabled(pdev) || pdev->bc250_vrs_noop)),
 
       /* VK_KHR_workgroup_memory_explicit_layout */
       .workgroupMemoryExplicitLayout = true,
@@ -1680,7 +1682,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       .shaderSubgroupRotateClustered = true,
 
       /* VK_EXT_shader_object */
-      .shaderObject = !radv_bc250_task_strict_ext(pdev),
+      .shaderObject = !radv_bc250_task_strict_ext(pdev) && !pdev->bc250_sw_vrs_tier2,
 
       /* VK_KHR_shader_expect_assume */
       .shaderExpectAssume = true,
@@ -2018,7 +2020,8 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
    const bool has_tf = radv_transform_feedback_enabled(pdev);
 
    VkExtent2D vrs_texel_extent =
-      radv_vrs_attachment_enabled(pdev) || pdev->bc250_vrs_noop ? (VkExtent2D){8, 8} : (VkExtent2D){0, 0};
+      radv_vrs_attachment_enabled(pdev) || pdev->bc250_vrs_noop || pdev->bc250_sw_vrs_tier2 ? (VkExtent2D){8, 8}
+                                                                                            : (VkExtent2D){0, 0};
    const int32_t max_viewport_size = pdev->info.gfx_level >= GFX12 ? 32768 : 16384;
 
    uint64_t os_page_size = 4096;
@@ -2416,20 +2419,21 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
       .minFragmentShadingRateAttachmentTexelSize = vrs_texel_extent,
       .maxFragmentShadingRateAttachmentTexelSize = vrs_texel_extent,
       .maxFragmentShadingRateAttachmentTexelSizeAspectRatio = 1,
-      .primitiveFragmentShadingRateWithMultipleViewports = !pdev->bc250_sw_vrs,
+      .primitiveFragmentShadingRateWithMultipleViewports = !pdev->bc250_sw_vrs || pdev->bc250_sw_vrs_tier2,
       .layeredShadingRateAttachments = false,
-      .fragmentShadingRateNonTrivialCombinerOps = !pdev->bc250_sw_vrs,
+      .fragmentShadingRateNonTrivialCombinerOps = !pdev->bc250_sw_vrs || pdev->bc250_sw_vrs_tier2,
       .maxFragmentSize = (VkExtent2D){2, 2},
       .maxFragmentSizeAspectRatio = 2,
       .maxFragmentShadingRateCoverageSamples = 16,
       .maxFragmentShadingRateRasterizationSamples = VK_SAMPLE_COUNT_4_BIT,
       .fragmentShadingRateWithShaderDepthStencilWrites = !pdev->bc250_sw_vrs && !pdev->info.has_vrs_ds_export_bug,
       .fragmentShadingRateWithSampleMask = true,
-      .fragmentShadingRateWithShaderSampleMask = !pdev->bc250_sw_vrs && !pdev->info.compiler_info.has_vrs_ds_export_bug,
+      .fragmentShadingRateWithShaderSampleMask =
+         (!pdev->bc250_sw_vrs && !pdev->info.compiler_info.has_vrs_ds_export_bug) || pdev->bc250_sw_vrs_tier2,
       .fragmentShadingRateWithConservativeRasterization = true,
       .fragmentShadingRateWithFragmentShaderInterlock = !pdev->bc250_sw_vrs && pdev->info.gfx_level >= GFX11 && radv_has_pops(pdev),
       .fragmentShadingRateWithCustomSampleLocations = true,
-      .fragmentShadingRateStrictMultiplyCombiner = !pdev->bc250_sw_vrs,
+      .fragmentShadingRateStrictMultiplyCombiner = !pdev->bc250_sw_vrs || pdev->bc250_sw_vrs_tier2,
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexModePerPipeline = true,
@@ -2775,6 +2779,8 @@ radv_physical_device_get_properties(struct radv_physical_device *pdev)
       p->shaderBinaryUUID[VK_UUID_SIZE - 1] ^= 0x01;
    if (pdev->bc250_sw_vrs)
       p->shaderBinaryUUID[VK_UUID_SIZE - 1] ^= 0x02;
+   if (pdev->bc250_sw_vrs_tier2)
+      p->shaderBinaryUUID[VK_UUID_SIZE - 1] ^= 0x04;
    p->shaderBinaryVersion = 1;
 }
 
@@ -3186,7 +3192,8 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
       BC250_ENV_BOOL(RADV_BC250_VRS_NOOP, false);
    pdev->bc250_sw_vrs = radv_bc250_family(pdev->info.family) && !pdev->use_llvm &&
       !pdev->bc250_vrs_noop && BC250_ENV_BOOL(RADV_BC250_SW_VRS, true);
-   pdev->bc250_sw_vrs_tier2 = false;
+   pdev->bc250_sw_vrs_tier2 = pdev->bc250_sw_vrs &&
+      BC250_ENV_BOOL(RADV_BC250_SW_VRS_TIER2, false);
    if (pdev->bc250_native_mesh) {
       assert(radv_bc250_family(pdev->info.family));
       assert(pdev->info.gfx_level == GFX10);

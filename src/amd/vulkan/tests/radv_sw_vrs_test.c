@@ -34,6 +34,7 @@
 #include "radv_constants.h"
 #include "radv_device.h"
 #include "radv_physical_device.h"
+#include "radv_pipeline_cache.h"
 #include "radv_pipeline_graphics.h"
 #include "radv_query.h"
 #include "radv_shader.h"
@@ -128,16 +129,32 @@ test_vrs_provenance_query(void)
    pdev.info.gfx_level = GFX10;
    pdev.info.family = CHIP_GFX1013;
    pdev.bc250_sw_vrs = true;
+   pdev.bc250_sw_vrs_tier2 = false;
    pdev.bc250_vrs_noop = false;
    CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_SOFTWARE_TIER1);
 
-   /* GFX10 BC-250 with vrs_noop stub (mutually exclusive with sw_vrs) */
+   /* GFX10 BC-250 with SW VRS Tier 2 */
+   pdev.bc250_sw_vrs = true;
+   pdev.bc250_sw_vrs_tier2 = true;
+   pdev.bc250_vrs_noop = false;
+   CHECK(BC250_VRS_MODE_SOFTWARE_TIER2 == 4);
+   CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_SOFTWARE_TIER2);
+
+   /* GFX10 BC-250 with vrs_noop stub (mutually exclusive with sw_vrs, takes precedence over tier2) */
    pdev.bc250_sw_vrs = false;
+   pdev.bc250_sw_vrs_tier2 = true;
    pdev.bc250_vrs_noop = true;
    CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_NOOP_STUB);
 
-   /* GFX10 BC-250 with both disabled */
+   /* GFX10 BC-250 with sw_vrs off and tier2 erroneously set: still NONE */
    pdev.bc250_sw_vrs = false;
+   pdev.bc250_sw_vrs_tier2 = true;
+   pdev.bc250_vrs_noop = false;
+   CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_NONE);
+
+   /* GFX10 BC-250 with all disabled */
+   pdev.bc250_sw_vrs = false;
+   pdev.bc250_sw_vrs_tier2 = false;
    pdev.bc250_vrs_noop = false;
    CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_NONE);
 
@@ -145,11 +162,12 @@ test_vrs_provenance_query(void)
    pdev.info.family = CHIP_NAVI10;
    CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_NONE);
 
-   /* Native HW VRS generations: GFX10.3, GFX11, GFX11.5, GFX12 */
+   /* Native HW VRS generations: GFX10.3, GFX11, GFX11.5, GFX12 (unaffected even if tier2 set) */
    const enum amd_gfx_level native_gens[] = {GFX10_3, GFX11, GFX11_5, GFX12};
    for (unsigned i = 0; i < ARRAY_SIZE(native_gens); i++) {
       memset(&pdev, 0, sizeof(pdev));
       pdev.info.gfx_level = native_gens[i];
+      pdev.bc250_sw_vrs_tier2 = true;
       CHECK(query(radv_physical_device_to_handle(&pdev)) == BC250_VRS_MODE_NATIVE_HW);
    }
 }
@@ -4131,6 +4149,171 @@ test_tier2_bary_at_offset_centroid_and_sample(void)
 }
 
 static void
+test_tier2_physical_device_caps_and_cache_keys(void)
+{
+   struct synthetic_vrs_pdev {
+      struct radv_instance instance;
+      struct radeon_winsys ws;
+      struct radv_physical_device pdev;
+   };
+
+   /* 1. BC-250 Tier 1 (default OFF) vs Tier 2 (ON, with use_hiz=true and use_hiz=false),
+    *    plus shaderBinaryUUID ^0x04 separation and cache_uuid invariance. */
+   struct synthetic_vrs_pdev *t1 = calloc(1, sizeof(*t1));
+   struct synthetic_vrs_pdev *t2_hiz = calloc(1, sizeof(*t2_hiz));
+   struct synthetic_vrs_pdev *t2_nohiz = calloc(1, sizeof(*t2_nohiz));
+   struct synthetic_vrs_pdev *phx = calloc(1, sizeof(*phx));
+   CHECK(t1 && t2_hiz && t2_nohiz && phx);
+   if (!t1 || !t2_hiz || !t2_nohiz || !phx) {
+      free(t1);
+      free(t2_hiz);
+      free(t2_nohiz);
+      free(phx);
+      return;
+   }
+
+   struct synthetic_vrs_pdev *all[] = {t1, t2_hiz, t2_nohiz, phx};
+   for (unsigned i = 0; i < ARRAY_SIZE(all); i++) {
+      struct synthetic_vrs_pdev *sp = all[i];
+      sp->instance.vk.app_info.api_version = VK_API_VERSION_1_4;
+      sp->pdev.vk.instance = &sp->instance.vk;
+      sp->pdev.ws = &sp->ws;
+      sp->pdev.info.has_graphics = true;
+      sp->pdev.info.ip[AMD_IP_GFX].num_queues = 1;
+      sp->pdev.info.ip[AMD_IP_COMPUTE].num_queues = 1;
+      sp->pdev.drirc.debug.force_vk_devicename = (char *)"";
+   }
+
+   /* BC-250 Tier 1 (default OFF) */
+   t1->pdev.info.gfx_level = GFX10;
+   t1->pdev.info.family = CHIP_GFX1013;
+   t1->pdev.use_hiz = true;
+   t1->pdev.bc250_sw_vrs = true;
+   t1->pdev.bc250_sw_vrs_tier2 = false;
+   memset(t1->pdev.cache_uuid, 0xA5, VK_UUID_SIZE);
+   ac_fill_compiler_info(&t1->pdev.info, NULL, false);
+   radv_physical_device_get_supported_extensions(&t1->pdev, &t1->pdev.vk.supported_extensions);
+   radv_physical_device_get_features(&t1->pdev, &t1->pdev.vk.supported_features);
+   radv_physical_device_get_properties(&t1->pdev);
+
+   CHECK(t1->pdev.vk.supported_extensions.EXT_shader_object);
+   CHECK(t1->pdev.vk.supported_features.shaderObject);
+   CHECK(t1->pdev.vk.supported_features.pipelineFragmentShadingRate);
+   CHECK(!t1->pdev.vk.supported_features.primitiveFragmentShadingRate);
+   CHECK(!t1->pdev.vk.supported_features.attachmentFragmentShadingRate);
+   CHECK(!t1->pdev.vk.supported_features.primitiveFragmentShadingRateMeshShader);
+   CHECK(!t1->pdev.vk.properties.primitiveFragmentShadingRateWithMultipleViewports);
+   CHECK(!t1->pdev.vk.properties.fragmentShadingRateNonTrivialCombinerOps);
+   CHECK(!t1->pdev.vk.properties.fragmentShadingRateWithShaderSampleMask);
+   CHECK(!t1->pdev.vk.properties.fragmentShadingRateStrictMultiplyCombiner);
+   CHECK(!t1->pdev.vk.properties.fragmentShadingRateWithShaderDepthStencilWrites);
+   CHECK(!t1->pdev.vk.properties.fragmentShadingRateWithFragmentShaderInterlock);
+   CHECK(!t1->pdev.vk.properties.layeredShadingRateAttachments);
+
+   /* BC-250 Tier 2 ON (both use_hiz=true and use_hiz=false) */
+   struct synthetic_vrs_pdev *t2_list[] = {t2_hiz, t2_nohiz};
+   for (unsigned i = 0; i < ARRAY_SIZE(t2_list); i++) {
+      struct synthetic_vrs_pdev *sp = t2_list[i];
+      sp->pdev.info.gfx_level = GFX10;
+      sp->pdev.info.family = CHIP_GFX1013;
+      sp->pdev.use_hiz = (i == 0);
+      sp->pdev.bc250_sw_vrs = true;
+      sp->pdev.bc250_sw_vrs_tier2 = true;
+      memcpy(sp->pdev.cache_uuid, t1->pdev.cache_uuid, VK_UUID_SIZE);
+      ac_fill_compiler_info(&sp->pdev.info, NULL, false);
+      radv_physical_device_get_supported_extensions(&sp->pdev, &sp->pdev.vk.supported_extensions);
+      radv_physical_device_get_features(&sp->pdev, &sp->pdev.vk.supported_features);
+      radv_physical_device_get_properties(&sp->pdev);
+
+      CHECK(!sp->pdev.vk.supported_extensions.EXT_shader_object);
+      CHECK(!sp->pdev.vk.supported_features.shaderObject);
+      CHECK(sp->pdev.vk.supported_features.pipelineFragmentShadingRate);
+      CHECK(sp->pdev.vk.supported_features.primitiveFragmentShadingRate);
+      CHECK(sp->pdev.vk.supported_features.attachmentFragmentShadingRate);
+      CHECK(!sp->pdev.vk.supported_features.primitiveFragmentShadingRateMeshShader);
+      CHECK(sp->pdev.vk.properties.minFragmentShadingRateAttachmentTexelSize.width == 8);
+      CHECK(sp->pdev.vk.properties.minFragmentShadingRateAttachmentTexelSize.height == 8);
+      CHECK(sp->pdev.vk.properties.maxFragmentShadingRateAttachmentTexelSize.width == 8);
+      CHECK(sp->pdev.vk.properties.maxFragmentShadingRateAttachmentTexelSize.height == 8);
+      CHECK(sp->pdev.vk.properties.primitiveFragmentShadingRateWithMultipleViewports);
+      CHECK(sp->pdev.vk.properties.fragmentShadingRateNonTrivialCombinerOps);
+      CHECK(sp->pdev.vk.properties.fragmentShadingRateWithShaderSampleMask);
+      CHECK(sp->pdev.vk.properties.fragmentShadingRateStrictMultiplyCombiner);
+      CHECK(!sp->pdev.vk.properties.fragmentShadingRateWithShaderDepthStencilWrites);
+      CHECK(!sp->pdev.vk.properties.fragmentShadingRateWithFragmentShaderInterlock);
+      CHECK(!sp->pdev.vk.properties.layeredShadingRateAttachments);
+   }
+
+   /* shaderBinaryUUID XORs 0x04 on Tier 2 while non-zero pipelineCacheUUID stays invariant. */
+   CHECK(t1->pdev.vk.properties.pipelineCacheUUID[0] == 0xA5);
+   CHECK(memcmp(t1->pdev.vk.properties.pipelineCacheUUID, t2_hiz->pdev.vk.properties.pipelineCacheUUID,
+                VK_UUID_SIZE) == 0);
+   CHECK(memcmp(t1->pdev.vk.properties.shaderBinaryUUID, t2_hiz->pdev.vk.properties.shaderBinaryUUID,
+                VK_UUID_SIZE - 1) == 0);
+   CHECK((t1->pdev.vk.properties.shaderBinaryUUID[VK_UUID_SIZE - 1] ^ 0x04) ==
+         t2_hiz->pdev.vk.properties.shaderBinaryUUID[VK_UUID_SIZE - 1]);
+
+   /* Non-BC250 GFX11 (Phoenix): native HW VRS and shaderObject unaffected (bc250_sw_vrs=0, tier2=0). */
+   phx->pdev.info.gfx_level = GFX11;
+   phx->pdev.info.family = CHIP_PHOENIX;
+   phx->pdev.bc250_sw_vrs = false;
+   phx->pdev.bc250_sw_vrs_tier2 = false;
+   ac_fill_compiler_info(&phx->pdev.info, NULL, false);
+   radv_physical_device_get_supported_extensions(&phx->pdev, &phx->pdev.vk.supported_extensions);
+   radv_physical_device_get_features(&phx->pdev, &phx->pdev.vk.supported_features);
+   radv_physical_device_get_properties(&phx->pdev);
+   CHECK(phx->pdev.vk.supported_extensions.EXT_shader_object);
+   CHECK(phx->pdev.vk.supported_features.shaderObject);
+   CHECK(phx->pdev.vk.supported_features.pipelineFragmentShadingRate);
+   CHECK(phx->pdev.vk.supported_features.primitiveFragmentShadingRate);
+   CHECK(phx->pdev.vk.supported_features.attachmentFragmentShadingRate);
+   CHECK(phx->pdev.vk.properties.minFragmentShadingRateAttachmentTexelSize.width == 8);
+   CHECK(phx->pdev.vk.properties.minFragmentShadingRateAttachmentTexelSize.height == 8);
+   CHECK(phx->pdev.vk.properties.fragmentShadingRateNonTrivialCombinerOps);
+   CHECK(phx->pdev.vk.properties.fragmentShadingRateStrictMultiplyCombiner);
+
+   free(t1);
+   free(t2_hiz);
+   free(t2_nohiz);
+   free(phx);
+
+   /* 2. radv_hash_graphics_spirv_to_nir separation: Tier 2 diverges from Tier 1 on VS, GS,
+    *    and MESH (where HW PSR lowering is skipped), while FS and TES stay identical. */
+   struct radeon_info gpu0, gpu1;
+   struct radv_compiler_info ci0, ci1;
+   init_bc250_test_compiler_info(&gpu0, &ci0, false);
+   init_bc250_test_compiler_info(&gpu1, &ci1, true);
+
+   struct radv_spirv_to_nir_options opts;
+   memset(&opts, 0, sizeof(opts));
+
+   const mesa_shader_stage all_stages[] = {
+      MESA_SHADER_VERTEX,
+      MESA_SHADER_TESS_EVAL,
+      MESA_SHADER_GEOMETRY,
+      MESA_SHADER_MESH,
+      MESA_SHADER_FRAGMENT,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(all_stages); i++) {
+      struct radv_shader_stage st;
+      memset(&st, 0, sizeof(st));
+      st.stage = all_stages[i];
+      st.shader_blake3[0] = (uint8_t)(0x40 + i);
+
+      blake3_hash h0, h1, h0_repeat;
+      radv_hash_graphics_spirv_to_nir(h0, &ci0, &st, &opts);
+      radv_hash_graphics_spirv_to_nir(h0_repeat, &ci0, &st, &opts);
+      radv_hash_graphics_spirv_to_nir(h1, &ci1, &st, &opts);
+
+      CHECK(memcmp(h0, h0_repeat, sizeof(blake3_hash)) == 0);
+      const bool expect_diff =
+         (all_stages[i] == MESA_SHADER_VERTEX || all_stages[i] == MESA_SHADER_GEOMETRY ||
+          all_stages[i] == MESA_SHADER_MESH);
+      CHECK((memcmp(h0, h1, sizeof(blake3_hash)) != 0) == expect_diff);
+   }
+}
+
+static void
 test_non_vrs_bit_identical_binary(void)
 {
    /* 1. GFX10.1 (CHIP_GFX1013): Tier 1 (sw_vrs_tier2 = 0) vs Tier 2 (sw_vrs_tier2 = 1) must
@@ -4304,6 +4487,7 @@ main(void)
    test_tier2_sv_coverage_gather_scatter_and_cov_out_6();
    test_tier2_trimmed_subgroup_aco_compile();
    test_tier2_bary_at_offset_centroid_and_sample();
+   test_tier2_physical_device_caps_and_cache_keys();
    test_non_vrs_bit_identical_binary();
 
    glsl_type_singleton_decref();

@@ -19,6 +19,7 @@ enum bc250_vrs_mode {
    BC250_VRS_MODE_NATIVE_HW = 1,
    BC250_VRS_MODE_SOFTWARE_TIER1 = 2,
    BC250_VRS_MODE_NOOP_STUB = 3,
+   BC250_VRS_MODE_SOFTWARE_TIER2 = 4,
 };
 
 typedef enum bc250_vrs_mode(VKAPI_PTR *PFN_bc250_query_vrs_provenance)(VkPhysicalDevice physical_device);

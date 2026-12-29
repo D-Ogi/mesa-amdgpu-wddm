@@ -12928,6 +12928,12 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
 
       radv_merge_queue_state(&secondary->queue_state, &primary->queue_state);
 
+      if (pdev->bc250_sw_vrs_tier2 && primary->state.render.active &&
+          primary->state.render.vrs_att.iview != NULL && !secondary->state.render.has_image_views) {
+         fprintf(stderr, "radv: BC-250 SW-VRS Tier 2 dynamic rendering secondary command buffer "
+                         "does not inherit active shading rate attachment image\n");
+      }
+
       if (primary->state.render.active && !secondary->state.render.has_image_views &&
           (pdev->gfx12_hiz_wa == RADV_GFX12_HIZ_WA_FULL || pdev->gfx12_hiz_wa == RADV_GFX12_HIZ_WA_FULL_REZ)) {
          const struct radv_rendering_state *render = &primary->state.render;
@@ -15558,6 +15564,9 @@ radv_bc250_emit_sw_vrs_state(struct radv_cmd_buffer *cmd_buffer, const struct ra
                               radv_bc250_has_primitive_rate(cmd_buffer), view ? view->descriptor.plane0_descriptor : NULL,
                               view && view->image->vk.array_layers > 1);
    }
+
+   if ((state.control & RADV_BC250_VRS_IMAGE) && view && view->image->bindings[0].bo)
+      radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, view->image->bindings[0].bo);
 
    uint64_t va;
    if (!radv_cmd_buffer_upload_data(cmd_buffer, sizeof(state), 16, &state, &va))
