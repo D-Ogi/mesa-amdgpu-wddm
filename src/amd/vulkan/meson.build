@@ -1209,6 +1209,7 @@ if with_tests
         'tests/radv_bc250_idx_tests.cpp',
         'tests/radv_bc250_mesh_contract_tests.cpp',
         'tests/radv_bc250_primitive_tests.cpp',
+        'tests/radv_bc250_vrs_tests.cpp',
       ),
       cpp_args : [bc250_test_cpp_args],
       include_directories : [inc_include, inc_src, inc_amd, inc_amd_common,
