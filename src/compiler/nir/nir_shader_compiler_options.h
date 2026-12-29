@@ -794,6 +794,9 @@ typedef struct nir_shader_compiler_options {
     */
    bool avoid_ternary_with_fabs;
 
+   /** Prefer branches around expensive ALU and move invariant ALU out of loops. */
+   bool prefer_branch_for_expensive_alu;
+
    /** Whether 8-bit ALU is supported. */
    bool support_8bit_alu;
 

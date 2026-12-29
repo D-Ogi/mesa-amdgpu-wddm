@@ -161,3 +161,102 @@ TEST_F(nir_opt_peephole_select_test, opt_load_ubo_speculate)
    nir_index_blocks(main->impl);
    EXPECT_EQ(main->impl->num_blocks, 1);
 }
+
+static nir_if *
+build_fsqrt_select_if(nir_builder *b, nir_selection_control control)
+{
+   nir_def *x = nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0));
+   nir_def *cond = nir_flt_imm(b, x, 0.0f);
+   nir_def *then_val = NULL;
+   nir_def *else_val = NULL;
+
+   nir_if *nif = nir_push_if(b, cond);
+   nif->control = control;
+   {
+      then_val = nir_imm_float(b, 0.0f);
+   }
+   nir_push_else(b, nif);
+   {
+      else_val = nir_fsqrt(b, x);
+   }
+   nir_pop_if(b, nif);
+
+   nir_def *res = nir_if_phi(b, then_val, else_val);
+   nir_store_global(b, res, nir_imm_int64(b, 0x1000));
+   nir_validate_shader(b->shader, NULL);
+   return nif;
+}
+
+TEST_F(nir_opt_peephole_select_test, opt_fsqrt_default_policy)
+{
+   build_fsqrt_select_if(&bld, nir_selection_control_none);
+   nir_opt_peephole_select_options options = {
+      .limit = 8,
+      .indirect_load_ok = true,
+      .expensive_alu_ok = false,
+   };
+   ASSERT_TRUE(nir_opt_peephole_select(bld.shader, &options));
+   nir_validate_shader(bld.shader, NULL);
+}
+
+TEST_F(nir_opt_peephole_select_test, opt_fsqrt_expensive_alu_disabled)
+{
+   nir_function *main = nir_shader_get_function_for_name(bld.shader, "main");
+   build_fsqrt_select_if(&bld, nir_selection_control_none);
+
+   nir_index_blocks(main->impl);
+   EXPECT_EQ(main->impl->num_blocks, 4);
+
+   nir_opt_peephole_select_options peephole_select_options = {
+      .limit = 8,
+      .indirect_load_ok = true,
+      .expensive_alu_ok = false,
+      .fsqrt_is_expensive = true,
+   };
+   ASSERT_FALSE(nir_opt_peephole_select(bld.shader, &peephole_select_options));
+   nir_validate_shader(bld.shader, NULL);
+
+   nir_index_blocks(main->impl);
+   EXPECT_EQ(main->impl->num_blocks, 4);
+}
+
+TEST_F(nir_opt_peephole_select_test, opt_fsqrt_expensive_alu_enabled)
+{
+   nir_function *main = nir_shader_get_function_for_name(bld.shader, "main");
+   build_fsqrt_select_if(&bld, nir_selection_control_none);
+
+   nir_index_blocks(main->impl);
+   EXPECT_EQ(main->impl->num_blocks, 4);
+
+   nir_opt_peephole_select_options peephole_select_options = {
+      .limit = 8,
+      .indirect_load_ok = true,
+      .expensive_alu_ok = true,
+   };
+   ASSERT_TRUE(nir_opt_peephole_select(bld.shader, &peephole_select_options));
+   nir_validate_shader(bld.shader, NULL);
+
+   nir_index_blocks(main->impl);
+   EXPECT_EQ(main->impl->num_blocks, 1);
+}
+
+TEST_F(nir_opt_peephole_select_test, opt_fsqrt_selection_control_flatten)
+{
+   nir_function *main = nir_shader_get_function_for_name(bld.shader, "main");
+   build_fsqrt_select_if(&bld, nir_selection_control_flatten);
+
+   nir_index_blocks(main->impl);
+   EXPECT_EQ(main->impl->num_blocks, 4);
+
+   nir_opt_peephole_select_options peephole_select_options = {
+      .limit = 8,
+      .indirect_load_ok = true,
+      .expensive_alu_ok = false,
+      .fsqrt_is_expensive = true,
+   };
+   ASSERT_TRUE(nir_opt_peephole_select(bld.shader, &peephole_select_options));
+   nir_validate_shader(bld.shader, NULL);
+
+   nir_index_blocks(main->impl);
+   EXPECT_EQ(main->impl->num_blocks, 1);
+}

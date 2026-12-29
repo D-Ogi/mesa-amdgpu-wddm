@@ -76,6 +76,8 @@ get_nir_options_for_stage(struct radv_compiler_info *compiler_info, mesa_shader_
       options->float_mul_add32 |= nir_float_muladd_support_prefers_split;
       options->float_mul_add64 |= nir_float_muladd_support_prefers_split;
    }
+   /* Both select passes and LICM use the same per-stage decision. */
+   options->prefer_branch_for_expensive_alu = stage == MESA_SHADER_FRAGMENT && compiler_info->ac->gfx_level == GFX11;
    options->max_unroll_iterations = 32;
    options->max_unroll_iterations_aggressive = 128;
    options->lower_doubles_options = nir_lower_dsqrt | nir_lower_drsq;
@@ -222,8 +224,9 @@ radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively)
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 8,
          .indirect_load_ok = true,
-         .expensive_alu_ok = true,
+         .expensive_alu_ok = !shader->options->prefer_branch_for_expensive_alu,
          .discard_ok = true,
+         .fsqrt_is_expensive = shader->options->prefer_branch_for_expensive_alu,
       };
       NIR_LOOP_PASS(progress, skip, shader, nir_opt_peephole_select, &peephole_select_options);
       NIR_LOOP_PASS(progress, skip, shader, nir_opt_constant_folding);
@@ -277,8 +280,9 @@ radv_optimize_nir_algebraic_early(nir_shader *nir)
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 8,
          .indirect_load_ok = true,
-         .expensive_alu_ok = true,
+         .expensive_alu_ok = !nir->options->prefer_branch_for_expensive_alu,
          .discard_ok = true,
+         .fsqrt_is_expensive = nir->options->prefer_branch_for_expensive_alu,
       };
       NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
       NIR_PASS(_, nir, nir_opt_undef);

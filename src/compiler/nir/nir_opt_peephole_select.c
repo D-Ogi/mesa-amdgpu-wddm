@@ -276,6 +276,11 @@ block_check_for_allowed_instrs(nir_block *block, unsigned *count,
             movelike = true;
             break;
 
+         case nir_op_fsqrt:
+            if (!alu_ok || (options->fsqrt_is_expensive && !options->expensive_alu_ok))
+               return false;
+            break;
+
          case nir_op_fcos:
          case nir_op_ftanh:
          case nir_op_fdiv:
