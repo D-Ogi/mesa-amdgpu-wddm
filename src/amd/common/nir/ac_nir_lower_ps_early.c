@@ -428,6 +428,8 @@ lower_ps_intrinsic(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       }
       return false;
    case nir_intrinsic_load_barycentric_at_offset:
+      if (s->options->preserve_barycentric_at_offset)
+         return false;
       nir_def_replace(&intrin->def,
                       lower_load_barycentric_at_offset(b, intrin->src[0].ssa,
                                                        nir_intrinsic_interp_mode(intrin)));
@@ -467,13 +469,17 @@ lower_ps_intrinsic(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
          }
          nir_push_else(b, NULL);
          {
-            at_sample = lower_load_barycentric_at_offset(b, sample_pos, mode);
+            at_sample = s->options->preserve_barycentric_at_offset
+                           ? nir_load_barycentric_at_offset(b, 32, sample_pos, .interp_mode = mode)
+                           : lower_load_barycentric_at_offset(b, sample_pos, mode);
          }
          nir_pop_if(b, NULL);
          nir_def_replace(&intrin->def, nir_if_phi(b, pixel, at_sample));
       } else {
-         nir_def_replace(&intrin->def,
-                         lower_load_barycentric_at_offset(b, sample_pos, mode));
+         nir_def *res = s->options->preserve_barycentric_at_offset
+                           ? nir_load_barycentric_at_offset(b, 32, sample_pos, .interp_mode = mode)
+                           : lower_load_barycentric_at_offset(b, sample_pos, mode);
+         nir_def_replace(&intrin->def, res);
       }
       return true;
    }
@@ -522,7 +528,7 @@ ac_nir_lower_ps_early(nir_shader *nir, const ac_nir_lower_ps_early_options *opti
 
    lower_ps_early_state state = {
       .options = options,
-      .centroid_to_pixel = options->msaa_disabled && options->vrs_disabled,
+      .centroid_to_pixel = options->msaa_disabled && options->vrs_disabled && !options->preserve_centroid,
       .sample_to_pixel = options->msaa_disabled && options->custom_sample_locations_disabled,
    };
 

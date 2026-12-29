@@ -142,7 +142,7 @@ numeric(enum glsl_interp_mode mode, bool at_sample, unsigned sample, bool equal_
    nir_intrinsic_instr *store = make_shader(&b, mode, at_sample, sample, false);
    struct radv_graphics_state_key key = {0};
    key.ms.rasterization_samples = 8;
-   bool changed = radv_nir_lower_fs_barycentric(b.shader, &key, 3, false);
+   bool changed = radv_nir_lower_fs_barycentric(b.shader, &key, 3, false, false);
    bool smooth = mode != INTERP_MODE_NOPERSPECTIVE;
    CHECK(changed == smooth);
    CHECK(count(b.shader, nir_intrinsic_load_barycentric_model) == (smooth ? 1 : 0));
@@ -215,11 +215,11 @@ io_pipeline(bool at_sample, bool divergent, bool terminate_first)
    struct radv_graphics_state_key key = {0};
    key.ms.rasterization_samples = 8;
    /* The real ordering: explicit barycentrics, IO lowering, ordinary barycentrics. */
-   CHECK(!radv_nir_lower_fs_barycentric(b.shader, &key, 3, false));
+   CHECK(!radv_nir_lower_fs_barycentric(b.shader, &key, 3, false, false));
    radv_nir_lower_io(b.shader);
    CHECK(count(b.shader,
                at_sample ? nir_intrinsic_load_barycentric_at_sample : nir_intrinsic_load_barycentric_at_offset) == 1);
-   CHECK(radv_nir_lower_fs_barycentric(b.shader, &key, 3, false));
+   CHECK(radv_nir_lower_fs_barycentric(b.shader, &key, 3, false, false));
    CHECK(count(b.shader, nir_intrinsic_load_barycentric_at_offset) == 0);
    CHECK(count(b.shader, nir_intrinsic_load_barycentric_at_sample) == 0);
    gradients_at_entry(b.shader);
@@ -250,7 +250,7 @@ structure(bool dynamic, unsigned samples, bool divergent, unsigned vertices)
    struct radv_graphics_state_key key = {0};
    key.dynamic_rasterization_samples = dynamic;
    key.ms.rasterization_samples = samples;
-   CHECK(radv_nir_lower_fs_barycentric(b.shader, &key, vertices, false));
+   CHECK(radv_nir_lower_fs_barycentric(b.shader, &key, vertices, false, false));
    CHECK(count(b.shader, nir_intrinsic_load_barycentric_at_sample) == 0);
    CHECK(count(b.shader, nir_intrinsic_load_barycentric_at_offset) == 0);
    CHECK(count(b.shader, nir_intrinsic_load_barycentric_model) == (dynamic || samples ? 1 : 0));

@@ -69,7 +69,8 @@ bool radv_nir_lower_fs_intrinsics(nir_shader *nir, const struct radv_shader_stag
 bool radv_nir_lower_fs_input_attachment(nir_shader *nir);
 
 bool radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
-                                   unsigned num_raster_vertices_per_prim, bool has_provoking_vtx);
+                                   unsigned num_raster_vertices_per_prim, bool has_provoking_vtx,
+                                   bool preserve_at_offset);
 
 bool radv_nir_bc250_export_bary_ref(nir_shader *producer, unsigned raw_slot, unsigned flat_slot, bool omit_z_for_psr);
 

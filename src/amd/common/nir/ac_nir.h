@@ -482,6 +482,8 @@ typedef struct {
    bool has_front_face_select;
    bool sample_shading;
    bool preserve_pixel_centroid_interp; /* keep pixel/centroid barycentrics under sample_shading (D3D11/D3D12) */
+   bool preserve_centroid;              /* keep centroid barycentrics when msaa_disabled && vrs_disabled */
+   bool preserve_barycentric_at_offset; /* keep load_barycentric_at_offset unlowered for SW-VRS */
    bool lower_sample_pos;
 
    /* barycentrics:

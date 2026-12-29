@@ -70,6 +70,8 @@ struct sw_vrs_state {
    bool uses_frag_coord_w_rcp;
    bool uses_persp_pixel;
    bool uses_linear_pixel;
+   bool uses_at_offset_smooth;
+   bool uses_at_offset_linear;
    bool uses_point_coord;
    bool uses_sample_mask_in;
    bool has_sample_mask_out;
@@ -95,6 +97,12 @@ struct sw_vrs_state {
    nir_def *coarse_persp_bary;
    nir_def *fine_linear_bary;
    nir_def *coarse_linear_bary;
+   nir_def *linear_dx;
+   nir_def *linear_dy;
+   nir_def *fine_pm;
+   nir_def *coarse_pm;
+   nir_def *pm_dx;
+   nir_def *pm_dy;
    nir_def *fine_point_coord;
    nir_def *coarse_point_coord;
 
@@ -308,7 +316,7 @@ sw_vrs_coarse_avg(nir_builder *b, nir_def *val, nir_def *rate_x, nir_def *rate_y
  */
 static void
 sw_vrs_compute_coarse_derivs(nir_builder *b, struct sw_vrs_state *s, nir_def *fine_val, unsigned num_comps,
-                             bool need_dx, bool need_dy, nir_def **out_dx, nir_def **out_dy)
+                             bool need_dx, bool need_dy, bool scale_by_rate, nir_def **out_dx, nir_def **out_dy)
 {
    nir_def *q_odd_x = nir_ine_imm(b, nir_iand_imm(b, s->q, 1), 0);
    nir_def *q_odd_y = nir_ine_imm(b, nir_iand_imm(b, s->q, 2), 0);
@@ -327,7 +335,7 @@ sw_vrs_compute_coarse_derivs(nir_builder *b, struct sw_vrs_state *s, nir_def *fi
          nir_def *row_dx = nir_bcsel(b, q_odd_x, nir_fsub(b, vc, vh), nir_fsub(b, vh, vc));
          nir_def *fine_dx =
             nir_bcsel(b, s->rate_y, nir_fmul(b, nir_fadd(b, row_dx, nir_quad_swap_vertical(b, row_dx)), half), row_dx);
-         dx_comps[c] = nir_fmul(b, fine_dx, s->scale_x);
+         dx_comps[c] = scale_by_rate ? nir_fmul(b, fine_dx, s->scale_x) : fine_dx;
       }
 
       if (need_dy) {
@@ -336,7 +344,7 @@ sw_vrs_compute_coarse_derivs(nir_builder *b, struct sw_vrs_state *s, nir_def *fi
          nir_def *fine_dy =
             nir_bcsel(b, s->rate_x, nir_fmul(b, nir_fadd(b, col_dy, nir_quad_swap_horizontal(b, col_dy)), half),
                       col_dy);
-         dy_comps[c] = nir_fmul(b, fine_dy, s->scale_y);
+         dy_comps[c] = scale_by_rate ? nir_fmul(b, fine_dy, s->scale_y) : fine_dy;
       }
    }
 
@@ -344,6 +352,24 @@ sw_vrs_compute_coarse_derivs(nir_builder *b, struct sw_vrs_state *s, nir_def *fi
       *out_dx = nir_vec(b, dx_comps, num_comps);
    if (need_dy)
       *out_dy = nir_vec(b, dy_comps, num_comps);
+}
+
+static nir_def *
+eval_barycentric_at_offset(nir_builder *b, struct sw_vrs_state *s, nir_def *offset, enum glsl_interp_mode mode,
+                           bool use_coarse)
+{
+   nir_def *ox = nir_channel(b, offset, 0);
+   nir_def *oy = nir_channel(b, offset, 1);
+
+   if (mode == INTERP_MODE_NOPERSPECTIVE) {
+      nir_def *base = use_coarse ? s->coarse_linear_bary : s->fine_linear_bary;
+      return nir_ffma(b, s->linear_dy, oy, nir_ffma(b, s->linear_dx, ox, base));
+   }
+
+   nir_def *base = use_coarse ? s->coarse_pm : s->fine_pm;
+   nir_def *adj = nir_fadd(b, nir_fadd(b, base, nir_fmul(b, s->pm_dx, ox)), nir_fmul(b, s->pm_dy, oy));
+   nir_def *ij = nir_vec2(b, nir_channel(b, adj, 0), nir_channel(b, adj, 1));
+   return nir_fmul(b, ij, nir_frcp(b, nir_channel(b, adj, 2)));
 }
 
 struct slice_check_ctx {
@@ -406,6 +432,7 @@ check_def_hoistable(nir_def *def, struct slice_check_ctx *ctx)
       case nir_intrinsic_load_frag_coord_w_rcp:
       case nir_intrinsic_load_barycentric_pixel:
       case nir_intrinsic_load_barycentric_centroid:
+      case nir_intrinsic_load_barycentric_at_offset:
       case nir_intrinsic_load_interpolated_input:
       case nir_intrinsic_load_input:
       case nir_intrinsic_load_per_vertex_input:
@@ -418,6 +445,8 @@ check_def_hoistable(nir_def *def, struct slice_check_ctx *ctx)
       case nir_intrinsic_load_point_coord:
       case nir_intrinsic_load_frag_shading_rate:
       case nir_intrinsic_load_sample_mask_in:
+      case nir_intrinsic_load_sample_positions_amd:
+      case nir_intrinsic_load_rasterization_samples_amd:
       case nir_intrinsic_vulkan_resource_index:
       case nir_intrinsic_vulkan_resource_reindex:
       case nir_intrinsic_load_vulkan_descriptor:
@@ -557,10 +586,14 @@ scan_original_shader(struct sw_vrs_state *s)
                   s->uses_persp_pixel = true;
                break;
             }
-            case nir_intrinsic_load_barycentric_at_offset:
-               /* Lowered later via ddx_fine/ddy_fine in radv_nir_lower_fs_intrinsics. */
-               s->has_non_hoistable_deriv = true;
+            case nir_intrinsic_load_barycentric_at_offset: {
+               enum glsl_interp_mode mode = nir_intrinsic_interp_mode(intr);
+               if (mode == INTERP_MODE_NOPERSPECTIVE)
+                  s->uses_at_offset_linear = true;
+               else
+                  s->uses_at_offset_smooth = true;
                break;
+            }
             case nir_intrinsic_is_helper_invocation:
             case nir_intrinsic_load_helper_invocation:
                s->uses_helper_invocation = true;
@@ -678,7 +711,15 @@ clone_slice_def(nir_builder *b, struct sw_vrs_state *s, struct hash_table *map, 
 
    nir_instr *orig_instr = nir_def_instr(orig_def);
    if (orig_instr->type == nir_instr_type_intrinsic) {
-      nir_def *mapped = map_sysval_for_clone(s, nir_instr_as_intrinsic(orig_instr), use_coarse_inputs);
+      nir_intrinsic_instr *orig_intr = nir_instr_as_intrinsic(orig_instr);
+      if (orig_intr->intrinsic == nir_intrinsic_load_barycentric_at_offset) {
+         nir_def *cloned_off = clone_slice_def(b, s, map, orig_intr->src[0].ssa, use_coarse_inputs);
+         nir_def *res =
+            eval_barycentric_at_offset(b, s, cloned_off, nir_intrinsic_interp_mode(orig_intr), use_coarse_inputs);
+         _mesa_hash_table_insert(map, orig_def, res);
+         return res;
+      }
+      nir_def *mapped = map_sysval_for_clone(s, orig_intr, use_coarse_inputs);
       if (mapped) {
          _mesa_hash_table_insert(map, orig_def, mapped);
          return mapped;
@@ -987,6 +1028,20 @@ emit_common_prologue(nir_builder *b, struct sw_vrs_state *s, bool tier2, uint16_
       }
    }
 
+   /* 2c. Precompute unscaled fine-pixel derivatives and coarse averages for
+    *     load_barycentric_at_offset (EvaluateAttributeSnapped / AtSample) in WQM
+    *     strictly before body_start so both Full Mode and Fallback Mode use them. */
+   if (s->uses_at_offset_smooth) {
+      s->fine_pm = nir_load_barycentric_model(b, 32);
+      s->coarse_pm = sw_vrs_coarse_avg(b, s->fine_pm, s->rate_x, s->rate_y);
+      sw_vrs_compute_coarse_derivs(b, s, s->fine_pm, 3, true, true, false, &s->pm_dx, &s->pm_dy);
+   }
+   if (s->uses_at_offset_linear) {
+      s->fine_linear_bary = nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+      s->coarse_linear_bary = sw_vrs_coarse_avg(b, s->fine_linear_bary, s->rate_x, s->rate_y);
+      sw_vrs_compute_coarse_derivs(b, s, s->fine_linear_bary, 2, true, true, false, &s->linear_dx, &s->linear_dy);
+   }
+
    /* 3. Exact PSInvocations delta counter (offset 56 in shader_query_buf / GDS):
     *    Keep the query branch uniform when the rate varies across a wave.
     *    Elect strictly an active skipped lane via find_lsb(ballot(skipped_lane)) so the chosen lane
@@ -1062,7 +1117,7 @@ emit_full_mode_inputs_and_derivs(nir_builder *b, struct sw_vrs_state *s)
       s->coarse_persp_bary = nir_bcsel(b, s->is_coarse, coarse_bary, s->fine_persp_bary);
    }
 
-   if (s->uses_linear_pixel) {
+   if (s->uses_linear_pixel && !s->fine_linear_bary) {
       s->fine_linear_bary = nir_load_barycentric_pixel(b, 32, .interp_mode = INTERP_MODE_NOPERSPECTIVE);
       s->coarse_linear_bary = sw_vrs_coarse_avg(b, s->fine_linear_bary, s->rate_x, s->rate_y);
    }
@@ -1078,7 +1133,7 @@ emit_full_mode_inputs_and_derivs(nir_builder *b, struct sw_vrs_state *s)
       nir_def *fine_val = clone_slice_def(b, s, s->fine_clone_map, intr->src[0].ssa, false);
       bool dx = is_deriv_x(intr->intrinsic);
       nir_def *deriv = NULL;
-      sw_vrs_compute_coarse_derivs(b, s, fine_val, intr->def.num_components, dx, !dx,
+      sw_vrs_compute_coarse_derivs(b, s, fine_val, intr->def.num_components, dx, !dx, true,
                                    dx ? &deriv : NULL, dx ? NULL : &deriv);
       if (intr->def.bit_size != 32)
          deriv = nir_f2fN(b, deriv, intr->def.bit_size);
@@ -1098,7 +1153,7 @@ emit_full_mode_inputs_and_derivs(nir_builder *b, struct sw_vrs_state *s)
       nir_def *fine_coord = clone_slice_def(b, s, s->fine_clone_map, orig_coord, false);
       nir_def *coarse_ddx = NULL;
       nir_def *coarse_ddy = NULL;
-      sw_vrs_compute_coarse_derivs(b, s, fine_coord, grad_comps, true, true, &coarse_ddx, &coarse_ddy);
+      sw_vrs_compute_coarse_derivs(b, s, fine_coord, grad_comps, true, true, true, &coarse_ddx, &coarse_ddy);
 
       if (tex->op == nir_texop_lod) {
          /* Reconstruct synthetic quad coordinates around u_coarse so HW image_get_lod
@@ -1168,6 +1223,13 @@ rewrite_full_mode_body(struct sw_vrs_state *s, nir_if *if_leader)
             }
 
             switch (intr->intrinsic) {
+            case nir_intrinsic_load_barycentric_at_offset: {
+               b.cursor = nir_before_instr(instr);
+               nir_def *res = eval_barycentric_at_offset(&b, s, intr->src[0].ssa, nir_intrinsic_interp_mode(intr), true);
+               nir_def_rewrite_uses(&intr->def, res);
+               nir_instr_remove(instr);
+               break;
+            }
             case nir_intrinsic_terminate:
             case nir_intrinsic_demote:
                b.cursor = nir_before_instr(instr);
@@ -1258,6 +1320,14 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
             nir_instr_remove(instr);
          } else if (intr->intrinsic == nir_intrinsic_load_sample_mask_in) {
             nir_def_rewrite_uses(&intr->def, s->coarse_sample_mask_in);
+            nir_instr_remove(instr);
+         } else if (intr->intrinsic == nir_intrinsic_load_barycentric_at_offset) {
+            /* In Fallback Mode all fine lanes run so derivatives across the fine 2x2 quad
+             * stay non-zero; use fine-pixel pull-model / linear barycentric base matching
+             * fine load_barycentric_pixel. */
+            b.cursor = nir_before_instr(instr);
+            nir_def *res = eval_barycentric_at_offset(&b, s, intr->src[0].ssa, nir_intrinsic_interp_mode(intr), false);
+            nir_def_rewrite_uses(&intr->def, res);
             nir_instr_remove(instr);
          } else if (is_deriv_intrinsic(intr->intrinsic)) {
             b.cursor = nir_after_instr(instr);
@@ -1382,6 +1452,8 @@ radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route, bool low
       s.uses_frag_coord_w_rcp = false;
       s.uses_persp_pixel = false;
       s.uses_linear_pixel = false;
+      s.uses_at_offset_smooth = false;
+      s.uses_at_offset_linear = false;
       s.uses_point_coord = false;
       s.uses_sample_mask_in = false;
       s.has_sample_mask_out = false;
@@ -1392,11 +1464,11 @@ radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route, bool low
       s.uses_helper_invocation = false;
       scan_original_shader(&s);
 
-      const bool rescan_blocked =
+      const bool post_fallback_blocked =
          !tier2 ? s.has_wave_subgroup_op
                 : (s.has_nested_subgroup_op || s.uses_helper_invocation ||
                    (s.has_discard && s.has_wave_subgroup_op) || nir->info.maximally_reconverges);
-      if (s.has_non_hoistable_deriv && rescan_blocked) {
+      if (s.has_non_hoistable_deriv && post_fallback_blocked) {
          util_dynarray_fini(&s.deriv_instrs);
          util_dynarray_fini(&s.implicit_tex_instrs);
          util_dynarray_fini(&s.output_slots);

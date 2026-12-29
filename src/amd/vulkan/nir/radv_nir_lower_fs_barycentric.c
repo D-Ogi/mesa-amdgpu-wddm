@@ -23,6 +23,7 @@ typedef struct {
     * radv_nir_bc250_lower_bary_rotation.
     */
    bool has_provoking_vtx;
+   bool preserve_at_offset;
 } lower_fs_barycentric_state;
 
 static nir_def *
@@ -59,9 +60,9 @@ lower_interp_center_smooth(nir_builder *b, nir_def *offset)
 }
 
 static nir_def *
-lower_barycentric_coord_at_offset(nir_builder *b, nir_def *src, enum glsl_interp_mode mode)
+lower_barycentric_coord_at_offset(nir_builder *b, nir_def *src, enum glsl_interp_mode mode, bool preserve_at_offset)
 {
-   if (mode == INTERP_MODE_SMOOTH || mode == INTERP_MODE_NONE)
+   if (!preserve_at_offset && (mode == INTERP_MODE_SMOOTH || mode == INTERP_MODE_NONE))
       return lower_interp_center_smooth(b, src);
 
    return nir_load_barycentric_at_offset(b, 32, src, .interp_mode = mode);
@@ -88,7 +89,7 @@ lower_barycentric_coord_at_sample(nir_builder *b, lower_fs_barycentric_state *st
          /* sample_pos -= 0.5 */
          sample_pos = nir_fadd_imm(b, sample_pos, -0.5f);
 
-         res2 = lower_barycentric_coord_at_offset(b, sample_pos, mode);
+         res2 = lower_barycentric_coord_at_offset(b, sample_pos, mode, state->preserve_at_offset);
       }
       nir_pop_if(b, NULL);
 
@@ -102,7 +103,7 @@ lower_barycentric_coord_at_sample(nir_builder *b, lower_fs_barycentric_state *st
          /* sample_pos -= 0.5 */
          sample_pos = nir_fadd_imm(b, sample_pos, -0.5f);
 
-         new_dest = lower_barycentric_coord_at_offset(b, sample_pos, mode);
+         new_dest = lower_barycentric_coord_at_offset(b, sample_pos, mode, state->preserve_at_offset);
       }
    }
 
@@ -117,7 +118,7 @@ get_interp_param(nir_builder *b, lower_fs_barycentric_state *state, nir_intrinsi
    if (intrin->intrinsic == nir_intrinsic_load_barycentric_coord_pixel) {
       return nir_load_barycentric_pixel(b, 32, .interp_mode = mode);
    } else if (intrin->intrinsic == nir_intrinsic_load_barycentric_coord_at_offset) {
-      return lower_barycentric_coord_at_offset(b, intrin->src[0].ssa, mode);
+      return lower_barycentric_coord_at_offset(b, intrin->src[0].ssa, mode, state->preserve_at_offset);
    } else if (intrin->intrinsic == nir_intrinsic_load_barycentric_coord_at_sample) {
       return lower_barycentric_coord_at_sample(b, state, intrin);
    } else if (intrin->intrinsic == nir_intrinsic_load_barycentric_coord_centroid) {
@@ -213,6 +214,8 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
       const enum glsl_interp_mode mode = (enum glsl_interp_mode)nir_intrinsic_interp_mode(intrin);
       if (mode != INTERP_MODE_SMOOTH && mode != INTERP_MODE_NONE)
          return false;
+      if (intrin->intrinsic == nir_intrinsic_load_barycentric_at_offset && state->preserve_at_offset)
+         return false;
 
       b->cursor = nir_after_instr(&intrin->instr);
       nir_def *interp = intrin->intrinsic == nir_intrinsic_load_barycentric_at_offset
@@ -292,10 +295,11 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
 
 bool
 radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
-                              unsigned num_raster_vertices_per_prim, bool has_provoking_vtx)
+                              unsigned num_raster_vertices_per_prim, bool has_provoking_vtx, bool preserve_at_offset)
 {
    lower_fs_barycentric_state state = {
       .has_provoking_vtx = has_provoking_vtx,
+      .preserve_at_offset = preserve_at_offset,
       .dynamic_rasterization_samples = gfx_state->dynamic_rasterization_samples,
       .num_rasterization_samples = gfx_state->ms.rasterization_samples,
       .num_raster_vertices_per_prim = num_raster_vertices_per_prim,
