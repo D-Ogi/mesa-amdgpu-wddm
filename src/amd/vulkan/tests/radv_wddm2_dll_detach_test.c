@@ -1,0 +1,326 @@
+/* SPDX-License-Identifier: MIT */
+
+/* Headless Windows child-process regression test for DLL_PROCESS_DETACH
+ * process-exit deadlock avoidance via /ENTRY:radv_wddm2_dll_entry.
+ */
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <vulkan/vulkan.h>
+
+typedef void (*pfn_hold_forever)(HANDLE ready_evt);
+typedef int (*pfn_exercise_freelib)(volatile int *sentinel_ptr);
+typedef int (*pfn_sanity_check)(void);
+typedef PFN_vkVoidFunction(VKAPI_PTR *pfn_icd_gipa)(VkInstance, const char *);
+
+struct worker_args {
+   pfn_hold_forever fn;
+   HANDLE ready_evt;
+};
+
+static DWORD WINAPI
+worker_thread_proc(LPVOID param)
+{
+   struct worker_args *a = (struct worker_args *)param;
+   a->fn(a->ready_evt);
+   return 0;
+}
+
+static int
+run_child_mode(const char *mode, const char *dll_path)
+{
+   HMODULE mod = LoadLibraryA(dll_path);
+   if (!mod) {
+      fprintf(stderr, "child: LoadLibraryA(%s) failed (err=%lu)\n", dll_path, (unsigned long)GetLastError());
+      return 10;
+   }
+
+   if (strcmp(mode, "radv") == 0) {
+      pfn_icd_gipa gipa = (pfn_icd_gipa)GetProcAddress(mod, "vk_icdGetInstanceProcAddr");
+      if (!gipa) {
+         fprintf(stderr, "child: missing vk_icdGetInstanceProcAddr\n");
+         return 11;
+      }
+      PFN_vkEnumerateInstanceExtensionProperties enum_ext =
+         (PFN_vkEnumerateInstanceExtensionProperties)gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+      if (!enum_ext) {
+         fprintf(stderr, "child: missing vkEnumerateInstanceExtensionProperties\n");
+         return 12;
+      }
+      uint32_t count = 0;
+      VkResult res = enum_ext(NULL, &count, NULL);
+      if (res != VK_SUCCESS || count == 0) {
+         fprintf(stderr, "child: vkEnumerateInstanceExtensionProperties failed (res=%d count=%u)\n", (int)res, count);
+         return 13;
+      }
+      /* Intentionally exit without FreeLibrary to exercise DLL_PROCESS_DETACH with lpvReserved != NULL. */
+      ExitProcess(0);
+   }
+
+   const char *sym = NULL;
+   if (strcmp(mode, "options") == 0)
+      sym = "helper_hold_options_tbl_mtx_forever";
+   else if (strcmp(mode, "uqueue") == 0)
+      sym = "helper_hold_u_queue_finish_lock_forever";
+   else {
+      fprintf(stderr, "child: unknown mode %s\n", mode);
+      return 14;
+   }
+
+   pfn_hold_forever fn = (pfn_hold_forever)GetProcAddress(mod, sym);
+   if (!fn) {
+      fprintf(stderr, "child: GetProcAddress(%s) failed\n", sym);
+      return 15;
+   }
+
+   HANDLE ready_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+   if (!ready_evt)
+      return 16;
+
+   struct worker_args args = {
+      .fn = fn,
+      .ready_evt = ready_evt,
+   };
+   HANDLE th = CreateThread(NULL, 0, worker_thread_proc, &args, 0, NULL);
+   if (!th)
+      return 17;
+
+   DWORD w = WaitForSingleObject(ready_evt, 5000);
+   if (w != WAIT_OBJECT_0) {
+      fprintf(stderr, "child: worker did not signal ready (w=%lu)\n", (unsigned long)w);
+      return 18;
+   }
+
+   /* Worker thread is now sleeping indefinitely while holding the Mesa lock.
+    * ExitProcess(0) triggers DLL_PROCESS_DETACH with lpvReserved != NULL. */
+   ExitProcess(0);
+}
+
+static int
+spawn_and_wait(const char *self_exe, const char *mode, const char *dll_path, DWORD timeout_ms, DWORD *out_wait,
+               DWORD *out_exit_code, ULONGLONG *out_elapsed_ms)
+{
+   char cmdline[2048];
+   int n = snprintf(cmdline, sizeof(cmdline), "\"%s\" --child %s \"%s\"", self_exe, mode, dll_path);
+   if (n < 0 || (size_t)n >= sizeof(cmdline))
+      return 0;
+
+   STARTUPINFOA si;
+   PROCESS_INFORMATION pi;
+   memset(&si, 0, sizeof(si));
+   memset(&pi, 0, sizeof(pi));
+   si.cb = sizeof(si);
+
+   ULONGLONG t0 = GetTickCount64();
+   if (!CreateProcessA(self_exe, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+      fprintf(stderr, "CreateProcessA failed (err=%lu)\n", (unsigned long)GetLastError());
+      return 0;
+   }
+
+   DWORD w = WaitForSingleObject(pi.hProcess, timeout_ms);
+   ULONGLONG elapsed = GetTickCount64() - t0;
+   DWORD ec = 0xFFFFFFFFu;
+   if (w == WAIT_OBJECT_0) {
+      GetExitCodeProcess(pi.hProcess, &ec);
+   } else {
+      TerminateProcess(pi.hProcess, 124);
+      WaitForSingleObject(pi.hProcess, 2000);
+   }
+   CloseHandle(pi.hThread);
+   CloseHandle(pi.hProcess);
+
+   *out_wait = w;
+   *out_exit_code = ec;
+   *out_elapsed_ms = elapsed;
+   return 1;
+}
+
+static void
+dirname_of(const char *path, char *out, size_t out_cap)
+{
+   const char *slash1 = strrchr(path, '\\');
+   const char *slash2 = strrchr(path, '/');
+   const char *slash = slash1 > slash2 ? slash1 : slash2;
+   if (!slash) {
+      snprintf(out, out_cap, ".");
+      return;
+   }
+   size_t len = (size_t)(slash - path);
+   if (len >= out_cap)
+      len = out_cap - 1;
+   memcpy(out, path, len);
+   out[len] = '\0';
+}
+
+static int
+file_exists(const char *path)
+{
+   DWORD attr = GetFileAttributesA(path);
+   return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+int
+main(int argc, char **argv)
+{
+   setvbuf(stdout, NULL, _IONBF, 0);
+   if (argc == 4 && strcmp(argv[1], "--child") == 0)
+      return run_child_mode(argv[2], argv[3]);
+
+   int verify_red = 0;
+   const char *radv_override = NULL;
+   DWORD timeout_ms = 10000;
+   for (int i = 1; i < argc; i++) {
+      if (strcmp(argv[i], "--verify-red") == 0) {
+         verify_red = 1;
+      } else if (strcmp(argv[i], "--radv") == 0 && i + 1 < argc) {
+         radv_override = argv[++i];
+      } else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) {
+         timeout_ms = (DWORD)strtoul(argv[++i], NULL, 10);
+      } else {
+         fprintf(stderr, "usage: %s [--verify-red] [--radv <vulkan_radeon.dll>] [--timeout-ms <ms>]\n", argv[0]);
+         return 2;
+      }
+   }
+
+   char self_exe[MAX_PATH];
+   DWORD len = GetModuleFileNameA(NULL, self_exe, sizeof(self_exe));
+   if (len == 0 || len >= sizeof(self_exe)) {
+      fprintf(stderr, "GetModuleFileNameA failed\n");
+      return 1;
+   }
+
+   char dir[MAX_PATH];
+   dirname_of(self_exe, dir, sizeof(dir));
+
+   char fixed_dll[MAX_PATH + 64];
+   char unpatched_dll[MAX_PATH + 64];
+   char radv_dll[MAX_PATH + 64];
+   snprintf(fixed_dll, sizeof(fixed_dll), "%s\\radv_wddm2_dll_detach_fixed.dll", dir);
+   snprintf(unpatched_dll, sizeof(unpatched_dll), "%s\\radv_wddm2_dll_detach_unpatched.dll", dir);
+   if (radv_override)
+      snprintf(radv_dll, sizeof(radv_dll), "%s", radv_override);
+   else
+      snprintf(radv_dll, sizeof(radv_dll), "%s\\vulkan_radeon.dll", dir);
+
+   int failures = 0;
+   int checks = 0;
+
+   if (verify_red) {
+      /* RED control proof: unpatched DLL without /ENTRY:radv_wddm2_dll_entry MUST hang until timeout. */
+      const char *modes[2] = {"options", "uqueue"};
+      for (int i = 0; i < 2; i++) {
+         DWORD w = 0, ec = 0;
+         ULONGLONG ms = 0;
+         checks++;
+         if (!spawn_and_wait(self_exe, modes[i], unpatched_dll, timeout_ms, &w, &ec, &ms)) {
+            failures++;
+            continue;
+         }
+         if (w == WAIT_TIMEOUT) {
+            printf("RED_CONFIRMED [%s] unpatched DLL hung for %llu ms (WAIT_TIMEOUT, terminated cleanly)\n",
+                   modes[i], (unsigned long long)ms);
+         } else {
+            fprintf(stderr, "UNEXPECTED [%s] unpatched DLL did not hang: wait=%lu ec=%lu elapsed=%llu ms\n",
+                    modes[i], (unsigned long)w, (unsigned long)ec, (unsigned long long)ms);
+            failures++;
+         }
+      }
+      printf("radv_wddm2_dll_detach_test (--verify-red): %d/%d RED proofs %s\n",
+             checks - failures, checks, failures ? "FAILED" : "CONFIRMED");
+      return failures ? 1 : 0;
+   }
+
+   /* 1 & 2. Fixed DLL must exit cleanly (< 2s) when worker thread holds options_tbl_mtx or u_queue finish_lock. */
+   const char *modes[2] = {"options", "uqueue"};
+   for (int i = 0; i < 2; i++) {
+      DWORD w = 0, ec = 0;
+      ULONGLONG ms = 0;
+      checks++;
+      if (!spawn_and_wait(self_exe, modes[i], fixed_dll, timeout_ms, &w, &ec, &ms)) {
+         failures++;
+         continue;
+      }
+      if (w == WAIT_OBJECT_0 && ec == 0 && ms < 2000) {
+         printf("PASS [%s] fixed DLL exited cleanly in %llu ms (ec=0)\n", modes[i], (unsigned long long)ms);
+      } else {
+         fprintf(stderr, "FAIL [%s] fixed DLL wait=%lu ec=%lu elapsed=%llu ms\n",
+                 modes[i], (unsigned long)w, (unsigned long)ec, (unsigned long long)ms);
+         failures++;
+      }
+   }
+
+   /* 3. FreeLibrary (lpvReserved == NULL) positive control: 3x LoadLibrary/FreeLibrary cycles. */
+   for (int cycle = 0; cycle < 3; cycle++) {
+      volatile int sentinel = 0;
+      checks++;
+      HMODULE mod = LoadLibraryA(fixed_dll);
+      if (!mod) {
+         fprintf(stderr, "FAIL [freelib cycle %d] LoadLibraryA failed (err=%lu)\n", cycle, (unsigned long)GetLastError());
+         failures++;
+         continue;
+      }
+      pfn_sanity_check sanity = (pfn_sanity_check)GetProcAddress(mod, "helper_sanity_check");
+      pfn_exercise_freelib exercise = (pfn_exercise_freelib)GetProcAddress(mod, "helper_exercise_freelibrary_cleanup");
+      int ok = sanity && exercise && sanity() == 1 && exercise(&sentinel) == 1 && sentinel == 0;
+      BOOL freed = FreeLibrary(mod);
+      if (ok && freed && sentinel == 1) {
+         printf("PASS [freelib cycle %d] FreeLibrary ran CRT atexit cleanup (sentinel=1)\n", cycle);
+      } else {
+         fprintf(stderr, "FAIL [freelib cycle %d] ok=%d freed=%d sentinel=%d\n", cycle, ok, (int)freed, sentinel);
+         failures++;
+      }
+   }
+
+   /* 4. Real vulkan_radeon.dll smoke check: in-process FreeLibrary + child process ExitProcess(0). */
+   if (file_exists(radv_dll)) {
+      checks++;
+      HMODULE mod = LoadLibraryA(radv_dll);
+      int inproc_ok = 0;
+      uint32_t ext_count = 0;
+      if (mod) {
+         pfn_icd_gipa gipa = (pfn_icd_gipa)GetProcAddress(mod, "vk_icdGetInstanceProcAddr");
+         if (gipa) {
+            PFN_vkEnumerateInstanceExtensionProperties enum_ext =
+               (PFN_vkEnumerateInstanceExtensionProperties)gipa(VK_NULL_HANDLE,
+                                                                "vkEnumerateInstanceExtensionProperties");
+            if (enum_ext && enum_ext(NULL, &ext_count, NULL) == VK_SUCCESS && ext_count > 0)
+               inproc_ok = 1;
+         }
+         if (!FreeLibrary(mod))
+            inproc_ok = 0;
+      }
+      if (inproc_ok) {
+         printf("PASS [radv in-process] loaded %s, %u instance extensions, FreeLibrary clean\n",
+                radv_dll, ext_count);
+      } else {
+         fprintf(stderr, "FAIL [radv in-process] failed on %s\n", radv_dll);
+         failures++;
+      }
+
+      checks++;
+      DWORD w = 0, ec = 0;
+      ULONGLONG ms = 0;
+      if (spawn_and_wait(self_exe, "radv", radv_dll, timeout_ms, &w, &ec, &ms) &&
+          w == WAIT_OBJECT_0 && ec == 0 && ms < 2000) {
+         printf("PASS [radv child exit] %s exited cleanly in %llu ms (ec=0)\n", radv_dll, (unsigned long long)ms);
+      } else {
+         fprintf(stderr, "FAIL [radv child exit] %s wait=%lu ec=%lu elapsed=%llu ms\n",
+                 radv_dll, (unsigned long)w, (unsigned long)ec, (unsigned long long)ms);
+         failures++;
+      }
+   } else {
+      fprintf(stderr, "FAIL [radv] %s not found\n", radv_dll);
+      checks++;
+      failures++;
+   }
+
+   if (failures) {
+      fprintf(stderr, "radv_wddm2_dll_detach_test: %d/%d checks FAILED\n", failures, checks);
+      return 1;
+   }
+   printf("radv_wddm2_dll_detach_test: %d/%d checks PASSED\n", checks, checks);
+   return 0;
+}
