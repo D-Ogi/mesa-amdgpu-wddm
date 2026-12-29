@@ -115,7 +115,7 @@ spawn_and_wait(const char *self_exe, const char *mode, const char *dll_path, DWO
    si.cb = sizeof(si);
 
    ULONGLONG t0 = GetTickCount64();
-   if (!CreateProcessA(self_exe, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+   if (!CreateProcessA(self_exe, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
       fprintf(stderr, "CreateProcessA failed (err=%lu)\n", (unsigned long)GetLastError());
       return 0;
    }
