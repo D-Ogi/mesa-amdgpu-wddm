@@ -33,12 +33,14 @@
 #include "common/ac_linux_drm.h"
 #include "common/amd_family.h"
 #include "nir.h"
+#include "nir_builder.h"
 #include "radv_cmd_buffer.h"
 #include "radv_device.h"
 #include "radv_entrypoints.h"
 #include "radv_image.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
+#include "radv_pipeline_cache.h"
 #include "radv_pipeline_graphics.h"
 #include "radv_queue.h"
 #include "radv_radeon_winsys.h"
@@ -3777,6 +3779,531 @@ test_wddm2_adapter_ids(void)
    free(instance);
 }
 
+static unsigned
+choose_stage_wave_size(const struct radv_compiler_info *compiler_info, mesa_shader_stage stage,
+                       unsigned wg_size_x, const struct radv_shader_stage_key *stage_key, unsigned spirv_version,
+                       bool wide_subgroup, bool ray_query, unsigned *api_subgroup_out, unsigned *max_subgroup_out)
+{
+   nir_builder b = nir_builder_init_simple_shader(stage, &compiler_info->nir_options[stage], "wave_test");
+   nir_shader *nir = b.shader;
+
+   if (mesa_shader_stage_uses_workgroup(stage)) {
+      nir->info.workgroup_size[0] = wg_size_x;
+      nir->info.workgroup_size[1] = 1;
+      nir->info.workgroup_size[2] = 1;
+   }
+   if (wide_subgroup) {
+      nir_ballot(&b, 1, 64, nir_imm_true(&b));
+   }
+   if (ray_query) {
+      nir_variable *rq = nir_local_variable_create(b.impl, glsl_uint_type(), "rq");
+      rq->data.ray_query = true;
+   }
+
+   radv_shader_choose_subgroup_size(compiler_info, nir, stage_key, spirv_version);
+
+   unsigned min_sg = nir->info.min_subgroup_size;
+   if (api_subgroup_out)
+      *api_subgroup_out = nir->info.api_subgroup_size;
+   if (max_subgroup_out)
+      *max_subgroup_out = nir->info.max_subgroup_size;
+
+   ralloc_free(nir);
+   return min_sg;
+}
+
+static void
+init_wave_test_device(struct radv_instance *instance, struct radeon_winsys *ws, struct radv_physical_device *pdev,
+                      struct radv_device *dev, enum amd_gfx_level gfx_level, enum radeon_family family,
+                      uint8_t ge_wave_size, uint8_t rt_wave_size)
+{
+   memset(instance, 0, sizeof(*instance));
+   memset(ws, 0, sizeof(*ws));
+   memset(pdev, 0, sizeof(*pdev));
+   memset(dev, 0, sizeof(*dev));
+
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->vk.instance = &instance->vk;
+   pdev->ws = ws;
+   pdev->info.gfx_level = gfx_level;
+   pdev->info.family = family;
+   pdev->info.has_graphics = true;
+   pdev->info.ip[AMD_IP_GFX].num_queues = 1;
+   pdev->info.ip[AMD_IP_COMPUTE].num_queues = 1;
+   pdev->drirc.debug.force_vk_devicename = (char *)"";
+   pdev->use_ngg = gfx_level >= GFX10;
+   pdev->use_ngg_culling = gfx_level >= GFX10_3;
+   pdev->ge_wave_size = ge_wave_size;
+   pdev->ps_wave_size = 64;
+   pdev->cs_wave_size = 64;
+   pdev->rt_wave_size = rt_wave_size;
+   ac_fill_compiler_info(&pdev->info, NULL, false);
+   radv_physical_device_get_properties(pdev);
+
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.physical = &pdev->vk;
+   radv_device_init_compiler_info(dev);
+}
+
+/* Verify default MESA_SHADER_MESH wave-size selection by GFX level:
+ * - GFX10.1 (CHIP_GFX1013, CHIP_NAVI14) and GFX10.3 (CHIP_NAVI21, CHIP_VANGOGH):
+ *   Mesh defaults to Wave64 (ms_wave32 == 0); non-Mesh stages remain Wave64.
+ * - GFX11 (CHIP_PHOENIX, CHIP_PHOENIX2, CHIP_NAVI31, CHIP_NAVI33) and GFX12 (CHIP_GFX1200):
+ *   Mesh defaults to Wave32 (ms_wave32 == 1), while VS/TCS/TES/GS/PS/CS/TASK stay Wave64.
+ * - Explicit subgroup overrides, wide-subgroup safety guards, ray-query rtwave64,
+ *   gewave32, mesh properties, VGT wave32 state, and compiler key compatibility hold.
+ */
+static void
+test_mesh_wave32_by_gfx_level(void)
+{
+   struct radv_instance *instance = calloc(1, sizeof(*instance));
+   struct radeon_winsys *ws = calloc(1, sizeof(*ws));
+   struct radv_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct radv_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && ws && pdev && dev);
+   if (!instance || !ws || !pdev || !dev) {
+      free(dev);
+      free(pdev);
+      free(ws);
+      free(instance);
+      return;
+   }
+
+   const struct radv_shader_stage_key default_key = {0};
+   const mesa_shader_stage wave64_stages[] = {
+      MESA_SHADER_VERTEX,
+      MESA_SHADER_TESS_CTRL,
+      MESA_SHADER_TESS_EVAL,
+      MESA_SHADER_GEOMETRY,
+      MESA_SHADER_FRAGMENT,
+      MESA_SHADER_COMPUTE,
+      MESA_SHADER_TASK,
+   };
+   unsigned api_sg = 0, max_sg = 0;
+
+   /* 1. GFX10.1 and GFX10.3: MESA_SHADER_MESH stays Wave64 (ms_wave32 == 0). */
+   const struct {
+      enum amd_gfx_level gfx_level;
+      enum radeon_family family;
+   } gfx10_cases[] = {
+      {GFX10, CHIP_GFX1013},
+      {GFX10, CHIP_NAVI14},
+      {GFX10_3, CHIP_NAVI21},
+      {GFX10_3, CHIP_VANGOGH},
+   };
+   uint8_t gfx1013_key[sizeof(dev->compiler_info.key)] = {0};
+   uint8_t navi21_key[sizeof(dev->compiler_info.key)] = {0};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx10_cases); i++) {
+      init_wave_test_device(instance, ws, pdev, dev, gfx10_cases[i].gfx_level, gfx10_cases[i].family, 64, 32);
+      CHECK(!dev->compiler_info.key.ms_wave32);
+      CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10600, false, false,
+                                   &api_sg, &max_sg) == 64);
+      CHECK(max_sg == 64 && api_sg == 64);
+      CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 128, &default_key, 0x10600, false, false,
+                                   &api_sg, &max_sg) == 64);
+      CHECK(max_sg == 64 && api_sg == 64);
+      CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10400, false, false,
+                                   &api_sg, &max_sg) == 64);
+      CHECK(max_sg == 64 && api_sg == 64);
+      /* Small workgroups (<= 32) still select Wave32 as before. */
+      CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 32, &default_key, 0x10600, false, false,
+                                   &api_sg, &max_sg) == 32);
+      CHECK(max_sg == 32);
+      for (unsigned s = 0; s < ARRAY_SIZE(wave64_stages); s++) {
+         unsigned max_s = 0;
+         unsigned min_s = choose_stage_wave_size(&dev->compiler_info, wave64_stages[s], 64, &default_key, 0x10600,
+                                                 false, false, NULL, &max_s);
+         CHECK(min_s == 64 && max_s == 64);
+      }
+
+      if (gfx10_cases[i].family == CHIP_GFX1013)
+         memcpy(gfx1013_key, &dev->compiler_info.key, sizeof(gfx1013_key));
+      if (gfx10_cases[i].family == CHIP_NAVI21)
+         memcpy(navi21_key, &dev->compiler_info.key, sizeof(navi21_key));
+
+      /* Explicit RADV_PERFTEST=gewave32 still selects Wave32 for Mesh on GFX10.1/GFX10.3. */
+      init_wave_test_device(instance, ws, pdev, dev, gfx10_cases[i].gfx_level, gfx10_cases[i].family, 32, 32);
+      CHECK(!dev->compiler_info.key.ms_wave32);
+      CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10600, false, false,
+                                   &api_sg, &max_sg) == 32);
+      CHECK(max_sg == 32);
+   }
+
+   /* 2. GFX11 and GFX12: MESA_SHADER_MESH defaults to Wave32 (ms_wave32 == 1),
+    * while VS/TCS/TES/GS/PS/CS/TASK stay Wave64. */
+   const struct {
+      enum amd_gfx_level gfx_level;
+      enum radeon_family family;
+   } gfx11plus_cases[] = {
+      {GFX11, CHIP_PHOENIX},
+      {GFX11, CHIP_PHOENIX2},
+      {GFX11, CHIP_NAVI31},
+      {GFX11, CHIP_NAVI33},
+      {GFX12, CHIP_GFX1200},
+   };
+   uint8_t phoenix_key[sizeof(dev->compiler_info.key)] = {0};
+   uint8_t phoenix2_key[sizeof(dev->compiler_info.key)] = {0};
+   uint8_t navi33_key[sizeof(dev->compiler_info.key)] = {0};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(gfx11plus_cases); i++) {
+      init_wave_test_device(instance, ws, pdev, dev, gfx11plus_cases[i].gfx_level, gfx11plus_cases[i].family, 64, 32);
+      CHECK(dev->compiler_info.key.ms_wave32);
+
+      /* SPIR-V 1.6 (varying subgroup size by default): wave32 and api_subgroup_size=32. */
+      CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10600, false, false,
+                                   &api_sg, &max_sg) == 32);
+      CHECK(max_sg == 32 && api_sg == 32);
+      CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 128, &default_key, 0x10600, false, false,
+                                   &api_sg, &max_sg) == 32);
+      CHECK(max_sg == 32 && api_sg == 32);
+
+      /* SPIR-V 1.4 without allow_varying: wave32 execution with api_subgroup_size=64. */
+      CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10400, false, false,
+                                   &api_sg, &max_sg) == 32);
+      CHECK(max_sg == 32 && api_sg == 64);
+
+      /* All other stages remain Wave64. */
+      for (unsigned s = 0; s < ARRAY_SIZE(wave64_stages); s++) {
+         unsigned max_s = 0;
+         unsigned min_s = choose_stage_wave_size(&dev->compiler_info, wave64_stages[s], 64, &default_key, 0x10600,
+                                                 false, false, NULL, &max_s);
+         CHECK(min_s == 64 && max_s == 64);
+      }
+
+      if (gfx11plus_cases[i].family == CHIP_PHOENIX)
+         memcpy(phoenix_key, &dev->compiler_info.key, sizeof(phoenix_key));
+      if (gfx11plus_cases[i].family == CHIP_PHOENIX2)
+         memcpy(phoenix2_key, &dev->compiler_info.key, sizeof(phoenix2_key));
+      if (gfx11plus_cases[i].family == CHIP_NAVI33)
+         memcpy(navi33_key, &dev->compiler_info.key, sizeof(navi33_key));
+   }
+
+   /* GFX11 compatible families (Phoenix, Phoenix2, Navi33) share identical compiler keys,
+    * while GFX11 keys stay separated from GFX10.1/GFX10.3 Wave64 Mesh keys. */
+   CHECK(memcmp(phoenix_key, phoenix2_key, sizeof(phoenix_key)) == 0);
+   CHECK(memcmp(phoenix_key, navi33_key, sizeof(phoenix_key)) == 0);
+   CHECK(memcmp(phoenix_key, navi21_key, sizeof(phoenix_key)) != 0);
+   CHECK(memcmp(phoenix_key, gfx1013_key, sizeof(phoenix_key)) != 0);
+
+   /* 3. GFX11 Phoenix properties, VGT wave32 key, explicit overrides, and safety guards. */
+   init_wave_test_device(instance, ws, pdev, dev, GFX11, CHIP_PHOENIX, 64, 32);
+   CHECK(pdev->vk.properties.minSubgroupSize == 32);
+   CHECK(pdev->vk.properties.maxSubgroupSize == 64);
+   CHECK(pdev->vk.properties.subgroupSize == 64);
+   CHECK(pdev->vk.properties.maxPreferredMeshWorkGroupInvocations == 128);
+   CHECK((pdev->vk.properties.maxPreferredMeshWorkGroupInvocations % 32) == 0);
+   CHECK(pdev->vk.properties.maxPreferredTaskWorkGroupInvocations == 64);
+   CHECK((pdev->vk.properties.requiredSubgroupSizeStages & VK_SHADER_STAGE_MESH_BIT_EXT) != 0);
+
+   struct radv_shader fake_ms = {0};
+   fake_ms.info.stage = MESA_SHADER_MESH;
+   fake_ms.info.is_ngg = true;
+   fake_ms.info.wave_size = choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10600,
+                                                   false, false, NULL, NULL);
+   CHECK(fake_ms.info.wave_size == 32);
+   struct radv_shader *ms_shaders[MESA_VULKAN_SHADER_STAGES] = {0};
+   ms_shaders[MESA_SHADER_MESH] = &fake_ms;
+   struct radv_vgt_shader_key ms_vgt = radv_get_vgt_shader_key(dev, ms_shaders, NULL);
+   CHECK(ms_vgt.mesh == 1 && ms_vgt.ngg == 1 && ms_vgt.gs_wave32 == 1);
+
+   struct radv_shader fake_vs = {0};
+   fake_vs.info.stage = MESA_SHADER_VERTEX;
+   fake_vs.info.is_ngg = true;
+   fake_vs.info.wave_size = choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_VERTEX, 0, &default_key, 0x10600,
+                                                   false, false, NULL, NULL);
+   CHECK(fake_vs.info.wave_size == 64);
+   struct radv_shader *vs_shaders[MESA_VULKAN_SHADER_STAGES] = {0};
+   vs_shaders[MESA_SHADER_VERTEX] = &fake_vs;
+   struct radv_vgt_shader_key vs_vgt = radv_get_vgt_shader_key(dev, vs_shaders, NULL);
+   CHECK(vs_vgt.mesh == 0 && vs_vgt.ngg == 1 && vs_vgt.gs_wave32 == 0);
+
+   /* Independent CS=32 vs GE=64: TASK follows cs_wave_size (32), VS follows ge_wave_size (64),
+    * while MESH follows ms_wave32 (32 on GFX11, 64 on GFX10.3). */
+   init_wave_test_device(instance, ws, pdev, dev, GFX11, CHIP_PHOENIX, 64, 32);
+   pdev->cs_wave_size = 32;
+   radv_device_init_compiler_info(dev);
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_TASK, 64, &default_key, 0x10600, false, false,
+                                NULL, &max_sg) == 32 && max_sg == 32);
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_VERTEX, 0, &default_key, 0x10600, false, false,
+                                NULL, &max_sg) == 64 && max_sg == 64);
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10600, false, false,
+                                NULL, &max_sg) == 32 && max_sg == 32);
+   init_wave_test_device(instance, ws, pdev, dev, GFX10_3, CHIP_NAVI21, 64, 32);
+   pdev->cs_wave_size = 32;
+   radv_device_init_compiler_info(dev);
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_TASK, 64, &default_key, 0x10600, false, false,
+                                NULL, &max_sg) == 32 && max_sg == 32);
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10600, false, false,
+                                NULL, &max_sg) == 64 && max_sg == 64);
+   init_wave_test_device(instance, ws, pdev, dev, GFX11, CHIP_PHOENIX, 64, 32);
+
+   struct radv_shader_stage_key req64_key = {0};
+   radv_shader_stage_key_init(&dev->compiler_info, 64, &req64_key);
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &req64_key, 0x10600, false, false,
+                                &api_sg, &max_sg) == 64);
+   CHECK(max_sg == 64 && api_sg == 64);
+
+   struct radv_shader_stage_key full_key = {
+      .subgroup_require_full = true,
+   };
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &full_key, 0x10400, false, false,
+                                &api_sg, &max_sg) == 64);
+   CHECK(max_sg == 64 && api_sg == 64);
+
+   /* Wide subgroup intrinsics with local_size % 64 == 0 stay Wave64 for safety. */
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10600, true, false,
+                                &api_sg, &max_sg) == 64);
+   CHECK(max_sg == 64);
+
+   /* Ray queries on Mesh still honor explicit rtwave64 override. */
+   init_wave_test_device(instance, ws, pdev, dev, GFX11, CHIP_PHOENIX, 64, 64);
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10600, false, true,
+                                &api_sg, &max_sg) == 64);
+   CHECK(max_sg == 64);
+
+   /* Explicit RADV_PERFTEST=gewave32 on GFX11 makes VS Wave32 as well as Mesh. */
+   init_wave_test_device(instance, ws, pdev, dev, GFX11, CHIP_PHOENIX, 32, 32);
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_VERTEX, 0, &default_key, 0x10600, false, false,
+                                NULL, &max_sg) == 32);
+   CHECK(max_sg == 32);
+   CHECK(choose_stage_wave_size(&dev->compiler_info, MESA_SHADER_MESH, 64, &default_key, 0x10600, false, false,
+                                NULL, &max_sg) == 32);
+   CHECK(max_sg == 32);
+
+   free(dev);
+   free(pdev);
+   free(ws);
+   free(instance);
+}
+
+static nir_shader *
+build_mesh_nir_with_policy(const struct radv_compiler_info *compiler_info, unsigned wg_size_x, unsigned spirv_version)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &compiler_info->nir_options[MESA_SHADER_MESH],
+                                                  "mesh_cache_test");
+   nir_shader *nir = b.shader;
+   nir->info.workgroup_size[0] = wg_size_x;
+   nir->info.workgroup_size[1] = 1;
+   nir->info.workgroup_size[2] = 1;
+   const struct radv_shader_stage_key default_key = {0};
+   radv_shader_choose_subgroup_size(compiler_info, nir, &default_key, spirv_version);
+   return nir;
+}
+
+static void
+init_mesh_cache_stages(struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES], nir_shader *mesh_nir)
+{
+   for (unsigned s = 0; s < MESA_VULKAN_SHADER_STAGES; s++) {
+      memset(&stages[s], 0, sizeof(stages[s]));
+      stages[s].stage = MESA_SHADER_NONE;
+   }
+   stages[MESA_SHADER_MESH].stage = MESA_SHADER_MESH;
+   stages[MESA_SHADER_MESH].nir = mesh_nir;
+   for (unsigned i = 0; i < sizeof(stages[MESA_SHADER_MESH].shader_blake3); i++)
+      stages[MESA_SHADER_MESH].shader_blake3[i] = (uint8_t)(0x40 + i);
+}
+
+/* Verify RADV_PERFTEST=nircache separates GFX10.3 (Wave64) and GFX11 (Wave32)
+ * mesh NIR entries in both insertion orders, hits on repeat and compatible
+ * GFX11 lookups with cold-translation subgroup sizes, and leaves non-mesh
+ * NIR cache keys unchanged.
+ */
+static void
+test_mesh_wave32_nir_cache_key(void)
+{
+   struct radv_instance *inst10 = calloc(1, sizeof(*inst10));
+   struct radeon_winsys *ws10 = calloc(1, sizeof(*ws10));
+   struct radv_physical_device *pdev10 = calloc(1, sizeof(*pdev10));
+   struct radv_device *dev10 = calloc(1, sizeof(*dev10));
+
+   struct radv_instance *inst11 = calloc(1, sizeof(*inst11));
+   struct radeon_winsys *ws11 = calloc(1, sizeof(*ws11));
+   struct radv_physical_device *pdev11 = calloc(1, sizeof(*pdev11));
+   struct radv_device *dev11 = calloc(1, sizeof(*dev11));
+
+   struct radv_instance *inst11b = calloc(1, sizeof(*inst11b));
+   struct radeon_winsys *ws11b = calloc(1, sizeof(*ws11b));
+   struct radv_physical_device *pdev11b = calloc(1, sizeof(*pdev11b));
+   struct radv_device *dev11b = calloc(1, sizeof(*dev11b));
+
+   CHECK(inst10 && ws10 && pdev10 && dev10 && inst11 && ws11 && pdev11 && dev11 && inst11b && ws11b && pdev11b &&
+         dev11b);
+   if (!inst10 || !ws10 || !pdev10 || !dev10 || !inst11 || !ws11 || !pdev11 || !dev11 || !inst11b || !ws11b ||
+       !pdev11b || !dev11b)
+      goto out_free;
+
+   const VkAllocationCallbacks alloc = {
+      .pfnAllocation = gang_reuse_alloc,
+      .pfnReallocation = gang_reuse_realloc,
+      .pfnFree = gang_reuse_free,
+   };
+
+   init_wave_test_device(inst10, ws10, pdev10, dev10, GFX10_3, CHIP_NAVI21, 64, 32);
+   init_wave_test_device(inst11, ws11, pdev11, dev11, GFX11, CHIP_PHOENIX, 64, 32);
+   init_wave_test_device(inst11b, ws11b, pdev11b, dev11b, GFX11, CHIP_NAVI33, 64, 32);
+
+   dev10->vk.alloc = alloc;
+   dev11->vk.alloc = alloc;
+   dev11b->vk.alloc = alloc;
+   pdev11->vk.dispatch_table.GetPhysicalDeviceProperties = vk_common_GetPhysicalDeviceProperties;
+   pdev11->vk.dispatch_table.GetPhysicalDeviceProperties2 = vk_common_GetPhysicalDeviceProperties2;
+   dev10->compiler_info.enable_nir_cache = true;
+   dev11->compiler_info.enable_nir_cache = true;
+   dev11b->compiler_info.enable_nir_cache = true;
+
+   /* 1. Direct NIR hash checks: Mesh keys differ GFX10.3 vs GFX11, match GFX11 vs GFX11,
+    * while non-mesh stages (VS, TASK, FS) stay identical across GFX10.3 and GFX11. */
+   const struct radv_spirv_to_nir_options opts = {0};
+   struct radv_shader_stage stage = {0};
+   for (unsigned i = 0; i < sizeof(stage.shader_blake3); i++)
+      stage.shader_blake3[i] = (uint8_t)(0x20 + i);
+
+   blake3_hash k10, k11, k11b;
+   stage.stage = MESA_SHADER_MESH;
+   radv_hash_graphics_spirv_to_nir(k10, &dev10->compiler_info, &stage, &opts);
+   radv_hash_graphics_spirv_to_nir(k11, &dev11->compiler_info, &stage, &opts);
+   radv_hash_graphics_spirv_to_nir(k11b, &dev11b->compiler_info, &stage, &opts);
+   CHECK(memcmp(k10, k11, sizeof(k10)) != 0);
+   CHECK(memcmp(k11, k11b, sizeof(k11)) == 0);
+
+   const mesa_shader_stage non_mesh_stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_TASK, MESA_SHADER_FRAGMENT};
+   for (unsigned i = 0; i < ARRAY_SIZE(non_mesh_stages); i++) {
+      stage.stage = non_mesh_stages[i];
+      radv_hash_graphics_spirv_to_nir(k10, &dev10->compiler_info, &stage, &opts);
+      radv_hash_graphics_spirv_to_nir(k11, &dev11->compiler_info, &stage, &opts);
+      CHECK(memcmp(k10, k11, sizeof(k10)) == 0);
+   }
+
+   /* 2. Real vk_pipeline_cache lookup/insert in BOTH insertion orders. */
+   const VkPipelineCacheCreateInfo pc_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+   };
+   const struct vk_pipeline_cache_create_info pc_info = {
+      .pCreateInfo = &pc_ci,
+      .skip_disk_cache = true,
+   };
+
+   /* Order A: insert GFX10.3 (Wave64) first, then lookup GFX11 (must miss), insert GFX11, repeat hits. */
+   struct vk_pipeline_cache *cache_a = vk_pipeline_cache_create(&dev11->vk, &pc_info, NULL);
+   CHECK(cache_a != NULL);
+   if (cache_a) {
+      nir_shader *cold10 = build_mesh_nir_with_policy(&dev10->compiler_info, 64, 0x10600);
+      nir_shader *cold11 = build_mesh_nir_with_policy(&dev11->compiler_info, 64, 0x10600);
+      CHECK(cold10->info.min_subgroup_size == 64 && cold10->info.max_subgroup_size == 64 &&
+            cold10->info.api_subgroup_size == 64);
+      CHECK(cold11->info.min_subgroup_size == 32 && cold11->info.max_subgroup_size == 32 &&
+            cold11->info.api_subgroup_size == 32);
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      init_mesh_cache_stages(stages, cold10);
+      radv_graphics_shaders_insert_nir(&dev10->compiler_info, cache_a, stages, VK_SHADER_STAGE_MESH_BIT_EXT);
+
+      /* Cross-policy lookup on GFX11 must MISS (never return GFX10.3 Wave64 NIR). */
+      init_mesh_cache_stages(stages, NULL);
+      VkShaderStageFlags misses = radv_graphics_shaders_lookup_nir(&dev11->compiler_info, cache_a, stages);
+      CHECK(misses == VK_SHADER_STAGE_MESH_BIT_EXT && stages[MESA_SHADER_MESH].nir == NULL);
+
+      /* Insert GFX11 Wave32 NIR, then verify repeat hits on Phoenix, Navi33, and GFX10.3. */
+      init_mesh_cache_stages(stages, cold11);
+      radv_graphics_shaders_insert_nir(&dev11->compiler_info, cache_a, stages, VK_SHADER_STAGE_MESH_BIT_EXT);
+
+      init_mesh_cache_stages(stages, NULL);
+      misses = radv_graphics_shaders_lookup_nir(&dev11->compiler_info, cache_a, stages);
+      CHECK(misses == 0 && stages[MESA_SHADER_MESH].nir != NULL);
+      if (stages[MESA_SHADER_MESH].nir) {
+         CHECK(stages[MESA_SHADER_MESH].nir->info.min_subgroup_size == 32);
+         CHECK(stages[MESA_SHADER_MESH].nir->info.max_subgroup_size == 32);
+         CHECK(stages[MESA_SHADER_MESH].nir->info.api_subgroup_size == 32);
+         ralloc_free(stages[MESA_SHADER_MESH].nir);
+      }
+
+      init_mesh_cache_stages(stages, NULL);
+      misses = radv_graphics_shaders_lookup_nir(&dev11b->compiler_info, cache_a, stages);
+      CHECK(misses == 0 && stages[MESA_SHADER_MESH].nir != NULL);
+      if (stages[MESA_SHADER_MESH].nir) {
+         CHECK(stages[MESA_SHADER_MESH].nir->info.min_subgroup_size == 32);
+         CHECK(stages[MESA_SHADER_MESH].nir->info.max_subgroup_size == 32);
+         CHECK(stages[MESA_SHADER_MESH].nir->info.api_subgroup_size == 32);
+         ralloc_free(stages[MESA_SHADER_MESH].nir);
+      }
+
+      init_mesh_cache_stages(stages, NULL);
+      misses = radv_graphics_shaders_lookup_nir(&dev10->compiler_info, cache_a, stages);
+      CHECK(misses == 0 && stages[MESA_SHADER_MESH].nir != NULL);
+      if (stages[MESA_SHADER_MESH].nir) {
+         CHECK(stages[MESA_SHADER_MESH].nir->info.min_subgroup_size == 64);
+         CHECK(stages[MESA_SHADER_MESH].nir->info.max_subgroup_size == 64);
+         CHECK(stages[MESA_SHADER_MESH].nir->info.api_subgroup_size == 64);
+         ralloc_free(stages[MESA_SHADER_MESH].nir);
+      }
+
+      ralloc_free(cold10);
+      ralloc_free(cold11);
+      vk_pipeline_cache_destroy(cache_a, NULL);
+   }
+
+   /* Order B: fresh cache, insert GFX11 (Wave32) first, then lookup GFX10.3 (must miss), insert GFX10.3, repeat hits. */
+   struct vk_pipeline_cache *cache_b = vk_pipeline_cache_create(&dev11->vk, &pc_info, NULL);
+   CHECK(cache_b != NULL);
+   if (cache_b) {
+      nir_shader *cold10 = build_mesh_nir_with_policy(&dev10->compiler_info, 64, 0x10600);
+      nir_shader *cold11 = build_mesh_nir_with_policy(&dev11->compiler_info, 64, 0x10600);
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      init_mesh_cache_stages(stages, cold11);
+      radv_graphics_shaders_insert_nir(&dev11->compiler_info, cache_b, stages, VK_SHADER_STAGE_MESH_BIT_EXT);
+
+      /* Cross-policy lookup on GFX10.3 must MISS (never return GFX11 Wave32 NIR). */
+      init_mesh_cache_stages(stages, NULL);
+      VkShaderStageFlags misses = radv_graphics_shaders_lookup_nir(&dev10->compiler_info, cache_b, stages);
+      CHECK(misses == VK_SHADER_STAGE_MESH_BIT_EXT && stages[MESA_SHADER_MESH].nir == NULL);
+
+      /* Insert GFX10.3 Wave64 NIR, then verify repeat hits on both GFX10.3 and GFX11. */
+      init_mesh_cache_stages(stages, cold10);
+      radv_graphics_shaders_insert_nir(&dev10->compiler_info, cache_b, stages, VK_SHADER_STAGE_MESH_BIT_EXT);
+
+      init_mesh_cache_stages(stages, NULL);
+      misses = radv_graphics_shaders_lookup_nir(&dev10->compiler_info, cache_b, stages);
+      CHECK(misses == 0 && stages[MESA_SHADER_MESH].nir != NULL);
+      if (stages[MESA_SHADER_MESH].nir) {
+         CHECK(stages[MESA_SHADER_MESH].nir->info.min_subgroup_size == 64);
+         CHECK(stages[MESA_SHADER_MESH].nir->info.max_subgroup_size == 64);
+         CHECK(stages[MESA_SHADER_MESH].nir->info.api_subgroup_size == 64);
+         ralloc_free(stages[MESA_SHADER_MESH].nir);
+      }
+
+      init_mesh_cache_stages(stages, NULL);
+      misses = radv_graphics_shaders_lookup_nir(&dev11->compiler_info, cache_b, stages);
+      CHECK(misses == 0 && stages[MESA_SHADER_MESH].nir != NULL);
+      if (stages[MESA_SHADER_MESH].nir) {
+         CHECK(stages[MESA_SHADER_MESH].nir->info.min_subgroup_size == 32);
+         CHECK(stages[MESA_SHADER_MESH].nir->info.max_subgroup_size == 32);
+         CHECK(stages[MESA_SHADER_MESH].nir->info.api_subgroup_size == 32);
+         ralloc_free(stages[MESA_SHADER_MESH].nir);
+      }
+
+      ralloc_free(cold10);
+      ralloc_free(cold11);
+      vk_pipeline_cache_destroy(cache_b, NULL);
+   }
+
+out_free:
+   free(dev11b);
+   free(pdev11b);
+   free(ws11b);
+   free(inst11b);
+   free(dev11);
+   free(pdev11);
+   free(ws11);
+   free(inst11);
+   free(dev10);
+   free(pdev10);
+   free(ws10);
+   free(inst10);
+}
+
 int
 main(void)
 {
@@ -3793,6 +4320,8 @@ main(void)
    test_gfx11_task_ring_preamble_flush_and_selection();
    test_vb_stride_and_suballoc_fastpath();
    test_wddm2_submit_and_bo_cache_fastpath();
+   test_mesh_wave32_by_gfx_level();
+   test_mesh_wave32_nir_cache_key();
 
    printf("radv_wddm2_gfx11_prep_test: %u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;

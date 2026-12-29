@@ -32,7 +32,8 @@ struct util_dynarray;
 struct nir_shader;
 typedef struct nir_shader nir_shader;
 
-void radv_hash_graphics_spirv_to_nir(blake3_hash hash, const struct radv_shader_stage *stage,
+void radv_hash_graphics_spirv_to_nir(blake3_hash hash, const struct radv_compiler_info *compiler_info,
+                                     const struct radv_shader_stage *stage,
                                      const struct radv_spirv_to_nir_options *options);
 
 struct radv_shader *radv_shader_create(struct radv_device *device, struct vk_pipeline_cache *cache,

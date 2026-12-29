@@ -405,7 +405,7 @@ radv_shader_report_unbound_descriptor(const struct radv_compiler_info *compiler_
                       "radv", message);
 }
 
-static void
+void
 radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info, nir_shader *nir,
                                  const struct radv_shader_stage_key *stage_key, unsigned spirv_version)
 {
@@ -437,7 +437,7 @@ radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info,
       if (nir->info.ray_queries)
          default_wave_size = compiler_info->key.rt_wave_size;
       else if (nir->info.stage == MESA_SHADER_MESH)
-         default_wave_size = compiler_info->key.ge_wave_size;
+         default_wave_size = compiler_info->key.ms_wave32 ? 32 : compiler_info->key.ge_wave_size;
       else
          default_wave_size = compiler_info->key.cs_wave_size;
 

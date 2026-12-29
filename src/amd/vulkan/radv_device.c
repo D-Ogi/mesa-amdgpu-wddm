@@ -1379,7 +1379,13 @@ radv_bc250_parse_mesh_reference(const struct radv_physical_device *pdev)
    return mode;
 }
 
-static void
+static bool
+radv_use_ms_wave32(const struct radv_physical_device *pdev)
+{
+   return pdev->info.gfx_level >= GFX11;
+}
+
+void
 radv_device_init_compiler_info(struct radv_device *device)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
@@ -1693,6 +1699,7 @@ radv_device_init_compiler_info(struct radv_device *device)
             .rt_cps = !!(instance->perftest_flags & RADV_PERFTEST_RT_CPS),
             .clear_lds = pdev->drirc.misc.clear_lds,
             .d3d_sample_shading_semantics = pdev->drirc.debug.d3d_sample_shading_semantics,
+            .ms_wave32 = radv_use_ms_wave32(pdev),
             .disable_aniso_single_level = pdev->drirc.debug.disable_aniso_single_level,
             .disable_shrink_image_store = pdev->drirc.debug.disable_shrink_image_store,
             .disable_sinking_load_input_fs = pdev->drirc.debug.disable_sinking_load_input_fs,

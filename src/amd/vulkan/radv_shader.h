@@ -820,8 +820,10 @@ struct radv_compiler_info {
       uint32_t ray_query_opacity_micromap : 1;
       uint32_t msrtss : 1;
       uint32_t d3d_sample_shading_semantics : 1;
+      /* Default MESA_SHADER_MESH to Wave32 on GFX11+ while keeping GE stages Wave64. */
+      uint32_t ms_wave32 : 1;
       /* Fill the third word: every byte is hashed and serialized. */
-      uint32_t padding : 24;
+      uint32_t padding : 23;
 
       int32_t force_aniso;
 
@@ -993,6 +995,9 @@ void radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively);
 void radv_optimize_nir_algebraic_early(nir_shader *shader);
 void radv_optimize_nir_algebraic_late(nir_shader *shader);
 void radv_optimize_nir_algebraic(nir_shader *shader, bool opt_offsets, bool opt_mqsad, enum amd_gfx_level gfx_level);
+
+void radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info, nir_shader *nir,
+                                      const struct radv_shader_stage_key *stage_key, unsigned spirv_version);
 
 void radv_shader_stage_key_init(const struct radv_compiler_info *compiler_info, uint32_t required_subgroup_size,
                                 struct radv_shader_stage_key *key);

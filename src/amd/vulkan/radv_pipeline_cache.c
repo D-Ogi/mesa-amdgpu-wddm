@@ -29,7 +29,8 @@
 #include "aco_interface.h"
 
 void
-radv_hash_graphics_spirv_to_nir(blake3_hash hash, const struct radv_shader_stage *stage,
+radv_hash_graphics_spirv_to_nir(blake3_hash hash, const struct radv_compiler_info *compiler_info,
+                                const struct radv_shader_stage *stage,
                                 const struct radv_spirv_to_nir_options *options)
 {
    struct mesa_blake3 ctx;
@@ -52,6 +53,13 @@ radv_hash_graphics_spirv_to_nir(blake3_hash hash, const struct radv_shader_stage
       _mesa_blake3_update(&ctx, &present, sizeof(present));
       if (layout)
          _mesa_blake3_update(&ctx, layout->hash, sizeof(layout->hash));
+   }
+   /* Mesh wave32 policy selects subgroup size during SPIR-V to NIR translation
+    * (radv_shader_choose_subgroup_size). Separate GFX11+ wave32 mesh NIR entries
+    * from wave64 entries without invalidating non-mesh stages or GFX10 keys. */
+   if (stage->stage == MESA_SHADER_MESH && compiler_info->key.ms_wave32) {
+      static const char tag[] = "radv-ms-wave32";
+      _mesa_blake3_update(&ctx, tag, sizeof(tag));
    }
    _mesa_blake3_final(&ctx, hash);
 }
@@ -80,7 +88,7 @@ radv_shader_spirv_to_nir_cached(const struct radv_compiler_info *compiler_info,
    blake3_hash key;
    nir_shader *nir = NULL;
    if (enabled) {
-      radv_hash_graphics_spirv_to_nir(key, stage, options);
+      radv_hash_graphics_spirv_to_nir(key, compiler_info, stage, options);
       /* The GFX1013 no-op VRS changes the NIR of the same SPIR-V (radv_nir_bc250_vrs_noop); the key
        * is unchanged when it is off (RADV_BC250_VRS_NOOP=0). */
       if (compiler_info->hw.bc250_vrs_noop) {
@@ -883,7 +891,7 @@ radv_graphics_shaders_lookup_nir(const struct radv_compiler_info *compiler_info,
       const struct radv_spirv_to_nir_options options = radv_get_graphics_spirv_to_nir_options(&stages[s]);
       blake3_hash key;
 
-      radv_hash_graphics_spirv_to_nir(key, &stages[s], &options);
+      radv_hash_graphics_spirv_to_nir(key, compiler_info, &stages[s], &options);
       stages[s].nir = radv_pipeline_cache_lookup_nir(compiler_info, cache, s, key);
       if (!stages[s].nir)
          misses |= mesa_to_vk_shader_stage(s);
@@ -907,7 +915,7 @@ radv_graphics_shaders_insert_nir(const struct radv_compiler_info *compiler_info,
       const struct radv_spirv_to_nir_options options = radv_get_graphics_spirv_to_nir_options(&stages[s]);
       blake3_hash key;
 
-      radv_hash_graphics_spirv_to_nir(key, &stages[s], &options);
+      radv_hash_graphics_spirv_to_nir(key, compiler_info, &stages[s], &options);
       radv_pipeline_cache_insert_nir(compiler_info, cache, key, stages[s].nir);
 
       stages[s].feedback.duration += os_time_get_nano() - stage_start;

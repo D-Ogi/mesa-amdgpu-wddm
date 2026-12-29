@@ -479,6 +479,8 @@ radv_uses_image_float32_atomics(const struct radv_device *device)
           device->vk.enabled_features.sparseImageFloat32AtomicMinMax;
 }
 
+void radv_device_init_compiler_info(struct radv_device *device);
+
 VkResult radv_device_init_vrs_state(struct radv_device *device);
 
 unsigned radv_get_default_max_sample_dist(int log_samples);
