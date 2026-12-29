@@ -25,6 +25,7 @@ struct radv_pipeline_layout {
    uint32_t num_sets;
    uint32_t dynamic_offset_count;
    uint16_t dynamic_shader_stages;
+   uint16_t bc250_extra_dynamic_shader_stages;
 
    bool independent_sets;
    VkShaderStageFlags bc250_pc_stages[MAX_PUSH_CONSTANTS_SIZE / 4];

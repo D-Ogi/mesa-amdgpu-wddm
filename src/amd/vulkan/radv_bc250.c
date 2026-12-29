@@ -8416,6 +8416,63 @@ radv_bc250_directmesh_env(const uint64_t *bound_luid)
     * adapter in the same process merely because a BC-250 is in the machine. */
 }
 
+bool
+radv_bc250_nir_uses_dynamic_descriptors(const struct nir_shader *nir,
+                                        const struct radv_pipeline_layout *layout)
+{
+   if (!nir || !layout || !layout->dynamic_offset_count)
+      return false;
+
+   nir_foreach_function_impl (impl, (nir_shader *)nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic != nir_intrinsic_vulkan_resource_index)
+               continue;
+            const uint32_t set = nir_intrinsic_desc_set(intrin);
+            const uint32_t binding = nir_intrinsic_binding(intrin);
+            if (set >= layout->num_sets)
+               continue;
+            const struct radv_descriptor_set_layout *set_layout = layout->set[set].layout;
+            if (!set_layout || binding >= set_layout->binding_count)
+               continue;
+            if (vk_descriptor_type_is_dynamic(set_layout->binding[binding].type))
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+bool
+radv_bc250_idx_dynamic_descriptors_ready(const struct nir_shader *nir,
+                                         const struct radv_pipeline_layout *layout)
+{
+   if (!nir || !layout)
+      return false;
+   if (!radv_bc250_nir_uses_dynamic_descriptors(nir, layout))
+      return true;
+   if (layout->independent_sets || !layout->dynamic_offset_count)
+      return false;
+   return (layout->dynamic_shader_stages & mesa_to_vk_shader_stage(nir->info.stage)) != 0;
+}
+
+bool
+radv_bc250_idx_shader_dynamic_sgpr_ok(const struct nir_shader *nir,
+                                      const struct radv_pipeline_layout *layout,
+                                      const struct radv_shader *shader)
+{
+   if (!radv_bc250_nir_uses_dynamic_descriptors(nir, layout))
+      return true;
+   if (!shader)
+      return false;
+   return shader->info.loads_dynamic_offsets &&
+          shader->info.user_sgprs_locs.shader_data[AC_UD_DYNAMIC_DESCRIPTORS].sgpr_idx >= 0;
+}
+
 /* RADV_BC250_MESH_IDXPASS. Built from the application's own create info after the Mesh pipeline
  * exists, so the Mesh route stays available for every draw the index route declines. */
 void
@@ -8448,6 +8505,11 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
       return;
    }
    VK_FROM_HANDLE(radv_pipeline_layout, layout, pCreateInfo->layout);
+   if (layout->independent_sets && layout->dynamic_offset_count) {
+      if (trace)
+         fprintf(stderr, "BC250 MESH IDXPASS: declined (independent sets with dynamic descriptors)\n");
+      return;
+   }
    struct radv_shader_stage ms = {0}, fs = {0};
    const struct radv_shader_stage_key ms_key =
       radv_pipeline_get_shader_key(&device->compiler_info, ms_info, pipeline->base.create_flags, pCreateInfo->pNext);
@@ -8545,10 +8607,27 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
    for (unsigned i = 0; i < layout->num_sets; i++)
       sets[i] = layout->set[i].layout ? radv_descriptor_set_layout_to_handle(layout->set[i].layout) : VK_NULL_HANDLE;
    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .flags = layout->independent_sets ? VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT : 0,
       .setLayoutCount = layout->num_sets, .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &range};
    VkResult result = radv_CreatePipelineLayout(radv_device_to_handle(device), &li, NULL, &pipeline->bc250_idx_layout);
    if (result != VK_SUCCESS)
       goto fail;
+   VK_FROM_HANDLE(radv_pipeline_layout, idx_layout, pipeline->bc250_idx_layout);
+   if (idx_layout->dynamic_shader_stages & VK_SHADER_STAGE_MESH_BIT_EXT) {
+      const uint16_t extra = (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT) &
+                             ~idx_layout->dynamic_shader_stages;
+      if (extra) {
+         idx_layout->bc250_extra_dynamic_shader_stages = extra;
+         idx_layout->dynamic_shader_stages |= extra;
+         radv_pipeline_layout_hash(idx_layout);
+      }
+   }
+   if (!radv_bc250_idx_dynamic_descriptors_ready(cs, idx_layout) ||
+       !radv_bc250_idx_dynamic_descriptors_ready(vs, idx_layout) ||
+       !radv_bc250_idx_dynamic_descriptors_ready(frag, idx_layout)) {
+      result = VK_ERROR_FEATURE_NOT_PRESENT;
+      goto fail;
+   }
    VkPipelineCreateFlags2CreateInfo flags = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
       .flags = pipeline->base.create_flags & (VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT |
                                             VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT)};
@@ -8571,15 +8650,37 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
    if (result != VK_SUCCESS)
       goto fail;
    {
+      VK_FROM_HANDLE(radv_pipeline, cs_pipe, pipeline->bc250_idx_cs);
+      if (!radv_bc250_idx_shader_dynamic_sgpr_ok(cs, idx_layout, cs_pipe->shaders[MESA_SHADER_COMPUTE])) {
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+         goto fail;
+      }
+   }
+   {
       nir_shader *ind = radv_bc250_idx_build_cs(mesh, true, provoking, output_bytes, bc250_lower_application_constants);
       if (BC250_GETENV(BC250_IDX_PRINT))
          nir_print_shader(ind, stderr);
+      if (!radv_bc250_idx_dynamic_descriptors_ready(ind, idx_layout)) {
+         ralloc_free(ind);
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+         goto fail;
+      }
       ci.stage.module = vk_shader_module_handle_from_nir(ind);
       result = radv_compute_pipeline_create(radv_device_to_handle(device), device->meta_state.cache, &ci, NULL,
                                             &pipeline->bc250_idx_cs_ind);
-      ralloc_free(ind);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         ralloc_free(ind);
          goto fail;
+      }
+      {
+         VK_FROM_HANDLE(radv_pipeline, ind_pipe, pipeline->bc250_idx_cs_ind);
+         if (!radv_bc250_idx_shader_dynamic_sgpr_ok(ind, idx_layout, ind_pipe->shaders[MESA_SHADER_COMPUTE])) {
+            ralloc_free(ind);
+            result = VK_ERROR_FEATURE_NOT_PRESENT;
+            goto fail;
+         }
+      }
+      ralloc_free(ind);
       VkPushConstantRange srange = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = sizeof(struct bc250_idx_setup_args)};
       VkPipelineLayoutCreateInfo sli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
          .pushConstantRangeCount = 1, .pPushConstantRanges = &srange};
@@ -8634,8 +8735,7 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
       }
    }
    VkGraphicsPipelineCreateInfo gci = *pCreateInfo;
-   if (stored)
-      gci.layout = pipeline->bc250_idx_layout;
+   gci.layout = pipeline->bc250_idx_layout;
    gci.stageCount = 2;
    gci.pStages = stages;
    gci.pVertexInputState = &vis;
@@ -8650,6 +8750,14 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
    if (result != VK_SUCCESS) {
       pipeline->bc250_idx_gfx = VK_NULL_HANDLE;
       goto fail;
+   }
+   {
+      VK_FROM_HANDLE(radv_pipeline, gfx_pipe, pipeline->bc250_idx_gfx);
+      if (!radv_bc250_idx_shader_dynamic_sgpr_ok(vs, idx_layout, gfx_pipe->shaders[MESA_SHADER_VERTEX]) ||
+          !radv_bc250_idx_shader_dynamic_sgpr_ok(frag, idx_layout, gfx_pipe->shaders[MESA_SHADER_FRAGMENT])) {
+         result = VK_ERROR_FEATURE_NOT_PRESENT;
+         goto fail;
+      }
    }
    pipeline->bc250_idx_vertices = mesh->info.mesh.max_vertices_out;
    pipeline->bc250_idx_primitives = mesh->info.mesh.max_primitives_out;
@@ -8668,6 +8776,8 @@ radv_bc250_idx_create(struct radv_device *device, struct radv_graphics_pipeline 
 fail:
    if (trace)
       fprintf(stderr, "BC250 MESH IDXPASS: declined (pipeline creation %d)\n", result);
+   if (pipeline->bc250_idx_gfx)
+      radv_DestroyPipeline(radv_device_to_handle(device), pipeline->bc250_idx_gfx, NULL);
    if (pipeline->bc250_idx_cs)
       radv_DestroyPipeline(radv_device_to_handle(device), pipeline->bc250_idx_cs, NULL);
    if (pipeline->bc250_idx_layout)
@@ -8680,6 +8790,7 @@ fail:
       radv_DestroyPipeline(radv_device_to_handle(device), pipeline->bc250_idx_setup_batch, NULL);
    if (pipeline->bc250_idx_setup_layout)
       radv_DestroyPipelineLayout(radv_device_to_handle(device), pipeline->bc250_idx_setup_layout, NULL);
+   pipeline->bc250_idx_gfx = VK_NULL_HANDLE;
    pipeline->bc250_idx_cs = pipeline->bc250_idx_cs_ind = pipeline->bc250_idx_setup = VK_NULL_HANDLE;
    pipeline->bc250_idx_setup_batch = VK_NULL_HANDLE;
    pipeline->bc250_idx_layout = pipeline->bc250_idx_setup_layout = VK_NULL_HANDLE;
@@ -8927,8 +9038,10 @@ bc250_idx_emit_compute(struct radv_cmd_buffer *cmd_buffer, VkPipeline compute, c
    struct radv_descriptor_state *compute_descriptors =
       radv_get_descriptors_state(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE);
    struct radv_descriptor_state saved_compute_descriptors = *compute_descriptors;
-   if (graphics_descriptors)
+   if (graphics_descriptors) {
       *compute_descriptors = *radv_get_descriptors_state(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      compute_descriptors->need_dynamic_descriptors_offset_addr = false;
+   }
    compute_descriptors->dirty |= compute_descriptors->valid;
    compute_descriptors->dirty_dynamic = true;
    compute_descriptors->dirty_heaps |= compute_descriptors->valid_heaps;

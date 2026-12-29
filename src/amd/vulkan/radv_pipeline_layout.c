@@ -75,6 +75,12 @@ radv_pipeline_layout_hash(struct radv_pipeline_layout *layout)
       _mesa_blake3_update(&ctx, set_layout->hash, sizeof(set_layout->hash));
    }
    _mesa_blake3_update(&ctx, &layout->independent_sets, sizeof(layout->independent_sets));
+   if (layout->bc250_extra_dynamic_shader_stages) {
+      static const char tag[] = "bc250-extra-dyn";
+      _mesa_blake3_update(&ctx, tag, sizeof(tag) - 1);
+      _mesa_blake3_update(&ctx, &layout->bc250_extra_dynamic_shader_stages,
+                          sizeof(layout->bc250_extra_dynamic_shader_stages));
+   }
    _mesa_blake3_final(&ctx, layout->hash);
 }
 
@@ -88,6 +94,10 @@ radv_pipeline_layout_merge(struct radv_pipeline_layout *dst, const struct radv_p
       radv_pipeline_layout_add_set(dst, s, src->set[s].layout);
    }
 
+   if (src->bc250_extra_dynamic_shader_stages) {
+      dst->bc250_extra_dynamic_shader_stages |= src->bc250_extra_dynamic_shader_stages;
+      dst->dynamic_shader_stages |= src->bc250_extra_dynamic_shader_stages;
+   }
    dst->independent_sets |= src->independent_sets;
 }
 

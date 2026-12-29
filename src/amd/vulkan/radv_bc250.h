@@ -336,6 +336,13 @@ struct radv_physical_device;
 struct radv_pipeline_layout;
 struct radv_bc250_pipeline_plan;
 struct radv_shader_stage;
+bool radv_bc250_nir_uses_dynamic_descriptors(const struct nir_shader *nir,
+                                             const struct radv_pipeline_layout *layout);
+bool radv_bc250_idx_dynamic_descriptors_ready(const struct nir_shader *nir,
+                                              const struct radv_pipeline_layout *layout);
+bool radv_bc250_idx_shader_dynamic_sgpr_ok(const struct nir_shader *nir,
+                                           const struct radv_pipeline_layout *layout,
+                                           const struct radv_shader *shader);
 bool radv_bc250_pipeline_plan_admitted(const struct radv_bc250_pipeline_plan *plan,
                                        const struct radv_shader *mesh);
 void radv_bc250_capture_pipeline_plan(const struct radv_device *device,
