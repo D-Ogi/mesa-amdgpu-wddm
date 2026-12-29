@@ -2595,6 +2595,93 @@ radv_no16_lower_fs(struct radv_shader_stage *stages, const struct radv_graphics_
    return decision;
 }
 
+struct bc250_sw_vrs_deferred {
+   bool has_sample_mask_in;
+   bool has_sample_mask_out;
+};
+
+static struct bc250_sw_vrs_deferred
+bc250_sw_vrs_scan_deferred(const nir_shader *nir)
+{
+   struct bc250_sw_vrs_deferred d = {0};
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_sample_mask_in)
+               d.has_sample_mask_in = true;
+            else if (intr->intrinsic == nir_intrinsic_store_output &&
+                     nir_intrinsic_io_semantics(intr).location == FRAG_RESULT_SAMPLE_MASK)
+               d.has_sample_mask_out = true;
+         }
+      }
+   }
+   return d;
+}
+
+struct bc250_lower_1bit_sm_state {
+   nir_variable *mask_var;
+};
+
+static bool
+bc250_lower_1bit_sample_mask_to_discard_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_SAMPLE_MASK)
+      return false;
+
+   struct bc250_lower_1bit_sm_state *s = data;
+   if (!s->mask_var) {
+      nir_builder ib = nir_builder_at(nir_before_impl(b->impl));
+      s->mask_var = nir_local_variable_create(b->impl, glsl_uint_type(), "sw_vrs_1bit_sm_out");
+      nir_store_var(&ib, s->mask_var, nir_imm_int(&ib, 1), 0x1);
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_store_var(b, s->mask_var, nir_channel(b, intr->src[0].ssa, 0), 0x1);
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+bc250_lower_1bit_sample_mask_to_discard(nir_shader *nir)
+{
+   struct bc250_lower_1bit_sm_state state = {0};
+   bool progress =
+      nir_shader_intrinsics_pass(nir, bc250_lower_1bit_sample_mask_to_discard_cb, nir_metadata_none, &state);
+   if (state.mask_var) {
+      nir_lower_returns(nir);
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+      nir_def *mask = nir_load_var(&b, state.mask_var);
+      nir_demote_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, mask, 0x1), 0));
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   }
+   return progress;
+}
+
+static void
+bc250_lower_sw_vrs_sample_mask_in(nir_shader *nir, const struct radv_graphics_state_key *gfx_state)
+{
+   if (radv_s16f8_probe_mode() || gfx_state->tir_forced_samples)
+      return;
+
+   /* Static 2x/4x MSAA reads hardware SAMPLE_COVERAGE directly; 1x uses !helper;
+    * dynamic MSAA branches on load_use_sample_mask_in_amd. */
+   if (!gfx_state->dynamic_rasterization_samples && gfx_state->ms.rasterization_samples > 0)
+      return;
+
+   ac_nir_lower_sample_mask_in_options opts = {0};
+   if (!gfx_state->dynamic_rasterization_samples && gfx_state->ms.rasterization_samples == 0)
+      opts.behavior = ac_nir_lower_samplemask_1sample_no_vrs;
+   else
+      opts.behavior = ac_nir_lower_samplemask_unknown_states_no_sample_shading;
+
+   NIR_PASS(_, nir, ac_nir_lower_sample_mask_in, &opts);
+}
+
 struct bc250_psr_rewrite_state {
    unsigned target_slot;
    unsigned target_comp;
@@ -3378,9 +3465,18 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
    unsigned num_raster_vertices_per_prim =
       radv_get_num_raster_vertices_per_prim(compiler_info->ac->gfx_level, stages, gfx_state);
 
-   bool bc250_sw_vrs_frag_pos_preserved = false;
+   bool bc250_sw_vrs_early_eligible = false;
+   bool bc250_sw_vrs_defer_sample_mask = false;
+   bool bc250_sw_vrs_defer_lower_1bit_sm = false;
+   struct bc250_sw_vrs_deferred bc250_sw_vrs_deferred = {0};
+   ac_nir_lower_sample_mask_in_options bc250_sw_vrs_fast_sm_opts = {0};
 
    if (stages[MESA_SHADER_FRAGMENT].nir) {
+      bc250_sw_vrs_early_eligible =
+         compiler_info->hw.bc250_sw_vrs && (gfx_state->vrs_may_be_enabled || gfx_state->bc250_sw_vrs_lazy) &&
+         !stages[MESA_SHADER_FRAGMENT].nir->info.internal &&
+         !radv_force_disable_vrs(compiler_info, stages[MESA_SHADER_FRAGMENT].nir, gfx_state);
+
       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_fs_barycentric, gfx_state,
                num_raster_vertices_per_prim, compiler_info->ac->gfx_level >= GFX10_3);
 
@@ -3482,6 +3578,16 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       const bool max_sample_shading =
          gfx_state->ms.max_sample_shading_enable || stages[MESA_SHADER_FRAGMENT].nir->info.fs.uses_sample_shading;
 
+      bc250_sw_vrs_early_eligible =
+         bc250_sw_vrs_early_eligible && (vrs_may_be_enabled || gfx_state->bc250_sw_vrs_lazy) &&
+         !radv_force_disable_vrs(compiler_info, stages[MESA_SHADER_FRAGMENT].nir, gfx_state);
+
+      if (bc250_sw_vrs_early_eligible && compiler_info->bc250x.sw_vrs_tier2) {
+         bc250_sw_vrs_deferred = bc250_sw_vrs_scan_deferred(stages[MESA_SHADER_FRAGMENT].nir);
+         bc250_sw_vrs_defer_sample_mask =
+            bc250_sw_vrs_deferred.has_sample_mask_in || bc250_sw_vrs_deferred.has_sample_mask_out;
+      }
+
       ac_nir_lower_ps_early_options opts = {0};
       opts.msaa_disabled = !gfx_state->dynamic_rasterization_samples && !gfx_state->ms.rasterization_samples;
       opts.vrs_disabled = !vrs_may_be_enabled;
@@ -3499,7 +3605,11 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
          opts.color_no_signed_zero = gfx_state->ps.epilog.no_signed_zero;
          opts.kill_z = gfx_state->ps.epilog.ignore_depth_output;
          opts.kill_stencil = gfx_state->ps.epilog.ignore_stencil_output;
-         opts.lower_1bit_sample_mask_to_discard = gfx_state->ps.epilog.lower_1bit_sample_mask_to_discard;
+         if (bc250_sw_vrs_defer_sample_mask && gfx_state->ps.epilog.lower_1bit_sample_mask_to_discard) {
+            bc250_sw_vrs_defer_lower_1bit_sm = true;
+         } else {
+            opts.lower_1bit_sample_mask_to_discard = gfx_state->ps.epilog.lower_1bit_sample_mask_to_discard;
+         }
       }
 
       /* BD-431: the primitive class before polygon mode, so a triangle drawn as lines or points keeps its face. */
@@ -3528,16 +3638,12 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_cse);
 
       /* nir_opt_dce must be run before this pass.
-       * On BC-250 software VRS Tier 1, skip frag_pos lowering here when SW-VRS is active (or will
-       * be captured lazily after varying linking) so radv_nir_lower_sw_vrs sees untouched
-       * load_frag_coord_xy and load_pixel_coord. Track bc250_sw_vrs_frag_pos_preserved so later
-       * SW-VRS lowering never runs on a shader whose frag_pos was already lowered here (BD-578).
+       * On BC-250 software VRS, skip frag_pos lowering here when bc250_sw_vrs_early_eligible
+       * so radv_nir_lower_sw_vrs sees untouched load_frag_coord_xy and load_pixel_coord and
+       * early deferrals stay locked to late SW-VRS lowering / lazy snapshotting.
        * For the lazy fast 1x1 FS, frag_pos lowering runs right after the pre-SW-VRS NIR snapshot
        * is captured. */
-      if (compiler_info->hw.bc250_sw_vrs && (vrs_may_be_enabled || gfx_state->bc250_sw_vrs_lazy) &&
-          !stages[MESA_SHADER_FRAGMENT].nir->info.internal) {
-         bc250_sw_vrs_frag_pos_preserved = true;
-      } else {
+      if (!bc250_sw_vrs_early_eligible) {
          NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_opt_fs_frag_pos, vrs_may_be_enabled,
                   gfx_state->ms.sample_shading_enable || stages[MESA_SHADER_FRAGMENT].nir->info.fs.uses_sample_shading);
       }
@@ -3560,8 +3666,13 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
        * Default-off; disables the API-visible per-invocation mask adjustment only here.
        * Run with RADV_DEBUG=nocache and a fresh engine shader cache.
        */
-      if (!radv_s16f8_probe_mode() && !gfx_state->tir_forced_samples)
-         NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, ac_nir_lower_sample_mask_in, &lower_sample_mask_in_options);
+      if (!radv_s16f8_probe_mode() && !gfx_state->tir_forced_samples) {
+         if (bc250_sw_vrs_defer_sample_mask) {
+            bc250_sw_vrs_fast_sm_opts = lower_sample_mask_in_options;
+         } else {
+            NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, ac_nir_lower_sample_mask_in, &lower_sample_mask_in_options);
+         }
+      }
    }
 
    radv_foreach_stage (i, active_nir_stages) {
@@ -3676,8 +3787,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
    if (psr_result != VK_SUCCESS)
       return psr_result;
 
-   if (compiler_info->hw.bc250_sw_vrs && stages[MESA_SHADER_FRAGMENT].nir &&
-       !stages[MESA_SHADER_FRAGMENT].nir->info.internal && bc250_sw_vrs_frag_pos_preserved) {
+   if (bc250_sw_vrs_early_eligible && stages[MESA_SHADER_FRAGMENT].nir) {
       const bool sw_vrs_eligible =
          !radv_force_disable_vrs(compiler_info, stages[MESA_SHADER_FRAGMENT].nir, gfx_state);
 
@@ -3686,10 +3796,19 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
             compiler_info->bc250x.sw_vrs_tier2 ? stages[MESA_SHADER_FRAGMENT].bc250_psr_route : RADV_RATE_NONE;
          bool sw_vrs_progress = false;
          NIR_PASS(sw_vrs_progress, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_sw_vrs,
-                  compiler_info->bc250x.sw_vrs_tier2, rate_route);
+                  compiler_info->bc250x.sw_vrs_tier2, rate_route, bc250_sw_vrs_defer_lower_1bit_sm);
          if (sw_vrs_progress) {
+            if (bc250_sw_vrs_defer_sample_mask && bc250_sw_vrs_deferred.has_sample_mask_in)
+               bc250_lower_sw_vrs_sample_mask_in(stages[MESA_SHADER_FRAGMENT].nir, gfx_state);
             NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_lower_vars_to_ssa);
             NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_dce);
+            nir_shader_gather_info(stages[MESA_SHADER_FRAGMENT].nir,
+                                   nir_shader_get_entrypoint(stages[MESA_SHADER_FRAGMENT].nir));
+         } else if (bc250_sw_vrs_defer_sample_mask) {
+            if (bc250_sw_vrs_defer_lower_1bit_sm && bc250_sw_vrs_deferred.has_sample_mask_out)
+               NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, bc250_lower_1bit_sample_mask_to_discard);
+            if (bc250_sw_vrs_deferred.has_sample_mask_in && !radv_s16f8_probe_mode() && !gfx_state->tir_forced_samples)
+               NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, ac_nir_lower_sample_mask_in, &bc250_sw_vrs_fast_sm_opts);
             nir_shader_gather_info(stages[MESA_SHADER_FRAGMENT].nir,
                                    nir_shader_get_entrypoint(stages[MESA_SHADER_FRAGMENT].nir));
          }
@@ -3702,10 +3821,19 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
                                    &stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size);
          }
 
+         bool deferred_progress = false;
+         if (bc250_sw_vrs_defer_sample_mask) {
+            if (bc250_sw_vrs_defer_lower_1bit_sm && bc250_sw_vrs_deferred.has_sample_mask_out)
+               NIR_PASS(deferred_progress, stages[MESA_SHADER_FRAGMENT].nir, bc250_lower_1bit_sample_mask_to_discard);
+            if (bc250_sw_vrs_deferred.has_sample_mask_in && !radv_s16f8_probe_mode() && !gfx_state->tir_forced_samples)
+               NIR_PASS(deferred_progress, stages[MESA_SHADER_FRAGMENT].nir, ac_nir_lower_sample_mask_in,
+                        &bc250_sw_vrs_fast_sm_opts);
+         }
+
          bool frag_pos_progress = false;
          NIR_PASS(frag_pos_progress, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_opt_fs_frag_pos, false,
                   gfx_state->ms.sample_shading_enable || stages[MESA_SHADER_FRAGMENT].nir->info.fs.uses_sample_shading);
-         if (frag_pos_progress) {
+         if (frag_pos_progress || deferred_progress) {
             NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_copy_prop);
             NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_dce);
             NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_cse);
@@ -3914,14 +4042,21 @@ radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_in
       return NULL;
    }
 
+   const struct bc250_sw_vrs_deferred deferred = bc250_sw_vrs_scan_deferred(nir);
+   const bool lower_1bit_sm =
+      !gfx_state.ps.color_outputs_need_epilog && gfx_state.ps.epilog.lower_1bit_sample_mask_to_discard;
+
    bool sw_vrs_progress = false;
-   NIR_PASS(sw_vrs_progress, nir, radv_nir_lower_sw_vrs, compiler_info->bc250x.sw_vrs_tier2, input->rate_route);
+   NIR_PASS(sw_vrs_progress, nir, radv_nir_lower_sw_vrs, compiler_info->bc250x.sw_vrs_tier2, input->rate_route,
+            lower_1bit_sm);
    if (!sw_vrs_progress) {
       if (declined_benign)
          *declined_benign = true;
       ralloc_free(nir);
       return NULL;
    }
+   if (deferred.has_sample_mask_in)
+      bc250_lower_sw_vrs_sample_mask_in(nir, &gfx_state);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_opt_dce);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));

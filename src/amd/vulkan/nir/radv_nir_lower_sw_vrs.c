@@ -71,9 +71,14 @@ struct sw_vrs_state {
    bool uses_persp_pixel;
    bool uses_linear_pixel;
    bool uses_point_coord;
+   bool uses_sample_mask_in;
+   bool has_sample_mask_out;
+   bool lower_1bit_sample_mask_to_discard;
    bool has_discard;
    bool has_non_hoistable_deriv;
    bool has_wave_subgroup_op;
+   bool has_nested_subgroup_op;
+   bool uses_helper_invocation;
 
    /* Fine and coarse precomputed sysvals / barycentrics (Full Mode). */
    nir_def *fine_px_u16;
@@ -92,6 +97,14 @@ struct sw_vrs_state {
    nir_def *coarse_linear_bary;
    nir_def *fine_point_coord;
    nir_def *coarse_point_coord;
+
+   /* Coarse coverage gather / scatter state (SV_Coverage / gl_SampleMask). */
+   nir_def *cov_num_samples;
+   nir_def *cov_shift_q;
+   nir_def *coarse_sample_mask_in;
+   unsigned sample_mask_out_base;
+   struct nir_io_semantics sample_mask_out_sem;
+   nir_variable *sample_mask_out_var;
 
    /* Tracked derivative & implicit-LOD instructions. */
    struct util_dynarray deriv_instrs;
@@ -170,6 +183,33 @@ is_side_effect_mem_write(nir_intrinsic_instr *intr)
       nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
       return deref && (deref->modes & (nir_var_mem_ssbo | nir_var_mem_global));
    }
+   default:
+      return false;
+   }
+}
+
+static bool
+is_wave_subgroup_op(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_elect:
+   case nir_intrinsic_ballot:
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+   case nir_intrinsic_exclusive_scan:
+   case nir_intrinsic_vote_all:
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_feq:
+   case nir_intrinsic_vote_ieq:
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_mbcnt_amd:
+   case nir_intrinsic_load_subgroup_invocation:
+   case nir_intrinsic_load_subgroup_eq_mask:
+   case nir_intrinsic_load_subgroup_ge_mask:
+   case nir_intrinsic_load_subgroup_gt_mask:
+   case nir_intrinsic_load_subgroup_le_mask:
+   case nir_intrinsic_load_subgroup_lt_mask:
+      return true;
    default:
       return false;
    }
@@ -377,6 +417,7 @@ check_def_hoistable(nir_def *def, struct slice_check_ctx *ctx)
       case nir_intrinsic_load_view_index:
       case nir_intrinsic_load_point_coord:
       case nir_intrinsic_load_frag_shading_rate:
+      case nir_intrinsic_load_sample_mask_in:
       case nir_intrinsic_vulkan_resource_index:
       case nir_intrinsic_vulkan_resource_reindex:
       case nir_intrinsic_load_vulkan_descriptor:
@@ -498,6 +539,16 @@ scan_original_shader(struct sw_vrs_state *s)
             case nir_intrinsic_load_point_coord:
                s->uses_point_coord = true;
                break;
+            case nir_intrinsic_load_sample_mask_in:
+               s->uses_sample_mask_in = true;
+               break;
+            case nir_intrinsic_store_output:
+               if (nir_intrinsic_io_semantics(intr).location == FRAG_RESULT_SAMPLE_MASK) {
+                  s->has_sample_mask_out = true;
+                  s->sample_mask_out_base = nir_intrinsic_base(intr);
+                  s->sample_mask_out_sem = nir_intrinsic_io_semantics(intr);
+               }
+               break;
             case nir_intrinsic_load_barycentric_pixel: {
                enum glsl_interp_mode mode = nir_intrinsic_interp_mode(intr);
                if (mode == INTERP_MODE_NOPERSPECTIVE)
@@ -510,32 +561,22 @@ scan_original_shader(struct sw_vrs_state *s)
                /* Lowered later via ddx_fine/ddy_fine in radv_nir_lower_fs_intrinsics. */
                s->has_non_hoistable_deriv = true;
                break;
+            case nir_intrinsic_is_helper_invocation:
+            case nir_intrinsic_load_helper_invocation:
+               s->uses_helper_invocation = true;
+               break;
             case nir_intrinsic_demote:
             case nir_intrinsic_demote_if:
             case nir_intrinsic_terminate:
             case nir_intrinsic_terminate_if:
                s->has_discard = true;
                break;
-            case nir_intrinsic_elect:
-            case nir_intrinsic_ballot:
-            case nir_intrinsic_reduce:
-            case nir_intrinsic_inclusive_scan:
-            case nir_intrinsic_exclusive_scan:
-            case nir_intrinsic_vote_all:
-            case nir_intrinsic_vote_any:
-            case nir_intrinsic_vote_feq:
-            case nir_intrinsic_vote_ieq:
-            case nir_intrinsic_read_first_invocation:
-            case nir_intrinsic_mbcnt_amd:
-            case nir_intrinsic_load_subgroup_invocation:
-            case nir_intrinsic_load_subgroup_eq_mask:
-            case nir_intrinsic_load_subgroup_ge_mask:
-            case nir_intrinsic_load_subgroup_gt_mask:
-            case nir_intrinsic_load_subgroup_le_mask:
-            case nir_intrinsic_load_subgroup_lt_mask:
-               s->has_wave_subgroup_op = true;
-               break;
             default:
+               if (is_wave_subgroup_op(intr->intrinsic)) {
+                  s->has_wave_subgroup_op = true;
+                  if (seen_return || !instr_in_top_level_cf(instr))
+                     s->has_nested_subgroup_op = true;
+               }
                if (is_deriv_intrinsic(intr->intrinsic)) {
                   util_dynarray_append(&s->deriv_instrs, intr);
                   bool top_level = !seen_return && instr_in_top_level_cf(instr);
@@ -614,6 +655,8 @@ map_sysval_for_clone(struct sw_vrs_state *s, nir_intrinsic_instr *intr, bool use
       return use_coarse ? s->coarse_point_coord : s->fine_point_coord;
    case nir_intrinsic_load_frag_shading_rate:
       return s->vrs_rate_vk;
+   case nir_intrinsic_load_sample_mask_in:
+      return s->coarse_sample_mask_in;
    case nir_intrinsic_load_barycentric_pixel: {
       enum glsl_interp_mode mode = nir_intrinsic_interp_mode(intr);
       if (mode == INTERP_MODE_NOPERSPECTIVE)
@@ -766,28 +809,66 @@ redirect_color_store(nir_builder *b, struct sw_vrs_state *s, nir_intrinsic_instr
 static void
 emit_epilogue_discard_and_outputs(nir_builder *b, struct sw_vrs_state *s)
 {
+   /* 1. Broadcast discard and output sample mask before any lane demotion. */
+   nir_def *group_d32 = NULL;
    if (s->has_discard) {
       nir_def *leader_d32 = nir_load_var(b, s->discarded_var);
-      nir_def *group_d32 = sw_vrs_broadcast_scalar(b, s, leader_d32);
-      nir_demote_if(b, nir_ine_imm(b, group_d32, 0));
+      group_d32 = sw_vrs_broadcast_scalar(b, s, leader_d32);
    }
 
+   nir_def *fine_out = NULL;
+   if (s->has_sample_mask_out) {
+      nir_def *leader_mask = nir_load_var(b, s->sample_mask_out_var);
+      nir_def *group_mask = sw_vrs_broadcast_scalar(b, s, leader_mask);
+      fine_out = nir_ubfe(b, group_mask, s->cov_shift_q, s->cov_num_samples);
+   }
+
+   /* 2. Broadcast ALL color outputs BEFORE ANY demote_if so a leader lane
+    *    discarded by SampleMaskOut (e.g., 2x2 mask 0x6 killing q=0 while q=1,2
+    *    survive) still supplies its color to peer lanes via DPP. */
+   struct util_dynarray out_vecs = UTIL_DYNARRAY_INIT;
    util_dynarray_foreach (&s->output_slots, struct sw_vrs_output_slot, slot) {
-      if (!slot->written_mask)
-         continue;
-
-      unsigned num_comps = util_last_bit(slot->written_mask);
-      nir_def *comps[4];
-      for (unsigned c = 0; c < num_comps; c++) {
-         if (slot->written_mask & BITFIELD_BIT(c)) {
-            nir_def *v = nir_load_var(b, slot->comp_vars[c]);
-            comps[c] = sw_vrs_broadcast_scalar(b, s, v);
-         } else {
-            comps[c] = nir_undef(b, 1, slot->bit_size);
+      nir_def *out_vec = NULL;
+      if (slot->written_mask) {
+         unsigned num_comps = util_last_bit(slot->written_mask);
+         nir_def *comps[4];
+         for (unsigned c = 0; c < num_comps; c++) {
+            if (slot->written_mask & BITFIELD_BIT(c)) {
+               nir_def *v = nir_load_var(b, slot->comp_vars[c]);
+               comps[c] = sw_vrs_broadcast_scalar(b, s, v);
+            } else {
+               comps[c] = nir_undef(b, 1, slot->bit_size);
+            }
          }
+         out_vec = nir_vec(b, comps, num_comps);
       }
+      util_dynarray_append(&out_vecs, out_vec);
+   }
 
-      nir_def *out_vec = nir_vec(b, comps, num_comps);
+   /* 3. Emit coarse-group discard. */
+   if (group_d32)
+      nir_demote_if(b, nir_ine_imm(b, group_d32, 0));
+
+   /* 4. Emit per-fine-pixel SampleMaskOut (1-bit discard or MRTZ mask export). */
+   if (fine_out) {
+      if (s->lower_1bit_sample_mask_to_discard) {
+         nir_demote_if(b, nir_ieq_imm(b, nir_iand_imm(b, fine_out, 1), 0));
+      } else {
+         nir_store_output(b, fine_out, nir_imm_int(b, 0),
+                          .base = s->sample_mask_out_base,
+                          .component = 0,
+                          .write_mask = 0x1,
+                          .src_type = nir_type_uint32,
+                          .io_semantics = s->sample_mask_out_sem);
+      }
+   }
+
+   /* 5. Emit color output stores using the pre-broadcast vectors. */
+   unsigned idx = 0;
+   util_dynarray_foreach (&s->output_slots, struct sw_vrs_output_slot, slot) {
+      nir_def *out_vec = *util_dynarray_element(&out_vecs, nir_def *, idx++);
+      if (!out_vec)
+         continue;
       nir_store_output(b, out_vec, nir_imm_int(b, 0),
                        .base = slot->base,
                        .component = 0,
@@ -795,6 +876,7 @@ emit_epilogue_discard_and_outputs(nir_builder *b, struct sw_vrs_state *s)
                        .src_type = slot->src_type,
                        .io_semantics = slot->io_semantics);
    }
+   util_dynarray_fini(&out_vecs);
 }
 
 static void
@@ -873,6 +955,37 @@ emit_common_prologue(nir_builder *b, struct sw_vrs_state *s, bool tier2, uint16_
    nir_def *diff = nir_ixor(b, s->leader, s->q);
    s->need_h = nir_ine_imm(b, nir_iand_imm(b, diff, 1), 0);
    s->need_v = nir_ine_imm(b, nir_iand_imm(b, diff, 2), 0);
+
+   /* 2b. Coarse SV_Coverage (SampleMaskIn / SampleMaskOut) 2-DPP WQM gather & shift.
+    *     Packed MSB->LSB left-to-right, top-to-bottom in low (N * fw * fh) bits
+    *     (2x2 at 1x MSAA: bit3=TL, bit2=TR, bit1=BL, bit0=BR). Emitted strictly
+    *     before body_start so fallback mode never rewrites the prologue load. */
+   if (s->uses_sample_mask_in || s->has_sample_mask_out) {
+      s->cov_num_samples = nir_umax(b, nir_load_rasterization_samples_amd(b), nir_imm_int(b, 1));
+      nir_def *shift_v = nir_bcsel(b, s->rate_x, nir_ishl_imm(b, s->cov_num_samples, 1), s->cov_num_samples);
+      nir_def *q_odd_x = nir_ine_imm(b, nir_iand_imm(b, s->q, 1), 0);
+      nir_def *q_odd_y = nir_ine_imm(b, nir_iand_imm(b, s->q, 2), 0);
+      nir_def *col_shift =
+         nir_bcsel(b, nir_iand(b, s->rate_x, nir_inot(b, q_odd_x)), s->cov_num_samples, nir_imm_int(b, 0));
+      nir_def *row_shift = nir_bcsel(b, nir_iand(b, s->rate_y, nir_inot(b, q_odd_y)), shift_v, nir_imm_int(b, 0));
+      s->cov_shift_q = nir_iadd(b, col_shift, row_shift);
+
+      if (s->uses_sample_mask_in) {
+         nir_def *n_mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), s->cov_num_samples), -1);
+         nir_def *fine_cov = nir_iand(b, nir_load_sample_mask_in(b), n_mask);
+
+         nir_def *h_peer = nir_quad_swap_horizontal(b, fine_cov);
+         nir_def *left = nir_bcsel(b, q_odd_x, h_peer, fine_cov);
+         nir_def *right = nir_bcsel(b, q_odd_x, fine_cov, h_peer);
+         nir_def *row_cov =
+            nir_bcsel(b, s->rate_x, nir_ior(b, nir_ishl(b, left, s->cov_num_samples), right), fine_cov);
+
+         nir_def *v_peer = nir_quad_swap_vertical(b, row_cov);
+         nir_def *top = nir_bcsel(b, q_odd_y, v_peer, row_cov);
+         nir_def *bot = nir_bcsel(b, q_odd_y, row_cov, v_peer);
+         s->coarse_sample_mask_in = nir_bcsel(b, s->rate_y, nir_ior(b, nir_ishl(b, top, shift_v), bot), row_cov);
+      }
+   }
 
    /* 3. Exact PSInvocations delta counter (offset 56 in shader_query_buf / GDS):
     *    Keep the query branch uniform when the rate varies across a wave.
@@ -1072,7 +1185,13 @@ rewrite_full_mode_body(struct sw_vrs_state *s, nir_if *if_leader)
                break;
             }
             case nir_intrinsic_store_output:
-               redirect_color_store(&b, s, intr);
+               if (nir_intrinsic_io_semantics(intr).location == FRAG_RESULT_SAMPLE_MASK) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_store_var(&b, s->sample_mask_out_var, nir_channel(&b, intr->src[0].ssa, 0), 0x1);
+                  nir_instr_remove(instr);
+               } else {
+                  redirect_color_store(&b, s, intr);
+               }
                break;
             default:
                break;
@@ -1115,11 +1234,12 @@ static void
 apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
 {
    nir_builder b = nir_builder_create(s->impl);
-   struct util_dynarray mem_writes = UTIL_DYNARRAY_INIT;
+   struct util_dynarray guarded_ops = UTIL_DYNARRAY_INIT;
 
-   /* Collect side-effecting writes/atomics and perform in-place rewrites
-    * (derivatives scaled by coarse pixel dimensions, terminate -> demote,
-    * load_frag_shading_rate lowered, MRT stores redirected). */
+   /* Collect side-effecting writes/atomics and wave subgroup ops, and perform
+    * in-place rewrites (derivatives scaled by coarse pixel dimensions,
+    * terminate -> demote, load_frag_shading_rate / load_sample_mask_in lowered,
+    * MRT and sample-mask stores redirected). */
    bool seen_start = false;
    nir_foreach_block (block, s->impl) {
       if (!seen_start) {
@@ -1135,6 +1255,9 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
 
          if (intr->intrinsic == nir_intrinsic_load_frag_shading_rate) {
             nir_def_rewrite_uses(&intr->def, s->vrs_rate_vk);
+            nir_instr_remove(instr);
+         } else if (intr->intrinsic == nir_intrinsic_load_sample_mask_in) {
+            nir_def_rewrite_uses(&intr->def, s->coarse_sample_mask_in);
             nir_instr_remove(instr);
          } else if (is_deriv_intrinsic(intr->intrinsic)) {
             b.cursor = nir_after_instr(instr);
@@ -1158,16 +1281,24 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
             nir_demote_if(&b, cond);
             nir_instr_remove(instr);
          } else if (intr->intrinsic == nir_intrinsic_store_output) {
-            redirect_color_store(&b, s, intr);
-         } else if (is_side_effect_mem_write(intr)) {
-            util_dynarray_append(&mem_writes, intr);
+            if (nir_intrinsic_io_semantics(intr).location == FRAG_RESULT_SAMPLE_MASK) {
+               b.cursor = nir_before_instr(instr);
+               nir_def *prev = nir_load_var(&b, s->sample_mask_out_var);
+               nir_store_var(&b, s->sample_mask_out_var,
+                             nir_bcsel(&b, s->is_leader, nir_channel(&b, intr->src[0].ssa, 0), prev), 0x1);
+               nir_instr_remove(instr);
+            } else {
+               redirect_color_store(&b, s, intr);
+            }
+         } else if (is_side_effect_mem_write(intr) || is_wave_subgroup_op(intr->intrinsic)) {
+            util_dynarray_append(&guarded_ops, intr);
          }
       }
    }
 
-   /* Guard each side-effecting UAV/image store or atomic with if (is_leader),
-    * broadcasting atomic return values across the coarse group. */
-   util_dynarray_foreach (&mem_writes, nir_intrinsic_instr *, intr_ptr) {
+   /* Guard each side-effecting UAV/image store, atomic, or wave subgroup op with
+    * if (is_leader), broadcasting results across the coarse group. */
+   util_dynarray_foreach (&guarded_ops, nir_intrinsic_instr *, intr_ptr) {
       nir_intrinsic_instr *intr = *intr_ptr;
       bool has_dest = nir_intrinsic_infos[intr->intrinsic].has_dest;
 
@@ -1182,7 +1313,7 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
                              : bit_size == 64 ? GLSL_TYPE_UINT64
                              : GLSL_TYPE_UINT,
                              comps);
-         nir_variable *tmp = nir_local_variable_create(s->impl, type, "sw_vrs_atomic_res");
+         nir_variable *tmp = nir_local_variable_create(s->impl, type, "sw_vrs_guarded_res");
          nir_store_var(&b, tmp, nir_undef(&b, comps, bit_size), nir_component_mask(comps));
 
          nir_if *nif = nir_push_if(&b, s->is_leader);
@@ -1204,11 +1335,11 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
       }
    }
 
-   util_dynarray_fini(&mem_writes);
+   util_dynarray_fini(&guarded_ops);
 }
 
 bool
-radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route)
+radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route, bool lower_1bit_sample_mask_to_discard)
 {
    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
    assert(!tier2 || rate_route < RADV_RATE_LIMIT);
@@ -1217,6 +1348,7 @@ radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route)
    struct sw_vrs_state s = {
       .nir = nir,
       .impl = impl,
+      .lower_1bit_sample_mask_to_discard = lower_1bit_sample_mask_to_discard,
       .deriv_instrs = UTIL_DYNARRAY_INIT,
       .implicit_tex_instrs = UTIL_DYNARRAY_INIT,
       .output_slots = UTIL_DYNARRAY_INIT,
@@ -1224,12 +1356,15 @@ radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route)
 
    scan_original_shader(&s);
 
-   /* Fallback mode executes the body on all fine lanes and gates only writes/atomics
-    * with if (is_leader). Wave-wide subgroup ops (elect, ballot, reduce, scan, votes)
-    * would then observe fine-lane counts or elect non-leader lanes. Refuse SW-VRS
-    * before mutating NIR so the shader stays clean 1x1 (BD-578).
-    */
-   if (s.has_non_hoistable_deriv && s.has_wave_subgroup_op) {
+   /* Tier 1 declines Fallback Mode on any wave subgroup op. Tier 2 wraps top-level
+    * wave subgroup ops in if (is_leader) + quad broadcast, and declines cleanly to 1x1
+    * when Fallback Mode sees nested-CF subgroup ops, helper queries, discard + subgroup
+    * ops, or maximally_reconverges. */
+   const bool fallback_blocked =
+      !tier2 ? s.has_wave_subgroup_op
+             : (s.has_nested_subgroup_op || s.uses_helper_invocation ||
+                (s.has_discard && s.has_wave_subgroup_op) || nir->info.maximally_reconverges);
+   if (s.has_non_hoistable_deriv && fallback_blocked) {
       util_dynarray_fini(&s.deriv_instrs);
       util_dynarray_fini(&s.implicit_tex_instrs);
       util_dynarray_fini(&s.output_slots);
@@ -1248,11 +1383,25 @@ radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route)
       s.uses_persp_pixel = false;
       s.uses_linear_pixel = false;
       s.uses_point_coord = false;
+      s.uses_sample_mask_in = false;
+      s.has_sample_mask_out = false;
       s.has_discard = false;
       s.has_non_hoistable_deriv = false;
       s.has_wave_subgroup_op = false;
+      s.has_nested_subgroup_op = false;
+      s.uses_helper_invocation = false;
       scan_original_shader(&s);
-      assert(!(s.has_non_hoistable_deriv && s.has_wave_subgroup_op));
+
+      const bool rescan_blocked =
+         !tier2 ? s.has_wave_subgroup_op
+                : (s.has_nested_subgroup_op || s.uses_helper_invocation ||
+                   (s.has_discard && s.has_wave_subgroup_op) || nir->info.maximally_reconverges);
+      if (s.has_non_hoistable_deriv && rescan_blocked) {
+         util_dynarray_fini(&s.deriv_instrs);
+         util_dynarray_fini(&s.implicit_tex_instrs);
+         util_dynarray_fini(&s.output_slots);
+         return nir_no_progress(impl);
+      }
    }
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
@@ -1261,6 +1410,10 @@ radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route)
    if (s.has_discard) {
       s.discarded_var = nir_local_variable_create(impl, glsl_uint_type(), "sw_vrs_discarded");
       nir_store_var(&b, s.discarded_var, nir_imm_int(&b, 0), 0x1);
+   }
+   if (s.has_sample_mask_out) {
+      s.sample_mask_out_var = nir_local_variable_create(impl, glsl_uint_type(), "sw_vrs_sample_mask_out");
+      nir_store_var(&b, s.sample_mask_out_var, nir_imm_int(&b, 0xffffffffu), 0x1);
    }
 
    if (!s.has_non_hoistable_deriv) {

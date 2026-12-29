@@ -1019,16 +1019,15 @@ calc_mesh_workgroup_size(const struct radv_compiler_info *compiler_info, const n
 }
 
 /* BC-250 GFX10.1 SW-VRS wraps the fragment body in intra-quad leader masking
- * (if (s.is_leader)), which alters per-pixel quad, helper-lane, and lane-indexed
- * subgroup topology at coarse rates. Force clean 1x1 execution when a pre-lowering
- * fragment shader uses explicit helper-lane queries, quad-scope ops, lane-indexed
- * subgroup shuffles/rotates/swizzles, sub-quad clustered reductions, or full-quad /
- * maximally-reconvergent wave semantics (BD-578). Once radv_nir_lower_sw_vrs has
- * already run (any SW-VRS marker intrinsic present), skip this check because the
- * pass itself inserts helper/quad ops and sets require_full_quads.
+ * (if (s.is_leader)), which alters per-pixel quad topology at coarse rates. Force
+ * clean 1x1 execution when a pre-lowering fragment shader uses quad-scope ops,
+ * intra-quad shuffles/rotates/swizzles, sub-quad clustered reductions, or explicit
+ * quad derivatives. Once radv_nir_lower_sw_vrs has already run (any SW-VRS marker
+ * intrinsic present), skip this check because the pass itself inserts quad ops and
+ * sets require_full_quads.
  */
 static bool
-bc250_sw_vrs_nir_requires_fine_lanes(const struct nir_shader *nir)
+bc250_sw_vrs_nir_requires_fine_lanes(const struct nir_shader *nir, bool sw_vrs_tier2)
 {
    bool requires_fine = false;
 
@@ -1047,6 +1046,9 @@ bc250_sw_vrs_nir_requires_fine_lanes(const struct nir_shader *nir)
                return false;
             case nir_intrinsic_is_helper_invocation:
             case nir_intrinsic_load_helper_invocation:
+               if (!sw_vrs_tier2)
+                  requires_fine = true;
+               break;
             case nir_intrinsic_quad_broadcast:
             case nir_intrinsic_quad_swap_horizontal:
             case nir_intrinsic_quad_swap_vertical:
@@ -1075,9 +1077,12 @@ bc250_sw_vrs_nir_requires_fine_lanes(const struct nir_shader *nir)
       }
    }
 
-   return requires_fine || nir->info.fs.require_full_quads || nir->info.fs.quad_derivatives ||
-          nir->info.maximally_reconverges ||
-          BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_HELPER_INVOCATION);
+   if (requires_fine || nir->info.fs.require_full_quads || nir->info.fs.quad_derivatives)
+      return true;
+   if (!sw_vrs_tier2)
+      return nir->info.maximally_reconverges ||
+             BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_HELPER_INVOCATION);
+   return false;
 }
 
 bool
@@ -1102,12 +1107,15 @@ radv_force_disable_vrs(const struct radv_compiler_info *compiler_info, const str
       const bool writes_stencil = !!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL));
       const bool writes_sample_mask = !!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK));
       const bool reads_sample_mask_in = BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_MASK_IN);
+      const bool sample_mask_blocked =
+         !compiler_info->bc250x.sw_vrs_tier2 &&
+         (writes_sample_mask || reads_sample_mask_in ||
+          nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared);
 
       return gfx_state->ms.sample_shading_enable || nir->info.fs.uses_sample_shading ||
-             writes_z || writes_stencil || writes_sample_mask || reads_sample_mask_in ||
-             nir->info.fs.sample_mask_in_declared || nir->info.fs.sample_mask_out_declared ||
+             writes_z || writes_stencil || sample_mask_blocked ||
              has_interlock || nir->info.fs.uses_fbfetch_output ||
-             bc250_sw_vrs_nir_requires_fine_lanes(nir) ||
+             bc250_sw_vrs_nir_requires_fine_lanes(nir, compiler_info->bc250x.sw_vrs_tier2) ||
              gfx_state->no16_logical16 || gfx_state->tir_forced_samples != 0;
    }
 
