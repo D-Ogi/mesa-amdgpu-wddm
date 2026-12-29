@@ -1422,9 +1422,18 @@ radv_wddm2_get_cpu_addr(void *_cs, uint64_t addr, struct ac_addr_info *info)
 
    info->valid = !ws->debug_all_bos;
 
-   if (radv_winsys_cs_get_cpu_addr(&cs->base, addr, &info->cpu_addr)) {
-      info->valid = true;
-      return;
+   bool step_slow = false;
+   for (struct radv_winsys_cs *cur = &cs->base, *slow = &cs->base; cur; cur = cur->chained_to) {
+      if (radv_winsys_cs_get_cpu_addr(cur, addr, &info->cpu_addr)) {
+         info->valid = true;
+         return;
+      }
+      if (step_slow) {
+         slow = slow->chained_to;
+         if (cur->chained_to == slow)
+            break;
+      }
+      step_slow = !step_slow;
    }
 
    if (radv_winsys_bo_list_get_cpu_addr(&ws->global_bo_list, &ws->base, addr, &info->cpu_addr)) {
@@ -1683,6 +1692,48 @@ bc250_collect_submit(const struct radv_winsys_submit_info *submit, enum amd_ip_t
    if (!bc250_collect_array(submit->postamble_cs, submit->postamble_count, hw_ip, ibs, n, out_cap))
       return false;
    return true;
+}
+
+static void
+bc250_dump_cs_array(struct radv_wddm2_winsys *ws, struct ac_cmdbuf **arr, unsigned count,
+                    enum amd_ip_type hw_ip, enum radv_cs_dump_type type)
+{
+   for (unsigned i = 0; i < count; i++) {
+      struct radv_winsys_cs *cs = radv_winsys_cs(arr[i]);
+      if (!cs || cs->hw_ip != hw_ip || !cs->num_ib_buffers)
+         continue;
+      ws->base.cs_dump(&cs->base, stderr, NULL, 0, type);
+   }
+}
+
+/* Dump the IBs of one hardware IP on the BC-250 native submit path when RADV_DEBUG=dumpibs is
+ * active, matching radv_wddm2_cs_submit_add_ibs and bc250_collect_submit order (initial preamble,
+ * main command streams, postamble). */
+static void
+bc250_dump_submit_ibs(struct radv_wddm2_winsys *ws, const struct radv_winsys_submit_info *submit,
+                      enum amd_ip_type hw_ip)
+{
+   if (!ws->base.cs_dump)
+      return;
+   if (hw_ip != AMD_IP_GFX && hw_ip != AMD_IP_COMPUTE && hw_ip != AMD_IP_SDMA &&
+       hw_ip != AMD_IP_VCN_DEC && hw_ip != AMD_IP_VCN_ENC)
+      return;
+
+   bool dumped_preamble = false;
+   for (unsigned i = 0; i < submit->cs_count; i++) {
+      struct radv_winsys_cs *cs = radv_winsys_cs(submit->cs_array[i]);
+      if (!cs || cs->hw_ip != hw_ip)
+         continue;
+      if (!dumped_preamble) {
+         dumped_preamble = true;
+         bc250_dump_cs_array(ws, submit->initial_preamble_cs, submit->initial_preamble_count,
+                             hw_ip, RADV_CS_DUMP_TYPE_PREAMBLE_IBS);
+      }
+      if (cs->num_ib_buffers)
+         ws->base.cs_dump(&cs->base, stderr, NULL, 0, RADV_CS_DUMP_TYPE_MAIN_IBS);
+   }
+   bc250_dump_cs_array(ws, submit->postamble_cs, submit->postamble_count,
+                       hw_ip, RADV_CS_DUMP_TYPE_POSTAMBLE_IBS);
 }
 
 /* BD-564: the IBs that bc250_collect_submit puts in for CS i of hw_ip (initial preamble
@@ -3779,6 +3830,14 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
          radv_wddm2_tracker_publish(ace_queue->bc250_tracker, ace_next_value);
          if (ws->deferred.witness && ace_queue->bc250_tracker)
             radv_wddm2_witness_submit(ws, ace_queue, submit, ace_next_value);
+      }
+
+      /* Dump source CSs in prepare order (GFX then ACE on gang submits) before Phase 2 commits
+       * rings to the kernel in ACE -> GFX order. */
+      if (unlikely(ws->dump_ibs)) {
+         bc250_dump_submit_ibs(ws, submit, queue->hw_ip);
+         if (bc250_gang)
+            bc250_dump_submit_ibs(ws, submit, ace_queue->hw_ip);
       }
 
       /* Phase 2: commit ACE (Node 2, preemptable wait on gang_sem_bo) and GFX (Node 0, shared with

@@ -39,6 +39,7 @@
 #include "winsys/wddm2/radv_wddm2_bo.h"
 #include "winsys/wddm2/radv_wddm2_cs.h"
 #include "winsys/wddm2/radv_wddm2_winsys.h"
+#include "amd/common/sid.h"
 #include "vk_wddm2_monitored_fence.h"
 #include "util/bc250_host_bootstrap.h"
 #include "radv_host_import.h"
@@ -10030,6 +10031,381 @@ test_wave8_32b_vram_wait_and_preambles(void)
    }
 }
 
+static struct {
+   void (*real_dump)(struct ac_cmdbuf *cs, FILE *file, const int *trace_ids, int trace_id_count,
+                     enum radv_cs_dump_type type);
+   FILE *capture;
+   unsigned calls;
+   enum radv_cs_dump_type types[16];
+   enum amd_ip_type ips[16];
+   struct ac_cmdbuf *cs_ptrs[16];
+   bool all_stderr;
+} dump_spy;
+
+static void
+spy_cs_dump(struct ac_cmdbuf *cs, FILE *file, const int *trace_ids, int trace_id_count,
+            enum radv_cs_dump_type type)
+{
+   if (file != stderr)
+      dump_spy.all_stderr = false;
+   if (dump_spy.calls < ARRAY_SIZE(dump_spy.types)) {
+      dump_spy.types[dump_spy.calls] = type;
+      dump_spy.ips[dump_spy.calls] = radv_winsys_cs(cs)->hw_ip;
+      dump_spy.cs_ptrs[dump_spy.calls] = cs;
+   }
+   dump_spy.calls++;
+   if (dump_spy.real_dump)
+      dump_spy.real_dump(cs, dump_spy.capture ? dump_spy.capture : file, trace_ids, trace_id_count, type);
+}
+
+static FILE *
+open_capture_file(char *path_out, size_t path_cap)
+{
+   const char *tmp = getenv("TEMP");
+   if (!tmp || !tmp[0])
+      tmp = getenv("TMP");
+   if (!tmp || !tmp[0])
+      tmp = ".";
+   snprintf(path_out, path_cap, "%s\\radv_bc250_dump_ibs_%lu.txt", tmp, (unsigned long)GetCurrentProcessId());
+   return fopen(path_out, "w+b");
+}
+
+static char *
+read_capture_file(FILE *f)
+{
+   if (!f)
+      return NULL;
+   fflush(f);
+   fseek(f, 0, SEEK_END);
+   long sz = ftell(f);
+   if (sz < 0)
+      return NULL;
+   fseek(f, 0, SEEK_SET);
+   char *buf = malloc((size_t)sz + 1u);
+   if (!buf)
+      return NULL;
+   size_t got = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
+   buf[got] = '\0';
+   return buf;
+}
+
+static void
+emit_gfx10_sh_reg(struct ac_cmdbuf *cs, uint32_t reg, uint32_t val)
+{
+   cs->reserved_dw = MAX2(cs->reserved_dw, cs->cdw + 3u + 64u);
+   cs->buf[cs->cdw++] = PKT3(PKT3_SET_SH_REG, 1, 0);
+   cs->buf[cs->cdw++] = (reg - SI_SH_REG_OFFSET) >> 2;
+   cs->buf[cs->cdw++] = val;
+}
+
+static void
+emit_gfx10_uconfig_reg(struct ac_cmdbuf *cs, uint32_t reg, uint32_t val)
+{
+   cs->reserved_dw = MAX2(cs->reserved_dw, cs->cdw + 3u + 64u);
+   cs->buf[cs->cdw++] = PKT3(PKT3_SET_UCONFIG_REG, 1, 0);
+   cs->buf[cs->cdw++] = (reg - CIK_UCONFIG_REG_OFFSET) >> 2;
+   cs->buf[cs->cdw++] = val;
+}
+
+static void
+emit_gfx10_reg_writes(struct ac_cmdbuf *cs)
+{
+   cs->reserved_dw = MAX2(cs->reserved_dw, cs->cdw + 9u + 64u);
+   /* R_00B21C_SPI_SHADER_PGM_RSRC3_GS, R_00B204_SPI_SHADER_PGM_RSRC4_GS, R_030980_GE_PC_ALLOC. */
+   emit_gfx10_sh_reg(cs, R_00B21C_SPI_SHADER_PGM_RSRC3_GS, 0x003f0fffu);
+   emit_gfx10_sh_reg(cs, R_00B204_SPI_SHADER_PGM_RSRC4_GS, 0x00001234u);
+   emit_gfx10_uconfig_reg(cs, R_030980_GE_PC_ALLOC, 0x0001007fu);
+}
+
+/* Verify RADV_DEBUG=dumpibs (ws->dump_ibs -> ws->base.cs_dump -> ac_parse_ib) on the BC-250 native
+ * submit path: zero dump calls when dump_ibs is false; decoded GFX10 PM4 register writes for
+ * preamble/main/postamble, inter-CS cs_chain(cb0, cb1), real 2-CS gather fallback, COMPUTE, and
+ * gang submit (prepare/dump order GFX -> ACE vs kernel commit order ACE -> GFX) when true. */
+static void
+test_bc250_dump_ibs(void)
+{
+   clear_ib_env();
+   clear_deferred_env();
+   struct radv_wddm2_winsys *ws = make_ib_ws();
+   ws->gpu_info.gfx_level = GFX10;
+   ws->gpu_info.family = CHIP_GFX1013;
+   ws->bc250_multi_ib_submit = true;
+   ws->bc250_gather_copy = false;
+   ws->bc250_ib_dwords_cap = 0;
+   ws->chain_ib = true;
+
+   check(ws->base.cs_dump != NULL, "wddm2 winsys wires cs_dump");
+   char cap_path[MAX_PATH];
+   memset(&dump_spy, 0, sizeof(dump_spy));
+   dump_spy.real_dump = ws->base.cs_dump;
+   dump_spy.all_stderr = true;
+   ws->base.cs_dump = spy_cs_dump;
+
+   struct radeon_winsys_ctx *ctx = NULL;
+   check(ws->base.ctx_create_bindable(&ws->base, RADEON_CTX_PRIORITY_MEDIUM, &ctx) == VK_SUCCESS, "bindable ctx");
+   void *cookie = (void *)(uintptr_t)0x9100u;
+   check(bind(ws, ctx, cookie) == VK_SUCCESS, "gfx ctx bound");
+
+   struct ac_cmdbuf *pre_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *main_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *post_cs = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   emit_nop_pads(pre_cs, 8);
+   emit_gfx10_reg_writes(main_cs);
+   emit_nop_pads(post_cs, 8);
+   check(ws->base.cs_finalize(pre_cs) == VK_SUCCESS && ws->base.cs_finalize(main_cs) == VK_SUCCESS &&
+            ws->base.cs_finalize(post_cs) == VK_SUCCESS,
+         "gfx preamble/main/postamble finalized");
+
+   const struct radv_winsys_submit_info sinfo = {
+      .ip_type = AMD_IP_GFX,
+      .cs_count = 1,
+      .cs_array = &main_cs,
+      .initial_preamble_count = 1,
+      .initial_preamble_cs = &pre_cs,
+      .postamble_count = 1,
+      .postamble_cs = &post_cs,
+   };
+
+   /* 1. Negative control: ws->dump_ibs == false produces 0 cs_dump calls. */
+   ws->dump_ibs = false;
+   dump_spy.calls = 0;
+   dump_spy.all_stderr = true;
+   dump_spy.capture = NULL;
+   check(ws->base.cs_submit(ctx, &sinfo, 0, NULL, 0, NULL) == VK_SUCCESS, "gfx submit with dump_ibs=false");
+   check(dump_spy.calls == 0, "dump_ibs=false produces 0 cs_dump calls (got %u)", dump_spy.calls);
+
+   /* 2. Positive control: ws->dump_ibs == true dumps preamble, main, postamble and decodes GFX10 PM4 regs. */
+   ws->dump_ibs = true;
+   dump_spy.calls = 0;
+   dump_spy.all_stderr = true;
+   dump_spy.capture = open_capture_file(cap_path, sizeof(cap_path));
+   check(dump_spy.capture != NULL, "capture temp file opened");
+   check(ws->base.cs_submit(ctx, &sinfo, 0, NULL, 0, NULL) == VK_SUCCESS, "gfx submit with dump_ibs=true");
+   check(dump_spy.calls == 3 && dump_spy.all_stderr &&
+            dump_spy.types[0] == RADV_CS_DUMP_TYPE_PREAMBLE_IBS &&
+            dump_spy.types[1] == RADV_CS_DUMP_TYPE_MAIN_IBS &&
+            dump_spy.types[2] == RADV_CS_DUMP_TYPE_POSTAMBLE_IBS &&
+            dump_spy.ips[0] == AMD_IP_GFX && dump_spy.ips[1] == AMD_IP_GFX && dump_spy.ips[2] == AMD_IP_GFX,
+         "dump_ibs=true invokes cs_dump for preamble, main, postamble on GFX to stderr (calls=%u)", dump_spy.calls);
+   char *text = read_capture_file(dump_spy.capture);
+   if (dump_spy.capture) {
+      fclose(dump_spy.capture);
+      dump_spy.capture = NULL;
+      remove(cap_path);
+   }
+   check(text != NULL &&
+            strstr(text, "Preamble IB begin - GFX") != NULL &&
+            strstr(text, "Main IB begin - GFX") != NULL &&
+            strstr(text, "Postamble IB begin - GFX") != NULL &&
+            strstr(text, "SPI_SHADER_PGM_RSRC3_GS") != NULL &&
+            strstr(text, "SPI_SHADER_PGM_RSRC4_GS") != NULL &&
+            strstr(text, "GE_PC_ALLOC") != NULL,
+         "ac_parse_ib decodes GFX10 preamble/main/postamble and SH/UCONFIG register writes");
+   free(text);
+
+   /* 2b. Inter-CS chaining (cs_chain(cb0, cb1)): radv_wddm2_get_cpu_addr must walk chained_to so
+    * ac_parse_ib follows PKT3_INDIRECT_BUFFER CHAIN=1 into cb1 even when global_bo_list is empty. */
+   struct ac_cmdbuf *cb0 = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *cb1 = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   emit_gfx10_sh_reg(cb0, R_00B21C_SPI_SHADER_PGM_RSRC3_GS, 0x003f0aaau);
+   emit_gfx10_uconfig_reg(cb1, R_030980_GE_PC_ALLOC, 0x00010055u);
+   check(ws->base.cs_finalize(cb0) == VK_SUCCESS && ws->base.cs_finalize(cb1) == VK_SUCCESS &&
+            radv_winsys_cs(cb0)->chain_ib && radv_winsys_cs(cb1)->chain_ib && !ws->global_bo_list.count,
+         "chained cb0/cb1 finalized with chain_ib=true and empty global_bo_list");
+   check(ws->base.cs_chain(cb0, cb1, false) && radv_winsys_cs(cb0)->chained_to == radv_winsys_cs(cb1),
+         "cs_chain(cb0, cb1) chains cb0 to cb1");
+   const struct radv_winsys_submit_info chain_info = {
+      .ip_type = AMD_IP_GFX,
+      .cs_count = 1,
+      .cs_array = &cb0,
+   };
+   dump_spy.calls = 0;
+   dump_spy.all_stderr = true;
+   dump_spy.capture = open_capture_file(cap_path, sizeof(cap_path));
+   check(dump_spy.capture != NULL, "chain capture temp file opened");
+   check(ws->base.cs_submit(ctx, &chain_info, 0, NULL, 0, NULL) == VK_SUCCESS,
+         "chained gfx submit with dump_ibs=true");
+   check(dump_spy.calls == 1 && dump_spy.all_stderr &&
+            dump_spy.types[0] == RADV_CS_DUMP_TYPE_MAIN_IBS && dump_spy.ips[0] == AMD_IP_GFX &&
+            dump_spy.cs_ptrs[0] == cb0,
+         "chained submit invokes cs_dump once for head cb0 (calls=%u)", dump_spy.calls);
+   text = read_capture_file(dump_spy.capture);
+   if (dump_spy.capture) {
+      fclose(dump_spy.capture);
+      dump_spy.capture = NULL;
+      remove(cap_path);
+   }
+   {
+      const char *r0 = text ? strstr(text, "SPI_SHADER_PGM_RSRC3_GS") : NULL;
+      const char *r1 = text ? strstr(text, "GE_PC_ALLOC") : NULL;
+      check(r0 != NULL && r1 != NULL && r0 < r1,
+            "cs_chain(cb0, cb1) dump follows CHAIN=1 and decodes cb0 then cb1 registers in order");
+   }
+   free(text);
+
+   /* 3. Non-chained CSs on real gather fallback path (bc250_multi_ib_submit=false, chain_ib=false):
+    * submit two non-empty CSs (n == 2 -> prep->direct == false) so bc250_prepare_submit builds a
+    * real gather IB1 (last_ib1(q) != NULL), and verify both CS identities and dump order. */
+   ws->bc250_multi_ib_submit = false;
+   ws->chain_ib = false;
+   struct ac_cmdbuf *nc_cs0 = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct ac_cmdbuf *nc_cs1 = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   emit_gfx10_sh_reg(nc_cs0, R_00B21C_SPI_SHADER_PGM_RSRC3_GS, 0x003f0111u);
+   emit_gfx10_uconfig_reg(nc_cs1, R_030980_GE_PC_ALLOC, 0x00010022u);
+   check(ws->base.cs_finalize(nc_cs0) == VK_SUCCESS && ws->base.cs_finalize(nc_cs1) == VK_SUCCESS &&
+            !radv_winsys_cs(nc_cs0)->chain_ib && !radv_winsys_cs(nc_cs1)->chain_ib,
+         "two non-chained gfx CSs finalized");
+   struct ac_cmdbuf *nc_arr[2] = {nc_cs0, nc_cs1};
+   const struct radv_winsys_submit_info nc_info = {
+      .ip_type = AMD_IP_GFX,
+      .cs_count = 2,
+      .cs_array = nc_arr,
+   };
+   dump_spy.calls = 0;
+   dump_spy.all_stderr = true;
+   dump_spy.capture = open_capture_file(cap_path, sizeof(cap_path));
+   check(dump_spy.capture != NULL, "gather capture temp file opened");
+   check(ws->base.cs_submit(ctx, &nc_info, 0, NULL, 0, NULL) == VK_SUCCESS,
+         "gather gfx submit (2 CSs) with dump_ibs=true");
+   check(last_ib1(gfx(ctx)) != NULL,
+         "2-CS non-chained submit builds a real gather IB1 (not direct path)");
+   check(dump_spy.calls == 2 && dump_spy.all_stderr &&
+            dump_spy.types[0] == RADV_CS_DUMP_TYPE_MAIN_IBS && dump_spy.ips[0] == AMD_IP_GFX &&
+            dump_spy.cs_ptrs[0] == nc_cs0 &&
+            dump_spy.types[1] == RADV_CS_DUMP_TYPE_MAIN_IBS && dump_spy.ips[1] == AMD_IP_GFX &&
+            dump_spy.cs_ptrs[1] == nc_cs1,
+         "gather path dump_ibs=true invokes cs_dump for nc_cs0 then nc_cs1 on GFX (calls=%u)", dump_spy.calls);
+   text = read_capture_file(dump_spy.capture);
+   if (dump_spy.capture) {
+      fclose(dump_spy.capture);
+      dump_spy.capture = NULL;
+      remove(cap_path);
+   }
+   {
+      const char *hdr0 = text ? strstr(text, "Main IB begin - GFX") : NULL;
+      const char *hdr1 = hdr0 ? strstr(hdr0 + 1, "Main IB begin - GFX") : NULL;
+      const char *r0 = text ? strstr(text, "SPI_SHADER_PGM_RSRC3_GS") : NULL;
+      const char *r1 = text ? strstr(text, "GE_PC_ALLOC") : NULL;
+      check(hdr0 != NULL && r0 != NULL && hdr1 != NULL && r1 != NULL &&
+               hdr0 < r0 && r0 < hdr1 && hdr1 < r1,
+            "gather path dumps nc_cs0 (RSRC3_GS) then nc_cs1 (GE_PC_ALLOC) in order");
+   }
+   free(text);
+
+   check(ws->base.ctx_wait_idle(ctx, AMD_IP_GFX, 0), "gfx queue idle");
+   ws->base.cs_unchain(cb0);
+   check(unbind(ws, ctx, cookie) == VK_SUCCESS, "gfx ctx unbound");
+   ws->base.ctx_destroy(ctx);
+   ws->base.cs_destroy(nc_cs1);
+   ws->base.cs_destroy(nc_cs0);
+   ws->base.cs_destroy(cb1);
+   ws->base.cs_destroy(cb0);
+   ws->base.cs_destroy(post_cs);
+   ws->base.cs_destroy(main_cs);
+   ws->base.cs_destroy(pre_cs);
+   contract();
+
+   /* 4. COMPUTE queue submit: dump_ibs=false -> 0 calls; dump_ibs=true -> decoded COMPUTE IB. */
+   struct radv_wddm2_winsys *cws = make_compute_ws();
+   cws->gpu_info.gfx_level = GFX10;
+   cws->gpu_info.family = CHIP_GFX1013;
+   memset(&dump_spy, 0, sizeof(dump_spy));
+   dump_spy.real_dump = cws->base.cs_dump;
+   dump_spy.all_stderr = true;
+   cws->base.cs_dump = spy_cs_dump;
+
+   struct radeon_winsys_ctx *cctx = device_ctx(cws);
+   struct ac_cmdbuf *comp_cs = cws->base.cs_create(&cws->base, AMD_IP_COMPUTE, false);
+   emit_nop_pads(comp_cs, 8);
+   check(cws->base.cs_finalize(comp_cs) == VK_SUCCESS, "compute CS finalized");
+   const struct radv_winsys_submit_info cinfo = {
+      .ip_type = AMD_IP_COMPUTE,
+      .cs_count = 1,
+      .cs_array = &comp_cs,
+   };
+
+   cws->dump_ibs = false;
+   dump_spy.calls = 0;
+   check(cws->base.cs_submit(cctx, &cinfo, 0, NULL, 0, NULL) == VK_SUCCESS, "compute submit with dump_ibs=false");
+   check(dump_spy.calls == 0, "compute dump_ibs=false produces 0 cs_dump calls (got %u)", dump_spy.calls);
+
+   cws->dump_ibs = true;
+   dump_spy.calls = 0;
+   dump_spy.all_stderr = true;
+   dump_spy.capture = open_capture_file(cap_path, sizeof(cap_path));
+   check(cws->base.cs_submit(cctx, &cinfo, 0, NULL, 0, NULL) == VK_SUCCESS, "compute submit with dump_ibs=true");
+   check(dump_spy.calls == 1 && dump_spy.all_stderr &&
+            dump_spy.types[0] == RADV_CS_DUMP_TYPE_MAIN_IBS && dump_spy.ips[0] == AMD_IP_COMPUTE,
+         "compute dump_ibs=true invokes cs_dump once for COMPUTE (calls=%u)", dump_spy.calls);
+   text = read_capture_file(dump_spy.capture);
+   if (dump_spy.capture) {
+      fclose(dump_spy.capture);
+      dump_spy.capture = NULL;
+      remove(cap_path);
+   }
+   check(text != NULL && strstr(text, "Main IB begin - COMPUTE") != NULL,
+         "ac_parse_ib decodes COMPUTE IB header");
+   free(text);
+
+   /* 5. Gang submit (GFX + ACE): dump emits source CSs in prepare order (GFX -> ACE), while Phase 2
+    * commits rings to the kernel in ACE -> GFX order. */
+   struct ac_cmdbuf *gang_gfx = cws->base.cs_create(&cws->base, AMD_IP_GFX, false);
+   emit_gfx10_reg_writes(gang_gfx);
+   check(cws->base.cs_finalize(gang_gfx) == VK_SUCCESS, "gang gfx CS finalized");
+   struct ac_cmdbuf *gang_arr[2] = {comp_cs, gang_gfx};
+   const struct radv_winsys_submit_info gang_info = {
+      .ip_type = AMD_IP_GFX,
+      .is_gang = true,
+      .cs_count = 2,
+      .cs_array = gang_arr,
+   };
+   const unsigned gang_mark = h.n_ev;
+   dump_spy.calls = 0;
+   dump_spy.all_stderr = true;
+   dump_spy.capture = open_capture_file(cap_path, sizeof(cap_path));
+   check(dump_spy.capture != NULL, "gang capture temp file opened");
+   check(cws->base.cs_submit(cctx, &gang_info, 0, NULL, 0, NULL) == VK_SUCCESS, "gang submit with dump_ibs=true");
+   check(dump_spy.calls == 2 && dump_spy.all_stderr &&
+            dump_spy.types[0] == RADV_CS_DUMP_TYPE_MAIN_IBS && dump_spy.ips[0] == AMD_IP_GFX &&
+            dump_spy.cs_ptrs[0] == gang_gfx &&
+            dump_spy.types[1] == RADV_CS_DUMP_TYPE_MAIN_IBS && dump_spy.ips[1] == AMD_IP_COMPUTE &&
+            dump_spy.cs_ptrs[1] == comp_cs,
+         "gang dump_ibs=true dumps source CSs in prepare order GFX -> ACE (calls=%u)", dump_spy.calls);
+   {
+      int k0 = -1, k1 = -1;
+      const unsigned k_submits = two_submits(gang_mark, &k0, &k1);
+      const uint32_t ace_ctx_h = radv_wddm2_ctx(cctx)->ace_queue.context_h;
+      const uint32_t gfx_ctx_h = gfx(cctx)->context_h;
+      check(k_submits == 2 && k0 >= 0 && k1 > k0 && ace_ctx_h != 0 && gfx_ctx_h != 0 &&
+               ace_ctx_h != gfx_ctx_h && h.ev[k0].context == ace_ctx_h && h.ev[k1].context == gfx_ctx_h,
+            "gang kernel commit order is ACE (0x%x) -> GFX (0x%x), opposite of prepare/dump order",
+            ace_ctx_h, gfx_ctx_h);
+   }
+   text = read_capture_file(dump_spy.capture);
+   if (dump_spy.capture) {
+      fclose(dump_spy.capture);
+      dump_spy.capture = NULL;
+      remove(cap_path);
+   }
+   {
+      const char *gfx_hdr = text ? strstr(text, "Main IB begin - GFX") : NULL;
+      const char *ace_hdr = text ? strstr(text, "Main IB begin - COMPUTE") : NULL;
+      check(gfx_hdr != NULL && ace_hdr != NULL && gfx_hdr < ace_hdr &&
+               strstr(text, "SPI_SHADER_PGM_RSRC3_GS") != NULL,
+            "gang submit decodes GFX then COMPUTE source CSs in prepare order");
+   }
+   free(text);
+
+   check(cws->base.ctx_wait_idle(cctx, AMD_IP_GFX, 0), "gang gfx queue idle");
+   check(cws->base.ctx_wait_idle(cctx, AMD_IP_COMPUTE, 0), "compute queue idle");
+   if (radv_wddm2_ctx(cctx)->ace_queue.bc250_progress.value_map)
+      *radv_wddm2_ctx(cctx)->ace_queue.bc250_progress.value_map =
+         radv_wddm2_ctx(cctx)->ace_queue.bc250_progress.wait_value;
+   cws->base.cs_destroy(gang_gfx);
+   cws->base.cs_destroy(comp_cs);
+   compute_end(cws, cctx, 0, NULL);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -10123,6 +10499,7 @@ static const struct {
    {"bc250_multi_ib_submit", test_bc250_multi_ib_submit},
    {"inline_written_primaries", test_inline_written_primaries},
    {"wave8_32b_vram_wait_and_preambles", test_wave8_32b_vram_wait_and_preambles},
+   {"bc250_dump_ibs", test_bc250_dump_ibs},
 };
 
 int
