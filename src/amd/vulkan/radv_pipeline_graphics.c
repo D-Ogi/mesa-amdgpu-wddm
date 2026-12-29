@@ -52,6 +52,8 @@ radv_bc250_sw_vrs_lazy_unref(struct radv_device *device, struct radv_bc250_sw_vr
    if (!lazy || !p_atomic_dec_zero(&lazy->ref_cnt))
       return;
 
+   if (lazy->fs_hash_cache_obj)
+      vk_pipeline_cache_object_unref(&device->vk, lazy->fs_hash_cache_obj);
    if (lazy->fs)
       radv_shader_unref(device, lazy->fs);
    free(lazy->serialized_nir);
@@ -1873,6 +1875,8 @@ radv_graphics_pipeline_attach_sw_vrs_lazy(struct radv_device *device, struct vk_
 
    lazy->ref_cnt = 1;
    simple_mtx_init(&lazy->mtx, mtx_plain);
+   lazy->keep_nir_after_compile =
+      compiler_info->bc250x.sw_vrs_tier2 && pipeline->base.type == RADV_PIPELINE_GRAPHICS_LIB;
    radv_bc250_sw_vrs_compute_keys(pipeline->base.blake3, lazy->sw_vrs_nir_blake3, lazy->sw_vrs_fs_blake3);
 
    lazy->stage_key = stages[MESA_SHADER_FRAGMENT].key;
@@ -1888,22 +1892,53 @@ radv_graphics_pipeline_attach_sw_vrs_lazy(struct radv_device *device, struct vk_
    memcpy(lazy->shader_blake3, stages[MESA_SHADER_FRAGMENT].shader_blake3, sizeof(lazy->shader_blake3));
 
    if (!from_cache_hit) {
-      lazy->serialized_nir = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir;
-      lazy->serialized_nir_size = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size;
+      void *nir_buf = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir;
+      size_t nir_size = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size;
       stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir = NULL;
       stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size = 0;
 
       struct vk_pipeline_cache *dst_cache = cache ? cache : device->mem_cache;
       if (!skip_shaders_cache && !compiler_info->cache_disabled && dst_cache) {
-         struct vk_pipeline_cache_object *obj = vk_pipeline_cache_create_and_insert_object(
-            dst_cache, lazy->sw_vrs_nir_blake3, sizeof(lazy->sw_vrs_nir_blake3), lazy->serialized_nir,
-            lazy->serialized_nir_size, &vk_raw_data_cache_object_ops);
-         if (obj)
-            vk_pipeline_cache_object_unref(&device->vk, obj);
+         lazy->nir_cache_obj = vk_pipeline_cache_create_and_insert_object(
+            dst_cache, lazy->sw_vrs_nir_blake3, sizeof(lazy->sw_vrs_nir_blake3), nir_buf, nir_size,
+            &vk_raw_data_cache_object_ops);
       }
-   } else if (cache && cache != device->mem_cache && !compiler_info->cache_disabled) {
-      lazy->nir_cache_obj = vk_pipeline_cache_lookup_object(
-         cache, lazy->sw_vrs_nir_blake3, sizeof(lazy->sw_vrs_nir_blake3), &vk_raw_data_cache_object_ops, NULL);
+      if (lazy->nir_cache_obj) {
+         free(nir_buf);
+      } else {
+         lazy->serialized_nir = nir_buf;
+         lazy->serialized_nir_size = nir_size;
+      }
+   } else if (!compiler_info->cache_disabled) {
+      struct vk_pipeline_cache *src_cache = cache ? cache : device->mem_cache;
+      if (src_cache) {
+         lazy->nir_cache_obj = vk_pipeline_cache_lookup_object(
+            src_cache, lazy->sw_vrs_nir_blake3, sizeof(lazy->sw_vrs_nir_blake3), &vk_raw_data_cache_object_ops, NULL);
+      }
+      if (!lazy->nir_cache_obj && device->mem_cache) {
+         struct vk_pipeline_cache_object *hash_obj = vk_pipeline_cache_lookup_object(
+            device->mem_cache, lazy->sw_vrs_fs_blake3, sizeof(lazy->sw_vrs_fs_blake3), &vk_raw_data_cache_object_ops,
+            NULL);
+         if (hash_obj) {
+            struct vk_raw_data_cache_object *raw = container_of(hash_obj, struct vk_raw_data_cache_object, base);
+            if (raw->data_size == sizeof(blake3_hash)) {
+               struct vk_pipeline_cache_object *shader_obj = vk_pipeline_cache_lookup_object(
+                  device->mem_cache, raw->data, sizeof(blake3_hash), &radv_shader_ops, NULL);
+               if (shader_obj) {
+                  lazy->fs = container_of(shader_obj, struct radv_shader, base);
+                  lazy->fs_hash_cache_obj = hash_obj;
+                  hash_obj = NULL;
+                  lazy->ready = 1;
+               }
+            } else if (raw->data_size == 1) {
+               lazy->fs_hash_cache_obj = hash_obj;
+               hash_obj = NULL;
+               lazy->ready = 1;
+            }
+            if (hash_obj)
+               vk_pipeline_cache_object_unref(&device->vk, hash_obj);
+         }
+      }
    }
 
    radv_bc250_sw_vrs_lazy_unref(device, pipeline->bc250_sw_vrs_lazy);

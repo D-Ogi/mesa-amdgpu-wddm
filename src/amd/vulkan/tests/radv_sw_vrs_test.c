@@ -33,14 +33,20 @@
 #include "radv_bc250_vrs_route.h"
 #include "radv_constants.h"
 #include "radv_device.h"
+#include "radv_entrypoints.h"
+#include "radv_instance.h"
 #include "radv_physical_device.h"
 #include "radv_pipeline_cache.h"
 #include "radv_pipeline_graphics.h"
+#include "radv_pipeline_layout.h"
 #include "radv_query.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
 #include "radv_shader_graphics.h"
 #include "radv_shader_info.h"
+#include "vk_common_entrypoints.h"
+#include "vk_pipeline_cache.h"
+#include "vk_shader_module.h"
 #include "ac_gpu_info.h"
 #include "ac_nir.h"
 #include "sid.h"
@@ -4551,6 +4557,691 @@ test_force_disable_vrs_frag_pos_tier2_gate(void)
    }
 }
 
+struct sw_vrs_mock_bo {
+   struct radeon_winsys_bo base;
+   void *cpu;
+};
+
+struct sw_vrs_mock_ws {
+   struct radeon_winsys base;
+   uint64_t next_va;
+};
+
+static void *VKAPI_PTR
+sw_vrs_vk_alloc(void *user, size_t size, size_t align, VkSystemAllocationScope scope)
+{
+   (void)user;
+   (void)scope;
+   if (align < sizeof(void *))
+      align = sizeof(void *);
+#ifdef _WIN32
+   return _aligned_malloc(MAX2(size, 1u), align);
+#else
+   void *p = NULL;
+   if (posix_memalign(&p, align, MAX2(size, 1u)) != 0)
+      return NULL;
+   return p;
+#endif
+}
+
+static void *VKAPI_PTR
+sw_vrs_vk_realloc(void *user, void *orig, size_t size, size_t align, VkSystemAllocationScope scope)
+{
+   (void)user;
+   (void)scope;
+   if (align < sizeof(void *))
+      align = sizeof(void *);
+#ifdef _WIN32
+   if (!orig)
+      return _aligned_malloc(MAX2(size, 1u), align);
+   return _aligned_realloc(orig, MAX2(size, 1u), align);
+#else
+   (void)align;
+   return realloc(orig, MAX2(size, 1u));
+#endif
+}
+
+static void VKAPI_PTR
+sw_vrs_vk_free(void *user, void *ptr)
+{
+   (void)user;
+#ifdef _WIN32
+   _aligned_free(ptr);
+#else
+   free(ptr);
+#endif
+}
+
+static const VkAllocationCallbacks sw_vrs_vk_allocator = {
+   .pfnAllocation = sw_vrs_vk_alloc,
+   .pfnReallocation = sw_vrs_vk_realloc,
+   .pfnFree = sw_vrs_vk_free,
+};
+
+static VkResult
+sw_vrs_mock_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned alignment, enum radeon_bo_domain domain,
+                          enum radeon_bo_flag flags, unsigned priority, uint64_t address, struct radv_image *image,
+                          struct radeon_winsys_bo **out_bo)
+{
+   (void)domain;
+   (void)flags;
+   (void)priority;
+   (void)image;
+   struct sw_vrs_mock_ws *ws = (struct sw_vrs_mock_ws *)_ws;
+   struct sw_vrs_mock_bo *bo = calloc(1, sizeof(*bo));
+   if (!bo)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   bo->cpu = calloc(1, (size_t)MAX2(size, 4096ull));
+   if (!bo->cpu) {
+      free(bo);
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   uint64_t align_mask = MAX2((uint64_t)alignment, 4096ull) - 1ull;
+   if (address) {
+      bo->base.va = address;
+   } else {
+      ws->next_va = (ws->next_va + align_mask) & ~align_mask;
+      bo->base.va = ws->next_va;
+      ws->next_va += (size + 0xffffull) & ~0xffffull;
+   }
+   bo->base.size = size;
+   *out_bo = &bo->base;
+   return VK_SUCCESS;
+}
+
+static void
+sw_vrs_mock_buffer_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+{
+   (void)_ws;
+   struct sw_vrs_mock_bo *bo = (struct sw_vrs_mock_bo *)_bo;
+   free(bo->cpu);
+   free(bo);
+}
+
+static void *
+sw_vrs_mock_buffer_map(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo, bool use_fixed_addr, void *fixed_addr)
+{
+   (void)_ws;
+   (void)use_fixed_addr;
+   (void)fixed_addr;
+   struct sw_vrs_mock_bo *bo = (struct sw_vrs_mock_bo *)_bo;
+   return bo->cpu;
+}
+
+static bool
+sw_vrs_mock_buffer_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo, bool replace)
+{
+   (void)_ws;
+   (void)_bo;
+   (void)replace;
+   return true;
+}
+
+static struct radv_shader_part *
+sw_vrs_test_create_ps_epilog(struct radv_device *device, const void *_key)
+{
+   return radv_create_ps_epilog(device, (const struct radv_ps_epilog_key *)_key, NULL);
+}
+
+static uint32_t
+sw_vrs_test_hash_ps_epilog(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct radv_ps_epilog_key));
+}
+
+static bool
+sw_vrs_test_cmp_ps_epilog(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(struct radv_ps_epilog_key)) == 0;
+}
+
+static struct radv_shader_part_cache_ops sw_vrs_test_ps_epilog_ops = {
+   .create = sw_vrs_test_create_ps_epilog,
+   .hash = sw_vrs_test_hash_ps_epilog,
+   .equals = sw_vrs_test_cmp_ps_epilog,
+};
+
+struct sw_vrs_test_dev {
+   struct sw_vrs_mock_ws ws;
+   struct radv_instance *instance;
+   struct radv_physical_device *pdev;
+   struct radv_device *device;
+   VkPipelineLayout layout;
+   VkRenderPass rp_no_sri;
+   VkRenderPass rp_with_sri;
+};
+
+static bool
+sw_vrs_test_dev_init(struct sw_vrs_test_dev *t, bool sw_vrs, bool sw_vrs_tier2)
+{
+   memset(t, 0, sizeof(*t));
+   t->ws.next_va = 0x10000000ull;
+   t->ws.base.buffer_create = sw_vrs_mock_buffer_create;
+   t->ws.base.buffer_destroy = sw_vrs_mock_buffer_destroy;
+   t->ws.base.buffer_map = sw_vrs_mock_buffer_map;
+   t->ws.base.buffer_unmap = sw_vrs_mock_buffer_unmap;
+
+   t->instance = calloc(1, sizeof(*t->instance));
+   t->pdev = calloc(1, sizeof(*t->pdev));
+   t->device = calloc(1, sizeof(*t->device));
+   if (!t->instance || !t->pdev || !t->device)
+      return false;
+
+   vk_object_base_instance_init(&t->instance->vk, &t->instance->vk.base, VK_OBJECT_TYPE_INSTANCE);
+   t->instance->vk.alloc = sw_vrs_vk_allocator;
+   vk_instance_dispatch_table_from_entrypoints(&t->instance->vk.dispatch_table, &radv_instance_entrypoints, true);
+   vk_instance_dispatch_table_from_entrypoints(&t->instance->vk.dispatch_table, &vk_common_instance_entrypoints, false);
+   list_inithead(&t->instance->vk.debug_utils.instance_callbacks);
+   list_inithead(&t->instance->vk.debug_utils.callbacks);
+   list_inithead(&t->instance->vk.debug_report.callbacks);
+   simple_mtx_init(&t->instance->shader_dump_mtx, mtx_plain);
+
+   vk_object_base_init(NULL, &t->pdev->vk.base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
+   t->pdev->vk.instance = &t->instance->vk;
+   vk_physical_device_dispatch_table_from_entrypoints(&t->pdev->vk.dispatch_table, &radv_physical_device_entrypoints,
+                                                      true);
+   vk_physical_device_dispatch_table_from_entrypoints(&t->pdev->vk.dispatch_table,
+                                                      &vk_common_physical_device_entrypoints, false);
+   t->pdev->ws = &t->ws.base;
+   t->pdev->info.gfx_level = GFX10;
+   t->pdev->info.family = CHIP_GFX1013;
+   t->pdev->info.pc_lines = 64;
+   t->pdev->info.address32_hi = 0x1000u;
+   t->pdev->info.instr_prefetch_distance = 0;
+   ac_fill_compiler_info(&t->pdev->info, NULL, false);
+   t->pdev->use_ngg = true;
+   t->pdev->use_fmask = true;
+   t->pdev->cs_wave_size = 64;
+   t->pdev->ge_wave_size = 64;
+   t->pdev->ps_wave_size = 64;
+   t->pdev->rt_wave_size = 64;
+   t->pdev->bc250_sw_vrs = sw_vrs;
+   t->pdev->bc250_sw_vrs_tier2 = sw_vrs_tier2;
+   t->pdev->vk.properties.subgroupSize = 64;
+   t->pdev->vk.properties.minSubgroupSize = 32;
+   t->pdev->vk.properties.maxSubgroupSize = 64;
+
+   vk_object_base_init(&t->device->vk, &t->device->vk.base, VK_OBJECT_TYPE_DEVICE);
+   t->device->vk.physical = &t->pdev->vk;
+   t->device->vk.alloc = sw_vrs_vk_allocator;
+   t->device->ws = &t->ws.base;
+   vk_device_dispatch_table_from_entrypoints(&t->device->vk.dispatch_table, &radv_device_entrypoints, true);
+   vk_device_dispatch_table_from_entrypoints(&t->device->vk.dispatch_table, &vk_common_device_entrypoints, false);
+   simple_mtx_init(&t->device->ctx_roll_mtx, mtx_plain);
+   simple_mtx_init(&t->device->storage_primaries_lock, mtx_plain);
+   simple_mtx_init(&t->device->trace_mtx, mtx_plain);
+   simple_mtx_init(&t->device->rt_handles_mtx, mtx_plain);
+   simple_mtx_init(&t->device->pso_cache_stats_mtx, mtx_plain);
+   simple_mtx_init(&t->device->blit_queue_mtx, mtx_plain);
+   simple_mtx_init(&t->device->fault.mtx, mtx_plain);
+   mtx_init(&t->device->overallocation_mutex, mtx_plain);
+   mtx_init(&t->device->pstate_mtx, mtx_plain);
+   cnd_init(&t->device->pstate_cond);
+
+   radv_init_shader_arenas(t->device);
+   radv_shader_part_cache_init(&t->device->ps_epilogs, &sw_vrs_test_ps_epilog_ops);
+
+   /* Match radv_device_init_memory_cache(): weak_ref = true, no disk cache. */
+   const struct vk_pipeline_cache_create_info pc_info = {
+      .weak_ref = true,
+      .skip_disk_cache = true,
+   };
+   t->device->mem_cache = vk_pipeline_cache_create(&t->device->vk, &pc_info, NULL);
+   if (!t->device->mem_cache)
+      return false;
+   const struct vk_pipeline_cache_create_info meta_pc_info = {
+      .skip_disk_cache = true,
+   };
+   struct vk_pipeline_cache *meta_cache = vk_pipeline_cache_create(&t->device->vk, &meta_pc_info, NULL);
+   if (!meta_cache)
+      return false;
+   t->device->meta_state.cache = vk_pipeline_cache_to_handle(meta_cache);
+
+   struct radv_compiler_info ci = {
+      .ac = &t->pdev->info.compiler_info,
+      .mem_cache = t->device->mem_cache,
+      .hw =
+         {
+            .address32_hi = t->pdev->info.address32_hi,
+            .bc250_sw_vrs = sw_vrs,
+         },
+      .key =
+         {
+            .use_ngg = true,
+            .use_fmask = true,
+            .ge_wave_size = 64,
+            .ps_wave_size = 64,
+            .cs_wave_size = 64,
+            .rt_wave_size = 64,
+         },
+      .bc250x =
+         {
+            .sw_vrs_tier2 = sw_vrs_tier2,
+         },
+      .debug =
+         {
+            .debug_report = &t->instance->vk.debug_report,
+            .debug_nir = &t->device->debug_nir,
+            .shader_dump_mtx = &t->instance->shader_dump_mtx,
+            .family = CHIP_GFX1013,
+         },
+      .rra_trace = &t->device->rra_trace,
+      .cache_disabled = false,
+      .subgroup_size = 64,
+      .min_subgroup_size = 32,
+      .max_subgroup_size = 64,
+   };
+   radv_get_nir_options(&ci);
+   radv_init_ps_epilog_format_infos(&ci);
+   t->device->compiler_info = ci;
+
+   const VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+   };
+   if (radv_CreatePipelineLayout(radv_device_to_handle(t->device), &pl_ci, NULL, &t->layout) != VK_SUCCESS)
+      return false;
+
+   const VkAttachmentDescription2 color_att = {
+      .sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+   };
+   const VkAttachmentReference2 color_ref = {
+      .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+      .attachment = 0,
+      .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+   };
+   const VkSubpassDescription2 sub_no_sri = {
+      .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+      .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &color_ref,
+   };
+   const VkRenderPassCreateInfo2 rp_no_sri_ci = {
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+      .attachmentCount = 1,
+      .pAttachments = &color_att,
+      .subpassCount = 1,
+      .pSubpasses = &sub_no_sri,
+   };
+   if (vk_common_CreateRenderPass2(radv_device_to_handle(t->device), &rp_no_sri_ci, NULL, &t->rp_no_sri) != VK_SUCCESS)
+      return false;
+
+   const VkAttachmentDescription2 atts_sri[2] = {
+      color_att,
+      {
+         .sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
+         .format = VK_FORMAT_R8_UINT,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+         .finalLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+      },
+   };
+   const VkAttachmentReference2 sri_ref = {
+      .sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2,
+      .attachment = 1,
+      .layout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+   };
+   const VkFragmentShadingRateAttachmentInfoKHR sri_info = {
+      .sType = VK_STRUCTURE_TYPE_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR,
+      .pFragmentShadingRateAttachment = &sri_ref,
+      .shadingRateAttachmentTexelSize = {8, 8},
+   };
+   const VkSubpassDescription2 sub_sri = {
+      .sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2,
+      .pNext = &sri_info,
+      .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &color_ref,
+   };
+   const VkRenderPassCreateInfo2 rp_sri_ci = {
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
+      .attachmentCount = 2,
+      .pAttachments = atts_sri,
+      .subpassCount = 1,
+      .pSubpasses = &sub_sri,
+   };
+   if (vk_common_CreateRenderPass2(radv_device_to_handle(t->device), &rp_sri_ci, NULL, &t->rp_with_sri) != VK_SUCCESS)
+      return false;
+
+   return true;
+}
+
+static void
+sw_vrs_test_dev_finish(struct sw_vrs_test_dev *t)
+{
+   VkDevice dev = radv_device_to_handle(t->device);
+   if (t->rp_with_sri)
+      vk_common_DestroyRenderPass(dev, t->rp_with_sri, NULL);
+   if (t->rp_no_sri)
+      vk_common_DestroyRenderPass(dev, t->rp_no_sri, NULL);
+   if (t->layout)
+      radv_DestroyPipelineLayout(dev, t->layout, NULL);
+   if (t->device) {
+      radv_shader_part_cache_finish(t->device, &t->device->ps_epilogs);
+      if (t->device->meta_state.cache) {
+         VK_FROM_HANDLE(vk_pipeline_cache, meta_cache, t->device->meta_state.cache);
+         vk_pipeline_cache_destroy(meta_cache, NULL);
+      }
+      if (t->device->mem_cache)
+         vk_pipeline_cache_destroy(t->device->mem_cache, NULL);
+      radv_destroy_shader_arenas(t->device);
+      simple_mtx_destroy(&t->device->ctx_roll_mtx);
+      simple_mtx_destroy(&t->device->storage_primaries_lock);
+      simple_mtx_destroy(&t->device->trace_mtx);
+      simple_mtx_destroy(&t->device->rt_handles_mtx);
+      simple_mtx_destroy(&t->device->pso_cache_stats_mtx);
+      simple_mtx_destroy(&t->device->blit_queue_mtx);
+      simple_mtx_destroy(&t->device->fault.mtx);
+      mtx_destroy(&t->device->overallocation_mutex);
+      mtx_destroy(&t->device->pstate_mtx);
+      cnd_destroy(&t->device->pstate_cond);
+   }
+   if (t->instance)
+      simple_mtx_destroy(&t->instance->shader_dump_mtx);
+   free(t->device);
+   free(t->pdev);
+   free(t->instance);
+}
+
+static nir_shader *
+build_simple_vs_for_lazy_cache(const nir_shader_compiler_options *opts)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, opts, "lazy_cache_vs");
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
+   nir_store_var(&b, pos, nir_vec4(&b, vid, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)),
+                 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static VkPipeline
+create_lazy_test_pipeline(struct sw_vrs_test_dev *t, nir_shader *vs, nir_shader *fs, bool dynamic_rendering,
+                          bool with_sri)
+{
+   const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+   const VkPipelineRenderingCreateInfo rendering_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &color_fmt,
+   };
+   const VkPipelineShaderStageCreateInfo stages[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vk_shader_module_handle_from_nir(vs),
+         .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = vk_shader_module_handle_from_nir(fs),
+         .pName = "main",
+      },
+   };
+   const VkPipelineVertexInputStateCreateInfo vi_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   const VkViewport viewport = {0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f};
+   const VkRect2D scissor = {{0, 0}, {1920, 1080}};
+   const VkPipelineViewportStateCreateInfo vp_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1,
+      .pViewports = &viewport,
+      .scissorCount = 1,
+      .pScissors = &scissor,
+   };
+   const VkPipelineRasterizationStateCreateInfo rs_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL,
+      .cullMode = VK_CULL_MODE_NONE,
+      .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+      .lineWidth = 1.0f,
+   };
+   const VkPipelineMultisampleStateCreateInfo ms_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkPipelineColorBlendAttachmentState cb_att = {
+      .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                        VK_COLOR_COMPONENT_A_BIT,
+   };
+   const VkPipelineColorBlendStateCreateInfo cb_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1,
+      .pAttachments = &cb_att,
+   };
+   const VkDynamicState dyn_states[1] = {VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR};
+   const VkPipelineDynamicStateCreateInfo dyn_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 1,
+      .pDynamicStates = dyn_states,
+   };
+   const VkGraphicsPipelineCreateInfo gci = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = dynamic_rendering ? &rendering_ci : NULL,
+      .flags = (dynamic_rendering && with_sri)
+                  ? VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR
+                  : 0,
+      .stageCount = 2,
+      .pStages = stages,
+      .pVertexInputState = &vi_state,
+      .pInputAssemblyState = &ia_state,
+      .pViewportState = &vp_state,
+      .pRasterizationState = &rs_state,
+      .pMultisampleState = &ms_state,
+      .pColorBlendState = &cb_state,
+      .pDynamicState = &dyn_state,
+      .layout = t->layout,
+      .renderPass = dynamic_rendering ? VK_NULL_HANDLE : (with_sri ? t->rp_with_sri : t->rp_no_sri),
+      .subpass = 0,
+   };
+   VkPipeline pipe = VK_NULL_HANDLE;
+   VkResult res =
+      radv_CreateGraphicsPipelines(radv_device_to_handle(t->device), VK_NULL_HANDLE, 1, &gci, NULL, &pipe);
+   CHECK(res == VK_SUCCESS && pipe != VK_NULL_HANDLE);
+   return pipe;
+}
+
+static void
+test_lazy_sw_vrs_weak_mem_cache_lifetime(void)
+{
+   /* Report exact measured struct sizes for memory retention budgeting. */
+   printf("SW_VRS_MEM_SIZES: sizeof(radv_bc250_sw_vrs_lazy)=%zu sizeof(vk_raw_data_cache_object)=%zu blake3=%zu\n",
+          sizeof(struct radv_bc250_sw_vrs_lazy), sizeof(struct vk_raw_data_cache_object), sizeof(blake3_hash));
+
+   /* 1 & 2: VkRenderPass (rpNoSri -> rpWithSri AND reverse rpWithSri -> rpNoSri),
+    * 3:     Dynamic rendering (no-SRI -> with-SRI AND reverse with-SRI -> no-SRI),
+    * all with VK_NULL_HANDLE VkPipelineCache against real weak-ref device->mem_cache. */
+   for (unsigned mode = 0; mode < 4; mode++) {
+      const bool dyn = (mode >= 2);
+      const bool first_sri = (mode & 1) != 0;
+      struct sw_vrs_test_dev t;
+      CHECK(sw_vrs_test_dev_init(&t, true, true));
+      nir_shader *vs = build_simple_vs_for_lazy_cache(&t.device->compiler_info.nir_options[MESA_SHADER_VERTEX]);
+      nir_shader *fs =
+         build_sample_and_fragcoord_fs(&t.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], false, "lazy_fs");
+
+      VkPipeline h1 = create_lazy_test_pipeline(&t, vs, fs, dyn, first_sri);
+      VkPipeline h2 = create_lazy_test_pipeline(&t, vs, fs, dyn, !first_sri);
+      VK_FROM_HANDLE(radv_pipeline, b1, h1);
+      VK_FROM_HANDLE(radv_pipeline, b2, h2);
+      struct radv_graphics_pipeline *p1 = radv_pipeline_to_graphics(b1);
+      struct radv_graphics_pipeline *p2 = radv_pipeline_to_graphics(b2);
+      CHECK(memcmp(p1->base.blake3, p2->base.blake3, sizeof(blake3_hash)) == 0);
+      CHECK(p1->bc250_sw_vrs_lazy != NULL && p2->bc250_sw_vrs_lazy != NULL);
+      if (mode == 0 && p1->bc250_sw_vrs_lazy) {
+         size_t sample_nir_size = p1->bc250_sw_vrs_lazy->serialized_nir_size;
+         if (!sample_nir_size && p1->bc250_sw_vrs_lazy->nir_cache_obj) {
+            struct vk_raw_data_cache_object *raw =
+               container_of(p1->bc250_sw_vrs_lazy->nir_cache_obj, struct vk_raw_data_cache_object, base);
+            sample_nir_size = raw->data_size;
+         }
+         printf("SW_VRS_MEM_SIZES: sample_serialized_fs_nir=%zu\n", sample_nir_size);
+         CHECK(sample_nir_size > 0);
+      }
+
+      /* Pipeline #2 (created via device->mem_cache hit) draws coarse first. */
+      struct radv_shader *s2 = radv_graphics_pipeline_get_sw_vrs_fs(t.device, p2);
+      CHECK(s2 != NULL);
+      if (s2)
+         CHECK(s2->info.ps.uses_bc250_sw_vrs);
+      /* Monolithic Tier 2 pipeline releases retained NIR immediately after compile. */
+      if (p2->bc250_sw_vrs_lazy) {
+         CHECK(p2->bc250_sw_vrs_lazy->serialized_nir == NULL);
+         CHECK(p2->bc250_sw_vrs_lazy->nir_cache_obj == NULL);
+      }
+
+      /* Pipeline #1 draws coarse second and must hit the cached SW-VRS FS binary. */
+      struct radv_shader *s1 = radv_graphics_pipeline_get_sw_vrs_fs(t.device, p1);
+      CHECK(s1 != NULL);
+      if (s1 && s2)
+         CHECK(s1 == s2);
+      if (p1->bc250_sw_vrs_lazy) {
+         CHECK(p1->bc250_sw_vrs_lazy->serialized_nir == NULL);
+         CHECK(p1->bc250_sw_vrs_lazy->nir_cache_obj == NULL);
+      }
+
+      radv_DestroyPipeline(radv_device_to_handle(t.device), h2, NULL);
+      radv_DestroyPipeline(radv_device_to_handle(t.device), h1, NULL);
+      ralloc_free(vs);
+      ralloc_free(fs);
+      sw_vrs_test_dev_finish(&t);
+   }
+
+   /* 4a: Destroy Pipeline #1 BEFORE Pipeline #2's first draw (VkRenderPass & dynamic rendering). */
+   for (unsigned dyn = 0; dyn < 2; dyn++) {
+      struct sw_vrs_test_dev t;
+      CHECK(sw_vrs_test_dev_init(&t, true, true));
+      nir_shader *vs = build_simple_vs_for_lazy_cache(&t.device->compiler_info.nir_options[MESA_SHADER_VERTEX]);
+      nir_shader *fs =
+         build_sample_and_fragcoord_fs(&t.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], false, "lazy_fs_4a");
+
+      VkPipeline h1 = create_lazy_test_pipeline(&t, vs, fs, dyn != 0, false);
+      VkPipeline h2 = create_lazy_test_pipeline(&t, vs, fs, dyn != 0, true);
+      radv_DestroyPipeline(radv_device_to_handle(t.device), h1, NULL);
+
+      VK_FROM_HANDLE(radv_pipeline, b2, h2);
+      struct radv_graphics_pipeline *p2 = radv_pipeline_to_graphics(b2);
+      struct radv_shader *s2 = radv_graphics_pipeline_get_sw_vrs_fs(t.device, p2);
+      CHECK(s2 != NULL);
+      if (s2)
+         CHECK(s2->info.ps.uses_bc250_sw_vrs);
+
+      radv_DestroyPipeline(radv_device_to_handle(t.device), h2, NULL);
+      ralloc_free(vs);
+      ralloc_free(fs);
+      sw_vrs_test_dev_finish(&t);
+   }
+
+   /* 4b: Pipeline #1 draws coarse & releases NIR BEFORE Pipeline #2 is created,
+    *     and Pipeline #1 is destroyed BEFORE Pipeline #2 draws (VkRenderPass & dynamic rendering). */
+   for (unsigned dyn = 0; dyn < 2; dyn++) {
+      struct sw_vrs_test_dev t;
+      CHECK(sw_vrs_test_dev_init(&t, true, true));
+      nir_shader *vs = build_simple_vs_for_lazy_cache(&t.device->compiler_info.nir_options[MESA_SHADER_VERTEX]);
+      nir_shader *fs =
+         build_sample_and_fragcoord_fs(&t.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], false, "lazy_fs_4b");
+
+      VkPipeline h1 = create_lazy_test_pipeline(&t, vs, fs, dyn != 0, false);
+      VK_FROM_HANDLE(radv_pipeline, b1, h1);
+      struct radv_graphics_pipeline *p1 = radv_pipeline_to_graphics(b1);
+      struct radv_shader *s1 = radv_graphics_pipeline_get_sw_vrs_fs(t.device, p1);
+      CHECK(s1 != NULL);
+      if (p1->bc250_sw_vrs_lazy) {
+         CHECK(p1->bc250_sw_vrs_lazy->serialized_nir == NULL);
+         CHECK(p1->bc250_sw_vrs_lazy->nir_cache_obj == NULL);
+      }
+
+      VkPipeline h2 = create_lazy_test_pipeline(&t, vs, fs, dyn != 0, true);
+      radv_DestroyPipeline(radv_device_to_handle(t.device), h1, NULL);
+
+      VK_FROM_HANDLE(radv_pipeline, b2, h2);
+      struct radv_graphics_pipeline *p2 = radv_pipeline_to_graphics(b2);
+      struct radv_shader *s2 = radv_graphics_pipeline_get_sw_vrs_fs(t.device, p2);
+      CHECK(s2 != NULL);
+      if (s2)
+         CHECK(s2->info.ps.uses_bc250_sw_vrs);
+      if (s1 && s2)
+         CHECK(s2 == s1);
+
+      radv_DestroyPipeline(radv_device_to_handle(t.device), h2, NULL);
+      ralloc_free(vs);
+      ralloc_free(fs);
+      sw_vrs_test_dev_finish(&t);
+   }
+
+   /* 5: Missing-entry draw returns NULL, logs error, and does NOT latch ready=1 on NULL. */
+   {
+      struct sw_vrs_test_dev t;
+      CHECK(sw_vrs_test_dev_init(&t, true, true));
+      nir_shader *vs = build_simple_vs_for_lazy_cache(&t.device->compiler_info.nir_options[MESA_SHADER_VERTEX]);
+      nir_shader *fs =
+         build_sample_and_fragcoord_fs(&t.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], false, "lazy_miss");
+
+      VkPipeline h1 = create_lazy_test_pipeline(&t, vs, fs, false, false);
+      VK_FROM_HANDLE(radv_pipeline, b1, h1);
+      struct radv_graphics_pipeline *p1 = radv_pipeline_to_graphics(b1);
+      CHECK(p1->bc250_sw_vrs_lazy != NULL);
+      if (p1->bc250_sw_vrs_lazy) {
+         free(p1->bc250_sw_vrs_lazy->serialized_nir);
+         p1->bc250_sw_vrs_lazy->serialized_nir = NULL;
+         p1->bc250_sw_vrs_lazy->serialized_nir_size = 0;
+         if (p1->bc250_sw_vrs_lazy->nir_cache_obj) {
+            vk_pipeline_cache_object_unref(&t.device->vk, p1->bc250_sw_vrs_lazy->nir_cache_obj);
+            p1->bc250_sw_vrs_lazy->nir_cache_obj = NULL;
+         }
+         CHECK(radv_graphics_pipeline_get_sw_vrs_fs(t.device, p1) == NULL);
+         CHECK(p1->bc250_sw_vrs_lazy->ready == 0);
+         CHECK(p1->bc250_sw_vrs_lazy->fs == NULL);
+         CHECK(p1->bc250_sw_vrs_lazy->error_logged);
+         CHECK(p1->bc250_sw_vrs_lazy->error_count == 1u);
+         CHECK(radv_graphics_pipeline_get_sw_vrs_fs(t.device, p1) == NULL);
+         CHECK(p1->bc250_sw_vrs_lazy->ready == 0);
+         CHECK(p1->bc250_sw_vrs_lazy->fs == NULL);
+         CHECK(p1->bc250_sw_vrs_lazy->error_logged);
+         CHECK(p1->bc250_sw_vrs_lazy->error_count == 2u);
+      }
+
+      radv_DestroyPipeline(radv_device_to_handle(t.device), h1, NULL);
+      ralloc_free(vs);
+      ralloc_free(fs);
+      sw_vrs_test_dev_finish(&t);
+   }
+
+   /* 6: SW-VRS / Tier 2 OFF allocates and retains 0 bytes (lazy == NULL). */
+   {
+      struct sw_vrs_test_dev t;
+      CHECK(sw_vrs_test_dev_init(&t, false, false));
+      nir_shader *vs = build_simple_vs_for_lazy_cache(&t.device->compiler_info.nir_options[MESA_SHADER_VERTEX]);
+      nir_shader *fs =
+         build_sample_and_fragcoord_fs(&t.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], false, "lazy_off");
+
+      VkPipeline h1 = create_lazy_test_pipeline(&t, vs, fs, false, false);
+      VK_FROM_HANDLE(radv_pipeline, b1, h1);
+      struct radv_graphics_pipeline *p1 = radv_pipeline_to_graphics(b1);
+      CHECK(p1->bc250_sw_vrs_lazy == NULL);
+      CHECK(radv_graphics_pipeline_get_sw_vrs_fs(t.device, p1) == NULL);
+
+      radv_DestroyPipeline(radv_device_to_handle(t.device), h1, NULL);
+      ralloc_free(vs);
+      ralloc_free(fs);
+      sw_vrs_test_dev_finish(&t);
+   }
+}
+
 int
 main(void)
 {
@@ -4581,6 +5272,7 @@ main(void)
    test_tier2_physical_device_caps_and_cache_keys();
    test_non_vrs_bit_identical_binary();
    test_force_disable_vrs_frag_pos_tier2_gate();
+   test_lazy_sw_vrs_weak_mem_cache_lifetime();
 
    glsl_type_singleton_decref();
 

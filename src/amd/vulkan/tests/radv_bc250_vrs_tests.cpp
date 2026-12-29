@@ -3,8 +3,11 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 #include "bc250_nir_interpreter.h"
 #include "tests/nir_test.h"
 #include "nir/radv_nir_sw_vrs_tier2.h"
@@ -237,14 +240,23 @@ namespace vrs_link_harness {
 #define container_of(p, t, m) reinterpret_cast<t *>(p)
 
 using blake3_hash = unsigned char[32];
-struct vk_pipeline_cache {};
+struct vk_pipeline_cache;
 struct vk_pipeline_cache_object {
    std::atomic<int> refs{1};
+   vk_pipeline_cache *weak_owner = nullptr;
+   std::string key;
+   bool heap_owned = false;
+   bool is_shader = false;
+};
+struct vk_pipeline_cache {
+   std::mutex mtx;
+   std::map<std::string, vk_pipeline_cache_object *> entries;
 };
 struct vk_raw_data_cache_object {
    vk_pipeline_cache_object base;
-   const void *data;
-   size_t data_size;
+   const void *data = nullptr;
+   size_t data_size = 0;
+   std::vector<unsigned char> owned;
 };
 struct radv_shader {
    vk_pipeline_cache_object base;
@@ -257,6 +269,10 @@ struct radv_bc250_sw_vrs_lazy {
    void *serialized_nir = nullptr;
    size_t serialized_nir_size = 0;
    vk_pipeline_cache_object *nir_cache_obj = nullptr;
+   vk_pipeline_cache_object *fs_hash_cache_obj = nullptr;
+   bool keep_nir_after_compile = false;
+   bool error_logged = false;
+   uint32_t error_count = 0;
    std::atomic<int> ready{0};
    std::mutex mtx;
    radv_shader *fs = nullptr;
@@ -285,34 +301,90 @@ struct radv_bc250_sw_vrs_compile_input {
 int vk_raw_data_cache_object_ops, radv_shader_ops;
 
 vk_pipeline_cache_object *
-vk_pipeline_cache_lookup_object(...)
+vk_pipeline_cache_lookup_object(vk_pipeline_cache *cache, const void *key_data, size_t key_size, const int *, bool *)
 {
-   std::abort();
+   if (!cache)
+      return nullptr;
+   std::lock_guard<std::mutex> lk(cache->mtx);
+   std::string k(reinterpret_cast<const char *>(key_data), key_size);
+   auto it = cache->entries.find(k);
+   if (it == cache->entries.end())
+      return nullptr;
+   it->second->refs.fetch_add(1);
+   return it->second;
 }
 
 vk_pipeline_cache_object *
-vk_pipeline_cache_create_and_insert_object(...)
+vk_pipeline_cache_create_and_insert_object(vk_pipeline_cache *cache, const void *key_data, size_t key_size,
+                                           const void *data, size_t data_size, const int *)
 {
-   std::abort();
+   if (!cache)
+      return nullptr;
+   std::lock_guard<std::mutex> lk(cache->mtx);
+   std::string k(reinterpret_cast<const char *>(key_data), key_size);
+   auto it = cache->entries.find(k);
+   if (it != cache->entries.end()) {
+      it->second->refs.fetch_add(1);
+      return it->second;
+   }
+   auto *obj = new vk_raw_data_cache_object();
+   obj->base.refs.store(1);
+   obj->base.weak_owner = cache;
+   obj->base.key = k;
+   obj->base.heap_owned = true;
+   obj->owned.resize(data_size);
+   if (data_size)
+      std::memcpy(obj->owned.data(), data, data_size);
+   obj->data = obj->owned.data();
+   obj->data_size = data_size;
+   cache->entries[k] = &obj->base;
+   return &obj->base;
 }
 
 void
 vk_pipeline_cache_object_unref(int *, vk_pipeline_cache_object *p)
 {
-   EXPECT_GT(p->refs.fetch_sub(1), 0);
+   if (!p)
+      return;
+   vk_pipeline_cache *owner = p->weak_owner;
+   bool destroy = false;
+   if (owner) {
+      std::lock_guard<std::mutex> lk(owner->mtx);
+      int prev = p->refs.fetch_sub(1);
+      EXPECT_GT(prev, 0);
+      if (prev == 1) {
+         auto it = owner->entries.find(p->key);
+         if (it != owner->entries.end() && it->second == p)
+            owner->entries.erase(it);
+         destroy = true;
+      }
+   } else {
+      int prev = p->refs.fetch_sub(1);
+      EXPECT_GT(prev, 0);
+      destroy = (prev == 1);
+   }
+   if (destroy && p->heap_owned) {
+      if (p->is_shader)
+         delete container_of(p, radv_shader, base);
+      else
+         delete container_of(p, vk_raw_data_cache_object, base);
+   }
 }
 
 std::atomic<unsigned> builds{0};
+std::atomic<unsigned> error_logs{0};
 std::atomic<int> mock_compile_mode{0}; /* 0 = ok, 1 = benign decline, 2 = hard error */
 
+#define radv_bc250_vrs_log_missing_nir(device, lazy) (++vrs_link_harness::error_logs)
+
 radv_shader *
-radv_create_bc250_sw_vrs_fs(radv_device *, const radv_bc250_sw_vrs_compile_input *in, bool *declined_benign)
+radv_create_bc250_sw_vrs_fs(radv_device *dev, const radv_bc250_sw_vrs_compile_input *in, bool *declined_benign)
 {
    EXPECT_EQ(in->serialized_nir_size, 4u);
    EXPECT_EQ(std::memcmp(in->serialized_nir, "NIR", 4), 0);
    if (declined_benign)
       *declined_benign = false;
-   ++builds;
+   unsigned id = ++builds;
    const int mode = mock_compile_mode.load();
    if (mode == 1) {
       if (declined_benign)
@@ -322,7 +394,16 @@ radv_create_bc250_sw_vrs_fs(radv_device *, const radv_bc250_sw_vrs_compile_input
    if (mode == 2)
       return nullptr;
    auto *s = new radv_shader;
+   s->base.is_shader = true;
+   s->base.heap_owned = true;
    s->route = in->rate_route;
+   std::memset(s->hash, static_cast<int>(id & 0xff), sizeof(s->hash));
+   if (dev && !dev->compiler_info.cache_disabled && dev->mem_cache) {
+      std::lock_guard<std::mutex> lk(dev->mem_cache->mtx);
+      s->base.weak_owner = dev->mem_cache;
+      s->base.key.assign(reinterpret_cast<const char *>(s->hash), sizeof(s->hash));
+      dev->mem_cache->entries[s->base.key] = &s->base;
+   }
    return s;
 }
 
@@ -359,6 +440,7 @@ TEST(radv_bc250_vrs_link_test, two_thread_gpl_and_tier1_release)
             for (uint16_t b : {(uint16_t)0, (uint16_t)1, (uint16_t)9}) {
                radv_device dev{};
                radv_bc250_sw_vrs_lazy lib;
+               lib.keep_nir_after_compile = true;
                vk_raw_data_cache_object obj{{}, "NIR", 4};
                if (cached) {
                   lib.nir_cache_obj = &obj.base;
@@ -448,6 +530,7 @@ TEST(radv_bc250_vrs_link_test, two_thread_gpl_and_tier1_release)
    radv_device dev{};
    dev.compiler_info.bc250x.sw_vrs_tier2 = false;
    radv_bc250_sw_vrs_lazy lib;
+   lib.keep_nir_after_compile = false;
    lib.serialized_nir = std::malloc(4);
    std::memcpy(lib.serialized_nir, "NIR", 4);
    lib.serialized_nir_size = 4;
@@ -457,5 +540,117 @@ TEST(radv_bc250_vrs_link_test, two_thread_gpl_and_tier1_release)
    EXPECT_EQ(lib.serialized_nir, nullptr);
    EXPECT_EQ(lib.serialized_nir_size, 0u);
    delete lib.fs;
+}
+
+TEST(radv_bc250_vrs_link_test, weak_mem_cache_retention_and_missing_nir_no_latch)
+{
+   using namespace vrs_link_harness;
+   vk_pipeline_cache mem_cache;
+   radv_device dev{};
+   dev.compiler_info.bc250x.sw_vrs_tier2 = true;
+   dev.compiler_info.cache_disabled = false;
+   dev.mem_cache = &mem_cache;
+
+   /* 1. Monolithic Tier 2 pipeline retains fs_hash_cache_obj in weak-ref mem_cache,
+    *    releases nir_cache_obj immediately after compile, and shares compiled FS with P2. */
+   builds = 0;
+   error_logs = 0;
+   mock_compile_mode = 0;
+   {
+      radv_bc250_sw_vrs_lazy l1, l2;
+      std::memset(l1.sw_vrs_nir_blake3, 0x11, 32);
+      std::memset(l1.sw_vrs_fs_blake3, 0x22, 32);
+      std::memset(l2.sw_vrs_nir_blake3, 0x11, 32);
+      std::memset(l2.sw_vrs_fs_blake3, 0x22, 32);
+      l1.keep_nir_after_compile = false;
+      l2.keep_nir_after_compile = false;
+      l1.nir_cache_obj =
+         vk_pipeline_cache_create_and_insert_object(&mem_cache, l1.sw_vrs_nir_blake3, 32, "NIR", 4, nullptr);
+      l2.nir_cache_obj = vk_pipeline_cache_lookup_object(&mem_cache, l2.sw_vrs_nir_blake3, 32, nullptr, nullptr);
+      ASSERT_NE(l1.nir_cache_obj, nullptr);
+      ASSERT_NE(l2.nir_cache_obj, nullptr);
+
+      radv_graphics_pipeline p1{&l1}, p2{&l2};
+      radv_shader *s1 = radv_graphics_pipeline_get_sw_vrs_fs(&dev, &p1);
+      ASSERT_NE(s1, nullptr);
+      EXPECT_EQ(builds.load(), 1u);
+      EXPECT_EQ(l1.nir_cache_obj, nullptr);
+      EXPECT_NE(l1.fs_hash_cache_obj, nullptr);
+      EXPECT_EQ(l1.ready.load(), 1);
+
+      radv_shader *s2 = radv_graphics_pipeline_get_sw_vrs_fs(&dev, &p2);
+      ASSERT_EQ(s2, s1);
+      EXPECT_EQ(builds.load(), 1u);
+      EXPECT_EQ(l2.nir_cache_obj, nullptr);
+      EXPECT_EQ(l2.fs_hash_cache_obj, l1.fs_hash_cache_obj);
+      EXPECT_EQ(error_logs.load(), 0u);
+
+      vk_pipeline_cache_object_unref(&dev.vk, l1.fs_hash_cache_obj);
+      vk_pipeline_cache_object_unref(&dev.vk, &l1.fs->base);
+      vk_pipeline_cache_object_unref(&dev.vk, l2.fs_hash_cache_obj);
+      vk_pipeline_cache_object_unref(&dev.vk, &l2.fs->base);
+      EXPECT_TRUE(mem_cache.entries.empty());
+   }
+
+   /* 2. Missing cached NIR logs once per pipeline, counts retries, and never latches ready=1 on NULL. */
+   {
+      radv_bc250_sw_vrs_lazy miss;
+      std::memset(miss.sw_vrs_nir_blake3, 0x33, 32);
+      std::memset(miss.sw_vrs_fs_blake3, 0x44, 32);
+      radv_graphics_pipeline pm{&miss};
+
+      error_logs = 0;
+      EXPECT_EQ(radv_graphics_pipeline_get_sw_vrs_fs(&dev, &pm), nullptr);
+      EXPECT_EQ(miss.ready.load(), 0);
+      EXPECT_EQ(miss.fs, nullptr);
+      EXPECT_TRUE(miss.error_logged);
+      EXPECT_EQ(miss.error_count, 1u);
+      EXPECT_EQ(error_logs.load(), 1u);
+
+      EXPECT_EQ(radv_graphics_pipeline_get_sw_vrs_fs(&dev, &pm), nullptr);
+      EXPECT_EQ(miss.ready.load(), 0);
+      EXPECT_EQ(miss.fs, nullptr);
+      EXPECT_TRUE(miss.error_logged);
+      EXPECT_EQ(miss.error_count, 2u);
+      EXPECT_EQ(error_logs.load(), 1u);
+   }
+
+   /* 3. Benign decline latches ready=1 with 0 errors and caches the decline sentinel for P2. */
+   {
+      builds = 0;
+      error_logs = 0;
+      mock_compile_mode = 1;
+
+      radv_bc250_sw_vrs_lazy d1, d2;
+      std::memset(d1.sw_vrs_nir_blake3, 0x55, 32);
+      std::memset(d1.sw_vrs_fs_blake3, 0x66, 32);
+      std::memset(d2.sw_vrs_nir_blake3, 0x55, 32);
+      std::memset(d2.sw_vrs_fs_blake3, 0x66, 32);
+      d1.nir_cache_obj =
+         vk_pipeline_cache_create_and_insert_object(&mem_cache, d1.sw_vrs_nir_blake3, 32, "NIR", 4, nullptr);
+      radv_graphics_pipeline pd1{&d1}, pd2{&d2};
+
+      EXPECT_EQ(radv_graphics_pipeline_get_sw_vrs_fs(&dev, &pd1), nullptr);
+      EXPECT_EQ(d1.ready.load(), 1);
+      EXPECT_FALSE(d1.error_logged);
+      EXPECT_EQ(d1.error_count, 0u);
+      EXPECT_EQ(d1.nir_cache_obj, nullptr);
+      EXPECT_NE(d1.fs_hash_cache_obj, nullptr);
+      EXPECT_EQ(builds.load(), 1u);
+      EXPECT_EQ(error_logs.load(), 0u);
+
+      /* Second pipeline hits cached benign-decline sentinel without recompile or error log. */
+      EXPECT_EQ(radv_graphics_pipeline_get_sw_vrs_fs(&dev, &pd2), nullptr);
+      EXPECT_EQ(d2.ready.load(), 1);
+      EXPECT_FALSE(d2.error_logged);
+      EXPECT_EQ(d2.error_count, 0u);
+      EXPECT_EQ(builds.load(), 1u);
+      EXPECT_EQ(error_logs.load(), 0u);
+
+      vk_pipeline_cache_object_unref(&dev.vk, d1.fs_hash_cache_obj);
+      vk_pipeline_cache_object_unref(&dev.vk, d2.fs_hash_cache_obj);
+      EXPECT_TRUE(mem_cache.entries.empty());
+      mock_compile_mode = 0;
+   }
 }
 } // namespace

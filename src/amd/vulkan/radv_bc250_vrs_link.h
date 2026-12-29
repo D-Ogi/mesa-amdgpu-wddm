@@ -61,6 +61,11 @@ radv_bc250_link_vrs(struct radv_device *device, struct radv_graphics_pipeline *p
    return pipeline->bc250_rate_fs != NULL || declined_benign;
 }
 
+#ifndef radv_bc250_vrs_log_missing_nir
+#define radv_bc250_vrs_log_missing_nir(device, lazy)                                                                    \
+   fprintf(stderr, "radv: BC-250 SW-VRS failed to specialize fragment shader (missing cached NIR or compile error)\n")
+#endif
+
 struct radv_shader *
 radv_graphics_pipeline_get_sw_vrs_fs(struct radv_device *device, struct radv_graphics_pipeline *pipeline)
 {
@@ -80,6 +85,7 @@ radv_graphics_pipeline_get_sw_vrs_fs(struct radv_device *device, struct radv_gra
    }
 
    struct radv_shader *fs = NULL;
+   bool declined_benign = false;
    struct vk_pipeline_cache *mem_cache = device->mem_cache;
 
    /* Fast lookup of a previously compiled SW-VRS FS binary in the device cache. */
@@ -91,27 +97,56 @@ radv_graphics_pipeline_get_sw_vrs_fs(struct radv_device *device, struct radv_gra
          if (raw->data_size == sizeof(blake3_hash)) {
             struct vk_pipeline_cache_object *shader_obj =
                vk_pipeline_cache_lookup_object(mem_cache, raw->data, sizeof(blake3_hash), &radv_shader_ops, NULL);
-            if (shader_obj)
+            if (shader_obj) {
                fs = container_of(shader_obj, struct radv_shader, base);
+               if (lazy->fs_hash_cache_obj)
+                  vk_pipeline_cache_object_unref(&device->vk, lazy->fs_hash_cache_obj);
+               lazy->fs_hash_cache_obj = hash_obj;
+               hash_obj = NULL;
+            }
+         } else if (raw->data_size == 1) {
+            declined_benign = true;
+            if (lazy->fs_hash_cache_obj)
+               vk_pipeline_cache_object_unref(&device->vk, lazy->fs_hash_cache_obj);
+            lazy->fs_hash_cache_obj = hash_obj;
+            hash_obj = NULL;
          }
-         vk_pipeline_cache_object_unref(&device->vk, hash_obj);
-      }
-   }
-
-   if (!fs) {
-      fs = radv_bc250_vrs_from_library(device, lazy, RADV_RATE_NONE, NULL);
-
-      if (fs && !device->compiler_info.cache_disabled && mem_cache) {
-         struct vk_pipeline_cache_object *hash_obj = vk_pipeline_cache_create_and_insert_object(
-            mem_cache, lazy->sw_vrs_fs_blake3, sizeof(lazy->sw_vrs_fs_blake3), fs->hash, sizeof(fs->hash),
-            &vk_raw_data_cache_object_ops);
          if (hash_obj)
             vk_pipeline_cache_object_unref(&device->vk, hash_obj);
       }
    }
 
-   /* Tier 2 producers can still link a private variant from this library. */
-   if (!device->compiler_info.bc250x.sw_vrs_tier2) {
+   if (!fs && !declined_benign) {
+      fs = radv_bc250_vrs_from_library(device, lazy, RADV_RATE_NONE, &declined_benign);
+
+      if ((fs || declined_benign) && !device->compiler_info.cache_disabled && mem_cache) {
+         static const uint8_t declined_sentinel = 1;
+         const void *val = fs ? (const void *)fs->hash : (const void *)&declined_sentinel;
+         const size_t val_size = fs ? sizeof(fs->hash) : sizeof(declined_sentinel);
+         struct vk_pipeline_cache_object *hash_obj = vk_pipeline_cache_create_and_insert_object(
+            mem_cache, lazy->sw_vrs_fs_blake3, sizeof(lazy->sw_vrs_fs_blake3), val, val_size,
+            &vk_raw_data_cache_object_ops);
+         if (hash_obj) {
+            if (lazy->fs_hash_cache_obj)
+               vk_pipeline_cache_object_unref(&device->vk, lazy->fs_hash_cache_obj);
+            lazy->fs_hash_cache_obj = hash_obj;
+         }
+      }
+   }
+
+   if (!fs && !declined_benign) {
+      if (lazy->error_count < UINT32_MAX)
+         lazy->error_count++;
+      if (!lazy->error_logged) {
+         lazy->error_logged = true;
+         radv_bc250_vrs_log_missing_nir(device, lazy);
+      }
+      simple_mtx_unlock(&lazy->mtx);
+      return NULL;
+   }
+
+   /* Only Tier 2 graphics pipeline libraries keep retained NIR for later rate-route linking. */
+   if (!lazy->keep_nir_after_compile) {
       free(lazy->serialized_nir);
       lazy->serialized_nir = NULL;
       lazy->serialized_nir_size = 0;

@@ -43,6 +43,10 @@ struct radv_bc250_sw_vrs_lazy {
    void *serialized_nir;
    size_t serialized_nir_size;
    struct vk_pipeline_cache_object *nir_cache_obj;
+   struct vk_pipeline_cache_object *fs_hash_cache_obj;
+   bool keep_nir_after_compile;
+   bool error_logged;
+   uint32_t error_count;
 
    blake3_hash sw_vrs_nir_blake3;
    blake3_hash sw_vrs_fs_blake3;
