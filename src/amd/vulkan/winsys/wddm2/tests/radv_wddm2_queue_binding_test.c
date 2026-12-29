@@ -8139,6 +8139,16 @@ compute_sparse_wait_only(bool phoenix)
                event_is(s, BC250_HOST_SignalSynchronizationObjectFromGpu2, compute(a)->context_h, vm_a, 1) &&
                compute(a)->vm_fence.wait_value == 1,
             "pure wait empty submit signals queue vm_fence 1 after the wait");
+      struct vk_wddm2_monitored_fence ready;
+      app_fence(&ready);
+      *ready.value_map = 1;
+      const struct vk_sync_wait done = {.sync = &ready.base, .wait_value = 1};
+      mark = h.n_ev;
+      check(ws->bc250_drop_waits && submit_ip(ws, a, AMD_IP_COMPUTE, 0, NULL, 1, &done, 0, NULL) == VK_SUCCESS &&
+               !count_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu) &&
+               !count_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2) &&
+               compute(a)->vm_fence.wait_value == 1,
+            "filtered wait after real wait adds no boundary and preserves vm_fence 1");
       fail_calls(BC250_HOST_UpdateGpuVirtualAddress, 1);
       check(compute_map(ws, b, bo, NULL) == VK_ERROR_DEVICE_LOST, "B mapping refused");
       no_failures();
@@ -8283,8 +8293,11 @@ compute_sparse_wait_only(bool phoenix)
       check(submit_ip(ws, a, AMD_IP_COMPUTE, 0, NULL, 1, &wait, 1, &done) == VK_SUCCESS &&
                compute(a)->vm_fence.wait_value == 1,
             "wait+signal empty submit signals vm_fence 1");
-      check(find_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu, missing.handle) <
-               find_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2, vm_a),
+      const int waited = find_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu, missing.handle);
+      const int signaled = find_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2, vm_a);
+      const int app = find_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2, after.handle);
+      check(waited >= 0 && signaled > waited && app > signaled &&
+               event_is(signaled, BC250_HOST_SignalSynchronizationObjectFromGpu2, compute(a)->context_h, vm_a, 1),
             "vm_fence boundary follows the wait on wait+signal empty submit");
       /* Even if the application fence reads complete externally, queue-owned vm_fence still gates idle/unbind. */
       *after.value_map = 1;

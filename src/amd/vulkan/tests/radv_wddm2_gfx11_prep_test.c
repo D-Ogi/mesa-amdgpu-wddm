@@ -1623,8 +1623,8 @@ test_gfx11_mesh_shader_and_gang_submit(void)
    CHECK(res == VK_ERROR_DEVICE_LOST);
    CHECK(mock.submit_count == before_ace_fail);
 
-   /* ctx_wait_idle waits for both GFX and ACE progress fences, and ctx_unbind tears both down. */
-   CHECK(ws.base.ctx_wait_idle(rwctx, AMD_IP_GFX, 0) == true);
+   /* ace_queue had bc250_submit_failed latched -> ctx_wait_idle and ctx_unbind both fail closed. */
+   CHECK(ws.base.ctx_wait_idle(rwctx, AMD_IP_GFX, 0) == false);
    res = ws.base.ctx_unbind(rwctx);
    /* ace_queue had bc250_submit_failed latched -> unretired -> VK_ERROR_DEVICE_LOST is expected. */
    CHECK(res == VK_ERROR_DEVICE_LOST);
