@@ -3876,6 +3876,13 @@ radv_wddm2_virtual_bind_begin(struct radeon_winsys *_ws, struct radeon_winsys_ct
    if (radv_wddm2_ctx_unbound(ctx))
       return VK_ERROR_VALIDATION_FAILED;
 
+   if (ctx->ws->bc250) {
+      if (ip_type == AMD_IP_COMPUTE && radv_wddm2_ensure_compute_context(ctx) != VK_SUCCESS)
+         return VK_ERROR_DEVICE_LOST;
+      if (queue->bc250_submit_failed || !queue->vm_fence.value_map)
+         return VK_ERROR_DEVICE_LOST;
+   }
+
    /* RADV externally serializes submission to each advertised hardware queue. */
    if (queue->sparse_batch_active || !queue->context_h || !queue->vm_fence.handle)
       return VK_ERROR_DEVICE_LOST;
@@ -3936,6 +3943,13 @@ radv_wddm2_virtual_bind_end(struct radeon_winsys *_ws, struct radeon_winsys_ctx 
    if (!commit)
       goto done;
 
+   const unsigned count =
+      util_dynarray_num_elements(&queue->sparse_ops, struct radv_wddm2_sparse_group);
+   if (count && queue->vm_fence.wait_value > UINT64_MAX - 2 - count) {
+      result = VK_ERROR_DEVICE_LOST;
+      goto done;
+   }
+
    /* An empty GPU submission queues application waits without a CPU wait.
     * The boundary signal below follows both those waits and earlier rendering.
     */
@@ -3943,17 +3957,15 @@ radv_wddm2_virtual_bind_end(struct radeon_winsys *_ws, struct radeon_winsys_ctx 
       .ip_type = ip_type,
       .queue_index = queue_index,
    };
-   result = _ws->cs_submit(_ctx, &submit, wait_count, waits, 0, NULL);
+   result = radv_wddm2_cs_submit_internal(_ctx, &submit, wait_count, waits, 0, NULL, count == 0);
    if (result != VK_SUCCESS)
       goto done;
 
-   const unsigned count =
-      util_dynarray_num_elements(&queue->sparse_ops, struct radv_wddm2_sparse_group);
    if (!count)
       goto done;
-   if (queue->vm_fence.wait_value > UINT64_MAX - count - 1) {
+   if (queue->vm_fence.wait_value > UINT64_MAX - 2 - count) {
       result = VK_ERROR_DEVICE_LOST;
-      goto done;
+      goto failed_update;
    }
    const uint64_t boundary = queue->vm_fence.wait_value + 1;
    const uint64_t completed = boundary + count;
@@ -3978,7 +3990,7 @@ radv_wddm2_virtual_bind_end(struct radeon_winsys *_ws, struct radeon_winsys_ctx 
    }
    if (!NT_SUCCESS(status)) {
       result = VK_ERROR_DEVICE_LOST;
-      goto done;
+      goto failed_update;
    }
 
    /* Chain reservation batches on one monitored fence. The first waits for
@@ -3999,7 +4011,7 @@ radv_wddm2_virtual_bind_end(struct radeon_winsys *_ws, struct radeon_winsys_ctx 
       status = BC250_WDDM_CALL(&ws->host, UpdateGpuVirtualAddress, &update);
       if (!NT_SUCCESS(status)) {
          result = VK_ERROR_DEVICE_LOST;
-         goto done;
+         goto failed_update;
       }
    }
 
@@ -4022,9 +4034,15 @@ radv_wddm2_virtual_bind_end(struct radeon_winsys *_ws, struct radeon_winsys_ctx 
    }
    if (!NT_SUCCESS(status)) {
       result = VK_ERROR_DEVICE_LOST;
-      goto done;
+      goto failed_update;
    }
    queue->vm_fence.wait_value = completed;
+   goto done;
+
+failed_update:
+   /* A GPU wait or boundary was queued. The old VM fence value no longer proves retirement. */
+   if (ws->bc250)
+      queue->bc250_submit_failed = true;
 
 done:
    radv_wddm2_sparse_groups_clear(queue);

@@ -26,7 +26,7 @@
  * The compute cases are for the compute queue family on node 2, which an unbound (not runtime-bound)
  * device uses: the first COMPUTE submission makes a device-level node 2 context, with a BC2C of
  * ip_type COMPUTE and node 2, and every IB of a COMPUTE submission is copied into the IB1. A bound
- * queue has no compute context, so a COMPUTE submission there is lost with no host call.
+ * COMPUTE queue already has its own context. A bound GENERAL queue rejects COMPUTE work.
  *
  * Usage: radv_wddm2_queue_binding_test [test], no argument runs all.
  */
@@ -7830,6 +7830,510 @@ test_compute_refused(void)
    compute_end(ws, c, 0, NULL);
 }
 
+static struct radv_wddm2_winsys *
+sparse_compute_ws(bool phoenix)
+{
+   struct radv_wddm2_winsys *ws = make_compute_ws();
+   ws->gpu_info.family = phoenix ? CHIP_PHOENIX : CHIP_GFX1013;
+   ws->gpu_info.gfx_level = phoenix ? GFX11 : GFX10;
+   ws->gpu_info.pci_id = phoenix ? 0x15bf : 0x13fe;
+   ws->gpu_info.has_bc250_compute_node = true;
+   return ws;
+}
+
+static VkResult
+sparse_map_ip(struct radv_wddm2_winsys *ws, struct radeon_winsys_ctx *ctx, enum amd_ip_type ip_type,
+              struct radeon_winsys_bo **bo, const struct vk_sync_wait *wait)
+{
+   VkResult result = ws->base.buffer_virtual_bind_begin(&ws->base, ctx, ip_type);
+   if (result != VK_SUCCESS)
+      return result;
+   for (unsigned i = 0; i < 2; i++) {
+      result = ws->base.buffer_virtual_bind(&ws->base, ctx, ip_type, bo[i], 0, 65536, bo[2], 0);
+      if (result != VK_SUCCESS)
+         break;
+   }
+   VkResult end = ws->base.buffer_virtual_bind_end(&ws->base, ctx, ip_type, 0, wait ? 1 : 0, wait,
+                                                   result == VK_SUCCESS);
+   return result == VK_SUCCESS ? end : result;
+}
+
+static VkResult
+compute_map(struct radv_wddm2_winsys *ws, struct radeon_winsys_ctx *ctx, struct radeon_winsys_bo **bo,
+            const struct vk_sync_wait *wait)
+{
+   return sparse_map_ip(ws, ctx, AMD_IP_COMPUTE, bo, wait);
+}
+
+static void
+compute_buffers(struct radv_wddm2_winsys *ws, struct radeon_winsys_bo **bo)
+{
+   for (unsigned i = 0; i < 3; i++) {
+      if (ws->base.buffer_create(&ws->base, 65536, 65536, RADEON_DOMAIN_VRAM,
+                                 i == 2 ? RADEON_FLAG_NO_INTERPROCESS_SHARING : RADEON_FLAG_VIRTUAL,
+                                 0, 0, NULL, &bo[i]) != VK_SUCCESS || !bo[i])
+         exit(2);
+   }
+}
+
+static void
+compute_sparse_first(bool phoenix)
+{
+   struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+   struct radeon_winsys_ctx *c = device_ctx(ws);
+   struct radeon_winsys_bo *bo[3];
+   compute_buffers(ws, bo);
+   const unsigned mark = h.n_ev;
+   const unsigned syncs = live(h.syncs, h.n_syncs, false);
+   h.refuse_nodes = 1u << BC250_COMPUTE_NODE;
+   check(compute_map(ws, c, bo, NULL) == VK_ERROR_DEVICE_LOST && h.context_calls == 2 &&
+            !compute(c)->context_h && live(h.syncs, h.n_syncs, false) == syncs,
+         "first map tries node 2 and reports refusal without a partial context");
+   check(!count_op(mark, BC250_HOST_UpdateGpuVirtualAddress) &&
+            !count_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2) &&
+            !count_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu) &&
+            !count_op(mark, BC250_HOST_SubmitCommand), "refusal queues no work, signal or wait");
+   compute_end(ws, c, 3, bo);
+
+   ws = sparse_compute_ws(phoenix);
+   c = device_ctx(ws);
+   compute_buffers(ws, bo);
+   check(!compute(c)->context_h && compute_map(ws, c, bo, NULL) == VK_SUCCESS &&
+            compute(c)->context_h && compute(c)->vm_fence.wait_value == 3,
+         "a map can be the first COMPUTE operation");
+   check_context_intent(BC250_IP_COMPUTE, !phoenix);
+   const uint32_t node = compute(c)->context_h;
+   check(submit_compute_one(ws, c) == VK_SUCCESS && node && h.submit_context == node && h.context_calls == 2,
+         "the next IB reuses the same node 2 context");
+   compute_end(ws, c, 3, bo);
+}
+
+static void
+compute_sparse_bound(bool phoenix)
+{
+   void *const ca = (void *)(uintptr_t)0xA0, *const cb = (void *)(uintptr_t)0xB0;
+   struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+   struct radeon_winsys_ctx *a = new_ctx(ws), *b = new_ctx(ws);
+   struct radeon_winsys_bo *bo[3];
+   compute_buffers(ws, bo);
+   check(bind_ip(ws, a, AMD_IP_COMPUTE, ca) == VK_SUCCESS && bind_ip(ws, b, AMD_IP_COMPUTE, cb) == VK_SUCCESS,
+         "two bound COMPUTE queues");
+   check_context_intent(BC250_IP_COMPUTE, false);
+   struct radv_wddm2_queue *qa = compute(a), *qb = compute(b);
+   const uint32_t ctx = qb->context_h, vm = qb->vm_fence.handle;
+   struct vk_wddm2_monitored_fence before, after;
+   app_fence(&before);
+   app_fence(&after);
+   const struct vk_sync_wait app_wait = {.sync = &before.base, .wait_value = 1};
+   const struct vk_sync_signal done = {.sync = &after.base, .signal_value = 1};
+   unsigned mark = h.n_ev;
+   check(compute_map(ws, b, bo, &app_wait) == VK_SUCCESS, "map two reservations on B");
+   check(submit_ip(ws, b, AMD_IP_COMPUTE, 0, NULL, 0, NULL, 1, &done) == VK_SUCCESS,
+         "queue the application signal after the map");
+   int incoming = find_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu, before.handle);
+   int outgoing = find_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2, after.handle);
+   int edge = find_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2, vm);
+   int first = find_op(mark, BC250_HOST_UpdateGpuVirtualAddress, vm);
+   int next = find_op(first + 1, BC250_HOST_UpdateGpuVirtualAddress, vm);
+   int wait = find_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu, vm);
+   check(edge >= 0 && edge < first && first < next && next < wait &&
+            event_is(edge, BC250_HOST_SignalSynchronizationObjectFromGpu2, ctx, vm, 1) &&
+            event_is(first, BC250_HOST_UpdateGpuVirtualAddress, ctx, vm, 1) &&
+            event_is(next, BC250_HOST_UpdateGpuVirtualAddress, ctx, vm, 2) &&
+            event_is(wait, BC250_HOST_WaitForSynchronizationObjectFromGpu, ctx, vm, 3),
+         "B signals 1, maps 1 and 2, then waits for 3");
+   check(incoming >= 0 && incoming < edge && wait < outgoing &&
+            !count_op(mark, BC250_HOST_WaitForSynchronizationObjectFromCpu),
+         "the application wait precedes the boundary and the signal follows the VM wait, all on the GPU");
+   check(names_only(mark, ctx) && qa->vm_fence.wait_value == 0 && qb->vm_fence.wait_value == 3 &&
+            !names_sync(mark, qa->vm_fence.handle) && !count_op(mark, BC250_HOST_CREATE_QUEUE_CONTEXT),
+         "no new context and no dependency on A");
+   const struct vk_sync_signal start = {.sync = &before.base, .signal_value = 1};
+   check(submit_ip(ws, a, AMD_IP_COMPUTE, 0, NULL, 0, NULL, 1, &start) == VK_SUCCESS,
+         "A can queue the signal after B queued its wait");
+   /* Isolate the VM wait from the application fence in the scripted host. */
+   *after.value_map = 1;
+   fail_calls(BC250_HOST_WaitForSynchronizationObjectFromCpu, 1);
+   check(!ws->base.ctx_wait_idle(b, AMD_IP_COMPUTE, 0) && h.fail_seen == 1,
+         "an idle query must account for the outstanding VM fence");
+   h.fail_op = 0;
+   check(ws->base.ctx_wait_idle(b, AMD_IP_COMPUTE, 0), "idle after the mapping retired");
+   check(compute_map(ws, a, bo, NULL) == VK_SUCCESS && qa->vm_fence.wait_value == 3 &&
+            compute_map(ws, b, bo, NULL) == VK_SUCCESS && qb->vm_fence.wait_value == 6, "independent VM timelines");
+   check(unbind(ws, b, cb) == VK_SUCCESS && bind_ip(ws, b, AMD_IP_COMPUTE, cb) == VK_SUCCESS &&
+            qb->context_h != ctx && qb->vm_fence.handle != vm && !qb->vm_fence.wait_value,
+         "a fresh bind has a fresh timeline");
+   check(unbind(ws, a, ca) == VK_SUCCESS && unbind(ws, b, cb) == VK_SUCCESS, "both queues unbind");
+   ws->base.ctx_destroy(a);
+   ws->base.ctx_destroy(b);
+   for (unsigned i = 0; i < 3; i++)
+      ws->base.buffer_destroy(&ws->base, bo[i]);
+   contract();
+}
+
+static void
+compute_sparse_failure(bool phoenix)
+{
+   void *const cookie = (void *)(uintptr_t)0xB0;
+   const uint32_t ops[] = {BC250_HOST_UpdateGpuVirtualAddress, BC250_HOST_WaitForSynchronizationObjectFromGpu};
+   for (unsigned i = 0; i < 2; i++) {
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *c = new_ctx(ws);
+      struct radeon_winsys_bo *bo[3];
+      compute_buffers(ws, bo);
+      check(bind_ip(ws, c, AMD_IP_COMPUTE, cookie) == VK_SUCCESS, "bind before partial failure");
+      fail_calls(ops[i], 1);
+      h.fail_nth = i ? 1 : 2;
+      check(compute_map(ws, c, bo, NULL) == VK_ERROR_DEVICE_LOST && h.fail_seen == h.fail_nth &&
+               !compute(c)->vm_fence.wait_value, "a partial map cannot publish completion");
+      h.fail_op = 0;
+      const unsigned mark = h.n_ev;
+      struct vk_wddm2_monitored_fence after;
+      app_fence(&after);
+      const struct vk_sync_signal done = {.sync = &after.base, .signal_value = 1};
+      check(submit_ip(ws, c, AMD_IP_COMPUTE, 0, NULL, 0, NULL, 1, &done) == VK_ERROR_DEVICE_LOST && h.n_ev == mark,
+            "a failed queue cannot publish an application signal");
+      check(!ws->base.ctx_wait_idle(c, AMD_IP_COMPUTE, 0) && compute_map(ws, c, bo, NULL) == VK_ERROR_DEVICE_LOST &&
+               h.n_ev == mark, "no idle or further mapping after an uncertain result");
+      check(unbind(ws, c, cookie) == VK_ERROR_DEVICE_LOST && bind_ip(ws, c, AMD_IP_COMPUTE, cookie) != VK_SUCCESS,
+            "the context cannot be recycled");
+      ws->base.ctx_destroy(c);
+      check(h.n_ev == mark, "keep all potentially live objects");
+      contract();
+   }
+}
+
+static void
+compute_sparse_boundary_failure(bool phoenix)
+{
+   void *const cb = (void *)(uintptr_t)0xB0;
+
+   /* Subcase A: GPU wait accepted, then VM boundary signal refused. */
+   {
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *b = new_ctx(ws);
+      struct radeon_winsys_bo *bo[3];
+      compute_buffers(ws, bo);
+      check(bind_ip(ws, b, AMD_IP_COMPUTE, cb) == VK_SUCCESS, "bind B for boundary signal failure");
+      struct vk_wddm2_monitored_fence missing;
+      app_fence(&missing);
+      const struct vk_sync_wait wait = {.sync = &missing.base, .wait_value = 1};
+      unsigned mark = h.n_ev;
+      fail_calls(BC250_HOST_SignalSynchronizationObjectFromGpu2, 1);
+      check(compute_map(ws, b, bo, &wait) == VK_ERROR_DEVICE_LOST && h.fail_seen == 1 &&
+               find_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu, missing.handle) >= 0,
+            "boundary signal refusal after accepted wait returns device lost");
+      no_failures();
+      mark = h.n_ev;
+      check(!ws->base.ctx_wait_idle(b, AMD_IP_COMPUTE, 0),
+            "queue with accepted wait and refused boundary signal is not idle");
+      check(unbind(ws, b, cb) == VK_ERROR_DEVICE_LOST && bind_ip(ws, b, AMD_IP_COMPUTE, cb) != VK_SUCCESS,
+            "unbind keeps context after refused boundary signal");
+      ws->base.ctx_destroy(b);
+      check(h.n_ev == mark, "ctx_destroy issues no host calls after boundary signal refusal");
+      contract();
+   }
+
+   /* Subcase B: vm_fence overflow and UINT64_MAX sentinel refused before queuing any GPU wait. */
+   const uint64_t near_max[] = {UINT64_MAX - 3, UINT64_MAX - 2};
+   for (unsigned i = 0; i < ARRAY_SIZE(near_max); i++) {
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *b = new_ctx(ws);
+      struct radeon_winsys_bo *bo[3];
+      compute_buffers(ws, bo);
+      check(bind_ip(ws, b, AMD_IP_COMPUTE, cb) == VK_SUCCESS, "bind B for vm_fence overflow check");
+      compute(b)->vm_fence.wait_value = near_max[i];
+      struct vk_wddm2_monitored_fence missing;
+      app_fence(&missing);
+      const struct vk_sync_wait wait = {.sync = &missing.base, .wait_value = 1};
+      const unsigned mark = h.n_ev;
+      check(compute_map(ws, b, bo, &wait) == VK_ERROR_DEVICE_LOST &&
+               !count_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu) &&
+               !count_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2) &&
+               compute(b)->vm_fence.wait_value == near_max[i],
+            "vm_fence overflow or UINT64_MAX sentinel refused before queuing GPU wait");
+      compute(b)->vm_fence.wait_value = 0;
+      check(unbind(ws, b, cb) == VK_SUCCESS, "queue cleanly unbinds after pre-wait overflow refusal");
+      ws->base.ctx_destroy(b);
+      for (unsigned j = 0; j < 3; j++)
+         ws->base.buffer_destroy(&ws->base, bo[j]);
+      contract();
+   }
+
+   /* Subcase C: teardown when CPU wait for accepted VM work fails at unbind. */
+   {
+      void *const cookie = (void *)(uintptr_t)0xA0;
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *c = new_ctx(ws);
+      struct radeon_winsys_bo *bo[3];
+      compute_buffers(ws, bo);
+      check(bind_ip(ws, c, AMD_IP_COMPUTE, cookie) == VK_SUCCESS, "bind C for unretired VM teardown");
+      check(compute_map(ws, c, bo, NULL) == VK_SUCCESS && compute(c)->vm_fence.wait_value == 3,
+            "accepted VM work before failed CPU wait");
+      const uint32_t vm = compute(c)->vm_fence.handle;
+      const unsigned mark = h.n_ev;
+      fail_calls(BC250_HOST_WaitForSynchronizationObjectFromCpu, 1);
+      check(unbind(ws, c, cookie) == VK_ERROR_DEVICE_LOST && h.fail_seen == 1,
+            "unretired VM work returns device lost at unbind");
+      check(compute(c)->vm_fence.handle == vm && !count_op(mark, BC250_HOST_DestroySynchronizationObject),
+            "unretired mapping retains its VM fence");
+      no_failures();
+      const unsigned end = h.n_ev;
+      check(bind_ip(ws, c, AMD_IP_COMPUTE, cookie) != VK_SUCCESS, "rebind refused after unretired VM work");
+      ws->base.ctx_destroy(c);
+      check(h.n_ev == end, "no host calls on destruction after failed VM retirement");
+      contract();
+   }
+
+   /* Subcase D: GFX bc250_submit_failed rejects later empty submit. */
+   {
+      void *const cg = (void *)(uintptr_t)0xC0;
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *g = new_ctx(ws);
+      struct radeon_winsys_bo *bo[3];
+      compute_buffers(ws, bo);
+      check(bind_ip(ws, g, AMD_IP_GFX, cg) == VK_SUCCESS, "bind GFX for boundary failure");
+      struct vk_wddm2_monitored_fence missing, after;
+      app_fence(&missing);
+      app_fence(&after);
+      const struct vk_sync_wait wait = {.sync = &missing.base, .wait_value = 1};
+      const struct vk_sync_signal done = {.sync = &after.base, .signal_value = 1};
+      fail_calls(BC250_HOST_SignalSynchronizationObjectFromGpu2, 1);
+      check(sparse_map_ip(ws, g, AMD_IP_GFX, bo, &wait) == VK_ERROR_DEVICE_LOST && h.fail_seen == 1,
+            "GFX boundary signal refusal returns device lost");
+      no_failures();
+      const unsigned mark = h.n_ev;
+      check(submit_ip(ws, g, AMD_IP_GFX, 0, NULL, 0, NULL, 1, &done) == VK_ERROR_DEVICE_LOST && h.n_ev == mark,
+            "GFX bc250_submit_failed rejects later empty submit with no host calls");
+      check(!ws->base.ctx_wait_idle(g, AMD_IP_GFX, 0) && unbind(ws, g, cg) == VK_ERROR_DEVICE_LOST,
+            "failed GFX queue reports not idle and refuses clean unbind");
+      ws->base.ctx_destroy(g);
+      check(h.n_ev == mark, "failed GFX queue keeps all objects on destroy");
+      contract();
+   }
+}
+
+static void
+compute_sparse_wait_only(bool phoenix)
+{
+   void *const ca = (void *)(uintptr_t)0xA0, *const cb = (void *)(uintptr_t)0xB0;
+
+   /* Subcase A: pure wait empty submit tracks accepted GPU wait via vm_fence. */
+   {
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *a = new_ctx(ws), *b = new_ctx(ws);
+      struct radeon_winsys_bo *bo[3];
+      compute_buffers(ws, bo);
+      check(bind_ip(ws, a, AMD_IP_COMPUTE, ca) == VK_SUCCESS && bind_ip(ws, b, AMD_IP_COMPUTE, cb) == VK_SUCCESS,
+            "bind A and B for wait-only pending test");
+      struct vk_wddm2_monitored_fence missing;
+      app_fence(&missing);
+      const struct vk_sync_wait wait = {.sync = &missing.base, .wait_value = 1};
+      const uint32_t vm_a = compute(a)->vm_fence.handle;
+      unsigned mark = h.n_ev;
+      check(submit_ip(ws, a, AMD_IP_COMPUTE, 0, NULL, 1, &wait, 0, NULL) == VK_SUCCESS,
+            "A accepts pure wait empty submit");
+      const int w = find_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu, missing.handle);
+      const int s = find_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2, vm_a);
+      check(w >= 0 && s > w &&
+               event_is(s, BC250_HOST_SignalSynchronizationObjectFromGpu2, compute(a)->context_h, vm_a, 1) &&
+               compute(a)->vm_fence.wait_value == 1,
+            "pure wait empty submit signals queue vm_fence 1 after the wait");
+      fail_calls(BC250_HOST_UpdateGpuVirtualAddress, 1);
+      check(compute_map(ws, b, bo, NULL) == VK_ERROR_DEVICE_LOST, "B mapping refused");
+      no_failures();
+      /* Simulate missing signal withheld on A's waited fence. */
+      fail_calls(BC250_HOST_WaitForSynchronizationObjectFromCpu, 2);
+      check(!ws->base.ctx_wait_idle(a, AMD_IP_COMPUTE, 0) && h.fail_seen == 1,
+            "A with unretired pure wait is not idle");
+      check(unbind(ws, a, ca) == VK_ERROR_DEVICE_LOST && h.fail_seen == 2,
+            "A with unretired pure wait refuses unbind");
+      no_failures();
+      check(!ws->base.ctx_wait_idle(b, AMD_IP_COMPUTE, 0) && unbind(ws, b, cb) == VK_ERROR_DEVICE_LOST,
+            "B fails closed after UpdateGpuVirtualAddress failure");
+      check(compute(a)->vm_fence.handle == vm_a && bind_ip(ws, a, AMD_IP_COMPUTE, ca) != VK_SUCCESS,
+            "A retains its VM fence and rejects rebind");
+      mark = h.n_ev;
+      ws->base.ctx_destroy(a);
+      ws->base.ctx_destroy(b);
+      check(h.n_ev == mark, "ctx_destroy issues no host calls for unretired A and failed B");
+      contract();
+   }
+
+   /* Subcase B: wait-only empty submit retires cleanly once waited fence completes. */
+   {
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *a = new_ctx(ws);
+      check(bind_ip(ws, a, AMD_IP_COMPUTE, ca) == VK_SUCCESS, "bind A for wait-only clean retire");
+      struct vk_wddm2_monitored_fence ready;
+      app_fence(&ready);
+      const struct vk_sync_wait wait = {.sync = &ready.base, .wait_value = 1};
+      check(submit_ip(ws, a, AMD_IP_COMPUTE, 0, NULL, 1, &wait, 0, NULL) == VK_SUCCESS &&
+               compute(a)->vm_fence.wait_value == 1,
+            "wait-only submit records vm_fence 1");
+      const unsigned mark = h.n_ev;
+      check(ws->base.ctx_wait_idle(a, AMD_IP_COMPUTE, 0) &&
+               find_op(mark, BC250_HOST_WaitForSynchronizationObjectFromCpu, compute(a)->vm_fence.handle) >= 0,
+            "ctx_wait_idle waits on vm_fence and retires wait-only submit");
+      check(unbind(ws, a, ca) == VK_SUCCESS, "clean unbind after wait-only retirement");
+      ws->base.ctx_destroy(a);
+      contract();
+   }
+
+   /* Subcase C: filtered (already-signaled) wait must NOT signal vm_fence. */
+   {
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *a = new_ctx(ws);
+      check(ws->bc250_drop_waits && bind_ip(ws, a, AMD_IP_COMPUTE, ca) == VK_SUCCESS,
+            "bind A with bc250_drop_waits enabled");
+      struct vk_wddm2_monitored_fence already;
+      app_fence(&already);
+      *already.value_map = 1;
+      const struct vk_sync_wait done_wait = {.sync = &already.base, .wait_value = 1};
+      unsigned mark = h.n_ev;
+      check(submit_ip(ws, a, AMD_IP_COMPUTE, 0, NULL, 1, &done_wait, 0, NULL) == VK_SUCCESS &&
+               !count_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu) &&
+               !count_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2) &&
+               !compute(a)->vm_fence.wait_value,
+            "filtered wait queues neither GPU wait nor vm_fence boundary signal");
+      mark = h.n_ev;
+      check(ws->base.ctx_wait_idle(a, AMD_IP_COMPUTE, 0) &&
+               !count_op(mark, BC250_HOST_WaitForSynchronizationObjectFromCpu),
+            "filtered wait leaves queue immediately idle with no CPU wait");
+      check(unbind(ws, a, ca) == VK_SUCCESS, "clean unbind after filtered wait");
+      ws->base.ctx_destroy(a);
+      contract();
+   }
+
+   /* Subcase D: wait-only empty submit boundary signal refusal and vm_fence overflow. */
+   {
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *a = new_ctx(ws);
+      check(bind_ip(ws, a, AMD_IP_COMPUTE, ca) == VK_SUCCESS, "bind A for wait-only signal failure");
+      struct vk_wddm2_monitored_fence missing;
+      app_fence(&missing);
+      const struct vk_sync_wait wait = {.sync = &missing.base, .wait_value = 1};
+      fail_calls(BC250_HOST_SignalSynchronizationObjectFromGpu2, 1);
+      check(submit_ip(ws, a, AMD_IP_COMPUTE, 0, NULL, 1, &wait, 0, NULL) == VK_ERROR_DEVICE_LOST &&
+               h.fail_seen == 1 && compute(a)->bc250_submit_failed,
+            "refused wait-only boundary signal loses device and marks queue failed");
+      no_failures();
+      const unsigned mark = h.n_ev;
+      check(!ws->base.ctx_wait_idle(a, AMD_IP_COMPUTE, 0) && unbind(ws, a, ca) == VK_ERROR_DEVICE_LOST,
+            "queue after refused wait-only boundary signal is not idle and refuses unbind");
+      ws->base.ctx_destroy(a);
+      check(h.n_ev == mark, "ctx_destroy makes no host calls after wait-only signal failure");
+      contract();
+   }
+   {
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *a = new_ctx(ws);
+      check(bind_ip(ws, a, AMD_IP_COMPUTE, ca) == VK_SUCCESS, "bind A for wait-only overflow");
+      compute(a)->vm_fence.wait_value = UINT64_MAX - 1;
+      struct vk_wddm2_monitored_fence missing;
+      app_fence(&missing);
+      const struct vk_sync_wait wait = {.sync = &missing.base, .wait_value = 1};
+      const unsigned mark = h.n_ev;
+      check(submit_ip(ws, a, AMD_IP_COMPUTE, 0, NULL, 1, &wait, 0, NULL) == VK_ERROR_DEVICE_LOST &&
+               !count_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu) &&
+               !count_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2),
+            "exhausted vm_fence refuses wait-only empty submit before queuing GPU wait");
+      compute(a)->vm_fence.wait_value = 0;
+      check(unbind(ws, a, ca) == VK_SUCCESS, "clean unbind after wait-only pre-wait overflow refusal");
+      ws->base.ctx_destroy(a);
+      contract();
+   }
+
+   /* Subcase E: empty virtual_bind_end (count == 0) with wait_count == 1 signals vm_fence once. */
+   {
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *a = new_ctx(ws);
+      check(bind_ip(ws, a, AMD_IP_COMPUTE, ca) == VK_SUCCESS, "bind A for empty virtual_bind_end wait");
+      struct vk_wddm2_monitored_fence missing;
+      app_fence(&missing);
+      const struct vk_sync_wait wait = {.sync = &missing.base, .wait_value = 1};
+      const uint32_t vm_a = compute(a)->vm_fence.handle;
+      const unsigned mark = h.n_ev;
+      check(ws->base.buffer_virtual_bind_begin(&ws->base, a, AMD_IP_COMPUTE) == VK_SUCCESS &&
+               ws->base.buffer_virtual_bind_end(&ws->base, a, AMD_IP_COMPUTE, 0, 1, &wait, true) == VK_SUCCESS,
+            "empty virtual_bind_end with wait succeeds");
+      const int w = find_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu, missing.handle);
+      const int s = find_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2, vm_a);
+      check(w >= 0 && s > w && count_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2) == 1 &&
+               event_is(s, BC250_HOST_SignalSynchronizationObjectFromGpu2, compute(a)->context_h, vm_a, 1) &&
+               compute(a)->vm_fence.wait_value == 1,
+            "empty virtual_bind_end queues wait then one vm_fence boundary signal");
+      check(unbind(ws, a, ca) == VK_SUCCESS, "clean unbind after empty virtual_bind_end wait");
+      ws->base.ctx_destroy(a);
+      contract();
+   }
+
+   /* Subcase F: wait + app signal empty submit still tracks retirement on queue-owned vm_fence. */
+   {
+      struct radv_wddm2_winsys *ws = sparse_compute_ws(phoenix);
+      struct radeon_winsys_ctx *a = new_ctx(ws);
+      check(bind_ip(ws, a, AMD_IP_COMPUTE, ca) == VK_SUCCESS, "bind A for wait+signal empty submit");
+      struct vk_wddm2_monitored_fence missing, after;
+      app_fence(&missing);
+      app_fence(&after);
+      const struct vk_sync_wait wait = {.sync = &missing.base, .wait_value = 1};
+      const struct vk_sync_signal done = {.sync = &after.base, .signal_value = 1};
+      const uint32_t vm_a = compute(a)->vm_fence.handle;
+      const unsigned mark = h.n_ev;
+      check(submit_ip(ws, a, AMD_IP_COMPUTE, 0, NULL, 1, &wait, 1, &done) == VK_SUCCESS &&
+               compute(a)->vm_fence.wait_value == 1,
+            "wait+signal empty submit signals vm_fence 1");
+      check(find_op(mark, BC250_HOST_WaitForSynchronizationObjectFromGpu, missing.handle) <
+               find_op(mark, BC250_HOST_SignalSynchronizationObjectFromGpu2, vm_a),
+            "vm_fence boundary follows the wait on wait+signal empty submit");
+      /* Even if the application fence reads complete externally, queue-owned vm_fence still gates idle/unbind. */
+      *after.value_map = 1;
+      fail_calls(BC250_HOST_WaitForSynchronizationObjectFromCpu, 2);
+      check(!ws->base.ctx_wait_idle(a, AMD_IP_COMPUTE, 0) && h.fail_seen == 1,
+            "ctx_wait_idle waits on queue vm_fence even if app fence reads complete");
+      check(unbind(ws, a, ca) == VK_ERROR_DEVICE_LOST && h.fail_seen == 2,
+            "unbind waits on queue vm_fence even if app fence reads complete");
+      no_failures();
+      ws->base.ctx_destroy(a);
+      contract();
+   }
+}
+
+static void
+test_compute_sparse_first(void)
+{
+   compute_sparse_first(false);
+   compute_sparse_first(true);
+}
+
+static void
+test_compute_sparse_bound(void)
+{
+   compute_sparse_bound(false);
+   compute_sparse_bound(true);
+}
+
+static void
+test_compute_sparse_failure(void)
+{
+   compute_sparse_failure(false);
+   compute_sparse_failure(true);
+}
+
+static void
+test_compute_sparse_boundary_failure(void)
+{
+   compute_sparse_boundary_failure(false);
+   compute_sparse_boundary_failure(true);
+}
+
+static void
+test_compute_sparse_wait_only(void)
+{
+   compute_sparse_wait_only(false);
+   compute_sparse_wait_only(true);
+}
+
 /* A bound GENERAL queue has no compute context: a COMPUTE submission there is lost with no host call.
  * A bound COMPUTE queue (the D3D12 compute and copy queues) gets its context from the embedder's
  * queue: BC2C COMPUTE on node 2 through the queue's cookie. Its COMPUTE work goes there, copied into
@@ -10473,6 +10977,11 @@ static const struct {
    {"compute_intent", test_compute_intent},
    {"compute_unbound", test_compute_unbound},
    {"compute_refused", test_compute_refused},
+   {"compute_sparse_first", test_compute_sparse_first},
+   {"compute_sparse_bound", test_compute_sparse_bound},
+   {"compute_sparse_failure", test_compute_sparse_failure},
+   {"compute_sparse_boundary_failure", test_compute_sparse_boundary_failure},
+   {"compute_sparse_wait_only", test_compute_sparse_wait_only},
    {"compute_bound", test_compute_bound},
    {"compute_wait_before_signal", test_compute_wait_before_signal},
    {"preamble_destroy_defers", test_preamble_destroy_defers},

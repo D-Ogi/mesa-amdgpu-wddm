@@ -174,6 +174,13 @@ radv_wddm2_ctx_unbound(const struct radv_wddm2_ctx *ctx)
    return ctx->bindable && !ctx->bound;
 }
 
+VkResult radv_wddm2_ensure_compute_context(struct radv_wddm2_ctx *ctx);
+VkResult radv_wddm2_cs_submit_internal(struct radeon_winsys_ctx *_ctx,
+                                       const struct radv_winsys_submit_info *submit,
+                                       uint32_t wait_count, const struct vk_sync_wait *waits,
+                                       uint32_t signal_count, const struct vk_sync_signal *signals,
+                                       bool signal_empty_wait);
+
 void radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws);
 
 struct radv_wddm2_bo;

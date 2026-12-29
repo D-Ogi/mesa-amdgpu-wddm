@@ -1036,14 +1036,21 @@ radv_wddm2_ctx_wait_idle(struct radeon_winsys_ctx *rwctx, enum amd_ip_type ip_ty
    if (radv_wddm2_ctx_unbound(ctx))
       return !ctx->unretired;
 
+   struct radv_wddm2_queue *queue = &ctx->per_ip[ip_type].queue;
+   if (ctx->ws->bc250 &&
+       (queue->bc250_submit_failed || (ip_type == AMD_IP_GFX && ctx->ace_queue.bc250_submit_failed)))
+      return false;
+
    if (ctx->per_ip[ip_type].last_submission.handle)
       ret = vk_wddm2_fence_wait(ctx->ws, &ctx->per_ip[ip_type].last_submission);
 
    /* A submission without application signals leaves last_submission behind; the queue's progress
     * fence follows every accepted IB. On GFX, a gang submit also runs on the companion ACE queue. */
-   struct radv_wddm2_queue *queue = &ctx->per_ip[ip_type].queue;
    if (ret && queue->bc250_progress.handle && queue->bc250_progress.wait_value)
       ret = vk_wddm2_fence_wait(ctx->ws, &queue->bc250_progress);
+   if (ret && ctx->ws->bc250 && queue->vm_fence.handle && queue->vm_fence.value_map &&
+       queue->vm_fence.wait_value)
+      ret = vk_wddm2_fence_wait(ctx->ws, &queue->vm_fence);
    if (ret && ip_type == AMD_IP_GFX && ctx->ace_queue.bc250_progress.handle &&
        ctx->ace_queue.bc250_progress.wait_value)
       ret = vk_wddm2_fence_wait(ctx->ws, &ctx->ace_queue.bc250_progress);
@@ -3486,11 +3493,89 @@ radv_wddm2_gather_replace_busy(struct radv_wddm2_winsys *ws, struct radv_wddm2_q
    slot->retire_value = 0;
 }
 
+/* A sparse bind can precede the first IB. Both operations run under
+ * the same queue synchronization. Only a standalone queue can open a
+ * device context here. A hosted queue must use its bound context. */
+VkResult
+radv_wddm2_ensure_compute_context(struct radv_wddm2_ctx *ctx)
+{
+   struct radv_wddm2_queue *queue = &ctx->per_ip[AMD_IP_COMPUTE].queue;
+   if (queue->bc250_init_failed || queue->bc250_submit_failed)
+      return VK_ERROR_DEVICE_LOST;
+   if (ctx->bindable && (!ctx->bound || ctx->bound_ip != AMD_IP_COMPUTE || !queue->context_h))
+      return VK_ERROR_DEVICE_LOST;
+   if (queue->context_h)
+      return VK_SUCCESS;
+
+   if (radv_wddm2_queue_init(ctx, AMD_IP_COMPUTE, NULL, queue, false, NULL) != VK_SUCCESS || !queue->context_h) {
+      /* Keep a failed destroy visible to teardown. Retry only a clean refusal. */
+      if (radv_wddm2_queue_holds(queue))
+         queue->bc250_init_failed = true;
+      else
+         radv_wddm2_queue_reset_unbound(ctx->ws, AMD_IP_COMPUTE, queue);
+      amdgpu_wddm_log("bc250: no context on the compute node: the compute queue is lost\n");
+      return VK_ERROR_DEVICE_LOST;
+   }
+   amdgpu_wddm_log("bc250: compute queue context 0x%x on node %u\n", queue->context_h, BC250_COMPUTE_NODE);
+   return VK_SUCCESS;
+}
+
 static VkResult
-radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
-                     const struct radv_winsys_submit_info *submit,
-                     uint32_t wait_count, const struct vk_sync_wait *waits,
-                     uint32_t signal_count, const struct vk_sync_signal *signals)
+radv_wddm2_signal_wait_boundary(struct radv_wddm2_winsys *ws, struct radv_wddm2_queue *queue)
+{
+   if (!queue->vm_fence.handle || !queue->vm_fence.value_map ||
+       queue->vm_fence.wait_value >= UINT64_MAX - 1) {
+      queue->bc250_submit_failed = true;
+      return VK_ERROR_DEVICE_LOST;
+   }
+   const uint64_t next = queue->vm_fence.wait_value + 1;
+   NTSTATUS status;
+   if (queue->handle) {
+      const D3DKMT_SUBMITSIGNALSYNCOBJECTSTOHWQUEUE signal = {
+         .BroadcastHwQueueCount = 1,
+         .BroadcastHwQueueArray = &queue->handle,
+         .ObjectCount = 1,
+         .ObjectHandleArray = &queue->vm_fence.handle,
+         .FenceValueArray = &next,
+      };
+      status = BC250_WDDM_CALL(&ws->host, SubmitSignalSyncObjectsToHwQueue, &signal);
+   } else {
+      const D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2 signal = {
+         .BroadcastContextCount = 1,
+         .BroadcastContextArray = &queue->context_h,
+         .ObjectCount = 1,
+         .ObjectHandleArray = &queue->vm_fence.handle,
+         .MonitoredFenceValueArray = &next,
+      };
+      status = BC250_WDDM_CALL(&ws->host, SignalSynchronizationObjectFromGpu2, &signal);
+   }
+   if (!NT_SUCCESS(status)) {
+      amdgpu_wddm_log("bc250: wait boundary signal refused: NTSTATUS=0x%X, value %" PRIu64 "\n",
+                      (unsigned)status, next);
+      queue->bc250_submit_failed = true;
+      return VK_ERROR_DEVICE_LOST;
+   }
+   queue->vm_fence.wait_value = next;
+   return VK_SUCCESS;
+}
+
+static VkResult
+radv_wddm2_wait_abort(struct radv_wddm2_queue *queue, bool queued_wait,
+                      struct radv_wddm2_queue *ace_queue, bool ace_queued_wait)
+{
+   if (queued_wait)
+      queue->bc250_submit_failed = true;
+   if (ace_queued_wait)
+      ace_queue->bc250_submit_failed = true;
+   return VK_ERROR_DEVICE_LOST;
+}
+
+VkResult
+radv_wddm2_cs_submit_internal(struct radeon_winsys_ctx *_ctx,
+                              const struct radv_winsys_submit_info *submit,
+                              uint32_t wait_count, const struct vk_sync_wait *waits,
+                              uint32_t signal_count, const struct vk_sync_signal *signals,
+                              bool signal_empty_wait)
 {
    struct radv_wddm2_ctx *ctx = radv_wddm2_ctx(_ctx);
    struct radv_wddm2_winsys *ws = ctx->ws;
@@ -3505,19 +3590,9 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
    if (ctx->bindable && submit->ip_type != ctx->bound_ip)
       return VK_ERROR_DEVICE_LOST;
 
-   /* bc250: the node 2 context of the compute family of an unbound device, made at its first
-    * submission (radv_wddm2_ctx_create). Only the one VkQueue of that family
-    * submits COMPUTE work on this context, under the queue's external
-    * synchronization, so no other thread makes it at the same time. */
-   if (ws->bc250 && submit->ip_type == AMD_IP_COMPUTE && !queue->context_h) {
-      if (radv_wddm2_queue_init(ctx, AMD_IP_COMPUTE, NULL, queue, false, NULL) != VK_SUCCESS ||
-          !queue->context_h) {
-         radv_wddm2_queue_reset_unbound(ws, AMD_IP_COMPUTE, queue);
-         amdgpu_wddm_log("bc250: no context on the compute node: the compute queue is lost\n");
-         return VK_ERROR_DEVICE_LOST;
-      }
-      amdgpu_wddm_log("bc250: compute queue context 0x%x on node %u\n", queue->context_h, BC250_COMPUTE_NODE);
-   }
+   if (ws->bc250 && submit->ip_type == AMD_IP_COMPUTE &&
+       radv_wddm2_ensure_compute_context(ctx) != VK_SUCCESS)
+      return VK_ERROR_DEVICE_LOST;
 
    if (ws->bc250 && submit->ip_type == AMD_IP_VCN_ENC) {
       if (queue->bc250_init_failed || queue->bc250_submit_failed)
@@ -3535,6 +3610,9 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
          amdgpu_wddm_log("bc250: VCN queue context 0x%x on node %u\n", queue->context_h, BC250_VCN_NODE);
       }
    }
+
+   if (ws->bc250 && queue->bc250_submit_failed)
+      return VK_ERROR_DEVICE_LOST;
 
    /* Destroy a bounded slice of retired BOs and expired cache entries per submit so render/submit
     * threads do not stall on unbounded DestroyAllocation2 bursts (full drain runs on pressure/OOM/teardown). */
@@ -3617,6 +3695,8 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       }
    }
 
+   bool queued_wait = false;
+   bool ace_queued_wait = false;
    if (wait_count > 0 || need_paging_wait || ace_need_paging_wait || ace_need_gfx_wait) {
       const uint32_t max_waits = wait_count + (need_paging_wait || ace_need_paging_wait ? 1u : 0u) +
                                  (ace_need_gfx_wait ? 1u : 0u);
@@ -3647,6 +3727,14 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
          values[count] = paging_target;
          count++;
       }
+      if (count && ws->bc250 && submit->cs_count == 0 && signal_empty_wait &&
+          (!queue->vm_fence.handle || !queue->vm_fence.value_map ||
+           queue->vm_fence.wait_value >= UINT64_MAX - 1)) {
+         STACK_ARRAY_FINISH(handles);
+         STACK_ARRAY_FINISH(values);
+         return VK_ERROR_DEVICE_LOST;
+      }
+
       if (ws->bc250 && wait_count > 0) {
          p_atomic_add(&ws->submit_stats.wait_objects, (uint64_t)wait_count);
          if (app_count < wait_count)
@@ -3673,8 +3761,12 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
          status = BC250_WDDM_CALL(&ws->host, WaitForSynchronizationObjectFromGpu, &wait);
       }
 
-      if (NT_SUCCESS(status) && need_paging_wait)
-         queue->synced_paging_fence = paging_target;
+      if (NT_SUCCESS(status)) {
+         if (count)
+            queued_wait = true;
+         if (need_paging_wait)
+            queue->synced_paging_fence = paging_target;
+      }
 
       /* Queue the same app waits + paging/prior-GFX fences on Node 2 ACE so dxgkrnl holds both
        * contexts until dependencies are ready and never starts Node 2's TDR timer early. */
@@ -3700,8 +3792,11 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
                .MonitoredFenceValueArray = values,
             };
             status = BC250_WDDM_CALL(&ws->host, WaitForSynchronizationObjectFromGpu, &ace_wait);
-            if (NT_SUCCESS(status) && ace_need_paging_wait)
-               ace_queue->synced_paging_fence = paging_target;
+            if (NT_SUCCESS(status)) {
+               ace_queued_wait = true;
+               if (ace_need_paging_wait)
+                  ace_queue->synced_paging_fence = paging_target;
+            }
          }
       }
 
@@ -3711,8 +3806,16 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       if (!NT_SUCCESS(status)) {
          amdgpu_wddm_log("bc250: GPU wait refused: NTSTATUS=0x%X, %u fences, ip %u\n", (unsigned)status,
                          count, (unsigned)submit->ip_type);
+         if (ws->bc250 && queued_wait)
+            queue->bc250_submit_failed = true;
          return VK_ERROR_DEVICE_LOST;
       }
+   }
+
+   if (ws->bc250 && submit->cs_count == 0 && queued_wait && signal_empty_wait) {
+      const VkResult boundary_res = radv_wddm2_signal_wait_boundary(ws, queue);
+      if (boundary_res != VK_SUCCESS)
+         return boundary_res;
    }
 
    bool merge_progress = false;
@@ -3731,36 +3834,36 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       uint64_t pending_value = queue->bc250_progress.wait_value;
       uint64_t observed = p_atomic_read(queue->bc250_progress.value_map);
       if (!bc250_host_fence_valid_fast(&ws->host,observed,"progress fence before submit",queue->bc250_progress.handle))
-         return VK_ERROR_DEVICE_LOST;
+         return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
       radv_wddm2_check_progress(queue, observed, "before submit");
       if (queue->bc250_submit_failed)
-         return VK_ERROR_DEVICE_LOST;
+         return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
       const bool want_pipeline_sync =
          submit->bc250_pipeline_sync && (queue->hw_ip == AMD_IP_GFX || queue->hw_ip == AMD_IP_COMPUTE);
       if (want_pipeline_sync && queue->bc250_progress_repaired)
-         return VK_ERROR_DEVICE_LOST;
+         return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
       if (ctx->ws->bc250_trace_submits || pending_value == 0)
          amdgpu_wddm_log("bc250: progress before submit previous=%" PRIu64 " observed=%" PRIu64
                          " slot=%u retire=%" PRIu64 " waits=%u signals=%u\n",
                          pending_value, observed, queue->bc250_gather_index,
                          slot->retire_value, wait_count, signal_count);
       if (queue->bc250_progress.wait_value >= UINT64_MAX - 1)
-         return VK_ERROR_DEVICE_LOST;
+         return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
 
       uint64_t ace_observed = 0;
       uint64_t ace_next_value = 0;
       unsigned ace_slots_used = 0;
       if (bc250_gang) {
          if (ace_queue->bc250_submit_failed || !ace_queue->bc250_progress.value_map)
-            return VK_ERROR_DEVICE_LOST;
+            return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
          struct bc250_gather_slot *ace_slot = &ace_queue->bc250_gather[ace_queue->bc250_gather_index];
          ace_observed = p_atomic_read(ace_queue->bc250_progress.value_map);
          if (!bc250_host_fence_valid_fast(&ws->host, ace_observed, "gang ACE progress fence before submit",
                                           ace_queue->bc250_progress.handle))
-            return VK_ERROR_DEVICE_LOST;
+            return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
          radv_wddm2_check_progress(ace_queue, ace_observed, "gang ACE before submit");
          if (ace_queue->bc250_submit_failed || ace_queue->bc250_progress.wait_value >= UINT64_MAX - 1)
-            return VK_ERROR_DEVICE_LOST;
+            return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
          if (ace_slot->retire_value && ace_observed < ace_slot->retire_value)
             radv_wddm2_gather_replace_busy(ws, ace_queue, ace_slot, ace_observed);
          ace_next_value = ace_queue->bc250_progress.wait_value + 1;
@@ -3793,20 +3896,20 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
                                     &gfx_prep);
       if (!NT_SUCCESS(status)) {
          amdgpu_wddm_log("bc250: native submit prepare failed NTSTATUS=0x%X cs_count=%u\n", status, submit->cs_count);
-         return VK_ERROR_DEVICE_LOST;
+         return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
       }
       if (bc250_gang) {
          status = bc250_prepare_submit(ctx, ace_queue, submit, ace_gpu_progress ? ace_next_value : 0, 0, ace_observed,
                                        &ace_prep);
          if (!NT_SUCCESS(status)) {
             amdgpu_wddm_log("bc250: gang ACE prepare failed NTSTATUS=0x%X cs_count=%u\n", status, submit->cs_count);
-            return VK_ERROR_DEVICE_LOST;
+            return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
          }
       }
 
       if (need_kernel_pipeline_sync) {
          if (!queue->bc250_progress.handle)
-            return VK_ERROR_DEVICE_LOST;
+            return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
          D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU sync_wait = {
             .hContext = queue->context_h,
             .ObjectCount = 1,
@@ -3817,7 +3920,7 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
          if (!NT_SUCCESS(status)) {
             amdgpu_wddm_log("bc250: pipeline-sync fallback GPU wait refused: NTSTATUS=0x%X, value %" PRIu64 "\n",
                             (unsigned)status, pending_value);
-            return VK_ERROR_DEVICE_LOST;
+            return radv_wddm2_wait_abort(queue, queued_wait, ace_queue, ace_queued_wait);
          }
       }
 
@@ -3850,6 +3953,8 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
             amdgpu_wddm_log("bc250: gang ACE submit failed NTSTATUS=0x%X cs_count=%u\n", status, submit->cs_count);
             radv_wddm2_gather_retire(ws, ace_queue, ace_slots_used, ace_next_value);
             ace_queue->bc250_submit_failed = true;
+            if (queued_wait)
+               queue->bc250_submit_failed = true;
             radv_wddm2_progress_repair(ws, ace_queue, ace_next_value);
             radv_wddm2_progress_repair(ws, queue, next_value);
             return VK_ERROR_DEVICE_LOST;
@@ -3860,6 +3965,8 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
       status = bc250_commit_submit(ws, &gfx_prep, &slots_used);
       if (!NT_SUCCESS(status)) {
          amdgpu_wddm_log("bc250: native submit failed NTSTATUS=0x%X cs_count=%u\n", status, submit->cs_count);
+         if (queued_wait)
+            queue->bc250_submit_failed = true;
          /* BD-564: the parts of a split that the kernel accepted before the refusal hold their slots until
           * next_value retires, which the repair signal below gives, after them on the context. */
          radv_wddm2_gather_retire(ws, queue, slots_used, next_value);
@@ -4107,6 +4214,15 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
    }   
 
    return VK_SUCCESS;
+}
+
+static VkResult
+radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
+                     const struct radv_winsys_submit_info *submit,
+                     uint32_t wait_count, const struct vk_sync_wait *waits,
+                     uint32_t signal_count, const struct vk_sync_signal *signals)
+{
+   return radv_wddm2_cs_submit_internal(_ctx, submit, wait_count, waits, signal_count, signals, true);
 }
 
 /* The CS was written through a write-combined mapping on this thread. With IB2 calls the

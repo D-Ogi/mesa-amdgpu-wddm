@@ -43,6 +43,7 @@
 #include "radv_image.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
+#include "radv_radeon_winsys.h"
 #include "vk_format.h"
 
 static unsigned checks, failures;
@@ -599,6 +600,55 @@ test_sparse_single_aspect_depth(void)
    }
 }
 
+static VkResult
+unused_bindable_context(struct radeon_winsys *ws, enum radeon_ctx_priority priority, struct radeon_winsys_ctx **ctx)
+{
+   return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static void
+test_sparse_queue_families(void)
+{
+   const struct gfx_profile targets[] = {
+      {.gfx_level = GFX10, .family = CHIP_GFX1013},
+      {.gfx_level = GFX11, .family = CHIP_PHOENIX},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(targets); i++) {
+      struct radv_physical_device *pdev = make_pdev(&targets[i]);
+      CHECK(pdev != NULL);
+      if (!pdev)
+         continue;
+      struct radeon_winsys ws = {
+         .ctx_create_bindable = unused_bindable_context,
+         .no_gang_submit = targets[i].gfx_level < GFX11,
+      };
+      pdev->ws = &ws;
+      pdev->info.ip[AMD_IP_GFX].num_queues = 1;
+      for (unsigned mode = 0; mode < 4; mode++) {
+         const bool compute = mode & 1;
+         const bool bound = mode & 2;
+         test_instance.bc250_bound_queues = bound;
+         pdev->info.has_bc250_compute_node = compute;
+         pdev->info.ip[AMD_IP_COMPUTE].num_queues = compute;
+         VkQueueFamilyProperties2 props[6] = {0};
+         for (unsigned k = 0; k < ARRAY_SIZE(props); k++)
+            props[k].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+         uint32_t count = ARRAY_SIZE(props);
+         radv_GetPhysicalDeviceQueueFamilyProperties2(radv_physical_device_to_handle(pdev), &count, props);
+         CHECK(count == (compute ? 2 : 1));
+         for (uint32_t j = 0; j < count; j++) {
+            const VkQueueFamilyProperties *q = &props[j].queueFamilyProperties;
+            const VkQueueFlags required = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT;
+            CHECK((q->queueFlags & required) == required);
+            CHECK(!!(q->queueFlags & VK_QUEUE_GRAPHICS_BIT) == (j == 0));
+            CHECK(q->queueCount == (bound ? (j ? RADV_BC250_BOUND_COMPUTE_QUEUES : RADV_BC250_BOUND_GENERAL_QUEUES) : 1));
+         }
+      }
+      test_instance.bc250_bound_queues = false;
+      destroy_pdev(pdev);
+   }
+}
+
 int
 main(void)
 {
@@ -606,6 +656,7 @@ main(void)
    setvbuf(stderr, NULL, _IONBF, 0);
    test_1d_depth_format_and_surfaces();
    test_sparse_single_aspect_depth();
+   test_sparse_queue_families();
    printf("radv_depth_1d_and_sparse_test: %u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;
 }
