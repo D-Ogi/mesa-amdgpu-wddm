@@ -136,8 +136,9 @@ struct radv_physical_device {
     * and !bc250_vrs_noop): exposes pipelineFragmentShadingRate only ({1x1, 1x2, 2x1, 2x2} up to
     * 4x MSAA) via radv_nir_lower_sw_vrs inside hardware 2x2 quads. */
    bool bc250_sw_vrs;
-   /* GFX1013 software VRS Tier 2 (RADV_BC250_SW_VRS_TIER2, default false, lab-flavour opt-in;
-    * requires bc250_sw_vrs): exposes per-primitive and attachment shading rates and SV_Coverage. */
+   /* GFX1013 software VRS Tier 2 (RADV_BC250_SW_VRS_TIER2, on by default on CHIP_GFX1013
+    * when bc250_sw_vrs is enabled; lab-flavour opt-out via RADV_BC250_SW_VRS_TIER2=0):
+    * exposes per-primitive and attachment shading rates and SV_Coverage. */
    bool bc250_sw_vrs_tier2;
    /* RADV_BC250_EXPOSE_FAST_BINDING (opt-in): VK_EXT_descriptor_buffer stays exposed
     * with hybrid Task, and the BC250 Mesh/Task pipeline paths accept descriptor
@@ -371,6 +372,8 @@ void radv_physical_device_get_supported_extensions(const struct radv_physical_de
 void radv_physical_device_get_features(const struct radv_physical_device *pdev, struct vk_features *features);
 
 void radv_physical_device_get_properties(struct radv_physical_device *pdev);
+
+void radv_bc250_init_vrs_mode(struct radv_physical_device *pdev);
 
 bool radv_graphics_queue_enabled(const struct radv_physical_device *pdev);
 

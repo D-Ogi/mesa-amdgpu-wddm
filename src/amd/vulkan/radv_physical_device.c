@@ -2904,6 +2904,21 @@ radv_init_dri_options(struct radv_physical_device *pdev)
    }
 }
 
+void
+radv_bc250_init_vrs_mode(struct radv_physical_device *pdev)
+{
+   /* NOT a capability this driver claims: GFX10.1 has no VRS hardware, so exposing
+    * VK_KHR_fragment_shading_rate with shading always 1x1 only makes vkd3d-proton report DX12
+    * Ultimate. DirectMesh has this on by default; here it is off and only an explicit
+    * RADV_BC250_VRS_NOOP=1 turns it on, for measurement. */
+   pdev->bc250_vrs_noop = radv_bc250_family(pdev->info.family) &&
+      BC250_ENV_BOOL(RADV_BC250_VRS_NOOP, false);
+   pdev->bc250_sw_vrs = radv_bc250_family(pdev->info.family) && !pdev->use_llvm &&
+      !pdev->bc250_vrs_noop && BC250_ENV_BOOL(RADV_BC250_SW_VRS, true);
+   pdev->bc250_sw_vrs_tier2 = pdev->bc250_sw_vrs &&
+      BC250_ENV_BOOL(RADV_BC250_SW_VRS_TIER2, true);
+}
+
 static VkResult
 radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm_device,
                                 const struct vk_dx_adapter_info *wddm2_adapter,
@@ -3184,16 +3199,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     * default: without it vkd3d-proton hides mesh shaders (UE5 workaround). */
    pdev->bc250_barycentrics = radv_bc250_family(pdev->info.family) &&
       !BC250_ENV_BOOL(RADV_BC250_NO_BARYCENTRICS, false);
-   /* NOT a capability this driver claims: GFX10.1 has no VRS hardware, so exposing
-    * VK_KHR_fragment_shading_rate with shading always 1x1 only makes vkd3d-proton report DX12
-    * Ultimate. DirectMesh has this on by default; here it is off and only an explicit
-    * RADV_BC250_VRS_NOOP=1 turns it on, for measurement. */
-   pdev->bc250_vrs_noop = radv_bc250_family(pdev->info.family) &&
-      BC250_ENV_BOOL(RADV_BC250_VRS_NOOP, false);
-   pdev->bc250_sw_vrs = radv_bc250_family(pdev->info.family) && !pdev->use_llvm &&
-      !pdev->bc250_vrs_noop && BC250_ENV_BOOL(RADV_BC250_SW_VRS, true);
-   pdev->bc250_sw_vrs_tier2 = pdev->bc250_sw_vrs &&
-      BC250_ENV_BOOL(RADV_BC250_SW_VRS_TIER2, false);
+   radv_bc250_init_vrs_mode(pdev);
    if (pdev->bc250_native_mesh) {
       assert(radv_bc250_family(pdev->info.family));
       assert(pdev->info.gfx_level == GFX10);

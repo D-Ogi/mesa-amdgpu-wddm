@@ -5817,6 +5817,289 @@ test_secondary_cmdbuf_sw_vrs_sri_inheritance(void)
    }
 }
 
+static void
+sw_vrs_set_env(const char *name, const char *val)
+{
+#ifdef _WIN32
+   _putenv_s(name, val ? val : "");
+#else
+   if (val && val[0])
+      setenv(name, val, 1);
+   else
+      unsetenv(name);
+#endif
+}
+
+static void
+test_tier2_default_release_and_lab_env_contract(void)
+{
+   PFN_bc250_query_vrs_provenance query =
+      (PFN_bc250_query_vrs_provenance)vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, BC250_VRS_PROVENANCE_QUERY_NAME);
+   CHECK(query != NULL);
+   if (!query)
+      return;
+
+   struct saved_env {
+      const char *name;
+      char *old_val;
+   } saved[3] = {
+      {"RADV_BC250_SW_VRS", NULL},
+      {"RADV_BC250_SW_VRS_TIER2", NULL},
+      {"RADV_BC250_VRS_NOOP", NULL},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(saved); i++) {
+      const char *cur = getenv(saved[i].name);
+      if (cur)
+         saved[i].old_val = strdup(cur);
+      sw_vrs_set_env(saved[i].name, NULL);
+   }
+
+   struct synthetic_default_pdev {
+      struct radv_instance instance;
+      struct radeon_winsys ws;
+      struct radv_physical_device pdev;
+   };
+
+   /* 1. Zero env vars on CHIP_GFX1013: Tier 2 SW-VRS must be ON by default in both Release and Lab. */
+   struct synthetic_default_pdev *sp = calloc(1, sizeof(*sp));
+   CHECK(sp != NULL);
+   if (sp) {
+      sp->instance.vk.app_info.api_version = VK_API_VERSION_1_4;
+      sp->pdev.vk.instance = &sp->instance.vk;
+      sp->pdev.ws = &sp->ws;
+      sp->pdev.info.gfx_level = GFX10;
+      sp->pdev.info.family = CHIP_GFX1013;
+      sp->pdev.info.has_graphics = true;
+      sp->pdev.info.ip[AMD_IP_GFX].num_queues = 1;
+      sp->pdev.info.ip[AMD_IP_COMPUTE].num_queues = 1;
+      sp->pdev.drirc.debug.force_vk_devicename = (char *)"";
+      ac_fill_compiler_info(&sp->pdev.info, NULL, false);
+
+      radv_bc250_init_vrs_mode(&sp->pdev);
+      radv_physical_device_get_supported_extensions(&sp->pdev, &sp->pdev.vk.supported_extensions);
+      radv_physical_device_get_features(&sp->pdev, &sp->pdev.vk.supported_features);
+      radv_physical_device_get_properties(&sp->pdev);
+
+      const enum bc250_vrs_mode zero_env_mode = query(radv_physical_device_to_handle(&sp->pdev));
+      CHECK(!sp->pdev.bc250_vrs_noop);
+      CHECK(sp->pdev.bc250_sw_vrs);
+      CHECK(sp->pdev.bc250_sw_vrs_tier2);
+      CHECK(sp->pdev.vk.supported_extensions.KHR_fragment_shading_rate);
+      CHECK(!sp->pdev.vk.supported_extensions.EXT_shader_object);
+      CHECK(sp->pdev.vk.supported_features.pipelineFragmentShadingRate);
+      CHECK(sp->pdev.vk.supported_features.primitiveFragmentShadingRate);
+      CHECK(sp->pdev.vk.supported_features.attachmentFragmentShadingRate);
+      CHECK(!sp->pdev.vk.supported_features.shaderObject);
+      CHECK(sp->pdev.vk.properties.minFragmentShadingRateAttachmentTexelSize.width == 8);
+      CHECK(sp->pdev.vk.properties.minFragmentShadingRateAttachmentTexelSize.height == 8);
+      CHECK(sp->pdev.vk.properties.maxFragmentShadingRateAttachmentTexelSize.width == 8);
+      CHECK(sp->pdev.vk.properties.maxFragmentShadingRateAttachmentTexelSize.height == 8);
+      CHECK(sp->pdev.vk.properties.fragmentShadingRateNonTrivialCombinerOps);
+      CHECK(sp->pdev.vk.properties.fragmentShadingRateStrictMultiplyCombiner);
+      CHECK(sp->pdev.vk.properties.fragmentShadingRateWithShaderSampleMask);
+      CHECK(sp->pdev.vk.properties.primitiveFragmentShadingRateWithMultipleViewports);
+      CHECK(zero_env_mode == BC250_VRS_MODE_SOFTWARE_TIER2);
+
+      /* 2. RADV_BC250_SW_VRS_TIER2=0 in env: Lab opts out to Tier 1; Release ignores env and stays Tier 2. */
+      sw_vrs_set_env("RADV_BC250_SW_VRS_TIER2", "0");
+      radv_bc250_init_vrs_mode(&sp->pdev);
+      radv_physical_device_get_supported_extensions(&sp->pdev, &sp->pdev.vk.supported_extensions);
+      radv_physical_device_get_features(&sp->pdev, &sp->pdev.vk.supported_features);
+      radv_physical_device_get_properties(&sp->pdev);
+      const enum bc250_vrs_mode opt_out_mode = query(radv_physical_device_to_handle(&sp->pdev));
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+      CHECK(sp->pdev.bc250_sw_vrs);
+      CHECK(!sp->pdev.bc250_sw_vrs_tier2);
+      CHECK(sp->pdev.vk.supported_extensions.EXT_shader_object);
+      CHECK(sp->pdev.vk.supported_features.pipelineFragmentShadingRate);
+      CHECK(!sp->pdev.vk.supported_features.primitiveFragmentShadingRate);
+      CHECK(!sp->pdev.vk.supported_features.attachmentFragmentShadingRate);
+      CHECK(opt_out_mode == BC250_VRS_MODE_SOFTWARE_TIER1);
+      printf("VRS_DEFAULT_CONTRACT: flavour=lab zero_env_mode=%u opt_out_mode=%u\n", (unsigned)zero_env_mode,
+             (unsigned)opt_out_mode);
+#else
+      CHECK(sp->pdev.bc250_sw_vrs);
+      CHECK(sp->pdev.bc250_sw_vrs_tier2);
+      CHECK(!sp->pdev.vk.supported_extensions.EXT_shader_object);
+      CHECK(sp->pdev.vk.supported_features.pipelineFragmentShadingRate);
+      CHECK(sp->pdev.vk.supported_features.primitiveFragmentShadingRate);
+      CHECK(sp->pdev.vk.supported_features.attachmentFragmentShadingRate);
+      CHECK(opt_out_mode == BC250_VRS_MODE_SOFTWARE_TIER2);
+      printf("VRS_DEFAULT_CONTRACT: flavour=release zero_env_mode=%u opt_out_mode=%u\n", (unsigned)zero_env_mode,
+             (unsigned)opt_out_mode);
+#endif
+      sw_vrs_set_env("RADV_BC250_SW_VRS_TIER2", NULL);
+
+      /* 3. Non-BC250 adapters never enable BC-250 SW-VRS Tier 2. */
+      sp->pdev.info.gfx_level = GFX10;
+      sp->pdev.info.family = CHIP_NAVI10;
+      radv_bc250_init_vrs_mode(&sp->pdev);
+      CHECK(!sp->pdev.bc250_sw_vrs && !sp->pdev.bc250_sw_vrs_tier2);
+      CHECK(query(radv_physical_device_to_handle(&sp->pdev)) == BC250_VRS_MODE_NONE);
+
+      sp->pdev.info.gfx_level = GFX11;
+      sp->pdev.info.family = CHIP_PHOENIX;
+      radv_bc250_init_vrs_mode(&sp->pdev);
+      CHECK(!sp->pdev.bc250_sw_vrs && !sp->pdev.bc250_sw_vrs_tier2);
+      CHECK(query(radv_physical_device_to_handle(&sp->pdev)) == BC250_VRS_MODE_NATIVE_HW);
+
+      free(sp);
+   }
+
+   for (unsigned i = 0; i < ARRAY_SIZE(saved); i++) {
+      sw_vrs_set_env(saved[i].name, saved[i].old_val);
+      free(saved[i].old_val);
+   }
+}
+
+static VkPipeline
+create_non_vrs_static_pipeline(struct sw_vrs_test_dev *t, nir_shader *vs, nir_shader *fs)
+{
+   const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+   const VkPipelineRenderingCreateInfo rendering_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &color_fmt,
+   };
+   const VkPipelineShaderStageCreateInfo stages[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vk_shader_module_handle_from_nir(vs),
+         .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = vk_shader_module_handle_from_nir(fs),
+         .pName = "main",
+      },
+   };
+   const VkPipelineVertexInputStateCreateInfo vi_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   const VkViewport viewport = {0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f};
+   const VkRect2D scissor = {{0, 0}, {1920, 1080}};
+   const VkPipelineViewportStateCreateInfo vp_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1,
+      .pViewports = &viewport,
+      .scissorCount = 1,
+      .pScissors = &scissor,
+   };
+   const VkPipelineRasterizationStateCreateInfo rs_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL,
+      .cullMode = VK_CULL_MODE_NONE,
+      .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+      .lineWidth = 1.0f,
+   };
+   const VkPipelineMultisampleStateCreateInfo ms_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkPipelineColorBlendAttachmentState cb_att = {
+      .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                        VK_COLOR_COMPONENT_A_BIT,
+   };
+   const VkPipelineColorBlendStateCreateInfo cb_state = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1,
+      .pAttachments = &cb_att,
+   };
+   /* Static non-VRS pipeline: no FSR attachment flag, no dynamic FSR state (static 1x1). */
+   const VkGraphicsPipelineCreateInfo gci = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &rendering_ci,
+      .flags = 0,
+      .stageCount = 2,
+      .pStages = stages,
+      .pVertexInputState = &vi_state,
+      .pInputAssemblyState = &ia_state,
+      .pViewportState = &vp_state,
+      .pRasterizationState = &rs_state,
+      .pMultisampleState = &ms_state,
+      .pColorBlendState = &cb_state,
+      .pDynamicState = NULL,
+      .layout = t->layout,
+      .renderPass = VK_NULL_HANDLE,
+      .subpass = 0,
+   };
+   VkPipeline pipe = VK_NULL_HANDLE;
+   VkResult res =
+      radv_CreateGraphicsPipelines(radv_device_to_handle(t->device), VK_NULL_HANDLE, 1, &gci, NULL, &pipe);
+   CHECK(res == VK_SUCCESS && pipe != VK_NULL_HANDLE);
+   return pipe;
+}
+
+static void
+test_non_vrs_pipeline_byte_identical_isa(void)
+{
+   struct sw_vrs_test_dev t_on, t_off;
+   CHECK(sw_vrs_test_dev_init(&t_on, true, true));
+   CHECK(sw_vrs_test_dev_init(&t_off, true, false));
+
+   nir_shader *vs_on = build_simple_vs_for_lazy_cache(&t_on.device->compiler_info.nir_options[MESA_SHADER_VERTEX]);
+   nir_shader *fs_on_nir =
+      build_sample_and_fragcoord_fs(&t_on.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], false, "novrs_fs");
+   nir_shader *vs_off = build_simple_vs_for_lazy_cache(&t_off.device->compiler_info.nir_options[MESA_SHADER_VERTEX]);
+   nir_shader *fs_off_nir =
+      build_sample_and_fragcoord_fs(&t_off.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], false, "novrs_fs");
+
+   VkPipeline h_on = create_non_vrs_static_pipeline(&t_on, vs_on, fs_on_nir);
+   VkPipeline h_off = create_non_vrs_static_pipeline(&t_off, vs_off, fs_off_nir);
+   if (h_on != VK_NULL_HANDLE && h_off != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(radv_pipeline, b_on, h_on);
+      VK_FROM_HANDLE(radv_pipeline, b_off, h_off);
+      struct radv_graphics_pipeline *p_on = radv_pipeline_to_graphics(b_on);
+      struct radv_graphics_pipeline *p_off = radv_pipeline_to_graphics(b_off);
+
+      CHECK(!p_on->uses_vrs_attachment && !p_off->uses_vrs_attachment);
+      CHECK(p_on->bc250_sw_vrs_lazy == NULL ||
+            (p_on->bc250_sw_vrs_lazy->fs == NULL && p_on->bc250_sw_vrs_lazy->ready == 0));
+      CHECK(p_off->bc250_sw_vrs_lazy == NULL ||
+            (p_off->bc250_sw_vrs_lazy->fs == NULL && p_off->bc250_sw_vrs_lazy->ready == 0));
+
+      const mesa_shader_stage stages[2] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT};
+      for (unsigned i = 0; i < ARRAY_SIZE(stages); i++) {
+         const struct radv_shader *s_on = p_on->base.shaders[stages[i]];
+         const struct radv_shader *s_off = p_off->base.shaders[stages[i]];
+         CHECK(s_on != NULL && s_off != NULL);
+         if (!s_on || !s_off)
+            continue;
+         CHECK(s_on->code_size > 0 && s_on->code_size == s_off->code_size);
+         CHECK(s_on->exec_size > 0 && s_on->exec_size == s_off->exec_size);
+         CHECK(s_on->config.num_sgprs == s_off->config.num_sgprs);
+         CHECK(s_on->config.num_vgprs == s_off->config.num_vgprs);
+         CHECK(s_on->alloc != NULL && s_off->alloc != NULL);
+         if (s_on->alloc && s_off->alloc && s_on->code_size == s_off->code_size) {
+            const uint8_t *code_on = (const uint8_t *)s_on->alloc->arena->ptr + s_on->alloc->offset;
+            const uint8_t *code_off = (const uint8_t *)s_off->alloc->arena->ptr + s_off->alloc->offset;
+            CHECK(memcmp(code_on, code_off, s_on->code_size) == 0);
+         }
+         if (stages[i] == MESA_SHADER_FRAGMENT) {
+            CHECK(!s_on->info.ps.uses_bc250_sw_vrs && !s_off->info.ps.uses_bc250_sw_vrs);
+            printf("NON_VRS_PIPELINE_ISA: fs code_size=%u exec_size=%u sgprs=%u vgprs=%u identical=1 lazy=%s\n",
+                   s_on->code_size, s_on->exec_size, s_on->config.num_sgprs, s_on->config.num_vgprs,
+                   p_on->bc250_sw_vrs_lazy ? "uncompiled" : "null");
+         }
+      }
+   }
+
+   radv_DestroyPipeline(radv_device_to_handle(t_on.device), h_on, NULL);
+   radv_DestroyPipeline(radv_device_to_handle(t_off.device), h_off, NULL);
+   ralloc_free(fs_on_nir);
+   ralloc_free(vs_on);
+   ralloc_free(fs_off_nir);
+   ralloc_free(vs_off);
+   sw_vrs_test_dev_finish(&t_on);
+   sw_vrs_test_dev_finish(&t_off);
+}
+
 int
 main(void)
 {
@@ -5849,6 +6132,8 @@ main(void)
    test_force_disable_vrs_frag_pos_tier2_gate();
    test_lazy_sw_vrs_weak_mem_cache_lifetime();
    test_secondary_cmdbuf_sw_vrs_sri_inheritance();
+   test_tier2_default_release_and_lab_env_contract();
+   test_non_vrs_pipeline_byte_identical_isa();
 
    glsl_type_singleton_decref();
 
