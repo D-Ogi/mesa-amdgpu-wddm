@@ -443,11 +443,11 @@ assign_outinfo_param(struct radv_vs_output_info *outinfo, gl_varying_slot idx, u
 
 static void
 assign_outinfo_params(struct radv_vs_output_info *outinfo, uint64_t mask, unsigned *total_param_exports,
-                      unsigned extra_offset)
+                      unsigned extra_offset, bool export_viewport)
 {
    u_foreach_bit64 (idx, mask) {
-      if (idx >= VARYING_SLOT_VAR0 || idx == VARYING_SLOT_LAYER || idx == VARYING_SLOT_PRIMITIVE_ID ||
-          idx == VARYING_SLOT_VIEWPORT)
+      if (idx >= VARYING_SLOT_VAR0 || idx == VARYING_SLOT_PRIMITIVE_ID ||
+          (export_viewport && idx == VARYING_SLOT_VIEWPORT))
          assign_outinfo_param(outinfo, idx, total_param_exports, extra_offset);
    }
 }
@@ -485,7 +485,7 @@ radv_get_output_masks(const struct nir_shader *nir, const struct radv_shader_sta
 static void
 radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage *stage,
                          const struct radv_graphics_state_key *gfx_state, bool export_prim_id,
-                         bool export_clip_cull_dists, bool mesh_layer_per_vertex)
+                         bool export_clip_cull_dists, bool export_viewport, bool mesh_layer_per_vertex)
 {
    struct radv_vs_output_info *outinfo = &stage->info.outinfo;
    uint64_t per_vtx_mask, per_prim_mask;
@@ -535,7 +535,7 @@ radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage 
    unsigned total_param_exports = 0;
 
    /* Per-vertex outputs */
-   assign_outinfo_params(outinfo, per_vtx_mask, &total_param_exports, 0);
+   assign_outinfo_params(outinfo, per_vtx_mask, &total_param_exports, 0, export_viewport);
 
    if (implicit_prim_id_per_vertex) {
       /* Mark the primitive ID as output when it's implicitly exported by VS or TES. */
@@ -571,7 +571,7 @@ radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage 
    }
 
    /* Per-primitive outputs: the HW needs these to be last. */
-   assign_outinfo_params(outinfo, per_prim_mask, &total_param_exports, extra_offset);
+   assign_outinfo_params(outinfo, per_prim_mask, &total_param_exports, extra_offset, export_viewport);
 
    outinfo->prim_param_exports = total_param_exports - outinfo->param_exports;
 }
@@ -1811,16 +1811,18 @@ radv_link_shaders_info(const struct radv_compiler_info *compiler_info, struct ra
                                                 : NULL;
    struct radv_shader_stage *ngg_stage = prerast_stage && prerast_stage->info.is_ngg ? prerast_stage : NULL;
 
-   /* Export primitive ID and clip/cull distances if read by the FS, or export unconditionally when
-    * the next stage is unknown (with graphics pipeline library).
+   /* Export primitive ID, clip/cull distances, and viewport index if read by the FS, or export
+    * unconditionally when the next stage is unknown (with graphics pipeline library).
+    * Layer is always read from the hardware ANCILLARY VGPR on PS and never needs a PARAM slot.
     */
    if (prerast_stage && (prerast_stage->info.next_stage == MESA_SHADER_FRAGMENT ||
                          !(gfx_state->lib_flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT))) {
       const bool ps_prim_id_in = !fs_stage || fs_stage->info.ps.prim_id_input;
       const bool ps_clip_dists_in = !fs_stage || !!fs_stage->info.ps.input_clips_culls_mask;
+      const bool ps_viewport_in = !fs_stage || fs_stage->info.ps.viewport_index_input;
 
       radv_set_vs_output_param(compiler_info->ac->gfx_level, prerast_stage, gfx_state, ps_prim_id_in, ps_clip_dists_in,
-                               compiler_info->bc250x.mesh_multiview_vtx);
+                               ps_viewport_in, compiler_info->bc250x.mesh_multiview_vtx);
    }
 
    if (prerast_stage && !ms_stage) {

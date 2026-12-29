@@ -2737,8 +2737,9 @@ radv_bc250_expand_primitive_attributes(nir_shader *mesh, nir_shader *fs, bool co
 bool
 radv_bc250_bary_ref_slots(const nir_shader *producer, const nir_shader *fs, int *raw_slot, int *flat_slot)
 {
-   const uint64_t param_slots = BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) | VARYING_BIT_LAYER |
-      VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1;
+   const uint64_t param_slots = BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) |
+      ((fs->info.inputs_read & VARYING_BIT_VIEWPORT) ? VARYING_BIT_VIEWPORT : 0) |
+      VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1;
    const unsigned inputs = util_bitcount64(fs->info.inputs_read) + util_bitcount(fs->info.inputs_read_16bit);
    const unsigned params = util_bitcount64(producer->info.outputs_written & param_slots) + 1 +
       util_bitcount(producer->info.outputs_written_16bit);
@@ -2766,8 +2767,9 @@ radv_bc250_bary_ref_slots(const nir_shader *producer, const nir_shader *fs, int 
 bool
 radv_bc250_bary_cid_slot(const nir_shader *producer, const nir_shader *fs, int *slot)
 {
-   const uint64_t param_slots = BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) | VARYING_BIT_LAYER |
-      VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1;
+   const uint64_t param_slots = BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) |
+      ((fs->info.inputs_read & VARYING_BIT_VIEWPORT) ? VARYING_BIT_VIEWPORT : 0) |
+      VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1;
    const unsigned inputs = util_bitcount64(fs->info.inputs_read) + util_bitcount(fs->info.inputs_read_16bit);
    const unsigned params = util_bitcount64(producer->info.outputs_written & param_slots) +
       util_bitcount(producer->info.outputs_written_16bit);

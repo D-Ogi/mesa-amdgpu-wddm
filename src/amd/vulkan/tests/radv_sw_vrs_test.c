@@ -1438,6 +1438,140 @@ test_lazy_sw_vrs_specialization(void)
    }
 }
 
+static void
+test_layer_viewport_no_phantom_param_exports(void)
+{
+   struct radeon_info gpu;
+   memset(&gpu, 0, sizeof(gpu));
+   gpu.gfx_level = GFX10;
+   gpu.family = CHIP_GFX1013;
+   gpu.pc_lines = 64;
+   ac_fill_compiler_info(&gpu, NULL, false);
+
+   struct radv_compiler_info ci;
+   memset(&ci, 0, sizeof(ci));
+   ci.ac = &gpu.compiler_info;
+   ci.key.ps_wave_size = 64;
+   ci.key.ge_wave_size = 64;
+   ci.key.use_ngg = 1;
+   ci.debug.family = CHIP_GFX1013;
+   radv_init_ps_epilog_format_infos(&ci);
+   radv_get_nir_options(&ci);
+
+   struct radv_ps_epilog_state epilog_state = {0};
+   epilog_state.color_attachment_count = 1;
+   epilog_state.color_attachment_formats[0] = VK_FORMAT_R8G8B8A8_UNORM;
+   epilog_state.color_write_mask = 0xf;
+   epilog_state.colors_written = 0xf;
+   for (unsigned i = 0; i < MAX_RTS; i++)
+      epilog_state.color_attachment_mappings[i] = i;
+
+   for (unsigned mode = 0; mode < 3; mode++) {
+      /* mode 0: linked FS does NOT read VIEWPORT -> neither LAYER nor VIEWPORT allocates a PARAM.
+       * mode 1: linked FS DOES read VIEWPORT -> VIEWPORT allocates a PARAM, LAYER does not.
+       * mode 2: standalone pre-raster GPL VS (no FS) -> VIEWPORT allocates a PARAM, LAYER does not.
+       */
+      struct radv_graphics_state_key gfx_state;
+      radv_graphics_state_key_init(&ci, &gfx_state);
+      gfx_state.ps.color_outputs_need_epilog = false;
+      gfx_state.ps.depth_output_needs_epilog = false;
+      gfx_state.ps.stencil_output_needs_epilog = false;
+      gfx_state.ps.sample_mask_output_needs_epilog = false;
+      gfx_state.ps.epilog = radv_generate_ps_epilog_key(&ci, &epilog_state);
+      gfx_state.dynamic_rasterization_samples = false;
+      gfx_state.ia.topology = V_008958_DI_PT_TRILIST;
+      if (mode == 2)
+         gfx_state.lib_flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      memset(stages, 0, sizeof(stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         stages[i].stage = MESA_SHADER_NONE;
+         stages[i].next_stage = MESA_SHADER_NONE;
+      }
+
+      nir_builder vs_b =
+         nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &ci.nir_options[MESA_SHADER_VERTEX], "lv_vs");
+      vs_b.shader->info.internal = false;
+      vs_b.shader->info.api_subgroup_size = 64;
+      vs_b.shader->info.min_subgroup_size = 64;
+      vs_b.shader->info.max_subgroup_size = 64;
+      nir_def *vid = nir_load_vertex_id_zero_base(&vs_b);
+      nir_def *fvid = nir_u2f32(&vs_b, vid);
+      nir_variable *pos = nir_variable_create(vs_b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+      pos->data.location = VARYING_SLOT_POS;
+      nir_store_var(&vs_b, pos, nir_vec4(&vs_b, fvid, fvid, nir_imm_float(&vs_b, 0.5f), nir_imm_float(&vs_b, 1.0f)),
+                    0xf);
+      nir_variable *v0 = nir_variable_create(vs_b.shader, nir_var_shader_out, glsl_vec4_type(), "v0");
+      v0->data.location = VARYING_SLOT_VAR0;
+      nir_store_var(&vs_b, v0, nir_vec4(&vs_b, fvid, fvid, fvid, fvid), 0xf);
+      nir_variable *layer = nir_variable_create(vs_b.shader, nir_var_shader_out, glsl_int_type(), "layer");
+      layer->data.location = VARYING_SLOT_LAYER;
+      nir_store_var(&vs_b, layer, vid, 0x1);
+      nir_variable *vp = nir_variable_create(vs_b.shader, nir_var_shader_out, glsl_int_type(), "vp");
+      vp->data.location = VARYING_SLOT_VIEWPORT;
+      nir_store_var(&vs_b, vp, nir_iadd_imm(&vs_b, vid, 1), 0x1);
+      nir_shader_gather_info(vs_b.shader, nir_shader_get_entrypoint(vs_b.shader));
+      stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      stages[MESA_SHADER_VERTEX].nir = vs_b.shader;
+
+      if (mode != 2) {
+         nir_builder fs_b =
+            nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &ci.nir_options[MESA_SHADER_FRAGMENT], "lv_fs");
+         fs_b.shader->info.internal = false;
+         fs_b.shader->info.api_subgroup_size = 64;
+         fs_b.shader->info.min_subgroup_size = 64;
+         fs_b.shader->info.max_subgroup_size = 64;
+         nir_variable *fv0 = nir_variable_create(fs_b.shader, nir_var_shader_in, glsl_vec4_type(), "fv0");
+         fv0->data.location = VARYING_SLOT_VAR0;
+         nir_def *c = nir_load_var(&fs_b, fv0);
+         if (mode == 1) {
+            nir_variable *fvp = nir_variable_create(fs_b.shader, nir_var_shader_in, glsl_int_type(), "fvp");
+            fvp->data.location = VARYING_SLOT_VIEWPORT;
+            fvp->data.interpolation = INTERP_MODE_FLAT;
+            nir_def *vf = nir_i2f32(&fs_b, nir_load_var(&fs_b, fvp));
+            c = nir_fadd(&fs_b, c, nir_vec4(&fs_b, vf, vf, vf, vf));
+         }
+         nir_variable *out = nir_variable_create(fs_b.shader, nir_var_shader_out, glsl_vec4_type(), "out_color");
+         out->data.location = FRAG_RESULT_DATA0;
+         nir_store_var(&fs_b, out, c, 0xf);
+         nir_shader_gather_info(fs_b.shader, nir_shader_get_entrypoint(fs_b.shader));
+         stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+         stages[MESA_SHADER_FRAGMENT].nir = fs_b.shader;
+      }
+
+      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy_binary = NULL;
+      struct radv_shader_debug_info gs_copy_debug = {0};
+
+      VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                   &gs_copy_debug, &gs_copy_binary);
+      CHECK(res == VK_SUCCESS);
+      CHECK(binaries[MESA_SHADER_VERTEX] != NULL);
+      if (binaries[MESA_SHADER_VERTEX]) {
+         const struct radv_vs_output_info *oi = &binaries[MESA_SHADER_VERTEX]->info.outinfo;
+         CHECK(oi->writes_layer);
+         CHECK(oi->writes_viewport_index);
+         CHECK(oi->vs_output_param_offset[VARYING_SLOT_LAYER] == AC_EXP_PARAM_UNDEFINED);
+         CHECK(oi->vs_output_param_offset[VARYING_SLOT_VAR0] <= AC_EXP_PARAM_OFFSET_31);
+         if (mode == 0) {
+            CHECK(oi->vs_output_param_offset[VARYING_SLOT_VIEWPORT] == AC_EXP_PARAM_UNDEFINED);
+            CHECK(oi->param_exports == 1);
+         } else {
+            CHECK(oi->vs_output_param_offset[VARYING_SLOT_VIEWPORT] <= AC_EXP_PARAM_OFFSET_31);
+            /* Standalone pre-raster GPL VS (mode 2) also exports implicit PRIMITIVE_ID. */
+            CHECK(oi->param_exports == (mode == 2 ? 3u : 2u));
+         }
+      }
+
+      free(binaries[MESA_SHADER_VERTEX]);
+      free(binaries[MESA_SHADER_FRAGMENT]);
+      ralloc_free(stages[MESA_SHADER_VERTEX].nir);
+      ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+   }
+}
+
 int
 main(void)
 {
@@ -1454,6 +1588,7 @@ main(void)
    test_query_pool_composition();
    test_quad_math_invariants();
    test_lazy_sw_vrs_specialization();
+   test_layer_viewport_no_phantom_param_exports();
 
    glsl_type_singleton_decref();
 
