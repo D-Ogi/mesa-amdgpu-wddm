@@ -3206,6 +3206,21 @@ non_uniform_access_callback(const nir_src *src, void *_)
    return nir_chase_binding(*src).success ? 0x2 : 0x3;
 }
 
+static bool
+radv_nir_licm_filter(nir_instr *instr, nir_loop *loop, bool dominates_exit)
+{
+   if (dominates_exit)
+      return true;
+
+   /* Speculatively hoist loop-invariant pure ALU directly in the loop body
+    * (for example across a header break check), without hoisting out of nested
+    * control flow or hoisting any loads, stores, textures, derivatives, or
+    * subgroup intrinsics. The filter only admits ALU at this point.
+    * Integer division lowering can also introduce control flow and phis.
+    */
+   return instr->type == nir_instr_type_alu && instr->block->cf_node.parent == &loop->cf_node;
+}
+
 void
 radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struct radv_graphics_state_key *gfx_state,
                      struct radv_shader_stage *stage)
@@ -3406,7 +3421,8 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
    nir_move_options sink_opts = nir_move_const_undef | nir_move_copies | nir_dont_move_byte_word_vecs;
 
    if (!stage->key.optimisations_disabled) {
-      NIR_PASS(_, stage->nir, nir_opt_licm, NULL);
+      NIR_PASS(_, stage->nir, nir_opt_licm,
+               stage->nir->options->prefer_branch_for_expensive_alu ? radv_nir_licm_filter : NULL);
 
       if (stage->stage == MESA_SHADER_VERTEX) {
          /* Always load all VS inputs at the top to eliminate needless VMEM->s_wait->VMEM sequences.
