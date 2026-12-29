@@ -1516,10 +1516,20 @@ ac_fill_attribute_ring_info(struct radeon_info *info)
       } else {
          assert(info->num_se == 1);
 
-         if (info->l2_cache_size >= 2 * 1024 * 1024)
-            info->attribute_ring_size_per_se = 768 * 1024;
-         else
+         if (info->l2_cache_size >= 2 * 1024 * 1024) {
+            if (info->family == CHIP_PHOENIX || info->family == CHIP_PHOENIX2) {
+               /* Phoenix and Hawk Point (CHIP_PHOENIX / CHIP_PHOENIX2: 1 SE, >= 2 MiB GL2,
+                * no L3; measured on Phoenix only) use 1400 KiB (aligned to 1408 KiB,
+                * 1.375 MiB per GFX queue, SPI_ATTRIBUTE_RING_SIZE.MEM_SIZE = 21),
+                * matching GFX11-with-L3 and GFX12.
+                */
+               info->attribute_ring_size_per_se = 1400 * 1024;
+            } else {
+               info->attribute_ring_size_per_se = 768 * 1024;
+            }
+         } else {
             info->attribute_ring_size_per_se = info->l2_cache_size / 2;
+         }
       }
 
       /* The size must be aligned to 64K per SE and must be at most 16M in total. */

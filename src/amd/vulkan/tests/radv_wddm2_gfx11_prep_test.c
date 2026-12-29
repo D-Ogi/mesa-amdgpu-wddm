@@ -955,7 +955,7 @@ test_phoenix_caps_parity(void)
    BITSET_ZERO(debug_flags);
 
    /* 4a. Phoenix 47-bit VA: memory_bandwidth_gbps == 120, sparse_va_size == 1<<46,
-    * attribute_ring_size_per_se == 768 KiB, bc250_progress_gpu == false. */
+    * attribute_ring_size_per_se == 1408 KiB, bc250_progress_gpu == true. */
    g_caps_device_id = 0x15bf;
    g_caps_rev_id = 0x04;
    build_phoenix_caps_blob(g_caps_blob, 1ull << 47);
@@ -979,8 +979,8 @@ test_phoenix_caps_parity(void)
       CHECK(info->address_prt_wa_control_bit == RADV_WDDM2_PRT_CONTROL_BIT);
       CHECK(info->memory_bandwidth_gbps == 120u);
       CHECK(info->sparse_va_size == (1ull << 46));
-      CHECK(info->attribute_ring_size_per_se == 768u * 1024u);
-      CHECK(info->total_attribute_pos_prim_ring_size == 768u * 1024u);
+      CHECK(info->attribute_ring_size_per_se == 1408u * 1024u);
+      CHECK(info->total_attribute_pos_prim_ring_size == 1408u * 1024u);
       CHECK(ws->bc250_progress_gpu == true);
       CHECK(rws->supports_gds == false);
       /* Without Node 2 compute open (submittable_node_mask == 0), gang submit stays off. */

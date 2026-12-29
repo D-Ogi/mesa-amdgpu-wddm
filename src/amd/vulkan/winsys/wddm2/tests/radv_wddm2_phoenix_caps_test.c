@@ -16,6 +16,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ac_cmdbuf.h"
+#include "ac_cmdbuf_cp.h"
+#include "amdgfxregs.h"
 #include "../radv_wddm2_bc250_caps.h"
 
 static unsigned g_checks = 0;
@@ -224,8 +227,8 @@ test_phoenix_gfx1103_caps(void)
    CHECK(info.num_cu == 12u);
    CHECK(info.max_gflops == (256u * 12u * 2700u) / 1000u);
    CHECK(info.l2_cache_size == 2u * 1024u * 1024u);
-   CHECK(info.attribute_ring_size_per_se == 768u * 1024u);
-   CHECK(info.total_attribute_pos_prim_ring_size == 768u * 1024u);
+   CHECK(info.attribute_ring_size_per_se == 1408u * 1024u);
+   CHECK(info.total_attribute_pos_prim_ring_size == 1408u * 1024u);
    CHECK(info.ip[AMD_IP_GFX].ver_major == 11u && info.ip[AMD_IP_GFX].ver_minor == 0u &&
          info.ip[AMD_IP_GFX].ver_rev == 1u);
    CHECK(info.ip[AMD_IP_COMPUTE].num_queues == 0u);
@@ -244,7 +247,7 @@ test_phoenix_gfx1103_caps(void)
    CHECK(info.ip[AMD_IP_COMPUTE].num_queues == 1u);
    CHECK(info.max_submitted_ibs[AMD_IP_GFX] == 16u);
    CHECK(info.max_submitted_ibs[AMD_IP_COMPUTE] == 16u);
-   CHECK(info.attribute_ring_size_per_se == 768u * 1024u);
+   CHECK(info.attribute_ring_size_per_se == 1408u * 1024u);
 
    /* Case 3: has_os_gtt preserves OS GTT query result (both non-zero and zero). */
    build_phoenix_blob(blob, false, false, false, 0x0b0001u);
@@ -347,12 +350,159 @@ test_bc250_invariance_and_marketing_name(void)
    CHECK(strcmp(name, "AMD Radeon Graphics (0x15BF)") == 0);
 }
 
+static uint32_t
+emit_gfx11_attr_ring_mem_size(const struct radeon_info *info)
+{
+   uint32_t dw[16];
+   memset(dw, 0, sizeof(dw));
+   struct ac_cmdbuf cs = {
+      .cdw = 0,
+      .max_dw = 16,
+      .reserved_dw = 16,
+      .buf = dw,
+   };
+   const uint64_t va = ((uint64_t)info->address32_hi << 32) | 0x00100000ull;
+   ac_emit_cp_gfx11_ge_rings(&cs, info, va, false);
+   CHECK(cs.cdw >= 6u);
+   return G_03111C_MEM_SIZE(dw[5]);
+}
+
+static void
+test_phoenix_attr_ring_sizing(void)
+{
+   struct radeon_info info;
+
+   /* 1. Phoenix with 2 MiB L2, 1 SE, no L3 -> 1408 KiB (1400 KiB aligned to 64 KiB, MEM_SIZE=21). */
+   memset(&info, 0, sizeof(info));
+   info.family = CHIP_PHOENIX;
+   info.gfx_level = GFX11;
+   info.num_se = 1u;
+   info.max_se = 1u;
+   info.l3_cache_size_mb = 0u;
+   info.l2_cache_size = 2u * 1024u * 1024u;
+   info.address32_hi = 1u;
+   ac_fill_attribute_ring_info(&info);
+   CHECK(info.attribute_ring_size_per_se == 1408u * 1024u);
+   CHECK(info.total_attribute_pos_prim_ring_size == 1408u * 1024u);
+   CHECK(((info.attribute_ring_size_per_se >> 16) - 1u) == 21u);
+   CHECK(emit_gfx11_attr_ring_mem_size(&info) == 21u);
+
+   /* 1b. Phoenix2 with 2 MiB L2 -> also 1408 KiB (MEM_SIZE=21). */
+   memset(&info, 0, sizeof(info));
+   info.family = CHIP_PHOENIX2;
+   info.gfx_level = GFX11;
+   info.num_se = 1u;
+   info.max_se = 1u;
+   info.l3_cache_size_mb = 0u;
+   info.l2_cache_size = 2u * 1024u * 1024u;
+   info.address32_hi = 1u;
+   ac_fill_attribute_ring_info(&info);
+   CHECK(info.attribute_ring_size_per_se == 1408u * 1024u);
+   CHECK(info.total_attribute_pos_prim_ring_size == 1408u * 1024u);
+   CHECK(emit_gfx11_attr_ring_mem_size(&info) == 21u);
+
+   /* 1c. Hawk Point 1 (FAMILY_PHX, external_rev 0xC0 -> CHIP_PHOENIX, 2 MiB L2, no L3)
+    * through the full caps blob parser -> 1408 KiB (MEM_SIZE=21). */
+   {
+      uint8_t hp_blob[1472];
+      struct drm_amdgpu_info_device hp_dev;
+      struct drm_amdgpu_memory_info hp_mem;
+      struct radeon_info hp_info;
+      build_phoenix_blob(hp_blob, false, false, false, 0x0b0001u);
+      memcpy(&hp_dev, hp_blob + BC250_OFF_DEVICE, sizeof(hp_dev));
+      hp_dev.device_id = 0x1900u;
+      hp_dev.external_rev = 0xc0u; /* HAWK_POINT1 */
+      memcpy(hp_blob + BC250_OFF_DEVICE, &hp_dev, sizeof(hp_dev));
+      memset(&hp_dev, 0, sizeof(hp_dev));
+      memset(&hp_mem, 0, sizeof(hp_mem));
+      memset(&hp_info, 0, sizeof(hp_info));
+      CHECK(radv_wddm2_parse_bc250_caps_blob(hp_blob, sizeof(hp_blob), false, true, 1u, 46u,
+                                             &hp_dev, &hp_mem, &hp_info, NULL));
+      CHECK(hp_info.family == CHIP_PHOENIX);
+      CHECK(hp_info.l2_cache_size == 2u * 1024u * 1024u);
+      CHECK(hp_info.l3_cache_size_mb == 0u);
+      CHECK(hp_info.attribute_ring_size_per_se == 1408u * 1024u);
+      CHECK(hp_info.total_attribute_pos_prim_ring_size == 1408u * 1024u);
+      CHECK(emit_gfx11_attr_ring_mem_size(&hp_info) == 21u);
+   }
+
+   /* 2. Phoenix / Phoenix2 with < 2 MiB L2 (1 MiB) -> stays l2 / 2 (512 KiB, MEM_SIZE=7). */
+   static const enum radeon_family phx_families[] = { CHIP_PHOENIX, CHIP_PHOENIX2 };
+   for (size_t i = 0; i < sizeof(phx_families) / sizeof(phx_families[0]); i++) {
+      memset(&info, 0, sizeof(info));
+      info.family = phx_families[i];
+      info.gfx_level = GFX11;
+      info.num_se = 1u;
+      info.max_se = 1u;
+      info.l3_cache_size_mb = 0u;
+      info.l2_cache_size = 1u * 1024u * 1024u;
+      info.address32_hi = 1u;
+      ac_fill_attribute_ring_info(&info);
+      CHECK(info.attribute_ring_size_per_se == 512u * 1024u);
+      CHECK(info.total_attribute_pos_prim_ring_size == 512u * 1024u);
+      CHECK(emit_gfx11_attr_ring_mem_size(&info) == 7u);
+   }
+
+   /* 3. Non-Phoenix GFX11 APU without L3 (2 MiB L2) -> stays 768 KiB (MEM_SIZE=11). */
+   memset(&info, 0, sizeof(info));
+   info.family = CHIP_STRIX1;
+   info.gfx_level = GFX11_5;
+   info.num_se = 1u;
+   info.max_se = 1u;
+   info.l3_cache_size_mb = 0u;
+   info.l2_cache_size = 2u * 1024u * 1024u;
+   info.address32_hi = 1u;
+   ac_fill_attribute_ring_info(&info);
+   CHECK(info.attribute_ring_size_per_se == 768u * 1024u);
+   CHECK(info.total_attribute_pos_prim_ring_size == 768u * 1024u);
+   CHECK(emit_gfx11_attr_ring_mem_size(&info) == 11u);
+
+   /* 4a. GFX11 with L3 (Navi31) -> stays 1408 KiB (MEM_SIZE=21). */
+   memset(&info, 0, sizeof(info));
+   info.family = CHIP_NAVI31;
+   info.gfx_level = GFX11;
+   info.num_se = 6u;
+   info.max_se = 6u;
+   info.l3_cache_size_mb = 96u;
+   info.l2_cache_size = 6u * 1024u * 1024u;
+   info.address32_hi = 1u;
+   ac_fill_attribute_ring_info(&info);
+   CHECK(info.attribute_ring_size_per_se == 1408u * 1024u);
+   CHECK(info.total_attribute_pos_prim_ring_size == 1408u * 1024u * 6u);
+   CHECK(emit_gfx11_attr_ring_mem_size(&info) == 21u);
+
+   /* 4b. GFX12 (Navi48) -> stays 1408 KiB per SE (MEM_SIZE=21). */
+   memset(&info, 0, sizeof(info));
+   info.family = CHIP_GFX1201;
+   info.gfx_level = GFX12;
+   info.num_se = 4u;
+   info.max_se = 4u;
+   info.l3_cache_size_mb = 64u;
+   info.l2_cache_size = 8u * 1024u * 1024u;
+   info.address32_hi = 1u;
+   ac_fill_attribute_ring_info(&info);
+   CHECK(info.attribute_ring_size_per_se == 1408u * 1024u);
+   CHECK(emit_gfx11_attr_ring_mem_size(&info) == 21u);
+
+   /* 5. BC-250 GFX10 (CHIP_GFX1013) -> untouched (0). */
+   memset(&info, 0, sizeof(info));
+   info.family = CHIP_GFX1013;
+   info.gfx_level = GFX10;
+   info.num_se = 2u;
+   info.max_se = 2u;
+   info.l2_cache_size = 4u * 1024u * 1024u;
+   ac_fill_attribute_ring_info(&info);
+   CHECK(info.attribute_ring_size_per_se == 0u);
+   CHECK(info.total_attribute_pos_prim_ring_size == 0u);
+}
+
 int
 main(void)
 {
    test_phoenix_gfx1103_caps();
    test_phoenix_negative_controls();
    test_bc250_invariance_and_marketing_name();
+   test_phoenix_attr_ring_sizing();
    printf("radv_wddm2_phoenix_caps_test: checks=%u failures=%u\n", g_checks, g_failures);
    return g_failures ? 1 : 0;
 }
