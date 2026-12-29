@@ -796,6 +796,121 @@ radv_amdgpu_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_c
    }
 }
 
+static uint32_t
+radv_amdgpu_cs_current_ib_index(struct ac_cmdbuf *_cs)
+{
+   struct radv_amdgpu_cs *cs = radv_amdgpu_cs(_cs);
+   return cs->num_ib_buffers;
+}
+
+static bool
+radv_amdgpu_cs_execute_secondary_patched(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_child,
+                                         struct radv_winsys_cs_patch *patches, unsigned num_patches,
+                                         bool rebase_only)
+{
+   struct radv_amdgpu_cs *parent = radv_amdgpu_cs(_parent);
+   struct radv_amdgpu_cs *child = radv_amdgpu_cs(_child);
+   struct radv_amdgpu_winsys *ws = parent->ws;
+
+   if (parent->status != VK_SUCCESS || child->status != VK_SUCCESS)
+      return false;
+
+   if (!num_patches) {
+      radv_amdgpu_cs_execute_secondary(_parent, _child, false);
+      return parent->status == VK_SUCCESS;
+   }
+
+   for (unsigned k = 0; k < num_patches; k++) {
+      if (patches[k].ib_idx >= child->num_ib_buffers)
+         return false;
+      if (k > 0 && patches[k].ib_idx < patches[k - 1].ib_idx)
+         return false;
+   }
+
+   unsigned patch_idx = 0;
+   for (unsigned i = 0; i < child->num_ib_buffers; i++) {
+      struct radv_amdgpu_ib *ib = &child->ib_buffers[i];
+      uint32_t cdw = ib->cdw;
+
+      if (child->chain_ib) {
+         if (cdw < 4)
+            return false;
+         cdw -= 4;
+      }
+
+      if (patch_idx >= num_patches || patches[patch_idx].ib_idx != i)
+         continue;
+
+      assert(ib->bo);
+      const uint32_t *src = (const uint32_t *)radv_buffer_map(&ws->base, ib->bo);
+      if (!src) {
+         parent->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         return false;
+      }
+
+      while (patch_idx < num_patches && patches[patch_idx].ib_idx == i) {
+         const struct radv_winsys_cs_patch *p = &patches[patch_idx];
+         const uint32_t dw = p->dw_offset;
+         if (dw < 2 || dw >= cdw)
+            return false;
+         const uint32_t hdr = src[dw - 2];
+         if (PKT_TYPE_G(hdr) != 3 || PKT3_IT_OPCODE_G(hdr) != PKT3_SET_SH_REG || PKT_COUNT_G(hdr) != 1 ||
+             src[dw - 1] != p->sh_reg_offset || src[dw] != p->expected_old)
+            return false;
+         patch_idx++;
+      }
+   }
+
+   if (patch_idx != num_patches)
+      return false;
+
+   for (unsigned i = 0; i < child->num_buffers; ++i)
+      radv_amdgpu_cs_add_buffer_internal(parent, child->handles[i].bo_handle, child->handles[i].bo_priority);
+
+   patch_idx = 0;
+   for (unsigned i = 0; i < child->num_ib_buffers; i++) {
+      struct radv_amdgpu_ib *ib = &child->ib_buffers[i];
+      uint32_t cdw = ib->cdw;
+
+      if (child->chain_ib)
+         cdw -= 4;
+
+      assert(ib->bo);
+      uint8_t *mapped = radv_buffer_map(&ws->base, ib->bo);
+      if (!mapped) {
+         parent->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         return false;
+      }
+
+      if (parent->base.cdw + cdw > parent->base.max_dw)
+         radv_amdgpu_cs_grow(&parent->base, cdw);
+
+      if (parent->status != VK_SUCCESS || parent->base.cdw + cdw > parent->base.max_dw)
+         return false;
+
+      parent->base.reserved_dw = MAX2(parent->base.reserved_dw, parent->base.cdw + cdw);
+
+      const uint32_t dst_base = parent->base.cdw;
+      uint32_t *dst = parent->base.buf + dst_base;
+      memcpy(dst, mapped, 4 * cdw);
+
+      while (patch_idx < num_patches && patches[patch_idx].ib_idx == i) {
+         struct radv_winsys_cs_patch *p = &patches[patch_idx];
+         if (rebase_only) {
+            p->ib_idx = parent->num_ib_buffers;
+            p->dw_offset = dst_base + p->dw_offset;
+         } else {
+            dst[p->dw_offset] = p->new_value;
+         }
+         patch_idx++;
+      }
+
+      parent->base.cdw += cdw;
+   }
+
+   return true;
+}
+
 static void
 radv_amdgpu_cs_execute_ib(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *bo, uint64_t va, const uint32_t cdw,
                           const bool predicate)
@@ -1996,6 +2111,8 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
    ws->base.cs_unchain = radv_amdgpu_cs_unchain;
    ws->base.cs_add_buffer = radv_amdgpu_cs_add_buffer;
    ws->base.cs_execute_secondary = radv_amdgpu_cs_execute_secondary;
+   ws->base.cs_current_ib_index = radv_amdgpu_cs_current_ib_index;
+   ws->base.cs_execute_secondary_patched = radv_amdgpu_cs_execute_secondary_patched;
    ws->base.cs_execute_ib = radv_amdgpu_cs_execute_ib;
    ws->base.cs_chain_dgc_ib = radv_amdgpu_cs_chain_dgc_ib;
    ws->base.cs_submit = radv_amdgpu_winsys_cs_submit;

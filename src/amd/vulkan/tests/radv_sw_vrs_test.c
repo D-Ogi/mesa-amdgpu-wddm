@@ -31,9 +31,13 @@
 #include "nir_builder.h"
 #include "radv_bc250_vrs.h"
 #include "radv_bc250_vrs_route.h"
+#include "radv_bc250_vrs_state.h"
+#include "radv_cmd_buffer.h"
 #include "radv_constants.h"
 #include "radv_device.h"
 #include "radv_entrypoints.h"
+#include "radv_image.h"
+#include "radv_image_view.h"
 #include "radv_instance.h"
 #include "radv_physical_device.h"
 #include "radv_pipeline_cache.h"
@@ -44,9 +48,11 @@
 #include "radv_shader_args.h"
 #include "radv_shader_graphics.h"
 #include "radv_shader_info.h"
+#include "vk_command_pool.h"
 #include "vk_common_entrypoints.h"
 #include "vk_pipeline_cache.h"
 #include "vk_shader_module.h"
+#include "winsys/common/radv_winsys_cs.h"
 #include "ac_gpu_info.h"
 #include "ac_nir.h"
 #include "sid.h"
@@ -4564,7 +4570,14 @@ struct sw_vrs_mock_bo {
 
 struct sw_vrs_mock_ws {
    struct radeon_winsys base;
+   struct radeon_info info;
    uint64_t next_va;
+   struct sw_vrs_mock_bo *bos[512];
+   unsigned bo_count;
+   struct radeon_winsys_bo *added_bos[512];
+   unsigned added_bo_count;
+   unsigned ib2_calls;
+   unsigned patched_calls;
 };
 
 static void *VKAPI_PTR
@@ -4645,6 +4658,8 @@ sw_vrs_mock_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned ali
       ws->next_va += (size + 0xffffull) & ~0xffffull;
    }
    bo->base.size = size;
+   if (ws->bo_count < ARRAY_SIZE(ws->bos))
+      ws->bos[ws->bo_count++] = bo;
    *out_bo = &bo->base;
    return VK_SUCCESS;
 }
@@ -4652,10 +4667,116 @@ sw_vrs_mock_buffer_create(struct radeon_winsys *_ws, uint64_t size, unsigned ali
 static void
 sw_vrs_mock_buffer_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
 {
-   (void)_ws;
+   struct sw_vrs_mock_ws *ws = (struct sw_vrs_mock_ws *)_ws;
    struct sw_vrs_mock_bo *bo = (struct sw_vrs_mock_bo *)_bo;
+   for (unsigned i = 0; i < ws->bo_count; i++) {
+      if (ws->bos[i] == bo) {
+         ws->bos[i] = ws->bos[--ws->bo_count];
+         break;
+      }
+   }
    free(bo->cpu);
    free(bo);
+}
+
+static void *
+sw_vrs_mock_find_cpu(const struct sw_vrs_mock_ws *ws, uint64_t va)
+{
+   for (unsigned i = 0; i < ws->bo_count; i++) {
+      const struct sw_vrs_mock_bo *bo = ws->bos[i];
+      if (va >= bo->base.va && va < bo->base.va + bo->base.size)
+         return (uint8_t *)bo->cpu + (va - bo->base.va);
+   }
+   return NULL;
+}
+
+static struct radeon_info *
+sw_vrs_mock_query_info(struct radeon_winsys *_ws)
+{
+   return &((struct sw_vrs_mock_ws *)_ws)->info;
+}
+
+static uint64_t
+sw_vrs_mock_query_value(struct radeon_winsys *_ws, enum radeon_value_id value)
+{
+   (void)_ws;
+   (void)value;
+   return 0;
+}
+
+static enum radeon_bo_domain
+sw_vrs_mock_cs_domain(const struct radeon_winsys *_ws)
+{
+   (void)_ws;
+   return RADEON_DOMAIN_GTT;
+}
+
+static void
+sw_vrs_mock_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *bo)
+{
+   struct radv_winsys_cs *cs = radv_winsys_cs(_cs);
+   struct sw_vrs_mock_ws *ws = (struct sw_vrs_mock_ws *)cs->ws;
+   if (!cs->is_secondary && bo && ws->added_bo_count < ARRAY_SIZE(ws->added_bos))
+      ws->added_bos[ws->added_bo_count++] = bo;
+}
+
+static struct ac_cmdbuf *
+sw_vrs_mock_cs_create(struct radeon_winsys *_ws, enum amd_ip_type ip_type, bool is_secondary)
+{
+   struct radv_winsys_cs *cs = calloc(1, sizeof(*cs));
+   if (!cs)
+      return NULL;
+   cs->ws = _ws;
+   cs->hw_ip = ip_type;
+   cs->is_secondary = is_secondary;
+   cs->chain_ib = true;
+   cs->status = VK_SUCCESS;
+   if (radv_winsys_cs_get_new_ib(cs, 65536) != VK_SUCCESS) {
+      free(cs);
+      return NULL;
+   }
+   return &cs->base;
+}
+
+static void
+sw_vrs_mock_cs_destroy(struct ac_cmdbuf *_cs)
+{
+   struct radv_winsys_cs *cs = radv_winsys_cs(_cs);
+   radv_winsys_cs_destroy(cs);
+   free(cs);
+}
+
+static VkResult
+sw_vrs_mock_cs_finalize(struct ac_cmdbuf *_cs)
+{
+   return radv_winsys_cs_finalize_ib(_cs, false);
+}
+
+static void
+sw_vrs_mock_cs_reset(struct ac_cmdbuf *_cs)
+{
+   radv_winsys_cs_reset(radv_winsys_cs(_cs));
+}
+
+static void
+sw_vrs_mock_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_child, bool allow_ib2)
+{
+   struct radv_winsys_cs *parent = radv_winsys_cs(_parent);
+   struct sw_vrs_mock_ws *ws = (struct sw_vrs_mock_ws *)parent->ws;
+   if (!parent->is_secondary && allow_ib2 && parent->hw_ip == AMD_IP_GFX)
+      ws->ib2_calls++;
+   radv_winsys_cs_execute_secondary(parent, radv_winsys_cs(_child), allow_ib2);
+}
+
+static bool
+sw_vrs_mock_cs_execute_secondary_patched(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_child,
+                                         struct radv_winsys_cs_patch *patches, unsigned num_patches,
+                                         bool rebase_only)
+{
+   struct radv_winsys_cs *parent = radv_winsys_cs(_parent);
+   struct sw_vrs_mock_ws *ws = (struct sw_vrs_mock_ws *)parent->ws;
+   ws->patched_calls++;
+   return radv_winsys_cs_execute_secondary_patched(parent, radv_winsys_cs(_child), patches, num_patches, rebase_only);
 }
 
 static void *
@@ -4715,11 +4836,26 @@ static bool
 sw_vrs_test_dev_init(struct sw_vrs_test_dev *t, bool sw_vrs, bool sw_vrs_tier2)
 {
    memset(t, 0, sizeof(*t));
-   t->ws.next_va = 0x10000000ull;
+   t->ws.next_va = (0x1000ull << 32) | 0x10000000ull;
+   t->ws.base.query_info = sw_vrs_mock_query_info;
+   t->ws.base.query_value = sw_vrs_mock_query_value;
+   t->ws.base.cs_domain = sw_vrs_mock_cs_domain;
    t->ws.base.buffer_create = sw_vrs_mock_buffer_create;
    t->ws.base.buffer_destroy = sw_vrs_mock_buffer_destroy;
    t->ws.base.buffer_map = sw_vrs_mock_buffer_map;
    t->ws.base.buffer_unmap = sw_vrs_mock_buffer_unmap;
+   t->ws.base.cs_create = sw_vrs_mock_cs_create;
+   t->ws.base.cs_destroy = sw_vrs_mock_cs_destroy;
+   t->ws.base.cs_finalize = sw_vrs_mock_cs_finalize;
+   t->ws.base.cs_reset = sw_vrs_mock_cs_reset;
+   t->ws.base.cs_grow = radv_winsys_cs_grow;
+   t->ws.base.cs_pad = radv_winsys_cs_pad;
+   t->ws.base.cs_add_buffer = sw_vrs_mock_cs_add_buffer;
+   t->ws.base.cs_execute_secondary = sw_vrs_mock_cs_execute_secondary;
+   t->ws.base.cs_current_ib_index = radv_winsys_cs_current_ib_index;
+   t->ws.base.cs_execute_secondary_patched = sw_vrs_mock_cs_execute_secondary_patched;
+   t->ws.base.cs_set_last_cp_dma_header = radv_winsys_cs_set_last_cp_dma_header;
+   t->ws.base.cs_get_last_cp_dma_header = radv_winsys_cs_get_last_cp_dma_header;
 
    t->instance = calloc(1, sizeof(*t->instance));
    t->pdev = calloc(1, sizeof(*t->pdev));
@@ -4748,7 +4884,12 @@ sw_vrs_test_dev_init(struct sw_vrs_test_dev *t, bool sw_vrs, bool sw_vrs_tier2)
    t->pdev->info.pc_lines = 64;
    t->pdev->info.address32_hi = 0x1000u;
    t->pdev->info.instr_prefetch_distance = 0;
+   t->pdev->info.ip[AMD_IP_GFX].ib_alignment = 256;
+   t->pdev->info.ip[AMD_IP_GFX].ib_pad_dw_mask = 7;
+   t->pdev->info.gfx_ib_pad_with_type2 = false;
    ac_fill_compiler_info(&t->pdev->info, NULL, false);
+   t->ws.info = t->pdev->info;
+   t->pdev->vk_queue_to_radv[0] = RADV_QUEUE_GENERAL;
    t->pdev->use_ngg = true;
    t->pdev->use_fmask = true;
    t->pdev->cs_wave_size = 64;
@@ -4764,6 +4905,7 @@ sw_vrs_test_dev_init(struct sw_vrs_test_dev *t, bool sw_vrs, bool sw_vrs_tier2)
    vk_object_base_init(&t->device->vk, &t->device->vk.base, VK_OBJECT_TYPE_DEVICE);
    t->device->vk.physical = &t->pdev->vk;
    t->device->vk.alloc = sw_vrs_vk_allocator;
+   t->device->vk.command_buffer_ops = &radv_cmd_buffer_ops;
    t->device->ws = &t->ws.base;
    vk_device_dispatch_table_from_entrypoints(&t->device->vk.dispatch_table, &radv_device_entrypoints, true);
    vk_device_dispatch_table_from_entrypoints(&t->device->vk.dispatch_table, &vk_common_device_entrypoints, false);
@@ -5242,6 +5384,439 @@ test_lazy_sw_vrs_weak_mem_cache_lifetime(void)
    }
 }
 
+static VkCommandBuffer
+alloc_sw_vrs_cmd(struct sw_vrs_test_dev *t, struct vk_command_pool *pool, VkCommandBufferLevel level)
+{
+   VkDevice dev = radv_device_to_handle(t->device);
+   const VkCommandBufferAllocateInfo ai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = vk_command_pool_to_handle(pool),
+      .level = level,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+   CHECK(vk_common_AllocateCommandBuffers(dev, &ai, &cmd) == VK_SUCCESS && cmd != VK_NULL_HANDLE);
+   return cmd;
+}
+
+static void
+begin_secondary_dyn_render(VkCommandBuffer cmd)
+{
+   const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+   const VkCommandBufferInheritanceRenderingInfo inh_ren = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &color_fmt,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkCommandBufferInheritanceInfo inh = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+      .pNext = &inh_ren,
+   };
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT | VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+      .pInheritanceInfo = &inh,
+   };
+   CHECK(radv_BeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+}
+
+static void
+begin_primary_with_sri(VkCommandBuffer cmd, struct radv_image_view *sri_view, VkExtent2D tile)
+{
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(radv_BeginCommandBuffer(cmd, &bi) == VK_SUCCESS);
+   struct radv_cmd_buffer *rcmd = radv_cmd_buffer_from_handle(cmd);
+   rcmd->state.render.active = true;
+   rcmd->state.render.has_image_views = true;
+   rcmd->state.render.vrs_att.iview = sri_view;
+   rcmd->state.render.vrs_texel_size = tile;
+}
+
+static unsigned
+collect_sh_reg_values(struct sw_vrs_test_dev *t, struct radv_cmd_buffer *cmd, uint32_t sh_reg_offset,
+                      uint32_t *out_vals, unsigned max_vals)
+{
+   struct radv_winsys_cs *wcs = radv_winsys_cs(cmd->cs->b);
+   unsigned found = 0;
+   for (unsigned i = 0; i < wcs->num_ib_buffers; i++) {
+      const uint32_t cdw = wcs->ib_buffers[i].cdw - (wcs->chain_ib ? 4u : 0u);
+      const uint32_t *buf = (const uint32_t *)radv_buffer_map(&t->ws.base, wcs->ib_buffers[i].bo);
+      for (uint32_t d = 2; d < cdw; d++) {
+         const uint32_t hdr = buf[d - 2];
+         if (PKT_TYPE_G(hdr) == 3 && PKT3_IT_OPCODE_G(hdr) == PKT3_SET_SH_REG && PKT_COUNT_G(hdr) == 1 &&
+             buf[d - 1] == sh_reg_offset) {
+            if (found < max_vals)
+               out_vals[found] = buf[d];
+            found++;
+         }
+      }
+   }
+   return found;
+}
+
+static bool
+ws_has_added_bo(const struct sw_vrs_mock_ws *ws, const struct radeon_winsys_bo *bo)
+{
+   for (unsigned i = 0; i < ws->added_bo_count; i++) {
+      if (ws->added_bos[i] == bo)
+         return true;
+   }
+   return false;
+}
+
+static void
+test_secondary_cmdbuf_sw_vrs_sri_inheritance(void)
+{
+   /* (a)-(e): Tier 2 ON tests */
+   {
+      struct sw_vrs_test_dev t;
+      CHECK(sw_vrs_test_dev_init(&t, true, true));
+      VkDevice dev = radv_device_to_handle(t.device);
+
+      struct vk_command_pool pool;
+      const VkCommandPoolCreateInfo pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+         .queueFamilyIndex = 0,
+      };
+      CHECK(vk_command_pool_init(&t.device->vk, &pool, &pool_ci, NULL) == VK_SUCCESS);
+
+      nir_shader *vs = build_simple_vs_for_lazy_cache(&t.device->compiler_info.nir_options[MESA_SHADER_VERTEX]);
+      nir_shader *fs =
+         build_sample_and_fragcoord_fs(&t.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], false, "sec_sri_fs");
+      nir_shader *fs_depth =
+         build_sample_and_fragcoord_fs(&t.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], true, "sec_depth_fs");
+
+      VkPipeline pipe_sri = create_lazy_test_pipeline(&t, vs, fs, true, true);
+      VkPipeline pipe_nosri = create_lazy_test_pipeline(&t, vs, fs, true, false);
+      VkPipeline pipe_depth = create_lazy_test_pipeline(&t, vs, fs_depth, true, true);
+
+      /* Prepare mock 2D SRI (A) and 2D-array SRI (B) image views + BOs. */
+      struct sw_vrs_mock_bo bo_a = {.base = {.va = (0x1000ull << 32) | 0x20000000ull, .size = 4096}};
+      struct sw_vrs_mock_bo bo_b = {.base = {.va = (0x1000ull << 32) | 0x20010000ull, .size = 4096}};
+      struct radv_image img_a = {0}, img_b = {0};
+      img_a.vk.array_layers = 1;
+      img_a.bindings[0].bo = &bo_a.base;
+      img_b.vk.array_layers = 4;
+      img_b.bindings[0].bo = &bo_b.base;
+      struct radv_image_view view_a = {0}, view_b = {0};
+      view_a.image = &img_a;
+      view_b.image = &img_b;
+      for (unsigned i = 0; i < 8; i++) {
+         view_a.descriptor.plane0_descriptor[i] = 0xaaaa0000u + i;
+         view_b.descriptor.plane0_descriptor[i] = 0xbbbb0000u + i;
+      }
+
+      const VkExtent2D sz1x1 = {1, 1}, sz2x2 = {2, 2};
+      const VkFragmentShadingRateCombinerOpKHR ops_rep[2] = {
+         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR,
+      };
+      const VkFragmentShadingRateCombinerOpKHR ops_max[2] = {
+         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MAX_KHR,
+      };
+      const VkFragmentShadingRateCombinerOpKHR ops_keep[2] = {
+         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+      };
+
+      /* (a)+(b): Secondary with 2 draws separated by cs_grow (IB 0 & IB 1) + distinct FSR states. */
+      VkCommandBuffer sec = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+      begin_secondary_dyn_render(sec);
+      radv_CmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_sri);
+      radv_CmdSetFragmentShadingRateKHR(sec, &sz1x1, ops_rep);
+      radv_CmdDraw(sec, 3, 1, 0, 0);
+
+      struct radv_cmd_buffer *rsec = radv_cmd_buffer_from_handle(sec);
+      CHECK(util_dynarray_num_elements(&rsec->bc250_sw_vrs_patches, struct radv_bc250_sw_vrs_patch) == 1);
+      /* Force cs_grow in secondary before draw 2 so patch 1 lands in IB 1. */
+      t.ws.base.cs_grow(rsec->cs->b, 16);
+      radv_CmdSetFragmentShadingRateKHR(sec, &sz2x2, ops_max);
+      radv_CmdDraw(sec, 3, 1, 0, 0);
+      CHECK(radv_EndCommandBuffer(sec) == VK_SUCCESS);
+
+      CHECK(util_dynarray_num_elements(&rsec->bc250_sw_vrs_patches, struct radv_bc250_sw_vrs_patch) == 2);
+      struct radv_bc250_sw_vrs_patch *sec_patches =
+         (struct radv_bc250_sw_vrs_patch *)rsec->bc250_sw_vrs_patches.data;
+      CHECK(sec_patches[0].ib_idx == 0 && sec_patches[1].ib_idx == 1);
+      const uint32_t sh_reg_off = sec_patches[0].sh_reg_offset;
+
+      /* Verify secondary's own uploaded state has RADV_BC250_VRS_IMAGE == 0 (safe for no-SRI primary). */
+      const uint64_t hi = ((uint64_t)t.pdev->info.address32_hi) << 32;
+      const struct radv_bc250_sw_vrs_state_buf *sec_st0 =
+         (const struct radv_bc250_sw_vrs_state_buf *)sw_vrs_mock_find_cpu(&t.ws, hi | sec_patches[0].expected_old_va);
+      CHECK(sec_st0 != NULL && (sec_st0->control & RADV_BC250_VRS_IMAGE) == 0);
+
+      /* Snapshot secondary IB BO bytes before all executions. */
+      struct radv_winsys_cs *wcs_sec = radv_winsys_cs(rsec->cs->b);
+      CHECK(wcs_sec->num_ib_buffers == 2);
+      uint32_t s0_bytes = wcs_sec->ib_buffers[0].cdw * 4u, s1_bytes = wcs_sec->ib_buffers[1].cdw * 4u;
+      uint8_t *snap0 = malloc(s0_bytes), *snap1 = malloc(s1_bytes);
+      CHECK(snap0 && snap1);
+      memcpy(snap0, radv_buffer_map(&t.ws.base, wcs_sec->ib_buffers[0].bo), s0_bytes);
+      memcpy(snap1, radv_buffer_map(&t.ws.base, wcs_sec->ib_buffers[1].bo), s1_bytes);
+
+      /* (c): Reuse SAME secondary TWICE in one primary with 2D SRI A then 2D-array SRI B (+ primary cs_grow!). */
+      VkCommandBuffer pri = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      begin_primary_with_sri(pri, &view_a, (VkExtent2D){8, 8});
+      struct radv_cmd_buffer *rpri = radv_cmd_buffer_from_handle(pri);
+      /* Push pri close to max_dw so copying sec IB 1 forces primary cs_grow mid-copy. */
+      const uint32_t c0_dw = wcs_sec->ib_buffers[0].cdw - 4u;
+      if (rpri->cs->b->max_dw > c0_dw + 8) {
+         const uint32_t pad = rpri->cs->b->max_dw - c0_dw;
+         rpri->cs->b->reserved_dw = pad;
+         while (rpri->cs->b->cdw < pad)
+            rpri->cs->b->buf[rpri->cs->b->cdw++] = PKT3_NOP_PAD;
+      }
+      t.ws.added_bo_count = 0;
+      t.ws.patched_calls = 0;
+      radv_CmdExecuteCommands(pri, 1, &sec);
+      CHECK(t.ws.patched_calls == 1);
+      CHECK(ws_has_added_bo(&t.ws, &bo_a.base));
+
+      /* Switch primary's active rendering SRI to 2D-array view_b and execute SAME secondary again. */
+      rpri->state.render.vrs_att.iview = &view_b;
+      radv_CmdExecuteCommands(pri, 1, &sec);
+      CHECK(t.ws.patched_calls == 2);
+      CHECK(ws_has_added_bo(&t.ws, &bo_b.base));
+      CHECK(radv_EndCommandBuffer(pri) == VK_SUCCESS);
+
+      uint32_t pri_vas[8] = {0};
+      unsigned n_vas = collect_sh_reg_values(&t, rpri, sh_reg_off, pri_vas, 8);
+      CHECK(n_vas == 4);
+      for (unsigned k = 0; k < 4 && k < n_vas; k++) {
+         const struct radv_bc250_sw_vrs_state_buf *st =
+            (const struct radv_bc250_sw_vrs_state_buf *)sw_vrs_mock_find_cpu(&t.ws, hi | pri_vas[k]);
+         CHECK(st != NULL);
+         if (!st)
+            continue;
+         CHECK((st->control & RADV_BC250_VRS_IMAGE) != 0);
+         const bool want_arr = (k >= 2);
+         CHECK(!!(st->control & RADV_BC250_VRS_ARRAY) == want_arr);
+         CHECK((st->control & ~(RADV_BC250_VRS_IMAGE | RADV_BC250_VRS_ARRAY)) == sec_patches[k & 1].base_control);
+         const uint32_t *want_desc = want_arr ? view_b.descriptor.plane0_descriptor : view_a.descriptor.plane0_descriptor;
+         CHECK(memcmp(st->image, want_desc, sizeof(st->image)) == 0);
+      }
+
+      /* 3rd primary with NO SRI must take fast allow_ib2=true path (0 patched calls). */
+      VkCommandBuffer pri_nosri = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      begin_primary_with_sri(pri_nosri, NULL, (VkExtent2D){0, 0});
+      t.ws.ib2_calls = 0;
+      t.ws.patched_calls = 0;
+      radv_CmdExecuteCommands(pri_nosri, 1, &sec);
+      CHECK(t.ws.patched_calls == 0 && t.ws.ib2_calls == 1);
+      CHECK(radv_EndCommandBuffer(pri_nosri) == VK_SUCCESS);
+
+      /* Secondary IB BOs MUST remain bit-identical after all 3 executions. */
+      CHECK(memcmp(snap0, radv_buffer_map(&t.ws.base, wcs_sec->ib_buffers[0].bo), s0_bytes) == 0);
+      CHECK(memcmp(snap1, radv_buffer_map(&t.ws.base, wcs_sec->ib_buffers[1].bo), s1_bytes) == 0);
+
+      /* (d): Nested secondary Primary(SRI) -> SecOuter (draw 1, cs_grow, Exec(SecInner), draw 2). */
+      VkCommandBuffer sec_in = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+      begin_secondary_dyn_render(sec_in);
+      radv_CmdBindPipeline(sec_in, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_sri);
+      radv_CmdSetFragmentShadingRateKHR(sec_in, &sz2x2, ops_max);
+      radv_CmdDraw(sec_in, 3, 1, 0, 0);
+      CHECK(radv_EndCommandBuffer(sec_in) == VK_SUCCESS);
+
+      VkCommandBuffer sec_out = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+      begin_secondary_dyn_render(sec_out);
+      radv_CmdBindPipeline(sec_out, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_sri);
+      radv_CmdSetFragmentShadingRateKHR(sec_out, &sz1x1, ops_rep);
+      radv_CmdDraw(sec_out, 3, 1, 0, 0);
+      struct radv_cmd_buffer *rsec_out = radv_cmd_buffer_from_handle(sec_out);
+      t.ws.base.cs_grow(rsec_out->cs->b, 16);
+      radv_CmdExecuteCommands(sec_out, 1, &sec_in);
+      radv_CmdBindPipeline(sec_out, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_sri);
+      radv_CmdSetFragmentShadingRateKHR(sec_out, &sz1x1, ops_rep);
+      radv_CmdDraw(sec_out, 3, 1, 0, 0);
+      CHECK(radv_EndCommandBuffer(sec_out) == VK_SUCCESS);
+      CHECK(util_dynarray_num_elements(&rsec_out->bc250_sw_vrs_patches, struct radv_bc250_sw_vrs_patch) == 3);
+
+      VkCommandBuffer pri_nest = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      begin_primary_with_sri(pri_nest, &view_b, (VkExtent2D){8, 8});
+      radv_CmdExecuteCommands(pri_nest, 1, &sec_out);
+      CHECK(radv_EndCommandBuffer(pri_nest) == VK_SUCCESS);
+
+      uint32_t nest_vas[8] = {0};
+      unsigned n_nest = collect_sh_reg_values(&t, radv_cmd_buffer_from_handle(pri_nest), sh_reg_off, nest_vas, 8);
+      CHECK(n_nest == 3);
+      for (unsigned k = 0; k < 3 && k < n_nest; k++) {
+         const struct radv_bc250_sw_vrs_state_buf *st =
+            (const struct radv_bc250_sw_vrs_state_buf *)sw_vrs_mock_find_cpu(&t.ws, hi | nest_vas[k]);
+         CHECK(st != NULL && (st->control & (RADV_BC250_VRS_IMAGE | RADV_BC250_VRS_ARRAY)) ==
+                                (RADV_BC250_VRS_IMAGE | RADV_BC250_VRS_ARRAY));
+         if (st)
+            CHECK(memcmp(st->image, view_b.descriptor.plane0_descriptor, sizeof(st->image)) == 0);
+      }
+
+      /* (e): Fail-closed VK_ERROR_UNKNOWN & VK_ERROR_FEATURE_NOT_PRESENT checks. */
+      {
+         /* Bad tile size 16x16 -> VK_ERROR_FEATURE_NOT_PRESENT */
+         VkCommandBuffer p_tile = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         begin_primary_with_sri(p_tile, &view_a, (VkExtent2D){16, 16});
+         radv_CmdExecuteCommands(p_tile, 1, &sec);
+         CHECK(radv_EndCommandBuffer(p_tile) == VK_ERROR_FEATURE_NOT_PRESENT);
+         vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &p_tile);
+
+         /* Corrupt expected_old_va -> VK_ERROR_UNKNOWN */
+         struct radv_bc250_sw_vrs_patch orig_p0 = sec_patches[0];
+         sec_patches[0].expected_old_va ^= 0x10u;
+         VkCommandBuffer p_va = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         begin_primary_with_sri(p_va, &view_a, (VkExtent2D){8, 8});
+         radv_CmdExecuteCommands(p_va, 1, &sec);
+         CHECK(radv_EndCommandBuffer(p_va) == VK_ERROR_UNKNOWN);
+         vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &p_va);
+         sec_patches[0] = orig_p0;
+
+         /* Corrupt dw_offset OOB -> VK_ERROR_UNKNOWN */
+         sec_patches[0].dw_offset = 999999u;
+         VkCommandBuffer p_dw = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         begin_primary_with_sri(p_dw, &view_a, (VkExtent2D){8, 8});
+         radv_CmdExecuteCommands(p_dw, 1, &sec);
+         CHECK(radv_EndCommandBuffer(p_dw) == VK_ERROR_UNKNOWN);
+         vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &p_dw);
+         sec_patches[0] = orig_p0;
+
+         /* Corrupt ib_idx OOB -> VK_ERROR_UNKNOWN */
+         sec_patches[0].ib_idx = 99u;
+         VkCommandBuffer p_ib = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         begin_primary_with_sri(p_ib, &view_a, (VkExtent2D){8, 8});
+         radv_CmdExecuteCommands(p_ib, 1, &sec);
+         CHECK(radv_EndCommandBuffer(p_ib) == VK_ERROR_UNKNOWN);
+         vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &p_ib);
+         sec_patches[0] = orig_p0;
+
+         /* Corrupt PKT3_SET_SH_REG opcode in secondary IB -> VK_ERROR_UNKNOWN */
+         uint32_t *sec_ib = (uint32_t *)radv_buffer_map(&t.ws.base, wcs_sec->ib_buffers[orig_p0.ib_idx].bo);
+         const uint32_t orig_hdr = sec_ib[orig_p0.dw_offset - 2];
+         sec_ib[orig_p0.dw_offset - 2] = PKT3(PKT3_NOP, 1, 0);
+         VkCommandBuffer p_op = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+         begin_primary_with_sri(p_op, &view_a, (VkExtent2D){8, 8});
+         radv_CmdExecuteCommands(p_op, 1, &sec);
+         CHECK(radv_EndCommandBuffer(p_op) == VK_ERROR_UNKNOWN);
+         vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &p_op);
+         sec_ib[orig_p0.dw_offset - 2] = orig_hdr;
+      }
+
+      /* (f)-1: Negative guards with Tier 2 ON: op1==KEEP, uses_vrs_attachment==false, force_fine==true -> 0 patches. */
+      {
+         VkCommandBuffer sec_neg = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+         begin_secondary_dyn_render(sec_neg);
+         /* op1 == KEEP (1x1 and 2x2) */
+         radv_CmdBindPipeline(sec_neg, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_sri);
+         radv_CmdSetFragmentShadingRateKHR(sec_neg, &sz1x1, ops_keep);
+         radv_CmdDraw(sec_neg, 3, 1, 0, 0);
+         radv_CmdSetFragmentShadingRateKHR(sec_neg, &sz2x2, ops_keep);
+         radv_CmdDraw(sec_neg, 3, 1, 0, 0);
+         /* uses_vrs_attachment == false */
+         radv_CmdBindPipeline(sec_neg, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_nosri);
+         radv_CmdSetFragmentShadingRateKHR(sec_neg, &sz1x1, ops_rep);
+         radv_CmdDraw(sec_neg, 3, 1, 0, 0);
+         /* force_fine == true (depth-writing FS) */
+         radv_CmdBindPipeline(sec_neg, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_depth);
+         radv_CmdSetFragmentShadingRateKHR(sec_neg, &sz1x1, ops_rep);
+         radv_CmdDraw(sec_neg, 3, 1, 0, 0);
+         CHECK(radv_EndCommandBuffer(sec_neg) == VK_SUCCESS);
+         CHECK(util_dynarray_num_elements(&radv_cmd_buffer_from_handle(sec_neg)->bc250_sw_vrs_patches,
+                                          struct radv_bc250_sw_vrs_patch) == 0);
+         vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &sec_neg);
+      }
+
+      free(snap0);
+      free(snap1);
+      vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &pri_nest);
+      vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &sec_out);
+      vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &sec_in);
+      vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &pri_nosri);
+      vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &pri);
+      vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &sec);
+      radv_DestroyPipeline(dev, pipe_depth, NULL);
+      radv_DestroyPipeline(dev, pipe_nosri, NULL);
+      radv_DestroyPipeline(dev, pipe_sri, NULL);
+      ralloc_free(fs_depth);
+      ralloc_free(fs);
+      ralloc_free(vs);
+      vk_command_pool_finish(&pool);
+      sw_vrs_test_dev_finish(&t);
+   }
+
+   /* (f)-2: Tier 2 OFF (sw_vrs=true, sw_vrs_tier2=false) byte-identical PM4 & 0 patches control. */
+   {
+      uint32_t ib_bytes[2] = {0, 0};
+      uint8_t *ib_copy[2] = {NULL, NULL};
+      for (unsigned with_sri_flag = 0; with_sri_flag < 2; with_sri_flag++) {
+         struct sw_vrs_test_dev t;
+         CHECK(sw_vrs_test_dev_init(&t, true, false));
+         VkDevice dev = radv_device_to_handle(t.device);
+
+         struct vk_command_pool pool;
+         const VkCommandPoolCreateInfo pool_ci = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = 0,
+         };
+         CHECK(vk_command_pool_init(&t.device->vk, &pool, &pool_ci, NULL) == VK_SUCCESS);
+
+         nir_shader *vs = build_simple_vs_for_lazy_cache(&t.device->compiler_info.nir_options[MESA_SHADER_VERTEX]);
+         nir_shader *fs = build_sample_and_fragcoord_fs(
+            &t.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], false, "t1_ctrl_fs");
+         VkPipeline pipe = create_lazy_test_pipeline(&t, vs, fs, true, with_sri_flag != 0);
+
+         const VkExtent2D sz1x1 = {1, 1};
+         const VkFragmentShadingRateCombinerOpKHR ops_rep[2] = {
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR,
+         };
+
+         VkCommandBuffer sec = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+         begin_secondary_dyn_render(sec);
+         radv_CmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+         radv_CmdSetFragmentShadingRateKHR(sec, &sz1x1, ops_rep);
+         radv_CmdDraw(sec, 3, 1, 0, 0);
+         CHECK(radv_EndCommandBuffer(sec) == VK_SUCCESS);
+
+         struct radv_cmd_buffer *rsec = radv_cmd_buffer_from_handle(sec);
+         CHECK(util_dynarray_num_elements(&rsec->bc250_sw_vrs_patches, struct radv_bc250_sw_vrs_patch) == 0);
+         struct radv_winsys_cs *wcs = radv_winsys_cs(rsec->cs->b);
+         CHECK(wcs->num_ib_buffers == 1);
+         ib_bytes[with_sri_flag] = (wcs->ib_buffers[0].cdw - (wcs->chain_ib ? 4u : 0u)) * 4u;
+         ib_copy[with_sri_flag] = malloc(ib_bytes[with_sri_flag]);
+         CHECK(ib_copy[with_sri_flag] != NULL);
+         memcpy(ib_copy[with_sri_flag], radv_buffer_map(&t.ws.base, wcs->ib_buffers[0].bo), ib_bytes[with_sri_flag]);
+
+         /* Primary execution uses fast allow_ib2=true with 0 patched calls even if view is non-NULL. */
+         if (with_sri_flag) {
+            struct radv_image img = {0};
+            struct radv_image_view view = {.image = &img};
+            VkCommandBuffer pri = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+            begin_primary_with_sri(pri, &view, (VkExtent2D){8, 8});
+            t.ws.ib2_calls = 0;
+            t.ws.patched_calls = 0;
+            radv_CmdExecuteCommands(pri, 1, &sec);
+            CHECK(t.ws.patched_calls == 0 && t.ws.ib2_calls == 1);
+            CHECK(radv_EndCommandBuffer(pri) == VK_SUCCESS);
+            vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &pri);
+         }
+
+         vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &sec);
+         radv_DestroyPipeline(dev, pipe, NULL);
+         ralloc_free(fs);
+         ralloc_free(vs);
+         vk_command_pool_finish(&pool);
+         sw_vrs_test_dev_finish(&t);
+      }
+      CHECK(ib_bytes[0] > 0 && ib_bytes[0] == ib_bytes[1]);
+      CHECK(memcmp(ib_copy[0], ib_copy[1], ib_bytes[0]) == 0);
+      free(ib_copy[0]);
+      free(ib_copy[1]);
+   }
+}
+
 int
 main(void)
 {
@@ -5273,6 +5848,7 @@ main(void)
    test_non_vrs_bit_identical_binary();
    test_force_disable_vrs_frag_pos_tier2_gate();
    test_lazy_sw_vrs_weak_mem_cache_lifetime();
+   test_secondary_cmdbuf_sw_vrs_sri_inheritance();
 
    glsl_type_singleton_decref();
 

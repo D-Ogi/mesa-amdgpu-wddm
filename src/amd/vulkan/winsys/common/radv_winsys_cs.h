@@ -663,6 +663,119 @@ radv_winsys_cs_execute_secondary(struct radv_winsys_cs *parent, struct radv_wins
    }
 }
 
+static uint32_t
+radv_winsys_cs_current_ib_index(struct ac_cmdbuf *_cs)
+{
+   struct radv_winsys_cs *cs = radv_winsys_cs(_cs);
+   return cs->num_ib_buffers;
+}
+
+static bool
+radv_winsys_cs_execute_secondary_patched(struct radv_winsys_cs *parent, struct radv_winsys_cs *child,
+                                         struct radv_winsys_cs_patch *patches, unsigned num_patches,
+                                         bool rebase_only)
+{
+   struct radeon_winsys *ws = parent->ws;
+
+   if (parent->status != VK_SUCCESS || child->status != VK_SUCCESS)
+      return false;
+
+   if (!num_patches) {
+      radv_winsys_cs_execute_secondary(parent, child, false);
+      return parent->status == VK_SUCCESS;
+   }
+
+   for (unsigned k = 0; k < num_patches; k++) {
+      if (patches[k].ib_idx >= child->num_ib_buffers)
+         return false;
+      if (k > 0 && patches[k].ib_idx < patches[k - 1].ib_idx)
+         return false;
+   }
+
+   /* Pass 1: validate every patch against the read-only child IB before mutating parent. */
+   unsigned patch_idx = 0;
+   for (unsigned i = 0; i < child->num_ib_buffers; i++) {
+      struct radv_winsys_ib *ib = &child->ib_buffers[i];
+      uint32_t cdw = ib->cdw;
+
+      if (child->chain_ib) {
+         if (cdw < 4)
+            return false;
+         cdw -= 4;
+      }
+
+      if (patch_idx >= num_patches || patches[patch_idx].ib_idx != i)
+         continue;
+
+      assert(ib->bo);
+      const uint32_t *src = (const uint32_t *)radv_buffer_map(ws, ib->bo);
+      if (!src) {
+         parent->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         return false;
+      }
+
+      while (patch_idx < num_patches && patches[patch_idx].ib_idx == i) {
+         const struct radv_winsys_cs_patch *p = &patches[patch_idx];
+         const uint32_t dw = p->dw_offset;
+         if (dw < 2 || dw >= cdw)
+            return false;
+         const uint32_t hdr = src[dw - 2];
+         if (PKT_TYPE_G(hdr) != 3 || PKT3_IT_OPCODE_G(hdr) != PKT3_SET_SH_REG || PKT_COUNT_G(hdr) != 1 ||
+             src[dw - 1] != p->sh_reg_offset || src[dw] != p->expected_old)
+            return false;
+         patch_idx++;
+      }
+   }
+
+   if (patch_idx != num_patches)
+      return false;
+
+   /* Pass 2: copy child IBs inline into parent without mutating child BOs, patching or rebasing in place. */
+   parent->calls_ib2 |= child->calls_ib2;
+   patch_idx = 0;
+   for (unsigned i = 0; i < child->num_ib_buffers; i++) {
+      struct radv_winsys_ib *ib = &child->ib_buffers[i];
+      uint32_t cdw = ib->cdw;
+
+      if (child->chain_ib)
+         cdw -= 4;
+
+      assert(ib->bo);
+      uint8_t *mapped = radv_buffer_map(ws, ib->bo);
+      if (!mapped) {
+         parent->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         return false;
+      }
+
+      if (parent->base.cdw + cdw > parent->base.max_dw)
+         radv_winsys_cs_grow(&parent->base, cdw);
+
+      if (parent->status != VK_SUCCESS || parent->base.cdw + cdw > parent->base.max_dw)
+         return false;
+
+      parent->base.reserved_dw = MAX2(parent->base.reserved_dw, parent->base.cdw + cdw);
+
+      const uint32_t dst_base = parent->base.cdw;
+      uint32_t *dst = parent->base.buf + dst_base;
+      memcpy(dst, mapped, 4 * cdw);
+
+      while (patch_idx < num_patches && patches[patch_idx].ib_idx == i) {
+         struct radv_winsys_cs_patch *p = &patches[patch_idx];
+         if (rebase_only) {
+            p->ib_idx = parent->num_ib_buffers;
+            p->dw_offset = dst_base + p->dw_offset;
+         } else {
+            dst[p->dw_offset] = p->new_value;
+         }
+         patch_idx++;
+      }
+
+      parent->base.cdw += cdw;
+   }
+
+   return true;
+}
+
 static void
 radv_winsys_cs_execute_ib(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *bo, uint64_t va, const uint32_t cdw,
                           const bool predicate)

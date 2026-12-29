@@ -1313,13 +1313,9 @@ radv_wddm2_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
 }
 
 static void
-radv_wddm2_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_child,
-                                bool allow_ib2)
+radv_wddm2_cs_merge_secondary_state(struct radv_wddm2_cs *parent, struct radv_wddm2_cs *child)
 {
-   struct radv_wddm2_cs *parent = radv_wddm2_cs(_parent), *child = radv_wddm2_cs(_child);
-   radv_winsys_cs_execute_secondary(&parent->base, &child->base, allow_ib2);
-
-   /* Propagate explicitly marked written primaries (BD-613). Never sweep child->buffers. */
+   /* Propagate explicitly marked written primaries. Never sweep child->buffers. */
    radv_wddm2_cs_merge_primaries(parent, child);
 #ifdef AMDGPU_WDDM_LAB_FLAVOUR
    radv_wddm2_cs_merge_touched_primaries(parent, child);
@@ -1338,6 +1334,27 @@ radv_wddm2_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_ch
          }
       }
    }
+}
+
+static void
+radv_wddm2_cs_execute_secondary(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_child,
+                                bool allow_ib2)
+{
+   struct radv_wddm2_cs *parent = radv_wddm2_cs(_parent), *child = radv_wddm2_cs(_child);
+   radv_winsys_cs_execute_secondary(&parent->base, &child->base, allow_ib2);
+   radv_wddm2_cs_merge_secondary_state(parent, child);
+}
+
+static bool
+radv_wddm2_cs_execute_secondary_patched(struct ac_cmdbuf *_parent, struct ac_cmdbuf *_child,
+                                        struct radv_winsys_cs_patch *patches, unsigned num_patches,
+                                        bool rebase_only)
+{
+   struct radv_wddm2_cs *parent = radv_wddm2_cs(_parent), *child = radv_wddm2_cs(_child);
+   if (!radv_winsys_cs_execute_secondary_patched(&parent->base, &child->base, patches, num_patches, rebase_only))
+      return false;
+   radv_wddm2_cs_merge_secondary_state(parent, child);
+   return true;
 }
 
 /* The deferred-destruction witness (radv_wddm2_bo.c): every BO a submission names takes the serial
@@ -4331,6 +4348,8 @@ radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
    ws->base.wait_is_signaled = radv_wddm2_wait_is_signaled;
    ws->base.supports_queue_pipeline_sync = radv_wddm2_supports_queue_pipeline_sync;
    ws->base.cs_execute_secondary = radv_wddm2_cs_execute_secondary;
+   ws->base.cs_current_ib_index = radv_winsys_cs_current_ib_index;
+   ws->base.cs_execute_secondary_patched = radv_wddm2_cs_execute_secondary_patched;
    ws->base.cs_merge_buffers = radv_wddm2_cs_merge_buffers;
    ws->base.cs_execute_ib = radv_winsys_cs_execute_ib;
    ws->base.cs_chain_dgc_ib = radv_winsys_cs_chain_dgc_ib;

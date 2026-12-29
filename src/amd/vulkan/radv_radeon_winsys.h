@@ -430,6 +430,14 @@ enum {
 };
 #undef RADV_DRAW_STAT_ONE
 
+struct radv_winsys_cs_patch {
+   uint32_t ib_idx;
+   uint32_t dw_offset;
+   uint32_t sh_reg_offset;
+   uint32_t expected_old;
+   uint32_t new_value;
+};
+
 struct radeon_winsys {
    void (*destroy)(struct radeon_winsys *ws);
 
@@ -585,6 +593,12 @@ struct radeon_winsys {
 #endif
 
    void (*cs_execute_secondary)(struct ac_cmdbuf *parent, struct ac_cmdbuf *child, bool allow_ib2);
+
+   uint32_t (*cs_current_ib_index)(struct ac_cmdbuf *cs);
+
+   bool (*cs_execute_secondary_patched)(struct ac_cmdbuf *parent, struct ac_cmdbuf *child,
+                                        struct radv_winsys_cs_patch *patches, unsigned num_patches,
+                                        bool rebase_only);
 
    /* Add every buffer the child references to the parent's list (no commands). */
    void (*cs_merge_buffers)(struct ac_cmdbuf *parent, struct ac_cmdbuf *child);

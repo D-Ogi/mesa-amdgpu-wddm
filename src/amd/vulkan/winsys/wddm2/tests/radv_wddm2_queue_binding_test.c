@@ -10923,6 +10923,191 @@ test_bc250_dump_ibs(void)
    compute_end(cws, cctx, 0, NULL);
 }
 
+static void
+test_sw_vrs_secondary_patched_and_rebase(void)
+{
+   clear_ib_env();
+   clear_deferred_env();
+   struct radv_wddm2_winsys *ws = make_ib_ws();
+   ws->deferred.witness = false;
+   ws->base.cs_add_buffer = NULL;
+   ws->bc250_multi_ib_submit = true;
+
+   const uint32_t sh_reg = (R_00B030_SPI_SHADER_USER_DATA_PS_0 + 8 * 4 - SI_SH_REG_OFFSET) >> 2;
+   const uint32_t old_va0 = 0x10000040u;
+   const uint32_t old_va1 = 0x10000080u;
+
+   /* Build a 2-IB secondary CS with a PKT3_SET_SH_REG in IB 0 and another after cs_grow in IB 1. */
+   struct ac_cmdbuf *child = ws->base.cs_create(&ws->base, AMD_IP_GFX, true);
+   check(child != NULL, "child CS created");
+   check(ws->base.cs_current_ib_index(child) == 0, "child starts at ib_idx 0");
+
+   child->reserved_dw = child->cdw + 4;
+   child->buf[child->cdw++] = PKT3_NOP_PAD;
+   child->buf[child->cdw++] = PKT3(PKT3_SET_SH_REG, 1, 0);
+   child->buf[child->cdw++] = sh_reg;
+   const uint32_t dw0 = child->cdw;
+   child->buf[child->cdw++] = old_va0;
+
+   /* Force cs_grow so the second packet lands in IB 1. */
+   ws->base.cs_grow(child, 16);
+   check(ws->base.cs_current_ib_index(child) == 1, "child advanced to ib_idx 1 after cs_grow");
+   child->reserved_dw = child->cdw + 4;
+   child->buf[child->cdw++] = PKT3_NOP_PAD;
+   child->buf[child->cdw++] = PKT3(PKT3_SET_SH_REG, 1, 0);
+   child->buf[child->cdw++] = sh_reg;
+   const uint32_t dw1 = child->cdw;
+   child->buf[child->cdw++] = old_va1;
+
+   struct radv_wddm2_bo pri_bo = {0};
+   pri_bo.base.handle = 0x7701u;
+   pri_bo.base.is_primary = true;
+   pri_bo.host_primary = true;
+   ws->base.cs_mark_written_primary(child, &pri_bo.base);
+
+   check(ws->base.cs_finalize(child) == VK_SUCCESS, "child finalized");
+   struct radv_winsys_cs *wcs_child = radv_winsys_cs(child);
+   check(wcs_child->num_ib_buffers == 2, "child has 2 finalized IBs (%u)", wcs_child->num_ib_buffers);
+
+   /* Snapshot both child IBs before any execution to prove immutability (SIMULTANEOUS_USE). */
+   const uint32_t ib0_bytes = wcs_child->ib_buffers[0].cdw * 4u;
+   const uint32_t ib1_bytes = wcs_child->ib_buffers[1].cdw * 4u;
+   uint8_t *snap0 = malloc(ib0_bytes);
+   uint8_t *snap1 = malloc(ib1_bytes);
+   check(snap0 && snap1, "child IB snapshots allocated");
+   memcpy(snap0, radv_buffer_map(&ws->base, wcs_child->ib_buffers[0].bo), ib0_bytes);
+   memcpy(snap1, radv_buffer_map(&ws->base, wcs_child->ib_buffers[1].bo), ib1_bytes);
+
+   /* 1. Patch into Primary 1 while forcing Primary 1 cs_grow mid-copy, and verify written_primaries merge. */
+   struct ac_cmdbuf *pri1 = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   check(pri1 != NULL, "pri1 created");
+   const uint32_t c0_copy_dw = wcs_child->ib_buffers[0].cdw - (wcs_child->chain_ib ? 4u : 0u);
+   const uint32_t fill_dw = pri1->max_dw - c0_copy_dw;
+   pri1->reserved_dw = fill_dw;
+   for (uint32_t i = 0; i < fill_dw; i++)
+      pri1->buf[pri1->cdw++] = PKT3_NOP_PAD;
+
+   struct radv_winsys_cs_patch p_a[2] = {
+      {.ib_idx = 0, .dw_offset = dw0, .sh_reg_offset = sh_reg, .expected_old = old_va0, .new_value = 0x20001000u},
+      {.ib_idx = 1, .dw_offset = dw1, .sh_reg_offset = sh_reg, .expected_old = old_va1, .new_value = 0x20001040u},
+   };
+   check(ws->base.cs_execute_secondary_patched(pri1, child, p_a, 2, false),
+         "pri1 cs_execute_secondary_patched succeeds across child+parent cs_grow");
+   check(((struct radv_wddm2_cs *)pri1)->num_written_primaries == 1 &&
+            ((struct radv_wddm2_cs *)pri1)->written_primaries[0] == 0x7701u,
+         "cs_execute_secondary_patched merges written_primaries");
+   check(ws->base.cs_finalize(pri1) == VK_SUCCESS, "pri1 finalized");
+   struct radv_winsys_cs *wcs_pri1 = radv_winsys_cs(pri1);
+   check(wcs_pri1->num_ib_buffers == 2, "pri1 grew to 2 IBs mid-copy (%u)", wcs_pri1->num_ib_buffers);
+   const uint32_t *pri1_ib0 = (const uint32_t *)radv_buffer_map(&ws->base, wcs_pri1->ib_buffers[0].bo);
+   const uint32_t *pri1_ib1 = (const uint32_t *)radv_buffer_map(&ws->base, wcs_pri1->ib_buffers[1].bo);
+   check(pri1_ib0[fill_dw + dw0] == 0x20001000u && pri1_ib1[dw1] == 0x20001040u,
+         "pri1 patched both IBs across parent cs_grow (0x%x, 0x%x)", pri1_ib0[fill_dw + dw0], pri1_ib1[dw1]);
+
+   /* 2. Reuse SAME child in Primary 2 with different VAs, and in Primary 3 with allow_ib2=true (unpatched). */
+   struct ac_cmdbuf *pri2 = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct radv_winsys_cs_patch p_b[2] = {
+      {.ib_idx = 0, .dw_offset = dw0, .sh_reg_offset = sh_reg, .expected_old = old_va0, .new_value = 0x30002000u},
+      {.ib_idx = 1, .dw_offset = dw1, .sh_reg_offset = sh_reg, .expected_old = old_va1, .new_value = 0x30002040u},
+   };
+   check(ws->base.cs_execute_secondary_patched(pri2, child, p_b, 2, false),
+         "pri2 reuse of same child succeeds");
+   check(pri2->buf[dw0] == 0x30002000u && pri2->buf[c0_copy_dw + dw1] == 0x30002040u,
+         "pri2 received distinct B VAs");
+
+   struct ac_cmdbuf *pri3 = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   ws->base.cs_execute_secondary(pri3, child, true);
+   check(radv_winsys_cs(pri3)->calls_ib2, "pri3 without SRI uses fast IB2");
+
+   check(memcmp(snap0, radv_buffer_map(&ws->base, wcs_child->ib_buffers[0].bo), ib0_bytes) == 0 &&
+            memcmp(snap1, radv_buffer_map(&ws->base, wcs_child->ib_buffers[1].bo), ib1_bytes) == 0,
+         "child IB BOs remain bit-identical after 2x patched + 1x IB2 execution");
+
+   /* 3. Nested secondary rebase: SecOuter (patch 0, cs_grow, rebase child patches 1..2, patch 3) -> Primary 4. */
+   struct ac_cmdbuf *outer = ws->base.cs_create(&ws->base, AMD_IP_GFX, true);
+   outer->reserved_dw = outer->cdw + 3;
+   outer->buf[outer->cdw++] = PKT3(PKT3_SET_SH_REG, 1, 0);
+   outer->buf[outer->cdw++] = sh_reg;
+   const uint32_t od0 = outer->cdw;
+   outer->buf[outer->cdw++] = 0x10000010u;
+
+   ws->base.cs_grow(outer, 16);
+   struct radv_winsys_cs_patch nested[2] = {
+      {.ib_idx = 0, .dw_offset = dw0, .sh_reg_offset = sh_reg, .expected_old = old_va0, .new_value = old_va0},
+      {.ib_idx = 1, .dw_offset = dw1, .sh_reg_offset = sh_reg, .expected_old = old_va1, .new_value = old_va1},
+   };
+   check(ws->base.cs_execute_secondary_patched(outer, child, nested, 2, true),
+         "nested secondary rebase_only succeeds");
+   check(nested[0].ib_idx == 1 && nested[1].ib_idx == 1, "rebased patches point into outer IB 1");
+
+   outer->reserved_dw = outer->cdw + 3;
+   outer->buf[outer->cdw++] = PKT3(PKT3_SET_SH_REG, 1, 0);
+   outer->buf[outer->cdw++] = sh_reg;
+   const uint32_t od3 = outer->cdw;
+   outer->buf[outer->cdw++] = 0x100000c0u;
+   check(ws->base.cs_finalize(outer) == VK_SUCCESS, "outer finalized");
+
+   struct ac_cmdbuf *pri4 = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   struct radv_winsys_cs_patch p_all[4] = {
+      {.ib_idx = 0, .dw_offset = od0, .sh_reg_offset = sh_reg, .expected_old = 0x10000010u, .new_value = 0x40000000u},
+      {.ib_idx = nested[0].ib_idx, .dw_offset = nested[0].dw_offset, .sh_reg_offset = sh_reg, .expected_old = old_va0, .new_value = 0x40000030u},
+      {.ib_idx = nested[1].ib_idx, .dw_offset = nested[1].dw_offset, .sh_reg_offset = sh_reg, .expected_old = old_va1, .new_value = 0x40000060u},
+      {.ib_idx = 1, .dw_offset = od3, .sh_reg_offset = sh_reg, .expected_old = 0x100000c0u, .new_value = 0x40000090u},
+   };
+   check(ws->base.cs_execute_secondary_patched(pri4, outer, p_all, 4, false),
+         "pri4 patches all 4 nested+outer entries in one call");
+   const uint32_t o0_copy_dw = radv_winsys_cs(outer)->ib_buffers[0].cdw - (radv_winsys_cs(outer)->chain_ib ? 4u : 0u);
+   check(pri4->buf[od0] == 0x40000000u && pri4->buf[o0_copy_dw + nested[0].dw_offset] == 0x40000030u &&
+            pri4->buf[o0_copy_dw + nested[1].dw_offset] == 0x40000060u && pri4->buf[o0_copy_dw + od3] == 0x40000090u,
+         "pri4 holds all 4 nested patched VAs");
+
+   /* 4. Fail-closed zero-overwrite checks on invalid patches. */
+   struct ac_cmdbuf *pri_bad = ws->base.cs_create(&ws->base, AMD_IP_GFX, false);
+   pri_bad->reserved_dw = 4;
+   pri_bad->buf[pri_bad->cdw++] = 0xdeadbeefu;
+   const uint32_t saved_cdw = pri_bad->cdw;
+
+   struct radv_winsys_cs_patch bad_va = {0, dw0, sh_reg, old_va0 ^ 0x10u, 0x55550000u};
+   check(!ws->base.cs_execute_secondary_patched(pri_bad, child, &bad_va, 1, false), "bad expected_old rejected");
+   check(pri_bad->cdw == saved_cdw && pri_bad->buf[0] == 0xdeadbeefu, "zero parent mutation on bad expected_old");
+
+   struct radv_winsys_cs_patch bad_dw_lo = {0, 1, sh_reg, old_va0, 0x55550000u};
+   check(!ws->base.cs_execute_secondary_patched(pri_bad, child, &bad_dw_lo, 1, false), "dw_offset < 2 rejected");
+   struct radv_winsys_cs_patch bad_dw_hi = {0, 999999u, sh_reg, old_va0, 0x55550000u};
+   check(!ws->base.cs_execute_secondary_patched(pri_bad, child, &bad_dw_hi, 1, false), "dw_offset OOB rejected");
+   struct radv_winsys_cs_patch bad_ib = {5, dw0, sh_reg, old_va0, 0x55550000u};
+   check(!ws->base.cs_execute_secondary_patched(pri_bad, child, &bad_ib, 1, false), "ib_idx OOB rejected");
+   struct radv_winsys_cs_patch bad_reg = {0, dw0, sh_reg + 1, old_va0, 0x55550000u};
+   check(!ws->base.cs_execute_secondary_patched(pri_bad, child, &bad_reg, 1, false), "wrong sh_reg_offset rejected");
+   check(pri_bad->cdw == saved_cdw, "parent cdw untouched across all negative checks");
+
+   /* Corrupted PKT3_SET_SH_REG opcode rejected with zero overwrite. */
+   struct ac_cmdbuf *bad_op_child = ws->base.cs_create(&ws->base, AMD_IP_GFX, true);
+   bad_op_child->reserved_dw = 3;
+   bad_op_child->buf[bad_op_child->cdw++] = PKT3(PKT3_NOP, 1, 0);
+   bad_op_child->buf[bad_op_child->cdw++] = sh_reg;
+   bad_op_child->buf[bad_op_child->cdw++] = old_va0;
+   check(ws->base.cs_finalize(bad_op_child) == VK_SUCCESS, "bad_op_child finalized");
+   struct radv_winsys_cs_patch bad_op_patch = {0, 2, sh_reg, old_va0, 0x55550000u};
+   check(!ws->base.cs_execute_secondary_patched(pri_bad, bad_op_child, &bad_op_patch, 1, false),
+         "corrupted PKT3 opcode rejected");
+   check(pri_bad->cdw == saved_cdw, "parent cdw untouched on corrupted PKT3 opcode");
+
+   free(snap0);
+   free(snap1);
+   ws->base.cs_destroy(bad_op_child);
+   ws->base.cs_destroy(pri_bad);
+   ws->base.cs_destroy(pri4);
+   ws->base.cs_destroy(outer);
+   ws->base.cs_destroy(pri3);
+   ws->base.cs_destroy(pri2);
+   ws->base.cs_destroy(pri1);
+   ws->base.cs_destroy(child);
+   radv_wddm2_deferred_finish(ws);
+   radv_wddm2_bo_pool_finish(ws);
+   free(ws);
+}
+
 static const struct {
    const char *name;
    void (*run)(void);
@@ -11022,6 +11207,7 @@ static const struct {
    {"inline_written_primaries", test_inline_written_primaries},
    {"wave8_32b_vram_wait_and_preambles", test_wave8_32b_vram_wait_and_preambles},
    {"bc250_dump_ibs", test_bc250_dump_ibs},
+   {"sw_vrs_secondary_patched", test_sw_vrs_secondary_patched_and_rebase},
 };
 
 int

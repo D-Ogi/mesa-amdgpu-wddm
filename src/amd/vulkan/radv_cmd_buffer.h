@@ -591,6 +591,14 @@ struct radv_draw_stats_pass {
  * split; the merged upstream key has more variants, so keep a few slots. */
 #define RADV_META_BUFFER_PIPELINE_CACHE_SIZE 4
 
+struct radv_bc250_sw_vrs_patch {
+   uint32_t ib_idx;
+   uint32_t dw_offset;
+   uint32_t sh_reg_offset;
+   uint32_t expected_old_va;
+   uint32_t base_control;
+};
+
 struct radv_cmd_buffer {
    struct vk_command_buffer vk;
    uint64_t bc250_diag_mesh, bc250_diag_task;
@@ -703,6 +711,7 @@ struct radv_cmd_buffer {
    uint32_t *bc250_split_batch;
    /* RADV_BC250_TASK_TAIL: side streams holding the shared chunk slots 1..1023 (struct radv_cmd_stream *). */
    struct util_dynarray bc250_task_tails;
+   struct util_dynarray bc250_sw_vrs_patches;
    uint64_t bc250_split_batch_va;
    uint32_t bc250_split_batch_used;
 

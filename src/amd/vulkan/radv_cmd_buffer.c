@@ -1390,6 +1390,7 @@ radv_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 
    if (cmd_buffer->qf != RADV_QUEUE_SPARSE) {
       util_dynarray_fini(&cmd_buffer->ray_history);
+      util_dynarray_fini(&cmd_buffer->bc250_sw_vrs_patches);
 
       radv_destroy_msrtss_transients(cmd_buffer);
 
@@ -1489,6 +1490,7 @@ radv_create_cmd_buffer(struct vk_command_pool *pool, VkCommandBufferLevel level,
       for (unsigned i = 0; i < ARRAY_SIZE(cmd_buffer->linear_suballocators); i++)
          list_inithead(&cmd_buffer->linear_suballocators[i].list);
       list_inithead(&cmd_buffer->msrtss_transients);
+      cmd_buffer->bc250_sw_vrs_patches = UTIL_DYNARRAY_INIT;
 
       radv_cmd_buffer_init_shader_part_cache(device, cmd_buffer);
 
@@ -1606,6 +1608,7 @@ radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, VkCommandBufferRe
    }
 
    util_dynarray_clear(&cmd_buffer->ray_history);
+   util_dynarray_clear(&cmd_buffer->bc250_sw_vrs_patches);
 
    radv_destroy_msrtss_transients(cmd_buffer);
 
@@ -12868,6 +12871,130 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    ac_init_tracked_regs(&cmd_buffer->cs->tracked_regs, &pdev->info, false);
 }
 
+static bool
+radv_bc250_execute_secondary_sw_vrs(struct radv_cmd_buffer *primary, struct radv_cmd_buffer *secondary,
+                                    unsigned num_patches)
+{
+   struct radv_device *device = radv_cmd_buffer_device(primary);
+   const struct radv_image_view *vrs_view = primary->state.render.vrs_att.iview;
+   const bool rebase_only = vrs_view == NULL;
+
+   if (!device->ws->cs_execute_secondary_patched) {
+      radv_bc250_cmd_refuse(primary, VK_ERROR_FEATURE_NOT_PRESENT,
+                            "SW-VRS secondary patching unsupported by winsys");
+      return false;
+   }
+
+   if (!rebase_only) {
+      const VkExtent2D tile = primary->state.render.vrs_texel_size;
+      if (tile.width != 8 || tile.height != 8) {
+         radv_bc250_cmd_refuse(primary, VK_ERROR_FEATURE_NOT_PRESENT, "Invalid software VRS tile size");
+         return false;
+      }
+      if (vrs_view->image->bindings[0].bo)
+         radv_cs_add_buffer(device->ws, primary->cs->b, vrs_view->image->bindings[0].bo);
+   }
+
+   struct radv_winsys_cs_patch stack_patches[64];
+   struct radv_winsys_cs_patch *ws_patches = stack_patches;
+   if (num_patches > ARRAY_SIZE(stack_patches)) {
+      ws_patches = malloc(num_patches * sizeof(*ws_patches));
+      if (!ws_patches) {
+         vk_command_buffer_set_error(&primary->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return false;
+      }
+   }
+
+   if (rebase_only &&
+       !util_dynarray_ensure_cap(&primary->bc250_sw_vrs_patches,
+                                 primary->bc250_sw_vrs_patches.size +
+                                    num_patches * sizeof(struct radv_bc250_sw_vrs_patch))) {
+      if (ws_patches != stack_patches)
+         free(ws_patches);
+      vk_command_buffer_set_error(&primary->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+
+   const struct radv_bc250_sw_vrs_patch *src_patches =
+      (const struct radv_bc250_sw_vrs_patch *)secondary->bc250_sw_vrs_patches.data;
+   const bool array_image = !rebase_only && vrs_view->image->vk.array_layers > 1;
+   bool have_last_va = false;
+   uint32_t last_control = 0;
+   uint32_t last_va32 = 0;
+
+   for (unsigned k = 0; k < num_patches; k++) {
+      const struct radv_bc250_sw_vrs_patch *sp = &src_patches[k];
+      uint32_t new_va32 = sp->expected_old_va;
+
+      if (!rebase_only) {
+         if (have_last_va && sp->base_control == last_control) {
+            new_va32 = last_va32;
+         } else {
+            struct radv_bc250_sw_vrs_state_buf merged = {0};
+            merged.control = sp->base_control | RADV_BC250_VRS_IMAGE | (array_image ? RADV_BC250_VRS_ARRAY : 0u);
+            memcpy(merged.image, vrs_view->descriptor.plane0_descriptor, sizeof(merged.image));
+
+            uint64_t va;
+            if (!radv_cmd_buffer_upload_data(primary, sizeof(merged), 16, &merged, &va)) {
+               if (ws_patches != stack_patches)
+                  free(ws_patches);
+               return false;
+            }
+            if ((va >> 32) != device->compiler_info.hw.address32_hi || (va & 15)) {
+               if (ws_patches != stack_patches)
+                  free(ws_patches);
+               radv_bc250_cmd_refuse(primary, VK_ERROR_FEATURE_NOT_PRESENT, "Invalid software VRS state address");
+               return false;
+            }
+            last_control = sp->base_control;
+            last_va32 = (uint32_t)va;
+            have_last_va = true;
+            new_va32 = last_va32;
+         }
+      }
+
+      ws_patches[k] = (struct radv_winsys_cs_patch){
+         .ib_idx = sp->ib_idx,
+         .dw_offset = sp->dw_offset,
+         .sh_reg_offset = sp->sh_reg_offset,
+         .expected_old = sp->expected_old_va,
+         .new_value = new_va32,
+      };
+   }
+
+   if (!device->ws->cs_execute_secondary_patched(primary->cs->b, secondary->cs->b, ws_patches, num_patches,
+                                                 rebase_only)) {
+      if (ws_patches != stack_patches)
+         free(ws_patches);
+      radv_bc250_cmd_refuse(primary, VK_ERROR_UNKNOWN, "SW-VRS secondary state patch mismatch");
+      return false;
+   }
+
+   if (rebase_only) {
+      struct radv_bc250_sw_vrs_patch *dst =
+         util_dynarray_grow(&primary->bc250_sw_vrs_patches, struct radv_bc250_sw_vrs_patch, num_patches);
+      if (!dst) {
+         if (ws_patches != stack_patches)
+            free(ws_patches);
+         vk_command_buffer_set_error(&primary->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return false;
+      }
+      for (unsigned k = 0; k < num_patches; k++) {
+         dst[k] = (struct radv_bc250_sw_vrs_patch){
+            .ib_idx = ws_patches[k].ib_idx,
+            .dw_offset = ws_patches[k].dw_offset,
+            .sh_reg_offset = src_patches[k].sh_reg_offset,
+            .expected_old_va = src_patches[k].expected_old_va,
+            .base_control = src_patches[k].base_control,
+         };
+      }
+   }
+
+   if (ws_patches != stack_patches)
+      free(ws_patches);
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCount, const VkCommandBuffer *pCmdBuffers)
 {
@@ -12927,12 +13054,6 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
       const bool allow_ib2 = !secondary->state.uses_draw_indirect || pdev->info.gfx_level >= GFX8;
 
       radv_merge_queue_state(&secondary->queue_state, &primary->queue_state);
-
-      if (pdev->bc250_sw_vrs_tier2 && primary->state.render.active &&
-          primary->state.render.vrs_att.iview != NULL && !secondary->state.render.has_image_views) {
-         fprintf(stderr, "radv: BC-250 SW-VRS Tier 2 dynamic rendering secondary command buffer "
-                         "does not inherit active shading rate attachment image\n");
-      }
 
       if (primary->state.render.active && !secondary->state.render.has_image_views &&
           (pdev->gfx12_hiz_wa == RADV_GFX12_HIZ_WA_FULL || pdev->gfx12_hiz_wa == RADV_GFX12_HIZ_WA_FULL_REZ)) {
@@ -12994,7 +13115,16 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
       struct radv_cmd_stream *primary_cs = primary->cs;
       struct radv_cmd_stream *secondary_cs = secondary->cs;
 
-      device->ws->cs_execute_secondary(primary_cs->b, secondary_cs->b, allow_ib2);
+      const unsigned num_vrs_patches =
+         util_dynarray_num_elements(&secondary->bc250_sw_vrs_patches, struct radv_bc250_sw_vrs_patch);
+      if (device->compiler_info.bc250x.sw_vrs_tier2 && primary->state.render.active && num_vrs_patches > 0 &&
+          (primary->state.render.vrs_att.iview != NULL ||
+           (primary->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY && !primary->state.render.has_image_views))) {
+         if (!radv_bc250_execute_secondary_sw_vrs(primary, secondary, num_vrs_patches))
+            return;
+      } else {
+         device->ws->cs_execute_secondary(primary_cs->b, secondary_cs->b, allow_ib2);
+      }
 
       primary->state.uses_draw_indirect |= secondary->state.uses_draw_indirect;
    }
@@ -15546,6 +15676,16 @@ radv_bc250_draw_rate(const struct vk_fragment_shading_rate_state *fsr)
    return (fsr->fragment_size.width >= 2 ? 4u : 0u) | (fsr->fragment_size.height >= 2 ? 1u : 0u);
 }
 
+static inline bool
+radv_bc250_sw_vrs_inherited_att_possible(const struct radv_cmd_buffer *cmd_buffer)
+{
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_rendering_state *render = &cmd_buffer->state.render;
+   const struct radv_graphics_pipeline *pipeline = cmd_buffer->state.graphics_pipeline;
+   return device->compiler_info.bc250x.sw_vrs_tier2 && render->active && !render->has_image_views && pipeline &&
+          pipeline->uses_vrs_attachment;
+}
+
 static bool
 radv_bc250_emit_sw_vrs_state(struct radv_cmd_buffer *cmd_buffer, const struct radv_shader *ps)
 {
@@ -15558,11 +15698,13 @@ radv_bc250_emit_sw_vrs_state(struct radv_cmd_buffer *cmd_buffer, const struct ra
       return false;
    }
 
+   const bool force_fine = radv_bc250_sw_vrs_force_fine(cmd_buffer, ps);
    struct radv_bc250_sw_vrs_state_buf state = {0};
-   if (!radv_bc250_sw_vrs_force_fine(cmd_buffer, ps)) {
+   if (!force_fine) {
       radv_bc250_vrs_set_state(&state, radv_bc250_draw_rate(fsr), fsr->combiner_ops[0], fsr->combiner_ops[1],
-                              radv_bc250_has_primitive_rate(cmd_buffer), view ? view->descriptor.plane0_descriptor : NULL,
-                              view && view->image->vk.array_layers > 1);
+                               radv_bc250_has_primitive_rate(cmd_buffer),
+                               view ? view->descriptor.plane0_descriptor : NULL,
+                               view && view->image->vk.array_layers > 1);
    }
 
    if ((state.control & RADV_BC250_VRS_IMAGE) && view && view->image->bindings[0].bo)
@@ -15575,7 +15717,32 @@ radv_bc250_emit_sw_vrs_state(struct radv_cmd_buffer *cmd_buffer, const struct ra
       radv_bc250_cmd_refuse(cmd_buffer, VK_ERROR_FEATURE_NOT_PRESENT, "Invalid software VRS state address");
       return false;
    }
+
+   const uint32_t sh_offset = radv_get_user_sgpr_loc(ps, AC_UD_PS_SW_VRS_STATE);
+   const bool record_patch = radv_bc250_sw_vrs_inherited_att_possible(cmd_buffer) && !force_fine &&
+                             fsr->combiner_ops[1] != VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR && sh_offset != 0;
+   if (record_patch)
+      radeon_check_space(device->ws, cmd_buffer->cs->b, 3);
+
    radv_emit_userdata_address(device, cmd_buffer->cs, ps, AC_UD_PS_SW_VRS_STATE, va);
+
+   if (record_patch) {
+      if (cmd_buffer->cs->b->cdw < 3)
+         return false;
+      struct radv_bc250_sw_vrs_patch *slot =
+         util_dynarray_grow(&cmd_buffer->bc250_sw_vrs_patches, struct radv_bc250_sw_vrs_patch, 1);
+      if (!slot) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return false;
+      }
+      *slot = (struct radv_bc250_sw_vrs_patch){
+         .ib_idx = device->ws->cs_current_ib_index ? device->ws->cs_current_ib_index(cmd_buffer->cs->b) : 0,
+         .dw_offset = cmd_buffer->cs->b->cdw - 1,
+         .sh_reg_offset = (sh_offset - SI_SH_REG_OFFSET) >> 2,
+         .expected_old_va = (uint32_t)va,
+         .base_control = state.control,
+      };
+   }
    return true;
 }
 
@@ -17420,9 +17587,10 @@ radv_bc250_update_sw_vrs_fs(struct radv_cmd_buffer *cmd_buffer)
    bool coarse;
    if (device->compiler_info.bc250x.sw_vrs_tier2) {
       const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
+      const bool has_attachment =
+         cmd_buffer->state.render.vrs_att.iview != NULL || radv_bc250_sw_vrs_inherited_att_possible(cmd_buffer);
       coarse = radv_bc250_vrs_may_be_coarse(radv_bc250_draw_rate(fsr), fsr->combiner_ops[0], fsr->combiner_ops[1],
-                                             radv_bc250_has_primitive_rate(cmd_buffer),
-                                             cmd_buffer->state.render.vrs_att.iview != NULL,
+                                             radv_bc250_has_primitive_rate(cmd_buffer), has_attachment,
                                              radv_bc250_sw_vrs_force_fine(cmd_buffer, fast_fs));
    } else {
       coarse = radv_bc250_compute_sw_vrs_rate(cmd_buffer, fast_fs) != 0;
@@ -17460,7 +17628,9 @@ radv_emit_graphics_states(struct radv_cmd_buffer *cmd_buffer, const struct radv_
       const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
       if (unlikely(fsr->fragment_size.width > 1 || fsr->fragment_size.height > 1 ||
                    (device->compiler_info.bc250x.sw_vrs_tier2 &&
-                    (cmd_buffer->state.render.vrs_att.iview || radv_bc250_has_primitive_rate(cmd_buffer))) ||
+                    (cmd_buffer->state.render.vrs_att.iview || radv_bc250_has_primitive_rate(cmd_buffer) ||
+                     (radv_bc250_sw_vrs_inherited_att_possible(cmd_buffer) &&
+                      fsr->combiner_ops[1] != VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR))) ||
                    (ps && ps->info.ps.uses_bc250_sw_vrs)))
          radv_bc250_update_sw_vrs_fs(cmd_buffer);
    }
