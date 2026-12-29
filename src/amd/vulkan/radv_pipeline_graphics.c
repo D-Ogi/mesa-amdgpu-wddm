@@ -36,25 +36,7 @@
 #include "vk_util.h"
 
 #include "ac_shader_util.h"
-
-struct radv_bc250_sw_vrs_lazy {
-   uint32_t ref_cnt;
-   simple_mtx_t mtx;
-   int ready;
-   struct radv_shader *fs;
-
-   void *serialized_nir;
-   size_t serialized_nir_size;
-   struct vk_pipeline_cache_object *nir_cache_obj;
-
-   blake3_hash sw_vrs_nir_blake3;
-   blake3_hash sw_vrs_fs_blake3;
-
-   struct radv_shader_stage_key stage_key;
-   struct radv_shader_layout layout;
-   struct radv_graphics_state_key gfx_state;
-   blake3_hash shader_blake3;
-};
+#include "radv_bc250_vrs_route.h"
 
 static struct radv_bc250_sw_vrs_lazy *
 radv_bc250_sw_vrs_lazy_ref(struct radv_bc250_sw_vrs_lazy *lazy)
@@ -967,6 +949,44 @@ radv_pipeline_generate_ps_epilog_key(const struct radv_compiler_info *compiler_i
    return radv_generate_ps_epilog_key(compiler_info, &ps_epilog);
 }
 
+static void
+radv_bc250_sw_vrs_state_from_vk(const struct radv_compiler_info *compiler_info,
+                                const struct vk_graphics_pipeline_state *state,
+                                VkGraphicsPipelineLibraryFlagBitsEXT lib_flags, bool no16_logical16, bool has_tir,
+                                bool *vrs_is_possible_out, bool *static_vrs_out, struct radv_graphics_state_key *key)
+{
+   const bool dynamic_samples = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+                                ((state->shader_stages & VK_SHADER_STAGE_FRAGMENT_BIT) && !state->ms);
+   const unsigned rasterization_samples =
+      (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) && state->ms &&
+       state->ms->rasterization_samples > 1)
+         ? state->ms->rasterization_samples
+         : 0;
+   const bool sample_shading_enable = state->ms && state->ms->sample_shading_enable;
+
+   const bool vrs_disabled_by_msaa_8x = !dynamic_samples && rasterization_samples == 8;
+   const bool vrs_is_possible = !vrs_disabled_by_msaa_8x && !sample_shading_enable;
+
+   const bool dynamic_fsr = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_FSR);
+   const bool static_vrs = !dynamic_fsr && radv_is_static_vrs_enabled(state);
+   const bool gpl_fs_only_tier2 = compiler_info->bc250x.sw_vrs_tier2 &&
+                                  !(lib_flags & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT);
+
+   radv_bc250_sw_vrs_configure_key(compiler_info, vrs_is_possible, static_vrs && !gpl_fs_only_tier2,
+                                   dynamic_fsr || (static_vrs && gpl_fs_only_tier2), key);
+   if (no16_logical16)
+      key->bc250_sw_vrs_lazy = false;
+   if (has_tir) {
+      key->vrs_may_be_enabled = false;
+      key->bc250_sw_vrs_lazy = false;
+   }
+
+   if (vrs_is_possible_out)
+      *vrs_is_possible_out = vrs_is_possible;
+   if (static_vrs_out)
+      *static_vrs_out = static_vrs;
+}
+
 static struct radv_graphics_state_key
 radv_generate_graphics_state_key(const struct radv_compiler_info *compiler_info,
                                  const struct vk_graphics_pipeline_state *state,
@@ -1112,17 +1132,12 @@ radv_generate_graphics_state_key(const struct radv_compiler_info *compiler_info,
        (!(state->shader_stages & VK_SHADER_STAGE_FRAGMENT_BIT) || state->ms))
       key.dynamic_rasterization_samples = false;
 
-   const bool vrs_disabled_by_msaa_8x = !key.dynamic_rasterization_samples && key.ms.rasterization_samples == 8;
-   const bool vrs_disabled_by_sample_shading = key.ms.sample_shading_enable;
-   const bool vrs_is_possible = !vrs_disabled_by_msaa_8x && !vrs_disabled_by_sample_shading;
-
    key.has_vrs_ds_export_bug = compiler_info->ac->has_vrs_ds_export_bug;
 
-   const bool dynamic_fsr = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_FSR);
-   const bool static_vrs = !dynamic_fsr && radv_is_static_vrs_enabled(state);
-
+   bool vrs_is_possible = false;
+   bool static_vrs = false;
+   radv_bc250_sw_vrs_state_from_vk(compiler_info, state, lib_flags, false, false, &vrs_is_possible, &static_vrs, &key);
    key.ps.force_vrs_enabled = vrs_is_possible && compiler_info->force_vrs_enabled && !static_vrs;
-   radv_bc250_sw_vrs_configure_key(compiler_info, vrs_is_possible, static_vrs, dynamic_fsr, &key);
 
    if (!BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS_ENABLE) && state->ms &&
        !state->ms->sample_locations_enable)
@@ -1895,97 +1910,87 @@ radv_graphics_pipeline_attach_sw_vrs_lazy(struct radv_device *device, struct vk_
    pipeline->bc250_sw_vrs_lazy = lazy;
 }
 
-struct radv_shader *
-radv_graphics_pipeline_get_sw_vrs_fs(struct radv_device *device, struct radv_graphics_pipeline *pipeline)
+#include "radv_bc250_vrs_link.h"
+
+static bool
+radv_bc250_fs_accepts_rate_route(const struct radv_shader_info *fs_info, uint16_t route)
 {
-   struct radv_bc250_sw_vrs_lazy *lazy = pipeline->bc250_sw_vrs_lazy;
-   if (!lazy)
-      return NULL;
+   if (route == RADV_RATE_NONE)
+      return true;
+   if (route == RADV_RATE_DEDICATED)
+      return fs_info->ps.prim_shading_rate_input || fs_info->ps.num_inputs < 32;
+   if (!radv_rate_is_packed(route))
+      return false;
 
-   if (likely(radv_bc250_acquire_load(&lazy->ready)))
-      return lazy->fs;
+   const unsigned sem = radv_rate_packed_slot(route);
+   if (sem == VARYING_SLOT_PRIMITIVE_ID)
+      return fs_info->ps.prim_id_input || fs_info->ps.num_inputs < 32;
+   if (sem == VARYING_SLOT_VIEWPORT)
+      return fs_info->ps.viewport_index_input || fs_info->ps.num_inputs < 32;
+   if (sem >= VARYING_SLOT_VAR0 && sem <= VARYING_SLOT_VAR31) {
+      const uint32_t bit = BITFIELD_BIT(sem - VARYING_SLOT_VAR0);
+      if (fs_info->ps.input_per_primitive_mask & bit)
+         return false;
+      if (fs_info->ps.input_mask & bit)
+         return true;
+      return fs_info->ps.num_inputs < 32;
+   }
+   return false;
+}
 
-   simple_mtx_lock(&lazy->mtx);
-   if (radv_bc250_acquire_load(&lazy->ready)) {
-      simple_mtx_unlock(&lazy->mtx);
-      return lazy->fs;
+VkResult
+radv_bc250_pipeline_link_vrs(struct radv_device *device, struct radv_graphics_pipeline *pipeline,
+                             const struct vk_graphics_pipeline_state *vk_state, bool no16_logical16, bool has_tir,
+                             bool is_gpl_fast_link)
+{
+   if (!device->compiler_info.bc250x.sw_vrs_tier2)
+      return VK_SUCCESS;
+
+   const struct radv_shader *producer = pipeline->last_vgt_api_stage < MESA_VULKAN_SHADER_STAGES
+                                           ? pipeline->base.shaders[pipeline->last_vgt_api_stage]
+                                           : NULL;
+   const struct radv_shader *fs = pipeline->base.shaders[MESA_SHADER_FRAGMENT];
+   if (!producer || !fs || fs->info.ps.force_disable_vrs || producer->info.stage == MESA_SHADER_MESH)
+      return VK_SUCCESS;
+
+   if (!producer->info.outinfo.writes_primitive_shading_rate)
+      return VK_SUCCESS;
+
+   struct radv_graphics_state_key vrs_key;
+   radv_graphics_state_key_init(&device->compiler_info, &vrs_key);
+   radv_bc250_sw_vrs_state_from_vk(&device->compiler_info, vk_state, ALL_GRAPHICS_LIB_FLAGS, no16_logical16, has_tir,
+                                   NULL, NULL, &vrs_key);
+
+   /* VRS is statically disabled (e.g., GPL static 1x1 KEEP/KEEP, 8x MSAA, or sample shading). */
+   if (!vrs_key.vrs_may_be_enabled && !vrs_key.bc250_sw_vrs_lazy)
+      return VK_SUCCESS;
+
+   const uint16_t route = producer->info.outinfo.bc250_psr_route;
+   if (route == RADV_RATE_NONE || route >= RADV_RATE_LIMIT) {
+      fprintf(stderr, "radv: BC-250 SW-VRS Tier 2 unresolved PrimitiveShadingRateKHR route (%u)\n", route);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
    }
 
-   struct radv_shader *fs = NULL;
-   struct vk_pipeline_cache *mem_cache = device->mem_cache;
-
-   /* Fast lookup of a previously compiled SW-VRS FS binary in the device cache. */
-   if (!device->compiler_info.cache_disabled && mem_cache) {
-      struct vk_pipeline_cache_object *hash_obj = vk_pipeline_cache_lookup_object(
-         mem_cache, lazy->sw_vrs_fs_blake3, sizeof(lazy->sw_vrs_fs_blake3), &vk_raw_data_cache_object_ops, NULL);
-      if (hash_obj) {
-         struct vk_raw_data_cache_object *raw = container_of(hash_obj, struct vk_raw_data_cache_object, base);
-         if (raw->data_size == sizeof(blake3_hash)) {
-            struct vk_pipeline_cache_object *shader_obj =
-               vk_pipeline_cache_lookup_object(mem_cache, raw->data, sizeof(blake3_hash), &radv_shader_ops, NULL);
-            if (shader_obj)
-               fs = container_of(shader_obj, struct radv_shader, base);
-         }
-         vk_pipeline_cache_object_unref(&device->vk, hash_obj);
-      }
+   if (fs->info.ps.uses_bc250_sw_vrs) {
+      if (fs->info.ps.bc250_psr_route == route)
+         return VK_SUCCESS;
+      fprintf(stderr, "radv: BC-250 SW-VRS Tier 2 static FS route mismatch (producer=%u, fs=%u)\n", route,
+              fs->info.ps.bc250_psr_route);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
    }
 
-   if (!fs) {
-      const void *nir_data = lazy->serialized_nir;
-      size_t nir_size = lazy->serialized_nir_size;
-      struct vk_pipeline_cache_object *looked_up_nir = NULL;
+   /* Monolithic static-VRS compile where radv_nir_lower_sw_vrs() intentionally declined coarse
+    * lowering (e.g., non-hoistable derivative with wave subgroup op) keeps fine 1x1 FS. */
+   if (!is_gpl_fast_link && vrs_key.vrs_may_be_enabled && !vrs_key.bc250_sw_vrs_lazy && !pipeline->bc250_sw_vrs_lazy)
+      return VK_SUCCESS;
 
-      if (!nir_data && lazy->nir_cache_obj) {
-         struct vk_raw_data_cache_object *raw = container_of(lazy->nir_cache_obj, struct vk_raw_data_cache_object, base);
-         nir_data = raw->data;
-         nir_size = raw->data_size;
-      } else if (!nir_data && !device->compiler_info.cache_disabled && mem_cache) {
-         looked_up_nir = vk_pipeline_cache_lookup_object(
-            mem_cache, lazy->sw_vrs_nir_blake3, sizeof(lazy->sw_vrs_nir_blake3), &vk_raw_data_cache_object_ops, NULL);
-         if (looked_up_nir) {
-            struct vk_raw_data_cache_object *raw = container_of(looked_up_nir, struct vk_raw_data_cache_object, base);
-            nir_data = raw->data;
-            nir_size = raw->data_size;
-         }
-      }
-
-      if (nir_data && nir_size) {
-         struct radv_bc250_sw_vrs_compile_input input = {
-            .serialized_nir = nir_data,
-            .serialized_nir_size = nir_size,
-            .stage_key = lazy->stage_key,
-            .layout = lazy->layout,
-            .gfx_state = lazy->gfx_state,
-         };
-         memcpy(input.shader_blake3, lazy->shader_blake3, sizeof(input.shader_blake3));
-         fs = radv_create_bc250_sw_vrs_fs(device, &input);
-      }
-
-      if (looked_up_nir)
-         vk_pipeline_cache_object_unref(&device->vk, looked_up_nir);
-
-      if (fs && !device->compiler_info.cache_disabled && mem_cache) {
-         struct vk_pipeline_cache_object *hash_obj = vk_pipeline_cache_create_and_insert_object(
-            mem_cache, lazy->sw_vrs_fs_blake3, sizeof(lazy->sw_vrs_fs_blake3), fs->hash, sizeof(fs->hash),
-            &vk_raw_data_cache_object_ops);
-         if (hash_obj)
-            vk_pipeline_cache_object_unref(&device->vk, hash_obj);
-      }
+   if (!radv_bc250_fs_accepts_rate_route(&fs->info, route) || !radv_bc250_link_vrs(device, pipeline, route)) {
+      fprintf(stderr, "radv: BC-250 SW-VRS Tier 2 failed to link PrimitiveShadingRateKHR route %u (fs inputs=%u)\n",
+              route, fs->info.ps.num_inputs);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
    }
 
-   /* Release retained NIR once the SW-VRS variant has been built. */
-   free(lazy->serialized_nir);
-   lazy->serialized_nir = NULL;
-   lazy->serialized_nir_size = 0;
-   if (lazy->nir_cache_obj) {
-      vk_pipeline_cache_object_unref(&device->vk, lazy->nir_cache_obj);
-      lazy->nir_cache_obj = NULL;
-   }
-
-   lazy->fs = fs;
-   radv_bc250_release_store(&lazy->ready, 1);
-   simple_mtx_unlock(&lazy->mtx);
-   return fs;
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -2367,6 +2372,10 @@ radv_bc250_fit_reset(struct radv_device *device, struct radv_graphics_pipeline *
    }
    radv_bc250_sw_vrs_lazy_unref(device, pipeline->bc250_sw_vrs_lazy);
    pipeline->bc250_sw_vrs_lazy = NULL;
+   if (pipeline->bc250_rate_fs) {
+      radv_shader_unref(device, pipeline->bc250_rate_fs);
+      pipeline->bc250_rate_fs = NULL;
+   }
 
    if (pipeline->base.gs_copy_shader) {
       radv_shader_unref(device, pipeline->base.gs_copy_shader);
@@ -2633,6 +2642,10 @@ radv_graphics_pipeline_init(struct radv_device *device, struct vk_pipeline_cache
    if (result == VK_SUCCESS)
       result = radv_graphics_pipeline_check_shaders(device, pipeline);
 
+   if (result == VK_SUCCESS)
+      result = radv_bc250_pipeline_link_vrs(device, pipeline, &gfx_state.vk, gfx_state.no16_logical16, tir != NULL,
+                                            libs_info != NULL && !gfx_state.compilation_required);
+
    if (result == VK_SUCCESS && gfx_state.vk.mv && gfx_state.vk.mv->view_mask) {
       for (unsigned s = 0; s < MESA_VULKAN_SHADER_STAGES; s++)
          if (pipeline->base.shaders[s] && pipeline->base.shaders[s]->info.bc250_pgp_view_data)
@@ -2770,6 +2783,10 @@ radv_destroy_graphics_pipeline(struct radv_device *device, struct radv_graphics_
       radv_DestroyPipelineLayout(radv_device_to_handle(device), pipeline->bc250_task_layout, NULL);
    radv_bc250_sw_vrs_lazy_unref(device, pipeline->bc250_sw_vrs_lazy);
    pipeline->bc250_sw_vrs_lazy = NULL;
+   if (pipeline->bc250_rate_fs) {
+      radv_shader_unref(device, pipeline->bc250_rate_fs);
+      pipeline->bc250_rate_fs = NULL;
+   }
 
    for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; ++i) {
       if (pipeline->base.shaders[i])

@@ -402,6 +402,8 @@ struct radv_shader_stage {
    /* Post-link pre-SW-VRS FS NIR captured for lazy SW-VRS specialization (malloc-owned). */
    void *bc250_sw_vrs_nir;
    size_t bc250_sw_vrs_nir_size;
+   /* BC-250 SW-VRS Tier 2 per-primitive rate route (radv_bc250_vrs_route.h). */
+   uint16_t bc250_psr_route;
 
    struct radv_shader_info info;
    struct radv_shader_args args;

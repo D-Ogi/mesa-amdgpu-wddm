@@ -17397,7 +17397,8 @@ radv_bc250_update_sw_vrs_fs(struct radv_cmd_buffer *cmd_buffer)
    struct radv_graphics_pipeline *graphics_pipeline = cmd_buffer->state.graphics_pipeline;
    struct radv_shader *current_ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
 
-   if (!graphics_pipeline || !graphics_pipeline->bc250_sw_vrs_lazy || !current_ps)
+   if (!graphics_pipeline || (!graphics_pipeline->bc250_sw_vrs_lazy && !graphics_pipeline->bc250_rate_fs) ||
+       !current_ps)
       return;
 
    struct radv_shader *const *pipeline_shaders =
@@ -17443,7 +17444,9 @@ radv_emit_graphics_states(struct radv_cmd_buffer *cmd_buffer, const struct radv_
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
    if (unlikely(pdev->bc250_sw_vrs && !cmd_buffer->bc250_dgc_inherit_graphics_state &&
-                cmd_buffer->state.graphics_pipeline && cmd_buffer->state.graphics_pipeline->bc250_sw_vrs_lazy)) {
+                cmd_buffer->state.graphics_pipeline &&
+                (cmd_buffer->state.graphics_pipeline->bc250_sw_vrs_lazy ||
+                 cmd_buffer->state.graphics_pipeline->bc250_rate_fs))) {
       const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
       const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
       if (unlikely(fsr->fragment_size.width > 1 || fsr->fragment_size.height > 1 ||

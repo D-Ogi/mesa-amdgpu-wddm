@@ -1101,8 +1101,10 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
                  _mesa_shader_stage_to_string(nir->info.stage), stripped, zeroed);
    }
 
-   /* Lower primitive shading rate to match HW requirements. */
-   if ((nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_GEOMETRY ||
+   /* Lower primitive shading rate to match HW requirements (skipped under BC-250 SW-VRS Tier 2
+    * so the raw Vulkan 4-bit rate survives to the software combiner). */
+   if (!compiler_info->bc250x.sw_vrs_tier2 &&
+       (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_GEOMETRY ||
         nir->info.stage == MESA_SHADER_MESH) &&
        nir->info.outputs_written & VARYING_BIT_PRIMITIVE_SHADING_RATE) {
       /* Lower primitive shading rate to match HW requirements. */

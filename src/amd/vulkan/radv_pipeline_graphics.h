@@ -34,7 +34,25 @@ typedef struct VkGraphicsPipelineCreateInfoRADV {
    uint32_t custom_blend_mode;
 } VkGraphicsPipelineCreateInfoRADV;
 
-struct radv_bc250_sw_vrs_lazy;
+struct radv_bc250_sw_vrs_lazy {
+   uint32_t ref_cnt;
+   simple_mtx_t mtx;
+   int ready;
+   struct radv_shader *fs;
+
+   void *serialized_nir;
+   size_t serialized_nir_size;
+   struct vk_pipeline_cache_object *nir_cache_obj;
+
+   blake3_hash sw_vrs_nir_blake3;
+   blake3_hash sw_vrs_fs_blake3;
+
+   struct radv_shader_stage_key stage_key;
+   struct radv_shader_layout layout;
+   struct radv_graphics_state_key gfx_state;
+   blake3_hash shader_blake3;
+};
+
 struct radv_graphics_pipeline {
    struct radv_pipeline base;
 
@@ -53,8 +71,10 @@ struct radv_graphics_pipeline {
    struct radv_bc250_async_job *bc250_async;
    struct radv_shader *bc250_opt_shaders[MESA_VULKAN_SHADER_STAGES];
    int bc250_opt_ready;
-   /* BC-250 SW-VRS Tier 1 lazy PS specialization (ref-counted across GPL fast-links). */
+   /* BC-250 SW-VRS lazy PS specialization (ref-counted across GPL fast-links) and
+    * pipeline-private Tier 2 per-primitive rate FS variant. */
    struct radv_bc250_sw_vrs_lazy *bc250_sw_vrs_lazy;
+   struct radv_shader *bc250_rate_fs;
    VkPipeline bc250_task_pipeline;
    VkPipeline bc250_setup_pipeline;
    bool bc250_shared_setup; /* Setup pipeline and layout owned by the device meta cache. */
@@ -160,6 +180,10 @@ void radv_destroy_graphics_pipeline(struct radv_device *device, struct radv_grap
 
 struct radv_shader *radv_graphics_pipeline_get_sw_vrs_fs(struct radv_device *device,
                                                          struct radv_graphics_pipeline *pipeline);
+
+VkResult radv_bc250_pipeline_link_vrs(struct radv_device *device, struct radv_graphics_pipeline *pipeline,
+                                      const struct vk_graphics_pipeline_state *vk_state, bool no16_logical16,
+                                      bool has_tir, bool is_gpl_fast_link);
 
 void radv_destroy_graphics_lib_pipeline(struct radv_device *device, struct radv_graphics_lib_pipeline *pipeline);
 

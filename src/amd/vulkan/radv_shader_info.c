@@ -5,6 +5,7 @@
  */
 #include "radv_shader_info.h"
 #include "radv_bc250.h"
+#include "radv_bc250_vrs_route.h"
 #include "nir/nir.h"
 #include "nir/nir_xfb_info.h"
 #include "nir/radv_nir.h"
@@ -443,11 +444,12 @@ assign_outinfo_param(struct radv_vs_output_info *outinfo, gl_varying_slot idx, u
 
 static void
 assign_outinfo_params(struct radv_vs_output_info *outinfo, uint64_t mask, unsigned *total_param_exports,
-                      unsigned extra_offset, bool export_viewport)
+                      unsigned extra_offset, bool export_viewport, bool export_psr)
 {
    u_foreach_bit64 (idx, mask) {
       if (idx >= VARYING_SLOT_VAR0 || idx == VARYING_SLOT_PRIMITIVE_ID ||
-          (export_viewport && idx == VARYING_SLOT_VIEWPORT))
+          (export_viewport && idx == VARYING_SLOT_VIEWPORT) ||
+          (export_psr && idx == VARYING_SLOT_PRIMITIVE_SHADING_RATE))
          assign_outinfo_param(outinfo, idx, total_param_exports, extra_offset);
    }
 }
@@ -485,7 +487,8 @@ radv_get_output_masks(const struct nir_shader *nir, const struct radv_shader_sta
 static void
 radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage *stage,
                          const struct radv_graphics_state_key *gfx_state, bool export_prim_id,
-                         bool export_clip_cull_dists, bool export_viewport, bool mesh_layer_per_vertex)
+                         bool export_clip_cull_dists, bool export_viewport, bool mesh_layer_per_vertex,
+                         bool export_psr)
 {
    struct radv_vs_output_info *outinfo = &stage->info.outinfo;
    uint64_t per_vtx_mask, per_prim_mask;
@@ -514,7 +517,8 @@ radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage 
       gfx_state && gfx_state->rs.rasterized_stream > 0;
    if (non_zero_gs_raster_stream) {
       const unsigned rs = gfx_state->rs.rasterized_stream;
-      per_vtx_mask &= ~(VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_ID);
+      per_vtx_mask &= ~(VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_ID |
+                        VARYING_BIT_PRIMITIVE_SHADING_RATE);
       if (outinfo->writes_layer)
          per_vtx_mask |= VARYING_BIT_LAYER;
       if (outinfo->writes_viewport_index)
@@ -535,7 +539,7 @@ radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage 
    unsigned total_param_exports = 0;
 
    /* Per-vertex outputs */
-   assign_outinfo_params(outinfo, per_vtx_mask, &total_param_exports, 0, export_viewport);
+   assign_outinfo_params(outinfo, per_vtx_mask, &total_param_exports, 0, export_viewport, export_psr);
 
    if (implicit_prim_id_per_vertex) {
       /* Mark the primitive ID as output when it's implicitly exported by VS or TES. */
@@ -571,7 +575,7 @@ radv_set_vs_output_param(enum amd_gfx_level gfx_level, struct radv_shader_stage 
    }
 
    /* Per-primitive outputs: the HW needs these to be last. */
-   assign_outinfo_params(outinfo, per_prim_mask, &total_param_exports, extra_offset, export_viewport);
+   assign_outinfo_params(outinfo, per_prim_mask, &total_param_exports, extra_offset, export_viewport, false);
 
    outinfo->prim_param_exports = total_param_exports - outinfo->param_exports;
 }
@@ -1136,6 +1140,7 @@ gather_shader_info_fs(const struct radv_compiler_info *compiler_info, const nir_
    info->ps.prim_id_input = nir->info.inputs_read & VARYING_BIT_PRIMITIVE_ID;
    info->ps.reads_layer = BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_LAYER_ID);
    info->ps.viewport_index_input = nir->info.inputs_read & VARYING_BIT_VIEWPORT;
+   info->ps.prim_shading_rate_input = nir->info.inputs_read & VARYING_BIT_PRIMITIVE_SHADING_RATE;
    info->ps.writes_z = nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH);
    info->ps.writes_stencil = nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL);
    info->ps.writes_sample_mask = nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
@@ -1820,9 +1825,11 @@ radv_link_shaders_info(const struct radv_compiler_info *compiler_info, struct ra
       const bool ps_prim_id_in = !fs_stage || fs_stage->info.ps.prim_id_input;
       const bool ps_clip_dists_in = !fs_stage || !!fs_stage->info.ps.input_clips_culls_mask;
       const bool ps_viewport_in = !fs_stage || fs_stage->info.ps.viewport_index_input;
+      const bool export_psr =
+         compiler_info->bc250x.sw_vrs_tier2 && prerast_stage->bc250_psr_route == RADV_RATE_DEDICATED;
 
       radv_set_vs_output_param(compiler_info->ac->gfx_level, prerast_stage, gfx_state, ps_prim_id_in, ps_clip_dists_in,
-                               ps_viewport_in, compiler_info->bc250x.mesh_multiview_vtx);
+                               ps_viewport_in, compiler_info->bc250x.mesh_multiview_vtx, export_psr);
    }
 
    if (prerast_stage && !ms_stage) {

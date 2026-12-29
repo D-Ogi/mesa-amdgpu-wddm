@@ -166,15 +166,18 @@ struct radv_bc250_sw_vrs_compile_input {
    struct radv_shader_stage_key stage_key;
    struct radv_shader_layout layout;
    struct radv_graphics_state_key gfx_state;
+   uint16_t rate_route;
    blake3_hash shader_blake3;
 };
 
 struct radv_shader_binary *radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_info,
                                                                const struct radv_bc250_sw_vrs_compile_input *input,
-                                                               struct radv_shader_debug_info *debug);
+                                                               struct radv_shader_debug_info *debug,
+                                                               bool *declined_benign);
 
 struct radv_shader *radv_create_bc250_sw_vrs_fs(struct radv_device *device,
-                                                const struct radv_bc250_sw_vrs_compile_input *input);
+                                                const struct radv_bc250_sw_vrs_compile_input *input,
+                                                bool *declined_benign);
 
 /* RADV_BC250_ASYNC_COMPILE: the Mesh and fragment stages are compiled by ACO without optimizations first;
  * the job keeps a clone of their final NIR (ACO modifies its input) and the stage state, and compiles the

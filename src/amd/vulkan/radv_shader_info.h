@@ -46,6 +46,7 @@ struct radv_vs_output_info {
    bool writes_viewport_index_per_primitive;
    bool writes_primitive_shading_rate;
    bool writes_primitive_shading_rate_per_primitive;
+   uint16_t bc250_psr_route;
    bool export_prim_id;
    bool export_prim_id_per_primitive;
 };
@@ -210,6 +211,7 @@ struct radv_shader_info {
       bool has_pcoord : 1;
       bool prim_id_input : 1;
       bool viewport_index_input : 1;
+      bool prim_shading_rate_input : 1;
       bool can_discard : 1;
       bool early_fragment_test : 1;
       bool post_depth_coverage : 1;
@@ -252,6 +254,7 @@ struct radv_shader_info {
       bool load_provoking_last : 1;
       bool selects_front_face_dynamically : 1;
       bool uses_bc250_sw_vrs : 1;
+      uint16_t bc250_psr_route;
 
       bool has_epilog : 1;
       /* radv_no16.h route marker: enum radv_no16_draw, NATIVE16 or SPLIT16 for a 16-sample shader. */

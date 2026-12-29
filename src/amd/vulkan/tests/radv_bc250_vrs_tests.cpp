@@ -1,7 +1,14 @@
 /* SPDX-License-Identifier: MIT */
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
 #include "bc250_nir_interpreter.h"
 #include "tests/nir_test.h"
 #include "nir/radv_nir_sw_vrs_tier2.h"
+#include "radv_bc250_vrs_route.h"
 
 namespace {
 
@@ -159,5 +166,296 @@ TEST_F(radv_bc250_vrs_test, activation_bound)
    EXPECT_EQ(coarse, 255u);
    EXPECT_EQ(initially_fine, 45u);
    EXPECT_EQ(unnecessary, 72u);
+}
+
+TEST(radv_bc250_vrs_route_test, dedicated_packed_and_unresolved)
+{
+   unsigned cases = 0, pairs = 0, old_errors = 0;
+   EXPECT_EQ(radv_rate_select(false, 32, 32, nullptr, 0), RADV_RATE_NONE);
+   EXPECT_EQ(radv_rate_select(true, 31, 31, nullptr, 0), RADV_RATE_DEDICATED);
+   EXPECT_EQ(radv_rate_select(true, 32, 32, nullptr, 0), RADV_RATE_UNRESOLVED);
+
+   for (unsigned s = 0; s < 64; ++s) {
+      for (unsigned w = 1; w <= 15; ++w) {
+         for (unsigned r = 1; r <= 15; ++r) {
+            struct radv_rate_channel c = {(uint8_t)s, (uint8_t)w, (uint8_t)r, true};
+            const unsigned mask = 15u & ~w & ~r;
+            const unsigned first = (mask & 1) ? 0 : (mask & 2) ? 1 : (mask & 4) ? 2 : 3;
+            const unsigned expected = mask ? RADV_RATE_PACKED + s * 4 + first : RADV_RATE_UNRESOLVED;
+            /* Priority 1: PACKED_FLAT32 whenever a flat32 spare channel exists (even < 32 PARAMs). */
+            EXPECT_EQ(radv_rate_select(true, 32, 32, &c, 1), expected);
+            EXPECT_EQ(radv_rate_select(true, 32, 31, &c, 1), expected);
+            EXPECT_EQ(radv_rate_select(true, 31, 32, &c, 1), expected);
+            EXPECT_EQ(radv_rate_select(true, 31, 31, &c, 1), mask ? expected : RADV_RATE_DEDICATED);
+            EXPECT_EQ(radv_rate_select(false, 32, 32, &c, 1), RADV_RATE_NONE);
+            /* Priority 2/3: non-flat32 falls back to DEDICATED (< 32) or UNRESOLVED (== 32). */
+            c.flat32 = false;
+            EXPECT_EQ(radv_rate_select(true, 31, 31, &c, 1), RADV_RATE_DEDICATED);
+            EXPECT_EQ(radv_rate_select(true, 32, 32, &c, 1), RADV_RATE_UNRESOLVED);
+            ++cases;
+         }
+      }
+   }
+
+   struct radv_rate_channel a[] = {{45, 7, 7, true}, {35, 1, 1, true}};
+   struct radv_rate_channel b[] = {a[1], a[0]};
+   EXPECT_EQ(radv_rate_select(true, 32, 32, a, 2), radv_rate_select(true, 32, 32, b, 2));
+   EXPECT_EQ(radv_rate_select(true, 33, 32, a, 2), RADV_RATE_UNRESOLVED);
+   EXPECT_EQ(cases, 64u * 15u * 15u);
+
+   /* Model a shared fragment library linked across every ordered pair of routes. */
+   for (unsigned i = 0; i < RADV_RATE_LIMIT; ++i) {
+      for (unsigned j = 0; j < RADV_RATE_LIMIT; ++j) {
+         unsigned table[RADV_RATE_LIMIT] = {0}, old = 0;
+         const unsigned order[] = {i, j, i};
+         for (unsigned k = 0; k < 3; ++k) {
+            const unsigned slot = order[k], binary = slot + 1;
+            if (!old)
+               old = binary;
+            old_errors += (old != binary);
+            if (!table[slot])
+               table[slot] = binary;
+            EXPECT_EQ(table[slot], binary);
+         }
+         ++pairs;
+      }
+   }
+   EXPECT_EQ(old_errors, pairs - RADV_RATE_LIMIT);
+}
+
+namespace vrs_link_harness {
+
+#define RADV_LINK_TEST_ACQUIRE(a) ((a)->load(std::memory_order_acquire))
+#define RADV_LINK_TEST_RELEASE(a, b) ((a)->store(b, std::memory_order_release))
+#undef likely
+#define likely(x) (x)
+#define radv_bc250_acquire_load(a) RADV_LINK_TEST_ACQUIRE(a)
+#define radv_bc250_release_store(a, b) RADV_LINK_TEST_RELEASE(a, b)
+#define simple_mtx_lock(a) ((a)->lock())
+#define simple_mtx_unlock(a) ((a)->unlock())
+#undef container_of
+#define container_of(p, t, m) reinterpret_cast<t *>(p)
+
+using blake3_hash = unsigned char[32];
+struct vk_pipeline_cache {};
+struct vk_pipeline_cache_object {
+   std::atomic<int> refs{1};
+};
+struct vk_raw_data_cache_object {
+   vk_pipeline_cache_object base;
+   const void *data;
+   size_t data_size;
+};
+struct radv_shader {
+   vk_pipeline_cache_object base;
+   blake3_hash hash{};
+   uint16_t route = 0;
+};
+struct radv_bc250_sw_vrs_lazy {
+   int stage_key = 0, layout = 0, gfx_state = 0;
+   blake3_hash sw_vrs_fs_blake3{}, sw_vrs_nir_blake3{}, shader_blake3{};
+   void *serialized_nir = nullptr;
+   size_t serialized_nir_size = 0;
+   vk_pipeline_cache_object *nir_cache_obj = nullptr;
+   std::atomic<int> ready{0};
+   std::mutex mtx;
+   radv_shader *fs = nullptr;
+};
+struct radv_graphics_pipeline {
+   radv_bc250_sw_vrs_lazy *bc250_sw_vrs_lazy;
+   radv_shader *bc250_rate_fs = nullptr;
+};
+struct radv_device {
+   struct {
+      struct {
+         bool sw_vrs_tier2 = true;
+      } bc250x;
+      bool cache_disabled = true;
+   } compiler_info;
+   vk_pipeline_cache *mem_cache = nullptr;
+   int vk = 0;
+};
+struct radv_bc250_sw_vrs_compile_input {
+   const void *serialized_nir;
+   size_t serialized_nir_size;
+   int stage_key, layout, gfx_state;
+   uint16_t rate_route;
+   blake3_hash shader_blake3{};
+};
+int vk_raw_data_cache_object_ops, radv_shader_ops;
+
+vk_pipeline_cache_object *
+vk_pipeline_cache_lookup_object(...)
+{
+   std::abort();
+}
+
+vk_pipeline_cache_object *
+vk_pipeline_cache_create_and_insert_object(...)
+{
+   std::abort();
+}
+
+void
+vk_pipeline_cache_object_unref(int *, vk_pipeline_cache_object *p)
+{
+   EXPECT_GT(p->refs.fetch_sub(1), 0);
+}
+
+std::atomic<unsigned> builds{0};
+std::atomic<int> mock_compile_mode{0}; /* 0 = ok, 1 = benign decline, 2 = hard error */
+
+radv_shader *
+radv_create_bc250_sw_vrs_fs(radv_device *, const radv_bc250_sw_vrs_compile_input *in, bool *declined_benign)
+{
+   EXPECT_EQ(in->serialized_nir_size, 4u);
+   EXPECT_EQ(std::memcmp(in->serialized_nir, "NIR", 4), 0);
+   if (declined_benign)
+      *declined_benign = false;
+   ++builds;
+   const int mode = mock_compile_mode.load();
+   if (mode == 1) {
+      if (declined_benign)
+         *declined_benign = true;
+      return nullptr;
+   }
+   if (mode == 2)
+      return nullptr;
+   auto *s = new radv_shader;
+   s->route = in->rate_route;
+   return s;
+}
+
+#include "radv_bc250_vrs_link.h"
+
+#undef radv_bc250_acquire_load
+#undef radv_bc250_release_store
+#undef simple_mtx_lock
+#undef simple_mtx_unlock
+
+struct two_thread_gate {
+   std::mutex mtx;
+   std::condition_variable cv;
+   int arrived = 0;
+   void arrive_and_wait()
+   {
+      std::unique_lock<std::mutex> lock(mtx);
+      if (++arrived == 2)
+         cv.notify_all();
+      else
+         cv.wait(lock, [&] { return arrived == 2; });
+   }
+};
+
+} // namespace vrs_link_harness
+
+TEST(radv_bc250_vrs_link_test, two_thread_gpl_and_tier1_release)
+{
+   using namespace vrs_link_harness;
+   unsigned count = 0;
+   for (int cached = 0; cached < 2; ++cached) {
+      for (int first = 0; first < 3; ++first) {
+         for (uint16_t a : {(uint16_t)0, (uint16_t)1, (uint16_t)7}) {
+            for (uint16_t b : {(uint16_t)0, (uint16_t)1, (uint16_t)9}) {
+               radv_device dev{};
+               radv_bc250_sw_vrs_lazy lib;
+               vk_raw_data_cache_object obj{{}, "NIR", 4};
+               if (cached) {
+                  lib.nir_cache_obj = &obj.base;
+               } else {
+                  lib.serialized_nir = std::malloc(4);
+                  std::memcpy(lib.serialized_nir, "NIR", 4);
+                  lib.serialized_nir_size = 4;
+               }
+               radv_graphics_pipeline p[2] = {{&lib}, {&lib}};
+               two_thread_gate gate;
+               std::mutex order_mtx;
+               std::condition_variable order_cv;
+               bool done = false;
+
+               auto link = [&](int i, uint16_t route) {
+                  gate.arrive_and_wait();
+                  if (first != 2 && first != i) {
+                     std::unique_lock<std::mutex> lk(order_mtx);
+                     order_cv.wait(lk, [&] { return done; });
+                  }
+                  EXPECT_TRUE(radv_bc250_link_vrs(&dev, &p[i], route));
+                  for (int k = 0; k < 8; ++k) {
+                     radv_shader *s = radv_graphics_pipeline_get_sw_vrs_fs(&dev, &p[i]);
+                     ASSERT_NE(s, nullptr);
+                     EXPECT_EQ(s->route, route);
+                  }
+                  if (first == i) {
+                     {
+                        std::lock_guard<std::mutex> lk(order_mtx);
+                        done = true;
+                     }
+                     order_cv.notify_one();
+                  }
+               };
+
+               builds = 0;
+               std::thread t(link, 0, a), u(link, 1, b);
+               t.join();
+               u.join();
+
+               EXPECT_EQ(builds.load(), (unsigned)(!!a + !!b + (!a || !b)));
+               if (a && b)
+                  EXPECT_EQ(lib.fs, nullptr);
+               else {
+                  ASSERT_NE(lib.fs, nullptr);
+                  EXPECT_EQ(lib.fs->route, 0u);
+               }
+               if (cached)
+                  EXPECT_EQ(obj.base.refs.load(), 1);
+               else
+                  EXPECT_NE(lib.serialized_nir, nullptr);
+               EXPECT_FALSE(radv_bc250_link_vrs(&dev, &p[0], RADV_RATE_UNRESOLVED));
+
+               delete p[0].bc250_rate_fs;
+               delete p[1].bc250_rate_fs;
+               delete lib.fs;
+               std::free(lib.serialized_nir);
+               ++count;
+            }
+         }
+      }
+   }
+   EXPECT_EQ(count, 54u);
+
+   /* Benign decline (!sw_vrs_progress) succeeds keeping fine 1x1 FS; hard errors fail closed. */
+   {
+      radv_device t2dev{};
+      radv_bc250_sw_vrs_lazy t2lib;
+      t2lib.serialized_nir = std::malloc(4);
+      std::memcpy(t2lib.serialized_nir, "NIR", 4);
+      t2lib.serialized_nir_size = 4;
+      radv_graphics_pipeline tp{&t2lib};
+
+      mock_compile_mode = 1;
+      EXPECT_TRUE(radv_bc250_link_vrs(&t2dev, &tp, RADV_RATE_DEDICATED));
+      EXPECT_EQ(tp.bc250_rate_fs, nullptr);
+
+      mock_compile_mode = 2;
+      EXPECT_FALSE(radv_bc250_link_vrs(&t2dev, &tp, RADV_RATE_DEDICATED));
+      EXPECT_EQ(tp.bc250_rate_fs, nullptr);
+
+      mock_compile_mode = 0;
+      std::free(t2lib.serialized_nir);
+   }
+
+   /* Tier 1 releases retained NIR immediately and refuses non-zero routes. */
+   radv_device dev{};
+   dev.compiler_info.bc250x.sw_vrs_tier2 = false;
+   radv_bc250_sw_vrs_lazy lib;
+   lib.serialized_nir = std::malloc(4);
+   std::memcpy(lib.serialized_nir, "NIR", 4);
+   lib.serialized_nir_size = 4;
+   radv_graphics_pipeline p{&lib};
+   EXPECT_FALSE(radv_bc250_link_vrs(&dev, &p, RADV_RATE_DEDICATED));
+   EXPECT_NE(radv_graphics_pipeline_get_sw_vrs_fs(&dev, &p), nullptr);
+   EXPECT_EQ(lib.serialized_nir, nullptr);
+   EXPECT_EQ(lib.serialized_nir_size, 0u);
+   delete lib.fs;
 }
 } // namespace

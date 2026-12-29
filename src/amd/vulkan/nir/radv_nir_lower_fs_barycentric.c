@@ -336,8 +336,60 @@ bc250_export_bary_ref_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *d
 
    b->cursor = nir_after_instr(&intrin->instr);
 
-   /* One slot (RADV_BC250_BARY_CORNER_ID): raw_slot == flat_slot. */
+   /* One slot (RADV_BC250_BARY_CORNER_ID): raw_slot == flat_slot.
+    * When flat_slot is separate, bc250_build_rotation only reads components
+    * x, y, and w (mask 0xb); omit component z so flat_slot.z remains a free
+    * FLAT_SHADE=1 channel for per-primitive shading rate packing. */
+   const unsigned comp = nir_intrinsic_component(intrin);
+   const unsigned wmask = nir_intrinsic_write_mask(intrin);
+   const bool omit_z = slots[2] != 0;
    for (unsigned i = 0; i < (slots[0] == slots[1] ? 1 : 2); i++) {
+      if (omit_z && i == 1 && slots[0] != slots[1]) {
+         const unsigned z_bit = (comp <= 2 && comp + util_last_bit(wmask) > 2) ? BITFIELD_BIT(2 - comp) : 0;
+         if (wmask == z_bit)
+            continue;
+         if (wmask & z_bit) {
+            /* Split vectorized store around component 2 (.z) into .xy and .w. */
+            const unsigned lo_mask = wmask & (z_bit - 1);
+            const unsigned hi_mask = (wmask >> (2 - comp + 1));
+            if (lo_mask) {
+               nir_def *lo_val = nir_channels(b, intrin->src[0].ssa, lo_mask);
+               nir_intrinsic_instr *copy = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intrin->instr));
+               copy->num_components = lo_val->num_components;
+               nir_intrinsic_set_component(copy, comp + (ffs(lo_mask) - 1));
+               nir_intrinsic_set_write_mask(copy, BITFIELD_MASK(lo_val->num_components));
+               nir_io_semantics copy_sem = sem;
+               copy_sem.location = slots[i];
+               copy_sem.num_slots = 1;
+               copy_sem.no_varying = 0;
+               copy_sem.no_sysval_output = 1;
+               nir_intrinsic_set_io_semantics(copy, copy_sem);
+               if (nir_intrinsic_has_io_xfb(copy))
+                  nir_intrinsic_set_io_xfb(copy, (nir_io_xfb){0});
+               nir_builder_instr_insert(b, &copy->instr);
+               nir_src_rewrite(&copy->src[0], lo_val);
+            }
+            if (hi_mask) {
+               nir_def *hi_val = nir_channels(b, intrin->src[0].ssa, hi_mask << (2 - comp + 1));
+               nir_intrinsic_instr *copy = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intrin->instr));
+               copy->num_components = hi_val->num_components;
+               nir_intrinsic_set_component(copy, 3);
+               nir_intrinsic_set_write_mask(copy, BITFIELD_MASK(hi_val->num_components));
+               nir_io_semantics copy_sem = sem;
+               copy_sem.location = slots[i];
+               copy_sem.num_slots = 1;
+               copy_sem.no_varying = 0;
+               copy_sem.no_sysval_output = 1;
+               nir_intrinsic_set_io_semantics(copy, copy_sem);
+               if (nir_intrinsic_has_io_xfb(copy))
+                  nir_intrinsic_set_io_xfb(copy, (nir_io_xfb){0});
+               nir_builder_instr_insert(b, &copy->instr);
+               nir_src_rewrite(&copy->src[0], hi_val);
+            }
+            continue;
+         }
+      }
+
       nir_intrinsic_instr *copy = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intrin->instr));
       nir_io_semantics copy_sem = sem;
 
@@ -363,9 +415,9 @@ bc250_export_bary_ref_instr(nir_builder *b, nir_intrinsic_instr *intrin, void *d
  * (ac_nir_lower_ngg_options::bc250_bary_ref_mask), so they cost no LDS.
  */
 bool
-radv_nir_bc250_export_bary_ref(nir_shader *producer, unsigned raw_slot, unsigned flat_slot)
+radv_nir_bc250_export_bary_ref(nir_shader *producer, unsigned raw_slot, unsigned flat_slot, bool omit_z_for_psr)
 {
-   unsigned slots[2] = {raw_slot, flat_slot};
+   unsigned slots[3] = {raw_slot, flat_slot, omit_z_for_psr ? 1u : 0u};
 
    return nir_shader_intrinsics_pass(producer, bc250_export_bary_ref_instr, nir_metadata_control_flow, slots);
 }

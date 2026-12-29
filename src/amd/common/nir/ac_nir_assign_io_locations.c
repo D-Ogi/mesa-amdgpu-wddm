@@ -50,9 +50,10 @@ ac_nir_get_io_driver_location(const nir_shader *nir, unsigned location, bool is_
       back_color_mask = mask & (VARYING_BIT_BFC0 | VARYING_BIT_BFC1);
 
       assert(!(mask & VARYING_BIT_LAYER)); /* This should have been lowered. */
-      mask_maybe_per_prim = mask & (VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT);
+      mask_maybe_per_prim =
+         mask & (VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_SHADING_RATE);
       mask_per_prim = mask & nir->info.per_primitive_inputs &
-                      ~(VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT);
+                      ~(VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_SHADING_RATE);
 
       /* TODO: Add shader_info::per_primitive_inputs_16bit for separate GLES mesh shaders + mediump. */
       /*mask16_per_prim = mask & nir->info.per_primitive_inputs_16bit;*/
@@ -61,7 +62,8 @@ ac_nir_get_io_driver_location(const nir_shader *nir, unsigned location, bool is_
       mask &= ~(back_color_mask | mask_maybe_per_prim | mask_per_prim);
       mask16 &= ~mask16_per_prim;
 
-      if (location == VARYING_SLOT_PRIMITIVE_ID || location == VARYING_SLOT_VIEWPORT) {
+      if (location == VARYING_SLOT_PRIMITIVE_ID || location == VARYING_SLOT_VIEWPORT ||
+          location == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
          maybe_per_primitive = true;
       } else if (location >= VARYING_SLOT_VAR0_16BIT) {
          /* TODO: Add shader_info::per_primitive_inputs_16bit. */

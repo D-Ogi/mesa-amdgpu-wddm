@@ -19,6 +19,7 @@
 #include "nir/radv_nir_no16.h"
 #include "radv_bc250.h"
 #include "radv_bc250_mesh_contract.h"
+#include "radv_bc250_vrs_route.h"
 #include "radv_no16.h"
 #include "radv_ps_front_face.h"
 #include "radv_s16f8_probe.h"
@@ -365,12 +366,13 @@ radv_lower_ngg(const struct radv_compiler_info *compiler_info, struct radv_shade
 }
 
 static unsigned
-radv_get_num_pos_exports(const struct radv_shader_info *info, unsigned *clip_dist_mask, unsigned *cull_dist_mask)
+radv_get_num_pos_exports(enum amd_gfx_level gfx_level, const struct radv_shader_info *info, bool sw_vrs_tier2,
+                         unsigned *clip_dist_mask, unsigned *cull_dist_mask)
 {
    unsigned num = 1;
+   const bool hw_psr = gfx_level >= GFX10_3 && info->outinfo.writes_primitive_shading_rate && !sw_vrs_tier2;
 
-   if (info->outinfo.writes_pointsize || info->outinfo.writes_viewport_index || info->outinfo.writes_layer ||
-       info->outinfo.writes_primitive_shading_rate)
+   if (info->outinfo.writes_pointsize || info->outinfo.writes_viewport_index || info->outinfo.writes_layer || hw_psr)
       num++;
 
    /* Clip and cull distances are packed by ac_nir_export_position. */
@@ -410,7 +412,8 @@ radv_bc250_mesh_pos_export_refusal(const struct radv_compiler_info *compiler_inf
                                    const struct radv_shader_info *info)
 {
    unsigned clip_dist_mask, cull_dist_mask;
-   const unsigned num = radv_get_num_pos_exports(info, &clip_dist_mask, &cull_dist_mask);
+   const unsigned num = radv_get_num_pos_exports(compiler_info->ac->gfx_level, info, compiler_info->bc250x.sw_vrs_tier2,
+                                                 &clip_dist_mask, &cull_dist_mask);
    unsigned max_target = 0, done_exports = 0;
    bool done_mismatch = false;
    nir_foreach_function_impl (impl, nir) {
@@ -472,7 +475,8 @@ radv_precompute_registers_hw_vs(struct radv_device *device, struct radv_shader *
    const struct radv_shader_info *info = &shader->info;
    struct radv_shader_regs *regs = &shader->regs;
    unsigned clip_dist_mask, cull_dist_mask;
-   unsigned num_pos_exports = radv_get_num_pos_exports(info, &clip_dist_mask, &cull_dist_mask);
+   unsigned num_pos_exports = radv_get_num_pos_exports(pdev->info.gfx_level, info, pdev->bc250_sw_vrs_tier2,
+                                                       &clip_dist_mask, &cull_dist_mask);
 
    /* VS is required to export at least one param. */
    const uint32_t nparams = MAX2(info->outinfo.param_exports, 1);
@@ -487,15 +491,17 @@ radv_precompute_registers_hw_vs(struct radv_device *device, struct radv_shader *
       S_02870C_POS2_EXPORT_FORMAT(num_pos_exports > 2 ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE) |
       S_02870C_POS3_EXPORT_FORMAT(num_pos_exports > 3 ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE);
 
-   const bool misc_vec_ena = info->outinfo.writes_pointsize || info->outinfo.writes_layer ||
-                             info->outinfo.writes_viewport_index || info->outinfo.writes_primitive_shading_rate;
+   const bool hw_psr =
+      pdev->info.gfx_level >= GFX10_3 && info->outinfo.writes_primitive_shading_rate && !pdev->bc250_sw_vrs_tier2;
+   const bool misc_vec_ena =
+      info->outinfo.writes_pointsize || info->outinfo.writes_layer || info->outinfo.writes_viewport_index || hw_psr;
    const unsigned total_mask = clip_dist_mask | cull_dist_mask;
 
    regs->pa_cl_vs_out_cntl =
       S_02881C_USE_VTX_POINT_SIZE(info->outinfo.writes_pointsize) |
       S_02881C_USE_VTX_RENDER_TARGET_INDX(info->outinfo.writes_layer) |
       S_02881C_USE_VTX_VIEWPORT_INDX(info->outinfo.writes_viewport_index) |
-      S_02881C_USE_VTX_VRS_RATE(info->outinfo.writes_primitive_shading_rate) |
+      S_02881C_USE_VTX_VRS_RATE(hw_psr) |
       S_02881C_VS_OUT_MISC_VEC_ENA(misc_vec_ena) |
       S_02881C_VS_OUT_MISC_SIDE_BUS_ENA(misc_vec_ena || (pdev->info.gfx_level >= GFX10_3 && num_pos_exports > 1)) |
       S_02881C_VS_OUT_CCDIST0_VEC_ENA((total_mask & 0x0f) != 0) |
@@ -667,12 +673,16 @@ radv_precompute_registers_hw_ngg(struct radv_device *device, struct radv_shader 
       regs->ge_pc_alloc = S_030980_OVERSUB_EN(oversub_pc_lines > 0) | S_030980_NUM_PC_LINES(oversub_pc_lines - 1);
    }
 
+   const bool hw_psr =
+      pdev->info.gfx_level >= GFX10_3 && info->outinfo.writes_primitive_shading_rate && !pdev->bc250_sw_vrs_tier2;
+   const bool hw_psr_per_prim = pdev->info.gfx_level >= GFX10_3 &&
+                                info->outinfo.writes_primitive_shading_rate_per_primitive && !pdev->bc250_sw_vrs_tier2;
    unsigned idx_format = V_028708_SPI_SHADER_1COMP;
-   if (info->outinfo.writes_layer_per_primitive || info->outinfo.writes_viewport_index_per_primitive ||
-       info->outinfo.writes_primitive_shading_rate_per_primitive)
+   if (info->outinfo.writes_layer_per_primitive || info->outinfo.writes_viewport_index_per_primitive || hw_psr_per_prim)
       idx_format = V_028708_SPI_SHADER_2COMP;
    unsigned clip_dist_mask, cull_dist_mask;
-   unsigned num_pos_exports = radv_get_num_pos_exports(info, &clip_dist_mask, &cull_dist_mask);
+   unsigned num_pos_exports = radv_get_num_pos_exports(pdev->info.gfx_level, info, pdev->bc250_sw_vrs_tier2,
+                                                       &clip_dist_mask, &cull_dist_mask);
 
    regs->ngg.spi_shader_idx_format = S_028708_IDX0_EXPORT_FORMAT(idx_format);
 
@@ -682,15 +692,15 @@ radv_precompute_registers_hw_ngg(struct radv_device *device, struct radv_shader 
       S_02870C_POS2_EXPORT_FORMAT(num_pos_exports > 2 ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE) |
       S_02870C_POS3_EXPORT_FORMAT(num_pos_exports > 3 ? V_02870C_SPI_SHADER_4COMP : V_02870C_SPI_SHADER_NONE);
 
-   const bool misc_vec_ena = info->outinfo.writes_pointsize || info->outinfo.writes_layer ||
-                             info->outinfo.writes_viewport_index || info->outinfo.writes_primitive_shading_rate;
+   const bool misc_vec_ena =
+      info->outinfo.writes_pointsize || info->outinfo.writes_layer || info->outinfo.writes_viewport_index || hw_psr;
    const unsigned total_mask = clip_dist_mask | cull_dist_mask;
 
    regs->pa_cl_vs_out_cntl =
       S_02881C_USE_VTX_POINT_SIZE(info->outinfo.writes_pointsize) |
       S_02881C_USE_VTX_RENDER_TARGET_INDX(info->outinfo.writes_layer) |
       S_02881C_USE_VTX_VIEWPORT_INDX(info->outinfo.writes_viewport_index) |
-      S_02881C_USE_VTX_VRS_RATE(info->outinfo.writes_primitive_shading_rate) |
+      S_02881C_USE_VTX_VRS_RATE(hw_psr) |
       S_02881C_VS_OUT_MISC_VEC_ENA(misc_vec_ena) |
       S_02881C_VS_OUT_MISC_SIDE_BUS_ENA(misc_vec_ena || (pdev->info.gfx_level >= GFX10_3 && num_pos_exports > 1)) |
       S_02881C_VS_OUT_CCDIST0_VEC_ENA((total_mask & 0x0f) != 0) |
@@ -832,7 +842,7 @@ radv_precompute_ps_inputs(const struct radv_physical_device *pdev, struct radv_s
       radv_ps_add_input(in, VARYING_SLOT_VAR0 + i, radv_ps_input_type_bits(pdev->info.gfx_level, info, in->num, flat_bits));
 
    /* Potentially per-primitive PS inputs, decided at emit time.
-    * Match ac_nir_assign_io_locations.c slot order: PRIMITIVE_ID (21) < VIEWPORT (23). */
+    * Match ac_nir_assign_io_locations.c slot order: PRIMITIVE_ID (21) < VIEWPORT (23) < PSR (24). */
    if (info->ps.prim_id_input) {
       in->prim_id_index = in->num;
       radv_ps_add_input(in, VARYING_SLOT_PRIMITIVE_ID, flat_bits);
@@ -842,6 +852,9 @@ radv_precompute_ps_inputs(const struct radv_physical_device *pdev, struct radv_s
       in->viewport_index = in->num;
       radv_ps_add_input(in, VARYING_SLOT_VIEWPORT, flat_bits);
    }
+
+   if (info->ps.prim_shading_rate_input)
+      radv_ps_add_input(in, VARYING_SLOT_PRIMITIVE_SHADING_RATE, flat_bits);
 
    /* Per-primitive PS inputs: the HW needs these to be last. */
    in->num_per_primitive = util_bitcount(info->ps.input_per_primitive_mask);
@@ -1904,6 +1917,14 @@ radv_fill_shader_info(const struct radv_compiler_info *compiler_info, const stru
 
       radv_nir_shader_info_pass(compiler_info, stages[i].nir, &stages[i].layout, &stages[i].key, gfx_state,
                                 consider_force_vrs, &stages[i].info);
+      if (radv_is_last_vgt_stage(&stages[i]) && stages[i].bc250_psr_route != RADV_RATE_NONE) {
+         stages[i].info.outinfo.bc250_psr_route = stages[i].bc250_psr_route;
+         stages[i].info.outinfo.writes_primitive_shading_rate = true;
+      }
+      if (i == MESA_SHADER_FRAGMENT) {
+         stages[i].info.ps.bc250_psr_route =
+            stages[i].info.ps.uses_bc250_sw_vrs ? stages[i].bc250_psr_route : RADV_RATE_NONE;
+      }
    }
 
    radv_nir_shader_info_link(compiler_info, gfx_state, stages);
@@ -2341,7 +2362,7 @@ radv_bc250_link_bary_rotation(const struct radv_compiler_info *compiler_info, st
           * the fragment shader finds the raw slot holding corner 0. */
          raw_slot = cid_slot;
          flat_slot = -1;
-         NIR_PASS(_, nir, radv_nir_bc250_export_bary_ref, cid_slot, cid_slot);
+         NIR_PASS(_, nir, radv_nir_bc250_export_bary_ref, cid_slot, cid_slot, false);
          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
          producer->bc250_bary_ref_mask = BITFIELD64_BIT(cid_slot);
       } else if (raw_slot < 0) {
@@ -2355,7 +2376,7 @@ radv_bc250_link_bary_rotation(const struct radv_compiler_info *compiler_info, st
          }
          fallback = "no two free parameters";
       } else {
-         NIR_PASS(_, nir, radv_nir_bc250_export_bary_ref, raw_slot, flat_slot);
+         NIR_PASS(_, nir, radv_nir_bc250_export_bary_ref, raw_slot, flat_slot, compiler_info->bc250x.sw_vrs_tier2);
          nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
          producer->bc250_bary_ref_mask = BITFIELD64_BIT(raw_slot) | BITFIELD64_BIT(flat_slot);
       }
@@ -2572,6 +2593,252 @@ radv_no16_lower_fs(struct radv_shader_stage *stages, const struct radv_graphics_
    (void)reason;
 #endif
    return decision;
+}
+
+struct bc250_psr_rewrite_state {
+   unsigned target_slot;
+   unsigned target_comp;
+   unsigned target_base;
+   bool target_is_sysval;
+   bool dedicated;
+};
+
+static bool
+bc250_psr_rewrite_store_cb(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location != VARYING_SLOT_PRIMITIVE_SHADING_RATE)
+      return false;
+
+   const struct bc250_psr_rewrite_state *st = data;
+   if (st->dedicated) {
+      sem.no_varying = 0;
+      sem.no_sysval_output = 1;
+      nir_intrinsic_set_io_semantics(intr, sem);
+      return true;
+   }
+
+   sem.location = st->target_slot;
+   sem.num_slots = 1;
+   sem.no_varying = 0;
+   sem.no_sysval_output = st->target_is_sysval ? 1 : 0;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   nir_intrinsic_set_base(intr, st->target_base);
+   nir_intrinsic_set_component(intr, st->target_comp);
+   nir_intrinsic_set_write_mask(intr, 1);
+   return true;
+}
+
+static VkResult
+radv_bc250_route_primitive_shading_rate(const struct radv_compiler_info *compiler_info,
+                                        struct radv_shader_stage *stages,
+                                        const struct radv_graphics_state_key *gfx_state,
+                                        VkShaderStageFlagBits active_nir_stages)
+{
+   if (!compiler_info->bc250x.sw_vrs_tier2 || gfx_state->rs.rasterizer_discard)
+      return VK_SUCCESS;
+
+   struct radv_shader_stage *last_vgt = NULL;
+   radv_foreach_stage (i, active_nir_stages) {
+      if (radv_is_last_vgt_stage(&stages[i])) {
+         last_vgt = &stages[i];
+         break;
+      }
+   }
+
+   if (!last_vgt || !last_vgt->nir || last_vgt->stage == MESA_SHADER_MESH)
+      return VK_SUCCESS;
+   if (!(last_vgt->nir->info.outputs_written & VARYING_BIT_PRIMITIVE_SHADING_RATE))
+      return VK_SUCCESS;
+   if (last_vgt->stage == MESA_SHADER_GEOMETRY &&
+       (last_vgt->nir->info.bc250_pgp_so_capture || gfx_state->rs.rasterized_stream > 0)) {
+      fprintf(stderr,
+              "radv: BC-250 SW-VRS Tier 2 cannot route PrimitiveShadingRateKHR on GS with %s\n",
+              last_vgt->nir->info.bc250_pgp_so_capture ? "streamout capture" : "non-zero rasterized stream");
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+
+   struct radv_shader_stage *fs_stage = stages[MESA_SHADER_FRAGMENT].nir ? &stages[MESA_SHADER_FRAGMENT] : NULL;
+   if (fs_stage && ((!gfx_state->vrs_may_be_enabled && !gfx_state->bc250_sw_vrs_lazy) ||
+                    fs_stage->nir->info.internal || compiler_info->hw.bc250_vrs_noop ||
+                    radv_force_disable_vrs(compiler_info, fs_stage->nir, gfx_state)))
+      return VK_SUCCESS;
+
+   nir_shader *prod_nir = last_vgt->nir;
+   nir_shader *cons_nir = fs_stage ? fs_stage->nir : NULL;
+
+   const bool ps_prim_id_in = !cons_nir || !!(cons_nir->info.inputs_read & VARYING_BIT_PRIMITIVE_ID);
+   const bool ps_viewport_in = !cons_nir || !!(cons_nir->info.inputs_read & VARYING_BIT_VIEWPORT);
+   const bool ps_clip_dists_in =
+      !cons_nir || !!(cons_nir->info.inputs_read & (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1));
+   const bool implicit_prim_id =
+      ps_prim_id_in && (last_vgt->stage == MESA_SHADER_VERTEX || last_vgt->stage == MESA_SHADER_TESS_EVAL) &&
+      !(prod_nir->info.outputs_written & VARYING_BIT_PRIMITIVE_ID);
+
+   unsigned exports = 0;
+   const uint64_t non_psr = prod_nir->info.outputs_written & ~prod_nir->info.per_primitive_outputs &
+                            ~VARYING_BIT_PRIMITIVE_SHADING_RATE;
+   u_foreach_bit64 (idx, non_psr) {
+      if (idx >= VARYING_SLOT_VAR0 || idx == VARYING_SLOT_PRIMITIVE_ID ||
+          (ps_viewport_in && idx == VARYING_SLOT_VIEWPORT))
+         exports++;
+   }
+   if (implicit_prim_id)
+      exports++;
+   if (ps_clip_dists_in) {
+      if (prod_nir->info.outputs_written & VARYING_BIT_CLIP_DIST0)
+         exports++;
+      if (prod_nir->info.outputs_written & VARYING_BIT_CLIP_DIST1)
+         exports++;
+   }
+
+   const unsigned inputs =
+      cons_nir ? util_bitcount64(cons_nir->info.inputs_read & ~VARYING_BIT_PRIMITIVE_SHADING_RATE) : 0;
+
+   struct radv_rate_channel channels[64];
+   unsigned prod_base[64] = {0};
+   unsigned count = 0;
+
+   {
+      uint8_t prod_written[64] = {0};
+      uint8_t cons_read[64] = {0};
+      uint64_t disqualified = prod_nir->info.outputs_written_indirectly | prod_nir->info.outputs_read_indirectly |
+                              prod_nir->info.per_primitive_outputs;
+
+      if (prod_nir->xfb_info) {
+         for (unsigned k = 0; k < prod_nir->xfb_info->output_count; k++) {
+            const unsigned loc = prod_nir->xfb_info->outputs[k].location;
+            if (loc < 64)
+               disqualified |= BITFIELD64_BIT(loc);
+         }
+      }
+
+      nir_foreach_function_impl (impl, prod_nir) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_output)
+                  continue;
+               const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+               if (sem.location >= 64)
+                  continue;
+               if (!nir_src_is_const(*nir_get_io_offset_src(intr)) || sem.num_slots > 1 ||
+                   intr->src[0].ssa->bit_size != 32 || sem.high_16bits) {
+                  disqualified |= BITFIELD64_RANGE(sem.location, MIN2(MAX2(sem.num_slots, 1u), 64u - sem.location));
+               } else if (!sem.no_varying) {
+                  if (!prod_written[sem.location])
+                     prod_base[sem.location] = nir_intrinsic_base(intr);
+                  prod_written[sem.location] |= (nir_intrinsic_write_mask(intr) << nir_intrinsic_component(intr)) & 0xfu;
+               }
+            }
+         }
+      }
+      if (implicit_prim_id)
+         prod_written[VARYING_SLOT_PRIMITIVE_ID] |= 1u;
+
+      if (cons_nir) {
+         disqualified |= cons_nir->info.inputs_read_indirectly | cons_nir->info.per_primitive_inputs;
+         nir_foreach_function_impl (impl, cons_nir) {
+            nir_foreach_block (block, impl) {
+               nir_foreach_instr (instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic != nir_intrinsic_load_input &&
+                      intr->intrinsic != nir_intrinsic_load_interpolated_input &&
+                      intr->intrinsic != nir_intrinsic_load_input_vertex &&
+                      intr->intrinsic != nir_intrinsic_load_per_primitive_input)
+                     continue;
+                  const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+                  if (sem.location >= 64)
+                     continue;
+                  if (intr->intrinsic != nir_intrinsic_load_input ||
+                      !nir_src_is_const(*nir_get_io_offset_src(intr)) || sem.num_slots > 1 ||
+                      intr->def.bit_size != 32 || sem.high_16bits) {
+                     disqualified |= BITFIELD64_RANGE(sem.location, MIN2(MAX2(sem.num_slots, 1u), 64u - sem.location));
+                  } else {
+                     const unsigned read_mask = nir_def_components_read(&intr->def);
+                     cons_read[sem.location] |= (read_mask << nir_intrinsic_component(intr)) & 0xfu;
+                  }
+               }
+            }
+         }
+
+         static const unsigned builtin_slots[] = {VARYING_SLOT_PRIMITIVE_ID, VARYING_SLOT_VIEWPORT};
+         for (unsigned i = 0; i < ARRAY_SIZE(builtin_slots); i++) {
+            const unsigned s = builtin_slots[i];
+            if (prod_written[s] && cons_read[s]) {
+               channels[count++] = (struct radv_rate_channel){
+                  .semantic = (uint8_t)s,
+                  .written = prod_written[s],
+                  .read = cons_read[s],
+                  .flat32 = !(disqualified & BITFIELD64_BIT(s)),
+               };
+            }
+         }
+         for (unsigned s = VARYING_SLOT_VAR0; s <= VARYING_SLOT_VAR31; s++) {
+            if (prod_written[s] && cons_read[s]) {
+               channels[count++] = (struct radv_rate_channel){
+                  .semantic = (uint8_t)s,
+                  .written = prod_written[s],
+                  .read = cons_read[s],
+                  .flat32 = !(disqualified & BITFIELD64_BIT(s)),
+               };
+            }
+         }
+      } else {
+         /* Standalone pre-raster GPL library: only 1-comp flat32 builtins are
+          * guaranteed free on .y across every conforming fragment shader. */
+         static const unsigned builtin_slots[] = {VARYING_SLOT_PRIMITIVE_ID, VARYING_SLOT_VIEWPORT};
+         for (unsigned i = 0; i < ARRAY_SIZE(builtin_slots); i++) {
+            const unsigned s = builtin_slots[i];
+            if (prod_written[s] == 1u && !(disqualified & BITFIELD64_BIT(s))) {
+               channels[count++] = (struct radv_rate_channel){
+                  .semantic = (uint8_t)s,
+                  .written = 1u,
+                  .read = 1u,
+                  .flat32 = true,
+               };
+            }
+         }
+      }
+   }
+
+   const uint16_t route = radv_rate_select(true, exports, inputs, channels, count);
+   if (route == RADV_RATE_UNRESOLVED) {
+      fprintf(stderr,
+              "radv: BC-250 SW-VRS Tier 2 cannot route PrimitiveShadingRateKHR "
+              "(stage=%s, exports=%u, inputs=%u, candidates=%u)\n",
+              _mesa_shader_stage_to_string(last_vgt->stage), exports, inputs, count);
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   }
+
+   if (radv_rate_is_packed(route)) {
+      const unsigned slot = radv_rate_packed_slot(route);
+      struct bc250_psr_rewrite_state st = {
+         .target_slot = slot,
+         .target_comp = radv_rate_packed_component(route),
+         .target_base = prod_base[slot],
+         .target_is_sysval = nir_slot_is_sysval_output(slot, MESA_SHADER_FRAGMENT),
+      };
+      NIR_PASS(_, prod_nir, nir_shader_intrinsics_pass, bc250_psr_rewrite_store_cb, nir_metadata_control_flow, &st);
+      nir_shader_gather_info(prod_nir, nir_shader_get_entrypoint(prod_nir));
+   } else if (route == RADV_RATE_DEDICATED) {
+      struct bc250_psr_rewrite_state st = {
+         .dedicated = true,
+      };
+      NIR_PASS(_, prod_nir, nir_shader_intrinsics_pass, bc250_psr_rewrite_store_cb, nir_metadata_control_flow, &st);
+   }
+
+   last_vgt->bc250_psr_route = route;
+   if (fs_stage)
+      fs_stage->bc250_psr_route = route;
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -3389,14 +3656,37 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       stages[i].feedback.duration += os_time_get_nano() - stage_start;
    }
 
+   /* In linked compiles with VRS statically disabled, strip PrimitiveShadingRateKHR before
+    * routing so 32-PARAM layouts succeed and PACKED_FLAT32 never rewrites a dead rate store. */
+   if (compiler_info->bc250x.sw_vrs_tier2 && stages[MESA_SHADER_FRAGMENT].nir &&
+       !gfx_state->vrs_may_be_enabled && !gfx_state->bc250_sw_vrs_lazy) {
+      radv_foreach_stage (i, active_nir_stages) {
+         if (!radv_is_last_vgt_stage(&stages[i]) || stages[i].stage == MESA_SHADER_MESH)
+            continue;
+         if (stages[i].nir->info.outputs_written & VARYING_BIT_PRIMITIVE_SHADING_RATE) {
+            NIR_PASS(_, stages[i].nir, nir_remove_outputs, MESA_SHADER_FRAGMENT,
+                     VARYING_BIT_PRIMITIVE_SHADING_RATE, VARYING_BIT_PRIMITIVE_SHADING_RATE);
+            nir_shader_gather_info(stages[i].nir, nir_shader_get_entrypoint(stages[i].nir));
+         }
+         break;
+      }
+   }
+
+   VkResult psr_result = radv_bc250_route_primitive_shading_rate(compiler_info, stages, gfx_state, active_nir_stages);
+   if (psr_result != VK_SUCCESS)
+      return psr_result;
+
    if (compiler_info->hw.bc250_sw_vrs && stages[MESA_SHADER_FRAGMENT].nir &&
        !stages[MESA_SHADER_FRAGMENT].nir->info.internal && bc250_sw_vrs_frag_pos_preserved) {
       const bool sw_vrs_eligible =
          !radv_force_disable_vrs(compiler_info, stages[MESA_SHADER_FRAGMENT].nir, gfx_state);
 
       if (gfx_state->vrs_may_be_enabled && sw_vrs_eligible) {
+         const uint16_t rate_route =
+            compiler_info->bc250x.sw_vrs_tier2 ? stages[MESA_SHADER_FRAGMENT].bc250_psr_route : RADV_RATE_NONE;
          bool sw_vrs_progress = false;
-         NIR_PASS(sw_vrs_progress, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_sw_vrs, compiler_info->bc250x.sw_vrs_tier2);
+         NIR_PASS(sw_vrs_progress, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_sw_vrs,
+                  compiler_info->bc250x.sw_vrs_tier2, rate_route);
          if (sw_vrs_progress) {
             NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_lower_vars_to_ssa);
             NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, nir_opt_dce);
@@ -3451,17 +3741,26 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
       struct radv_shader_stage *fs_stage = &stages[MESA_SHADER_FRAGMENT];
 
       /* RADV_BC250_VRS_NOOP strips the output right after spirv_to_nir (radv_nir_bc250_vrs_noop);
-       * this is only a backstop for NIR that did not come from there. */
-      if (fs_stage->nir && (fs_stage->info.ps.allow_flat_shading || fs_stage->info.ps.force_disable_vrs ||
+       * this is only a backstop for NIR that did not come from there. Under Tier 2 SW-VRS, do not
+       * strip PSR on fast_fs->allow_flat_shading because the lazy SW-VRS FS may still execute. */
+      const bool strip_for_flat_shading =
+         fs_stage->info.ps.allow_flat_shading &&
+         !(compiler_info->bc250x.sw_vrs_tier2 && (gfx_state->vrs_may_be_enabled || gfx_state->bc250_sw_vrs_lazy));
+      if (fs_stage->nir && (strip_for_flat_shading || fs_stage->info.ps.force_disable_vrs ||
                             compiler_info->hw.bc250_vrs_noop)) {
          stages[i].info.force_vrs_per_vertex = false;
 
          if (stages[i].info.outinfo.writes_primitive_shading_rate ||
              stages[i].info.outinfo.writes_primitive_shading_rate_per_primitive) {
-            NIR_PASS(_, stages[i].nir, nir_remove_outputs, MESA_SHADER_FRAGMENT, 0, VARYING_BIT_PRIMITIVE_SHADING_RATE);
+            NIR_PASS(_, stages[i].nir, nir_remove_outputs, MESA_SHADER_FRAGMENT,
+                     compiler_info->bc250x.sw_vrs_tier2 ? VARYING_BIT_PRIMITIVE_SHADING_RATE : 0,
+                     VARYING_BIT_PRIMITIVE_SHADING_RATE);
 
             stages[i].info.outinfo.writes_primitive_shading_rate = false;
             stages[i].info.outinfo.writes_primitive_shading_rate_per_primitive = false;
+            stages[i].info.outinfo.bc250_psr_route = RADV_RATE_NONE;
+            stages[i].info.outinfo.vs_output_param_offset[VARYING_SLOT_PRIMITIVE_SHADING_RATE] =
+               AC_EXP_PARAM_UNDEFINED;
             stages[i].nir->info.outputs_written &= ~VARYING_BIT_PRIMITIVE_SHADING_RATE;
             stages[i].nir->info.per_primitive_outputs &= ~VARYING_BIT_PRIMITIVE_SHADING_RATE;
          }
@@ -3586,9 +3885,14 @@ radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cach
 struct radv_shader_binary *
 radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_info,
                                     const struct radv_bc250_sw_vrs_compile_input *input,
-                                    struct radv_shader_debug_info *debug)
+                                    struct radv_shader_debug_info *debug, bool *declined_benign)
 {
+   if (declined_benign)
+      *declined_benign = false;
    if (!compiler_info->hw.bc250_sw_vrs || !input || !input->serialized_nir || !input->serialized_nir_size)
+      return NULL;
+   if (input->rate_route != RADV_RATE_NONE &&
+       (!compiler_info->bc250x.sw_vrs_tier2 || input->rate_route >= RADV_RATE_LIMIT))
       return NULL;
 
    struct blob_reader reader;
@@ -3604,13 +3908,17 @@ radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_in
    gfx_state.bc250_sw_vrs_lazy = false;
 
    if (radv_force_disable_vrs(compiler_info, nir, &gfx_state)) {
+      if (declined_benign)
+         *declined_benign = true;
       ralloc_free(nir);
       return NULL;
    }
 
    bool sw_vrs_progress = false;
-   NIR_PASS(sw_vrs_progress, nir, radv_nir_lower_sw_vrs, compiler_info->bc250x.sw_vrs_tier2);
+   NIR_PASS(sw_vrs_progress, nir, radv_nir_lower_sw_vrs, compiler_info->bc250x.sw_vrs_tier2, input->rate_route);
    if (!sw_vrs_progress) {
+      if (declined_benign)
+         *declined_benign = true;
       ralloc_free(nir);
       return NULL;
    }
@@ -3626,11 +3934,17 @@ radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_in
    stage.key = input->stage_key;
    stage.layout = input->layout;
    stage.layout.mapping = NULL;
+   stage.bc250_psr_route = input->rate_route;
    memcpy(stage.shader_blake3, input->shader_blake3, sizeof(stage.shader_blake3));
 
    radv_nir_shader_info_init(MESA_SHADER_FRAGMENT, MESA_SHADER_NONE, &stage.info);
    NIR_PASS(_, stage.nir, ac_nir_assign_fs_input_locations);
    radv_nir_shader_info_pass(compiler_info, stage.nir, &stage.layout, &stage.key, &gfx_state, false, &stage.info);
+   if (stage.info.ps.num_inputs > 32) {
+      ralloc_free(stage.nir);
+      return NULL;
+   }
+   stage.info.ps.bc250_psr_route = input->rate_route;
    radv_declare_shader_args(compiler_info, &gfx_state, &stage, MESA_SHADER_NONE, debug);
    stage.info.user_sgprs_locs = stage.args.user_sgprs_locs;
    stage.info.inline_push_constant_mask = stage.args.ac.inline_push_const_mask;
@@ -3645,15 +3959,17 @@ radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_in
 struct radv_create_bc250_sw_vrs_fs_stack_args {
    struct radv_device *device;
    const struct radv_bc250_sw_vrs_compile_input *input;
+   bool *declined_benign;
    struct radv_shader *result;
 };
 
 static ATTRIBUTE_NOINLINE struct radv_shader *
 radv_create_bc250_sw_vrs_fs_on_stack(struct radv_device *device,
-                                     const struct radv_bc250_sw_vrs_compile_input *input)
+                                     const struct radv_bc250_sw_vrs_compile_input *input, bool *declined_benign)
 {
    struct radv_shader_debug_info debug = {0};
-   struct radv_shader_binary *binary = radv_compile_bc250_sw_vrs_fs_binary(&device->compiler_info, input, &debug);
+   struct radv_shader_binary *binary =
+      radv_compile_bc250_sw_vrs_fs_binary(&device->compiler_info, input, &debug, declined_benign);
    if (!binary)
       return NULL;
 
@@ -3666,15 +3982,19 @@ static void
 radv_create_bc250_sw_vrs_fs_stack_call(void *data)
 {
    struct radv_create_bc250_sw_vrs_fs_stack_args *args = data;
-   args->result = radv_create_bc250_sw_vrs_fs_on_stack(args->device, args->input);
+   args->result = radv_create_bc250_sw_vrs_fs_on_stack(args->device, args->input, args->declined_benign);
 }
 
 struct radv_shader *
-radv_create_bc250_sw_vrs_fs(struct radv_device *device, const struct radv_bc250_sw_vrs_compile_input *input)
+radv_create_bc250_sw_vrs_fs(struct radv_device *device, const struct radv_bc250_sw_vrs_compile_input *input,
+                            bool *declined_benign)
 {
+   if (declined_benign)
+      *declined_benign = false;
    struct radv_create_bc250_sw_vrs_fs_stack_args args = {
       .device = device,
       .input = input,
+      .declined_benign = declined_benign,
    };
    if (!util_call_on_compile_stack("radv_create_bc250_sw_vrs_fs", radv_create_bc250_sw_vrs_fs_stack_call, &args))
       return NULL;

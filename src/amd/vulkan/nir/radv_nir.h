@@ -61,7 +61,7 @@ bool radv_nir_lower_primitive_shading_rate(nir_shader *nir, enum amd_gfx_level g
 
 bool radv_nir_bc250_vrs_noop(nir_shader *nir, unsigned *stripped_outputs, unsigned *zeroed_reads);
 
-bool radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2);
+bool radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route);
 
 bool radv_nir_lower_fs_intrinsics(nir_shader *nir, const struct radv_shader_stage *fs_stage,
                                   const struct radv_graphics_state_key *gfx_state);
@@ -71,7 +71,7 @@ bool radv_nir_lower_fs_input_attachment(nir_shader *nir);
 bool radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
                                    unsigned num_raster_vertices_per_prim, bool has_provoking_vtx);
 
-bool radv_nir_bc250_export_bary_ref(nir_shader *producer, unsigned raw_slot, unsigned flat_slot);
+bool radv_nir_bc250_export_bary_ref(nir_shader *producer, unsigned raw_slot, unsigned flat_slot, bool omit_z_for_psr);
 
 bool radv_nir_bc250_fs_needs_bary_rotation(const nir_shader *fs);
 

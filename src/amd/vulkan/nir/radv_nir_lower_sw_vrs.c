@@ -5,6 +5,7 @@
  */
 
 #include "radv_nir.h"
+#include "radv_bc250_vrs_route.h"
 #include "radv_nir_sw_vrs_tile.h"
 #include "nir_builder.h"
 #include "nir_control_flow.h"
@@ -797,12 +798,32 @@ emit_epilogue_discard_and_outputs(nir_builder *b, struct sw_vrs_state *s)
 }
 
 static void
-emit_common_prologue(nir_builder *b, struct sw_vrs_state *s, bool tier2)
+emit_common_prologue(nir_builder *b, struct sw_vrs_state *s, bool tier2, uint16_t rate_route)
 {
    /* Normalize both encodings to the Tier 1 layout used by the quad helpers. */
    if (tier2) {
       nir_def *ctrl = nir_load_bc250_sw_vrs_control_amd(b);
-      nir_def *vk = radv_bc250_vrs_effective_rate(b, ctrl, nir_imm_int(b, 0));
+      nir_def *prim_rate = nir_imm_int(b, 0);
+      if (rate_route == RADV_RATE_DEDICATED) {
+         prim_rate = nir_load_input(b, 1, 32, nir_imm_int(b, 0),
+                                    .base = 0,
+                                    .component = 0,
+                                    .dest_type = nir_type_uint32,
+                                    .io_semantics = {
+                                       .location = VARYING_SLOT_PRIMITIVE_SHADING_RATE,
+                                       .num_slots = 1,
+                                    });
+      } else if (radv_rate_is_packed(rate_route)) {
+         prim_rate = nir_load_input(b, 1, 32, nir_imm_int(b, 0),
+                                    .base = 0,
+                                    .component = radv_rate_packed_component(rate_route),
+                                    .dest_type = nir_type_uint32,
+                                    .io_semantics = {
+                                       .location = radv_rate_packed_slot(rate_route),
+                                       .num_slots = 1,
+                                    });
+      }
+      nir_def *vk = radv_bc250_vrs_effective_rate(b, ctrl, prim_rate);
       s->rate = nir_ior(b, nir_ushr_imm(b, vk, 2), nir_ishl_imm(b, nir_iand_imm(b, vk, 1), 1));
    } else {
       s->rate = nir_load_bc250_sw_vrs_rate_amd(b);
@@ -1187,9 +1208,10 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
 }
 
 bool
-radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2)
+radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route)
 {
    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
+   assert(!tier2 || rate_route < RADV_RATE_LIMIT);
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    struct sw_vrs_state s = {
@@ -1234,7 +1256,7 @@ radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2)
    }
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
-   emit_common_prologue(&b, &s, tier2);
+   emit_common_prologue(&b, &s, tier2, tier2 ? rate_route : RADV_RATE_NONE);
 
    if (s.has_discard) {
       s.discarded_var = nir_local_variable_create(impl, glsl_uint_type(), "sw_vrs_discarded");

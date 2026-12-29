@@ -30,9 +30,11 @@
 #include "nir/radv_nir.h"
 #include "nir_builder.h"
 #include "radv_bc250_vrs.h"
+#include "radv_bc250_vrs_route.h"
 #include "radv_constants.h"
 #include "radv_device.h"
 #include "radv_physical_device.h"
+#include "radv_pipeline_graphics.h"
 #include "radv_query.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
@@ -40,6 +42,7 @@
 #include "radv_shader_info.h"
 #include "ac_gpu_info.h"
 #include "ac_nir.h"
+#include "sid.h"
 
 extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
 
@@ -374,7 +377,7 @@ test_nir_basic_pos_bary_and_abi(void)
                     .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
-   CHECK(radv_nir_lower_sw_vrs(b.shader, false));
+   CHECK(radv_nir_lower_sw_vrs(b.shader, false, RADV_RATE_NONE));
    CHECK(b.shader->info.fs.require_full_quads);
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs basic");
    nir_lower_vars_to_ssa(b.shader);
@@ -584,7 +587,7 @@ test_nir_derivs_and_implicit_tex(void)
                     .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
-   CHECK(radv_nir_lower_sw_vrs(b.shader, false));
+   CHECK(radv_nir_lower_sw_vrs(b.shader, false, RADV_RATE_NONE));
    CHECK(b.shader->info.fs.require_full_quads);
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs tex_deriv");
    nir_lower_vars_to_ssa(b.shader);
@@ -627,7 +630,7 @@ test_nir_discard_propagation(void)
                     .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
-   CHECK(radv_nir_lower_sw_vrs(b.shader, false));
+   CHECK(radv_nir_lower_sw_vrs(b.shader, false, RADV_RATE_NONE));
    CHECK(b.shader->info.fs.require_full_quads);
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs discard");
 
@@ -689,7 +692,7 @@ test_nir_uav_only_zero_io(void)
    nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), nir_imm_int(&b, 1),
                    .atomic_op = nir_atomic_op_iadd);
 
-   CHECK(radv_nir_lower_sw_vrs(b.shader, false));
+   CHECK(radv_nir_lower_sw_vrs(b.shader, false, RADV_RATE_NONE));
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs uav_only");
    nir_lower_vars_to_ssa(b.shader);
    nir_opt_dce(b.shader);
@@ -734,7 +737,7 @@ test_nir_fallback_impure_deriv(void)
                     .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                     .io_semantics.location = FRAG_RESULT_DATA0);
 
-   CHECK(radv_nir_lower_sw_vrs(b.shader, false));
+   CHECK(radv_nir_lower_sw_vrs(b.shader, false, RADV_RATE_NONE));
    nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs fallback");
    nir_lower_vars_to_ssa(b.shader);
    nir_opt_dce(b.shader);
@@ -784,7 +787,7 @@ test_nir_fallback_with_discard_and_global_load(void)
                        .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                        .io_semantics.location = FRAG_RESULT_DATA0);
 
-      CHECK(radv_nir_lower_sw_vrs(b.shader, false));
+      CHECK(radv_nir_lower_sw_vrs(b.shader, false, RADV_RATE_NONE));
       nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs fb_discard");
       bool has_fb_discard_var = false;
       nir_foreach_function_temp_variable (var, nir_shader_get_entrypoint(b.shader)) {
@@ -818,7 +821,7 @@ test_nir_fallback_with_discard_and_global_load(void)
                        .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                        .io_semantics.location = FRAG_RESULT_DATA0);
 
-      CHECK(radv_nir_lower_sw_vrs(b.shader, false));
+      CHECK(radv_nir_lower_sw_vrs(b.shader, false, RADV_RATE_NONE));
       nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs bda_nospec");
       CHECK(count_intrinsic(b.shader, nir_intrinsic_ddx) == 1);
       ralloc_free(b.shader);
@@ -834,7 +837,7 @@ test_nir_fallback_with_discard_and_global_load(void)
                        .base = 0, .write_mask = 0xf, .src_type = nir_type_float32,
                        .io_semantics.location = FRAG_RESULT_DATA0);
 
-      CHECK(radv_nir_lower_sw_vrs(b.shader, false));
+      CHECK(radv_nir_lower_sw_vrs(b.shader, false, RADV_RATE_NONE));
       nir_validate_shader(b.shader, "after radv_nir_lower_sw_vrs bda_spec");
       CHECK(count_intrinsic(b.shader, nir_intrinsic_ddx) == 0);
       ralloc_free(b.shader);
@@ -1232,8 +1235,11 @@ test_lazy_sw_vrs_specialization(void)
    lazy_in.gfx_state.bc250_sw_vrs_lazy = false;
 
    struct radv_shader_debug_info lazy_debug = {0};
-   struct radv_shader_binary *sw_vrs_bin = radv_compile_bc250_sw_vrs_fs_binary(&ci, &lazy_in, &lazy_debug);
+   bool declined_benign = true;
+   struct radv_shader_binary *sw_vrs_bin =
+      radv_compile_bc250_sw_vrs_fs_binary(&ci, &lazy_in, &lazy_debug, &declined_benign);
    CHECK(sw_vrs_bin != NULL);
+   CHECK(!declined_benign);
    if (sw_vrs_bin) {
       CHECK(sw_vrs_bin->info.ps.uses_bc250_sw_vrs);
       CHECK(!sw_vrs_bin->info.ps.force_disable_vrs);
@@ -1250,7 +1256,7 @@ test_lazy_sw_vrs_specialization(void)
    struct radv_compiler_info tier2_ci = ci;
    tier2_ci.bc250x.sw_vrs_tier2 = 1;
    struct radv_shader_debug_info tier2_debug = {0};
-   struct radv_shader_binary *tier2_bin = radv_compile_bc250_sw_vrs_fs_binary(&tier2_ci, &lazy_in, &tier2_debug);
+   struct radv_shader_binary *tier2_bin = radv_compile_bc250_sw_vrs_fs_binary(&tier2_ci, &lazy_in, &tier2_debug, NULL);
    CHECK(tier2_bin != NULL);
    if (tier2_bin) {
       CHECK(tier2_bin->info.ps.uses_bc250_sw_vrs);
@@ -1433,7 +1439,7 @@ test_lazy_sw_vrs_specialization(void)
       nir_store_output(&bfb, nir_fadd(&bfb, dx, el), nir_imm_int(&bfb, 0),
                        .base = 0, .write_mask = 0x1, .src_type = nir_type_float32,
                        .io_semantics.location = FRAG_RESULT_DATA0);
-      CHECK(!radv_nir_lower_sw_vrs(bfb.shader, false));
+      CHECK(!radv_nir_lower_sw_vrs(bfb.shader, false, RADV_RATE_NONE));
       CHECK(count_intrinsic(bfb.shader, nir_intrinsic_load_bc250_sw_vrs_rate_amd) == 0);
       nir_validate_shader(bfb.shader, "after sw_vrs fallback elect bailout");
       ralloc_free(bfb.shader);
@@ -1575,28 +1581,1171 @@ test_layer_viewport_no_phantom_param_exports(void)
 }
 
 static void
+set_test_wave64(nir_shader *nir)
+{
+   nir->info.internal = false;
+   nir->info.api_subgroup_size = 64;
+   nir->info.min_subgroup_size = 64;
+   nir->info.max_subgroup_size = 64;
+}
+
+static void
+init_bc250_test_compiler_info(struct radeon_info *gpu, struct radv_compiler_info *ci, bool tier2)
+{
+   memset(gpu, 0, sizeof(*gpu));
+   gpu->gfx_level = GFX10;
+   gpu->family = CHIP_GFX1013;
+   gpu->pc_lines = 64;
+   ac_fill_compiler_info(gpu, NULL, false);
+
+   memset(ci, 0, sizeof(*ci));
+   ci->ac = &gpu->compiler_info;
+   ci->hw.bc250_sw_vrs = 1;
+   ci->hw.bc250_barycentrics = 1;
+   ci->hw.address32_hi = 0x1000u;
+   ci->key.use_shader_query_buf = 1;
+   ci->key.ps_wave_size = 64;
+   ci->key.ge_wave_size = 64;
+   ci->bc250x.sw_vrs_tier2 = tier2 ? 1 : 0;
+   ci->debug.family = CHIP_GFX1013;
+   radv_init_ps_epilog_format_infos(ci);
+   radv_get_nir_options(ci);
+}
+
+static void
+init_test_gfx_state(const struct radv_compiler_info *ci, bool static_vrs, bool dynamic_fsr,
+                    struct radv_graphics_state_key *out)
+{
+   struct radv_ps_epilog_state epilog_state = {0};
+   epilog_state.color_attachment_count = 1;
+   epilog_state.color_attachment_formats[0] = VK_FORMAT_R8G8B8A8_UNORM;
+   epilog_state.color_write_mask = 0xf;
+   epilog_state.colors_written = 0xf;
+   for (unsigned i = 0; i < MAX_RTS; i++)
+      epilog_state.color_attachment_mappings[i] = i;
+
+   radv_graphics_state_key_init(ci, out);
+   out->ps.color_outputs_need_epilog = false;
+   out->ps.depth_output_needs_epilog = false;
+   out->ps.stencil_output_needs_epilog = false;
+   out->ps.sample_mask_output_needs_epilog = false;
+   out->ps.epilog = radv_generate_ps_epilog_key(ci, &epilog_state);
+   out->dynamic_rasterization_samples = false;
+   out->ia.topology = V_008958_DI_PT_TRILIST;
+   radv_bc250_sw_vrs_configure_key(ci, true, static_vrs, dynamic_fsr, out);
+}
+
+static nir_shader *
+build_vs_with_vars(const nir_shader_compiler_options *opts, unsigned num_smooth, unsigned num_flat1, bool write_psr,
+                   bool write_layer_vp, unsigned clip_cull_count, const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, opts, "%s", name);
+   set_test_wave64(b.shader);
+
+   nir_def *vid_u = nir_load_vertex_id_zero_base(&b);
+   nir_def *vid = nir_u2f32(&b, vid_u);
+   nir_def *vaddr = nir_iadd_imm(&b, nir_imul_imm(&b, nir_u2u64(&b, vid_u), 1024), 0x10000);
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_store_var(&b, pos, nir_vec4(&b, vid, vid, nir_imm_float(&b, 0.5f), nir_imm_float(&b, 1.0f)), 0xf);
+
+   unsigned slot = 0;
+   for (unsigned i = 0; i < num_smooth; i++, slot++) {
+      char vname[32];
+      snprintf(vname, sizeof(vname), "vs_smooth_%u", slot);
+      nir_variable *v = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), vname);
+      v->data.location = VARYING_SLOT_VAR0 + slot;
+      nir_def *val = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, vaddr, slot * 16), .align_mul = 16);
+      nir_store_var(&b, v, val, 0xf);
+   }
+   for (unsigned i = 0; i < num_flat1; i++, slot++) {
+      char vname[32];
+      snprintf(vname, sizeof(vname), "vs_flat_%u", slot);
+      nir_variable *v = nir_variable_create(b.shader, nir_var_shader_out, glsl_uint_type(), vname);
+      v->data.location = VARYING_SLOT_VAR0 + slot;
+      v->data.interpolation = INTERP_MODE_FLAT;
+      nir_def *val = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, vaddr, slot * 16), .align_mul = 4);
+      nir_store_var(&b, v, val, 0x1);
+   }
+   if (write_layer_vp) {
+      nir_variable *layer = nir_variable_create(b.shader, nir_var_shader_out, glsl_int_type(), "layer");
+      layer->data.location = VARYING_SLOT_LAYER;
+      nir_store_var(&b, layer, vid_u, 0x1);
+      nir_variable *vp = nir_variable_create(b.shader, nir_var_shader_out, glsl_int_type(), "vp");
+      vp->data.location = VARYING_SLOT_VIEWPORT;
+      nir_store_var(&b, vp, nir_iadd_imm(&b, vid_u, 1), 0x1);
+   }
+   if (clip_cull_count > 0) {
+      b.shader->info.clip_distance_array_size = clip_cull_count;
+      nir_variable *cd = nir_variable_create(b.shader, nir_var_shader_out,
+                                             glsl_array_type(glsl_float_type(), clip_cull_count, 0), "clip_dist");
+      cd->data.location = VARYING_SLOT_CLIP_DIST0;
+      cd->data.compact = true;
+      nir_deref_instr *deref = nir_build_deref_var(&b, cd);
+      for (unsigned c = 0; c < clip_cull_count; c++) {
+         nir_def *val = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, vaddr, 600 + c * 4), .align_mul = 4);
+         nir_store_deref(&b, nir_build_deref_array_imm(&b, deref, c), val, 0x1);
+      }
+   }
+   if (write_psr) {
+      nir_variable *psr = nir_variable_create(b.shader, nir_var_shader_out, glsl_uint_type(), "psr");
+      psr->data.location = VARYING_SLOT_PRIMITIVE_SHADING_RATE;
+      nir_def *raw_rate =
+         nir_bcsel(&b, nir_ieq_imm(&b, nir_iand_imm(&b, vid_u, 1), 0), nir_imm_int(&b, 5), nir_imm_int(&b, 4));
+      nir_store_var(&b, psr, raw_rate, 0x1);
+   }
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static nir_shader *
+build_fs_with_vars(const nir_shader_compiler_options *opts, unsigned num_smooth, unsigned num_flat1,
+                   unsigned clip_cull_count, bool use_bary_coord, const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts, "%s", name);
+   set_test_wave64(b.shader);
+
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f);
+   unsigned slot = 0;
+   for (unsigned i = 0; i < num_smooth; i++, slot++) {
+      char vname[32];
+      snprintf(vname, sizeof(vname), "fs_smooth_%u", slot);
+      nir_variable *v = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), vname);
+      v->data.location = VARYING_SLOT_VAR0 + slot;
+      v->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_def *val = nir_load_var(&b, v);
+      acc = nir_fadd(&b, acc, nir_fmul(&b, val, val));
+   }
+   for (unsigned i = 0; i < num_flat1; i++, slot++) {
+      char vname[32];
+      snprintf(vname, sizeof(vname), "fs_flat_%u", slot);
+      nir_variable *v = nir_variable_create(b.shader, nir_var_shader_in, glsl_uint_type(), vname);
+      v->data.location = VARYING_SLOT_VAR0 + slot;
+      v->data.interpolation = INTERP_MODE_FLAT;
+      nir_def *fv = nir_u2f32(&b, nir_load_var(&b, v));
+      acc = nir_fadd(&b, acc, nir_fmul(&b, acc, nir_vec4(&b, fv, fv, fv, fv)));
+   }
+   if (clip_cull_count > 0) {
+      b.shader->info.clip_distance_array_size = clip_cull_count;
+      nir_variable *cd = nir_variable_create(b.shader, nir_var_shader_in,
+                                             glsl_array_type(glsl_float_type(), clip_cull_count, 0), "fs_clip_dist");
+      cd->data.location = VARYING_SLOT_CLIP_DIST0;
+      cd->data.compact = true;
+      nir_deref_instr *deref = nir_build_deref_var(&b, cd);
+      for (unsigned c = 0; c < clip_cull_count; c++) {
+         nir_def *v = nir_load_deref(&b, nir_build_deref_array_imm(&b, deref, c));
+         nir_def *v2 = nir_fmul(&b, v, v);
+         acc = nir_fadd(&b, acc, nir_vec4(&b, v2, v2, v2, v2));
+      }
+   }
+   if (use_bary_coord) {
+      nir_def *bc = nir_load_barycentric_coord_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+      acc = nir_fadd(&b, acc, nir_vec4(&b, nir_channel(&b, bc, 0), nir_channel(&b, bc, 1), nir_channel(&b, bc, 2),
+                                       nir_imm_float(&b, 0.0f)));
+   }
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "out_color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, acc, 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static bool
+nir_has_export_target(const nir_shader *nir, unsigned target)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_export_amd && nir_intrinsic_target(intr) == target)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static void
+test_tier2_psr_producer_consumer_and_counterexamples(void)
+{
+   struct radeon_info gpu;
+   struct radv_compiler_info ci;
+   init_bc250_test_compiler_info(&gpu, &ci, true);
+
+   /* 1. Producer VS writing VARYING_SLOT_PRIMITIVE_SHADING_RATE + Consumer FS (DEDICATED route,
+    *    since 0 flat32 slots exist): verify NO USE_VTX_VRS_RATE, NO POS1 PSR export, NO IDX0 2-comp,
+    *    raw 4-bit rate exported via flat PARAM, and consumer FS compiles cleanly through NIR + ACO. */
+   for (unsigned use_ngg = 0; use_ngg < 2; use_ngg++) {
+      ci.key.use_ngg = use_ngg;
+
+      struct radv_graphics_state_key gfx_state;
+      init_test_gfx_state(&ci, false, true, &gfx_state);
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      memset(stages, 0, sizeof(stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         stages[i].stage = MESA_SHADER_NONE;
+         stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      stages[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci.nir_options[MESA_SHADER_VERTEX], 1, 0, true, false, 0, "psr_ded_vs");
+      stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      stages[MESA_SHADER_FRAGMENT].nir =
+         build_fs_with_vars(&ci.nir_options[MESA_SHADER_FRAGMENT], 1, 0, 0, false, "psr_ded_fs");
+
+      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy_binary = NULL;
+      struct radv_shader_debug_info gs_copy_debug = {0};
+
+      VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                   &gs_copy_debug, &gs_copy_binary);
+      CHECK(res == VK_SUCCESS);
+      CHECK(binaries[MESA_SHADER_VERTEX] != NULL);
+      CHECK(binaries[MESA_SHADER_FRAGMENT] != NULL);
+
+      const struct radv_shader_info *vs_info = &binaries[MESA_SHADER_VERTEX]->info;
+      CHECK(vs_info->outinfo.writes_primitive_shading_rate);
+      CHECK(vs_info->outinfo.bc250_psr_route == RADV_RATE_DEDICATED);
+      const unsigned psr_param = vs_info->outinfo.vs_output_param_offset[VARYING_SLOT_PRIMITIVE_SHADING_RATE];
+      CHECK(psr_param <= AC_EXP_PARAM_OFFSET_31);
+      CHECK(vs_info->outinfo.param_exports == 2); /* VAR0 + PSR */
+
+      CHECK(nir_has_export_target(stages[MESA_SHADER_VERTEX].nir, V_008DFC_SQ_EXP_POS));
+      CHECK(!nir_has_export_target(stages[MESA_SHADER_VERTEX].nir, V_008DFC_SQ_EXP_POS + 1));
+      CHECK(nir_has_export_target(stages[MESA_SHADER_VERTEX].nir, V_008DFC_SQ_EXP_PARAM + psr_param));
+
+      struct radv_physical_device pdev;
+      memset(&pdev, 0, sizeof(pdev));
+      pdev.info = gpu;
+      pdev.bc250_sw_vrs = true;
+      pdev.bc250_sw_vrs_tier2 = true;
+      struct radv_device fake_dev;
+      memset(&fake_dev, 0, sizeof(fake_dev));
+      fake_dev.vk.physical = &pdev.vk;
+      fake_dev.compiler_info = ci;
+
+      struct radv_shader fake_vs;
+      memset(&fake_vs, 0, sizeof(fake_vs));
+      fake_vs.info = *vs_info;
+      if (use_ngg) {
+         radv_precompute_registers_hw_ngg(&fake_dev, &fake_vs);
+         CHECK(G_028708_IDX0_EXPORT_FORMAT(fake_vs.regs.ngg.spi_shader_idx_format) == V_028708_SPI_SHADER_1COMP);
+      } else {
+         radv_precompute_registers_hw_vs(&fake_dev, &fake_vs);
+      }
+      CHECK(G_02881C_USE_VTX_VRS_RATE(fake_vs.regs.pa_cl_vs_out_cntl) == 0);
+      CHECK(G_02881C_VS_OUT_MISC_VEC_ENA(fake_vs.regs.pa_cl_vs_out_cntl) == 0);
+      CHECK(G_02870C_POS1_EXPORT_FORMAT(fake_vs.regs.spi_shader_pos_format) == V_02870C_SPI_SHADER_NONE);
+      radv_precompute_vgt_ps_inputs(&pdev, &fake_vs);
+      CHECK(fake_vs.regs.ps_inputs.exported_mask & VARYING_BIT_PRIMITIVE_SHADING_RATE);
+      CHECK(G_028644_OFFSET(fake_vs.regs.ps_inputs.offset[VARYING_SLOT_PRIMITIVE_SHADING_RATE]) == psr_param);
+
+      CHECK(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir != NULL);
+      struct radv_bc250_sw_vrs_compile_input lazy_in;
+      memset(&lazy_in, 0, sizeof(lazy_in));
+      lazy_in.serialized_nir = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir;
+      lazy_in.serialized_nir_size = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size;
+      lazy_in.stage_key = stages[MESA_SHADER_FRAGMENT].key;
+      lazy_in.layout = stages[MESA_SHADER_FRAGMENT].layout;
+      lazy_in.gfx_state = gfx_state;
+      lazy_in.gfx_state.vrs_may_be_enabled = true;
+      lazy_in.gfx_state.bc250_sw_vrs_lazy = false;
+      lazy_in.rate_route = RADV_RATE_DEDICATED;
+
+      struct radv_shader_debug_info lazy_debug = {0};
+      bool declined_benign = true;
+      struct radv_shader_binary *ded_fs =
+         radv_compile_bc250_sw_vrs_fs_binary(&ci, &lazy_in, &lazy_debug, &declined_benign);
+      CHECK(ded_fs != NULL);
+      CHECK(!declined_benign);
+      if (ded_fs) {
+         CHECK(ded_fs->info.ps.uses_bc250_sw_vrs);
+         CHECK(ded_fs->info.ps.prim_shading_rate_input);
+         CHECK(ded_fs->info.ps.bc250_psr_route == RADV_RATE_DEDICATED);
+         CHECK(ded_fs->info.ps.num_inputs == 2);
+         CHECK(binary_has_gfx10_exec_wqm(ded_fs));
+
+         struct radv_shader fake_fs;
+         memset(&fake_fs, 0, sizeof(fake_fs));
+         fake_fs.info = ded_fs->info;
+         radv_precompute_registers_hw_fs(&fake_dev, &fake_fs);
+         CHECK(fake_fs.regs.ps.inputs.num == 2);
+         CHECK(fake_fs.regs.ps.inputs.slot[0] == VARYING_SLOT_VAR0);
+         CHECK(fake_fs.regs.ps.inputs.slot[1] == VARYING_SLOT_PRIMITIVE_SHADING_RATE);
+         CHECK(G_028644_FLAT_SHADE(fake_fs.regs.ps.inputs.cntl[1]) == 1);
+         free(ded_fs);
+      }
+
+      /* Reject RADV_RATE_UNRESOLVED and Tier 1 non-zero route (hard errors, not benign declines). */
+      lazy_in.rate_route = RADV_RATE_UNRESOLVED;
+      declined_benign = true;
+      CHECK(radv_compile_bc250_sw_vrs_fs_binary(&ci, &lazy_in, &lazy_debug, &declined_benign) == NULL);
+      CHECK(!declined_benign);
+      struct radv_compiler_info tier1_ci = ci;
+      tier1_ci.bc250x.sw_vrs_tier2 = 0;
+      lazy_in.rate_route = RADV_RATE_DEDICATED;
+      declined_benign = true;
+      CHECK(radv_compile_bc250_sw_vrs_fs_binary(&tier1_ci, &lazy_in, &lazy_debug, &declined_benign) == NULL);
+      CHECK(!declined_benign);
+
+      free(binaries[MESA_SHADER_VERTEX]);
+      free(binaries[MESA_SHADER_FRAGMENT]);
+      free(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir);
+      ralloc_free(stages[MESA_SHADER_VERTEX].nir);
+      ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+   }
+
+   /* 2. Priority 1 (PACKED_FLAT32): 1 smooth + 1 flat32 1-comp + PSR (< 32 PARAMs) STILL packs
+    *    into VAR1.y (saving an entire PARAM slot) AND 31 smooth + 1 flat32 1-comp + PSR packs
+    *    into VAR31.y at 32 PARAMs. */
+   for (unsigned n_smooth = 1; n_smooth <= 31; n_smooth += 30) {
+      ci.key.use_ngg = 1;
+      struct radv_graphics_state_key gfx_state;
+      init_test_gfx_state(&ci, true, false, &gfx_state);
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      memset(stages, 0, sizeof(stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         stages[i].stage = MESA_SHADER_NONE;
+         stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      stages[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci.nir_options[MESA_SHADER_VERTEX], n_smooth, 1, true, false, 0, "psr_pack_vs");
+      stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      stages[MESA_SHADER_FRAGMENT].nir =
+         build_fs_with_vars(&ci.nir_options[MESA_SHADER_FRAGMENT], n_smooth, 1, 0, false, "psr_pack_fs");
+
+      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy_binary = NULL;
+      struct radv_shader_debug_info gs_copy_debug = {0};
+
+      VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                   &gs_copy_debug, &gs_copy_binary);
+      CHECK(res == VK_SUCCESS);
+      if (binaries[MESA_SHADER_VERTEX] && binaries[MESA_SHADER_FRAGMENT]) {
+         const uint16_t expected_route = (uint16_t)(RADV_RATE_PACKED + 4 * (VARYING_SLOT_VAR0 + n_smooth) + 1);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.writes_primitive_shading_rate);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.bc250_psr_route == expected_route);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.param_exports == n_smooth + 1);
+         CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs);
+         CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.bc250_psr_route == expected_route);
+         CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.num_inputs == n_smooth + 1);
+         CHECK(!binaries[MESA_SHADER_FRAGMENT]->info.ps.prim_shading_rate_input);
+      }
+      free(binaries[MESA_SHADER_VERTEX]);
+      free(binaries[MESA_SHADER_FRAGMENT]);
+      ralloc_free(stages[MESA_SHADER_VERTEX].nir);
+      ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+   }
+
+   /* 3. CE2: 30x float4 smooth + LAYER + unread VIEWPORT + SV_ShadingRate.
+    *    Passes via Commit 1 phantom LAYER/VIEWPORT elimination (30 PARAMs < 32) + DEDICATED. */
+   {
+      ci.key.use_ngg = 1;
+      struct radv_graphics_state_key gfx_state;
+      init_test_gfx_state(&ci, true, false, &gfx_state);
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      memset(stages, 0, sizeof(stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         stages[i].stage = MESA_SHADER_NONE;
+         stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      stages[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci.nir_options[MESA_SHADER_VERTEX], 30, 0, true, true, 0, "psr_ce2_vs");
+      stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      stages[MESA_SHADER_FRAGMENT].nir =
+         build_fs_with_vars(&ci.nir_options[MESA_SHADER_FRAGMENT], 30, 0, 0, false, "psr_ce2_fs");
+
+      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy_binary = NULL;
+      struct radv_shader_debug_info gs_copy_debug = {0};
+
+      VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                   &gs_copy_debug, &gs_copy_binary);
+      CHECK(res == VK_SUCCESS);
+      if (binaries[MESA_SHADER_VERTEX] && binaries[MESA_SHADER_FRAGMENT]) {
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.writes_layer);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.writes_viewport_index);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.writes_primitive_shading_rate);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.bc250_psr_route == RADV_RATE_DEDICATED);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.param_exports == 31);
+         CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.prim_shading_rate_input);
+         CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.num_inputs == 31);
+      }
+      free(binaries[MESA_SHADER_VERTEX]);
+      free(binaries[MESA_SHADER_FRAGMENT]);
+      ralloc_free(stages[MESA_SHADER_VERTEX].nir);
+      ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+   }
+
+   /* 4. CE3: 29x float4 smooth + SV_Position + SV_ShadingRate + SV_Barycentrics.
+    *    Rate routing runs AFTER radv_bc250_link_bary_rotation so bary_ref_slots (+2 PARAMs)
+    *    succeeds, and SV_ShadingRate packs into bary flat_slot.z (0 extra PARAMs, FLAT_SHADE=1). */
+   {
+      ci.key.use_ngg = 1;
+      struct radv_graphics_state_key gfx_state;
+      init_test_gfx_state(&ci, true, false, &gfx_state);
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      memset(stages, 0, sizeof(stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         stages[i].stage = MESA_SHADER_NONE;
+         stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      stages[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci.nir_options[MESA_SHADER_VERTEX], 29, 0, true, false, 0, "psr_ce3_vs");
+      stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      stages[MESA_SHADER_FRAGMENT].nir =
+         build_fs_with_vars(&ci.nir_options[MESA_SHADER_FRAGMENT], 29, 0, 0, true, "psr_ce3_fs");
+
+      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy_binary = NULL;
+      struct radv_shader_debug_info gs_copy_debug = {0};
+
+      VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                   &gs_copy_debug, &gs_copy_binary);
+      CHECK(res == VK_SUCCESS);
+      CHECK(stages[MESA_SHADER_VERTEX].bc250_bary_raw_slot >= VARYING_SLOT_VAR0);
+      CHECK(stages[MESA_SHADER_VERTEX].bc250_bary_flat_slot >= VARYING_SLOT_VAR0);
+      if (binaries[MESA_SHADER_VERTEX] && binaries[MESA_SHADER_FRAGMENT]) {
+         const uint16_t expected_bary_z =
+            (uint16_t)(RADV_RATE_PACKED + 4 * (unsigned)stages[MESA_SHADER_VERTEX].bc250_bary_flat_slot + 2);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.writes_primitive_shading_rate);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.bc250_psr_route == expected_bary_z);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.param_exports == 31); /* 29 smooth + 2 bary_ref */
+         CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs);
+         CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.bc250_psr_route == expected_bary_z);
+         CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.num_inputs == 31);
+      }
+      free(binaries[MESA_SHADER_VERTEX]);
+      free(binaries[MESA_SHADER_FRAGMENT]);
+      ralloc_free(stages[MESA_SHADER_VERTEX].nir);
+      ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+   }
+
+   /* 5. CE1 (known GFX10.1 silicon limit, P0_NOT_PROVOKING_ON_SMOOTH):
+    *    30x float4 smooth + CLIP_DIST0 + CLIP_DIST1 = 32 non-flat PARAMs (0 flat32 channels) + PSR.
+    *    Must fail closed with VK_ERROR_FEATURE_NOT_PRESENT (NEVER silent 1x1 fallback!). */
+   {
+      ci.key.use_ngg = 1;
+      struct radv_graphics_state_key gfx_state;
+      init_test_gfx_state(&ci, false, true, &gfx_state);
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      memset(stages, 0, sizeof(stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         stages[i].stage = MESA_SHADER_NONE;
+         stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      stages[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci.nir_options[MESA_SHADER_VERTEX], 30, 0, true, false, 5, "psr_ce1_vs");
+      stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      stages[MESA_SHADER_FRAGMENT].nir =
+         build_fs_with_vars(&ci.nir_options[MESA_SHADER_FRAGMENT], 30, 0, 5, false, "psr_ce1_fs");
+
+      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy_binary = NULL;
+      struct radv_shader_debug_info gs_copy_debug = {0};
+
+      VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                   &gs_copy_debug, &gs_copy_binary);
+      CHECK(res == VK_ERROR_FEATURE_NOT_PRESENT);
+      CHECK(binaries[MESA_SHADER_VERTEX] == NULL);
+      CHECK(binaries[MESA_SHADER_FRAGMENT] == NULL);
+      ralloc_free(stages[MESA_SHADER_VERTEX].nir);
+      ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+   }
+
+   /* 6. GS with bc250_pgp_so_capture or rasterized_stream > 0:
+    *    - WITHOUT SV_ShadingRate: compiles cleanly unchanged.
+    *    - WITH SV_ShadingRate: fails closed with VK_ERROR_FEATURE_NOT_PRESENT. */
+   for (unsigned mode = 0; mode < 2; mode++) {
+      for (unsigned write_psr = 0; write_psr < 2; write_psr++) {
+         ci.key.use_ngg = (mode == 1) ? 1 : 0; /* pgp_so_capture uses legacy GS; raster_stream>0 uses NGG GS */
+         struct radv_graphics_state_key gfx_state;
+         init_test_gfx_state(&ci, false, true, &gfx_state);
+         if (mode == 0)
+            gfx_state.bc250_pgp_so_capture = true;
+         else
+            gfx_state.rs.rasterized_stream = 1;
+
+         struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+         memset(stages, 0, sizeof(stages));
+         for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+            stages[i].stage = MESA_SHADER_NONE;
+            stages[i].next_stage = MESA_SHADER_NONE;
+         }
+
+         nir_builder vs_b =
+            nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &ci.nir_options[MESA_SHADER_VERTEX], "gs_so_vs");
+         set_test_wave64(vs_b.shader);
+         nir_def *vid = nir_u2f32(&vs_b, nir_load_vertex_id_zero_base(&vs_b));
+         nir_variable *vpos = nir_variable_create(vs_b.shader, nir_var_shader_out, glsl_vec4_type(), "vpos");
+         vpos->data.location = VARYING_SLOT_POS;
+         nir_store_var(&vs_b, vpos, nir_vec4(&vs_b, vid, vid, nir_imm_float(&vs_b, 0.5f), nir_imm_float(&vs_b, 1.0f)),
+                       0xf);
+         nir_shader_gather_info(vs_b.shader, nir_shader_get_entrypoint(vs_b.shader));
+
+         nir_builder gs_b =
+            nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY, &ci.nir_options[MESA_SHADER_GEOMETRY], "gs_so_gs");
+         set_test_wave64(gs_b.shader);
+         gs_b.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
+         gs_b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
+         gs_b.shader->info.gs.vertices_in = 1;
+         gs_b.shader->info.gs.vertices_out = 1;
+         gs_b.shader->info.gs.invocations = 1;
+         gs_b.shader->info.gs.active_stream_mask = (mode == 1) ? 0x3 : 0x1;
+         nir_variable *gpos = nir_variable_create(gs_b.shader, nir_var_shader_out, glsl_vec4_type(), "gpos");
+         gpos->data.location = VARYING_SLOT_POS;
+         gpos->data.stream = (mode == 1) ? 1 : 0;
+         nir_store_var(&gs_b, gpos, nir_imm_vec4(&gs_b, 0.0f, 0.0f, 0.5f, 1.0f), 0xf);
+         if (write_psr) {
+            nir_variable *gpsr = nir_variable_create(gs_b.shader, nir_var_shader_out, glsl_uint_type(), "gpsr");
+            gpsr->data.location = VARYING_SLOT_PRIMITIVE_SHADING_RATE;
+            gpsr->data.stream = 0;
+            nir_store_var(&gs_b, gpsr, nir_imm_int(&gs_b, 5), 0x1);
+         }
+         nir_emit_vertex(&gs_b, .stream_id = (mode == 1) ? 1 : 0);
+         nir_end_primitive(&gs_b, .stream_id = (mode == 1) ? 1 : 0);
+         nir_shader_gather_info(gs_b.shader, nir_shader_get_entrypoint(gs_b.shader));
+
+         stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+         stages[MESA_SHADER_VERTEX].nir = vs_b.shader;
+         stages[MESA_SHADER_GEOMETRY].stage = MESA_SHADER_GEOMETRY;
+         stages[MESA_SHADER_GEOMETRY].nir = gs_b.shader;
+         stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+         stages[MESA_SHADER_FRAGMENT].nir =
+            build_fs_with_vars(&ci.nir_options[MESA_SHADER_FRAGMENT], 0, 0, 0, false, "gs_so_fs");
+
+         struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+         struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+         struct radv_shader_binary *gs_copy_binary = NULL;
+         struct radv_shader_debug_info gs_copy_debug = {0};
+
+         VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                      &gs_copy_debug, &gs_copy_binary);
+         if (write_psr) {
+            CHECK(res == VK_ERROR_FEATURE_NOT_PRESENT);
+         } else {
+            CHECK(res == VK_SUCCESS);
+            CHECK(binaries[MESA_SHADER_GEOMETRY] != NULL);
+            CHECK(binaries[MESA_SHADER_FRAGMENT] != NULL);
+         }
+         for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+            free(binaries[i]);
+            free(stages[i].bc250_sw_vrs_nir);
+            ralloc_free(stages[i].nir);
+         }
+         free(gs_copy_binary);
+      }
+   }
+}
+
+static void
+test_tier2_static_1x1_and_elect_bailout(void)
+{
+   struct radeon_info gpu;
+   struct radv_compiler_info ci;
+   init_bc250_test_compiler_info(&gpu, &ci, true);
+   ci.key.use_ngg = 1;
+
+   struct radv_physical_device pdev;
+   memset(&pdev, 0, sizeof(pdev));
+   pdev.info = gpu;
+   pdev.bc250_sw_vrs = true;
+   pdev.bc250_sw_vrs_tier2 = true;
+
+   struct radv_device fake_dev;
+   memset(&fake_dev, 0, sizeof(fake_dev));
+   fake_dev.vk.physical = &pdev.vk;
+   fake_dev.compiler_info = ci;
+   fake_dev.compiler_info.cache_disabled = true;
+
+   struct vk_multisample_state vk_ms_1x = {
+      .rasterization_samples = VK_SAMPLE_COUNT_1_BIT,
+      .sample_shading_enable = false,
+   };
+   struct vk_fragment_shading_rate_state vk_fsr_1x1 = {
+      .fragment_size = {1, 1},
+      .combiner_ops = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR},
+   };
+   struct vk_fragment_shading_rate_state vk_fsr_2x2 = {
+      .fragment_size = {2, 2},
+      .combiner_ops = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR,
+                       VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR},
+   };
+   struct vk_graphics_pipeline_state vk_static_1x1 = {
+      .shader_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .ms = &vk_ms_1x,
+      .fsr = &vk_fsr_1x1,
+   };
+   struct vk_graphics_pipeline_state vk_static_2x2 = {
+      .shader_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .ms = &vk_ms_1x,
+      .fsr = &vk_fsr_2x2,
+   };
+   struct vk_graphics_pipeline_state vk_dyn_fsr = {
+      .shader_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .ms = &vk_ms_1x,
+   };
+   BITSET_SET(vk_dyn_fsr.dynamic, MESA_VK_DYNAMIC_FSR);
+
+   /* 1. Static-1x1 (vrs_may_be_enabled = false, bc250_sw_vrs_lazy = false) with 32 non-flat
+    *    PARAMs (CE1) + VS writing PSR: must SUCCEED with PSR stripped cleanly. */
+   {
+      struct radv_graphics_state_key gfx_state;
+      init_test_gfx_state(&ci, false, false, &gfx_state);
+      CHECK(!gfx_state.vrs_may_be_enabled && !gfx_state.bc250_sw_vrs_lazy);
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      memset(stages, 0, sizeof(stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         stages[i].stage = MESA_SHADER_NONE;
+         stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      stages[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci.nir_options[MESA_SHADER_VERTEX], 30, 0, true, false, 5, "s1x1_ce1_vs");
+      stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      stages[MESA_SHADER_FRAGMENT].nir =
+         build_fs_with_vars(&ci.nir_options[MESA_SHADER_FRAGMENT], 30, 0, 5, false, "s1x1_ce1_fs");
+
+      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy_binary = NULL;
+      struct radv_shader_debug_info gs_copy_debug = {0};
+
+      VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                   &gs_copy_debug, &gs_copy_binary);
+      CHECK(res == VK_SUCCESS);
+      CHECK(binaries[MESA_SHADER_VERTEX] != NULL && binaries[MESA_SHADER_FRAGMENT] != NULL);
+      if (binaries[MESA_SHADER_VERTEX] && binaries[MESA_SHADER_FRAGMENT]) {
+         CHECK(!binaries[MESA_SHADER_VERTEX]->info.outinfo.writes_primitive_shading_rate);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.bc250_psr_route == RADV_RATE_NONE);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.param_exports == 32);
+         CHECK(!binaries[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs);
+
+         struct radv_shader fake_vs, fake_fs;
+         memset(&fake_vs, 0, sizeof(fake_vs));
+         memset(&fake_fs, 0, sizeof(fake_fs));
+         fake_vs.info = binaries[MESA_SHADER_VERTEX]->info;
+         fake_fs.info = binaries[MESA_SHADER_FRAGMENT]->info;
+         struct radv_graphics_pipeline fake_pipe;
+         memset(&fake_pipe, 0, sizeof(fake_pipe));
+         fake_pipe.last_vgt_api_stage = MESA_SHADER_VERTEX;
+         fake_pipe.base.shaders[MESA_SHADER_VERTEX] = &fake_vs;
+         fake_pipe.base.shaders[MESA_SHADER_FRAGMENT] = &fake_fs;
+         CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_static_1x1, false, false, false) == VK_SUCCESS);
+      }
+      free(binaries[MESA_SHADER_VERTEX]);
+      free(binaries[MESA_SHADER_FRAGMENT]);
+      ralloc_free(stages[MESA_SHADER_VERTEX].nir);
+      ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+   }
+
+   /* 2. Static-1x1 with normal DEDICATED (n_flat=0) and PACKED_FLAT32 (n_flat=1) layouts +
+    *    VS writing PSR, plus GPL fast-link (!compilation_required, zeroed key) with static-1x1. */
+   for (unsigned n_flat = 0; n_flat < 2; n_flat++) {
+      struct radv_graphics_state_key gfx_state;
+      init_test_gfx_state(&ci, false, false, &gfx_state);
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      memset(stages, 0, sizeof(stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         stages[i].stage = MESA_SHADER_NONE;
+         stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      stages[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci.nir_options[MESA_SHADER_VERTEX], 1, n_flat, true, false, 0, "s1x1_norm_vs");
+      stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      stages[MESA_SHADER_FRAGMENT].nir =
+         build_fs_with_vars(&ci.nir_options[MESA_SHADER_FRAGMENT], 1, n_flat, 0, false, "s1x1_norm_fs");
+
+      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy_binary = NULL;
+      struct radv_shader_debug_info gs_copy_debug = {0};
+
+      VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                   &gs_copy_debug, &gs_copy_binary);
+      CHECK(res == VK_SUCCESS);
+      if (binaries[MESA_SHADER_VERTEX] && binaries[MESA_SHADER_FRAGMENT]) {
+         CHECK(!binaries[MESA_SHADER_VERTEX]->info.outinfo.writes_primitive_shading_rate);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.bc250_psr_route == RADV_RATE_NONE);
+         CHECK(!binaries[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs);
+
+         struct radv_shader fake_vs, fake_fs;
+         memset(&fake_vs, 0, sizeof(fake_vs));
+         memset(&fake_fs, 0, sizeof(fake_fs));
+         fake_vs.info = binaries[MESA_SHADER_VERTEX]->info;
+         fake_fs.info = binaries[MESA_SHADER_FRAGMENT]->info;
+         struct radv_graphics_pipeline fake_pipe;
+         memset(&fake_pipe, 0, sizeof(fake_pipe));
+         fake_pipe.last_vgt_api_stage = MESA_SHADER_VERTEX;
+         fake_pipe.base.shaders[MESA_SHADER_VERTEX] = &fake_vs;
+         fake_pipe.base.shaders[MESA_SHADER_FRAGMENT] = &fake_fs;
+         CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_static_1x1, false, false, false) == VK_SUCCESS);
+
+         /* Simulate GPL fast-link of a standalone PSR-writing VS with static-1x1 KEEP/KEEP state. */
+         fake_vs.info.outinfo.writes_primitive_shading_rate = true;
+         fake_vs.info.outinfo.bc250_psr_route =
+            n_flat ? (uint16_t)(RADV_RATE_PACKED + 4 * (VARYING_SLOT_VAR0 + 1) + 1) : RADV_RATE_DEDICATED;
+         CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_static_1x1, false, false, true) == VK_SUCCESS);
+         /* Same GPL fast-link with static 2x2 or dynamic FSR and no lazy NIR must fail closed. */
+         CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_static_2x2, false, false, true) ==
+               VK_ERROR_FEATURE_NOT_PRESENT);
+         CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_dyn_fsr, false, false, true) ==
+               VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+      free(binaries[MESA_SHADER_VERTEX]);
+      free(binaries[MESA_SHADER_FRAGMENT]);
+      ralloc_free(stages[MESA_SHADER_VERTEX].nir);
+      ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+   }
+
+   /* 3. Monolithic static_vrs == true AND dynamic_fsr == true where FS intentionally declines
+    *    SW-VRS coarse lowering (non-hoistable derivative + elect subgroup op) + VS writing PSR:
+    *    both must SUCCEED keeping fine 1x1 FS, while genuine GPL/lazy/32-input failures still
+    *    fail closed with VK_ERROR_FEATURE_NOT_PRESENT. */
+   for (unsigned is_dyn = 0; is_dyn < 2; is_dyn++) {
+      struct radv_graphics_state_key gfx_state;
+      init_test_gfx_state(&ci, !is_dyn, !!is_dyn, &gfx_state);
+      CHECK(gfx_state.vrs_may_be_enabled == !is_dyn && gfx_state.bc250_sw_vrs_lazy == !!is_dyn);
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      memset(stages, 0, sizeof(stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         stages[i].stage = MESA_SHADER_NONE;
+         stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      stages[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci.nir_options[MESA_SHADER_VERTEX], 1, 0, true, false, 0, "elect_bail_vs");
+
+      nir_builder fs_b =
+         nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &ci.nir_options[MESA_SHADER_FRAGMENT], "elect_bail_fs");
+      set_test_wave64(fs_b.shader);
+      nir_variable *fv0 = nir_variable_create(fs_b.shader, nir_var_shader_in, glsl_vec4_type(), "fv0");
+      fv0->data.location = VARYING_SLOT_VAR0;
+      fv0->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_def *v = nir_load_var(&fs_b, fv0);
+      /* Non-hoistable derivative (non-speculatable raw BDA load) + wave elect -> bailout. */
+      nir_def *addr = nir_iadd_imm(&fs_b, nir_u2u64(&fs_b, nir_f2u32(&fs_b, nir_channel(&fs_b, v, 0))), 0x20000);
+      nir_def *gval = nir_load_global(&fs_b, 1, 32, addr, .align_mul = 4);
+      nir_def *dx = nir_ddx(&fs_b, gval);
+      nir_def *el = nir_b2f32(&fs_b, nir_elect(&fs_b, 1));
+      nir_def *c = nir_fadd(&fs_b, v, nir_vec4(&fs_b, dx, el, dx, el));
+      nir_variable *out = nir_variable_create(fs_b.shader, nir_var_shader_out, glsl_vec4_type(), "out_color");
+      out->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&fs_b, out, c, 0xf);
+      nir_shader_gather_info(fs_b.shader, nir_shader_get_entrypoint(fs_b.shader));
+      stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      stages[MESA_SHADER_FRAGMENT].nir = fs_b.shader;
+
+      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy_binary = NULL;
+      struct radv_shader_debug_info gs_copy_debug = {0};
+
+      VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                   &gs_copy_debug, &gs_copy_binary);
+      CHECK(res == VK_SUCCESS);
+      CHECK(binaries[MESA_SHADER_VERTEX] != NULL && binaries[MESA_SHADER_FRAGMENT] != NULL);
+      if (binaries[MESA_SHADER_VERTEX] && binaries[MESA_SHADER_FRAGMENT]) {
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.writes_primitive_shading_rate);
+         CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.bc250_psr_route == RADV_RATE_DEDICATED);
+         CHECK(!binaries[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs);
+
+         struct radv_shader fake_vs, fake_fs;
+         memset(&fake_vs, 0, sizeof(fake_vs));
+         memset(&fake_fs, 0, sizeof(fake_fs));
+         fake_vs.info = binaries[MESA_SHADER_VERTEX]->info;
+         fake_fs.info = binaries[MESA_SHADER_FRAGMENT]->info;
+         struct radv_graphics_pipeline fake_pipe;
+         memset(&fake_pipe, 0, sizeof(fake_pipe));
+         fake_pipe.last_vgt_api_stage = MESA_SHADER_VERTEX;
+         fake_pipe.base.shaders[MESA_SHADER_VERTEX] = &fake_vs;
+         fake_pipe.base.shaders[MESA_SHADER_FRAGMENT] = &fake_fs;
+
+         if (!is_dyn) {
+            /* Monolithic static-VRS elect bailout keeps fine 1x1 FS and succeeds. */
+            CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_static_2x2, false, false, false) ==
+                  VK_SUCCESS);
+            /* Genuine GPL fast-link without bc250_sw_vrs_lazy still fails closed. */
+            CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_static_2x2, false, false, true) ==
+                  VK_ERROR_FEATURE_NOT_PRESENT);
+            /* Dynamic-VRS lazy link without bc250_sw_vrs_lazy still fails closed. */
+            CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_dyn_fsr, false, false, false) ==
+                  VK_ERROR_FEATURE_NOT_PRESENT);
+         } else {
+            CHECK(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir != NULL);
+            struct radv_bc250_sw_vrs_compile_input lazy_in;
+            memset(&lazy_in, 0, sizeof(lazy_in));
+            lazy_in.serialized_nir = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir;
+            lazy_in.serialized_nir_size = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size;
+            lazy_in.stage_key = stages[MESA_SHADER_FRAGMENT].key;
+            lazy_in.layout = stages[MESA_SHADER_FRAGMENT].layout;
+            lazy_in.gfx_state = gfx_state;
+            lazy_in.gfx_state.vrs_may_be_enabled = true;
+            lazy_in.gfx_state.bc250_sw_vrs_lazy = false;
+            lazy_in.rate_route = RADV_RATE_DEDICATED;
+
+            struct radv_shader_debug_info lazy_dbg = {0};
+            bool declined_benign = false;
+            CHECK(radv_compile_bc250_sw_vrs_fs_binary(&ci, &lazy_in, &lazy_dbg, &declined_benign) == NULL);
+            CHECK(declined_benign);
+
+            struct radv_bc250_sw_vrs_lazy lazy;
+            memset(&lazy, 0, sizeof(lazy));
+            lazy.serialized_nir = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir;
+            lazy.serialized_nir_size = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size;
+            lazy.stage_key = stages[MESA_SHADER_FRAGMENT].key;
+            lazy.layout = stages[MESA_SHADER_FRAGMENT].layout;
+            lazy.gfx_state = lazy_in.gfx_state;
+            fake_pipe.bc250_sw_vrs_lazy = &lazy;
+
+            /* Monolithic dynamic-FSR elect bailout succeeds and keeps fine 1x1 FS. */
+            CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_dyn_fsr, false, false, false) == VK_SUCCESS);
+            CHECK(fake_pipe.bc250_rate_fs == NULL);
+
+            /* GPL fast-link (!compilation_required) with benign-declined lazy FS also succeeds. */
+            CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_dyn_fsr, false, false, true) == VK_SUCCESS);
+            CHECK(fake_pipe.bc250_rate_fs == NULL);
+
+            /* Hard error: missing NIR in lazy state still fails closed. */
+            lazy.serialized_nir = NULL;
+            lazy.serialized_nir_size = 0;
+            CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_dyn_fsr, false, false, false) ==
+                  VK_ERROR_FEATURE_NOT_PRESENT);
+         }
+      }
+      free(binaries[MESA_SHADER_VERTEX]);
+      free(binaries[MESA_SHADER_FRAGMENT]);
+      free(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir);
+      ralloc_free(stages[MESA_SHADER_VERTEX].nir);
+      ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+   }
+
+   /* 4. Hard failure (num_inputs > 32 when adding DEDICATED PSR input) must NOT be treated as
+    *    benign decline and must still fail closed with VK_ERROR_FEATURE_NOT_PRESENT. */
+   {
+      struct radv_graphics_state_key fs_state;
+      init_test_gfx_state(&ci, false, true, &fs_state);
+      fs_state.lib_flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+
+      struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+      memset(stages, 0, sizeof(stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         stages[i].stage = MESA_SHADER_NONE;
+         stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      stages[MESA_SHADER_FRAGMENT].nir =
+         build_fs_with_vars(&ci.nir_options[MESA_SHADER_FRAGMENT], 30, 0, 5, false, "hard_32in_fs");
+
+      struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy_binary = NULL;
+      struct radv_shader_debug_info gs_copy_debug = {0};
+
+      VkResult res = radv_graphics_shaders_compile(&ci, stages, &fs_state, false, false, debug, binaries,
+                                                   &gs_copy_debug, &gs_copy_binary);
+      CHECK(res == VK_SUCCESS);
+      CHECK(binaries[MESA_SHADER_FRAGMENT] != NULL);
+      CHECK(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir != NULL);
+      if (binaries[MESA_SHADER_FRAGMENT] && stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir) {
+         CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.num_inputs == 32);
+
+         struct radv_bc250_sw_vrs_compile_input lazy_in;
+         memset(&lazy_in, 0, sizeof(lazy_in));
+         lazy_in.serialized_nir = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir;
+         lazy_in.serialized_nir_size = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size;
+         lazy_in.stage_key = stages[MESA_SHADER_FRAGMENT].key;
+         lazy_in.layout = stages[MESA_SHADER_FRAGMENT].layout;
+         lazy_in.gfx_state = fs_state;
+         lazy_in.gfx_state.vrs_may_be_enabled = true;
+         lazy_in.gfx_state.bc250_sw_vrs_lazy = false;
+         lazy_in.rate_route = RADV_RATE_DEDICATED;
+
+         struct radv_shader_debug_info lazy_dbg = {0};
+         bool declined_benign = true;
+         CHECK(radv_compile_bc250_sw_vrs_fs_binary(&ci, &lazy_in, &lazy_dbg, &declined_benign) == NULL);
+         CHECK(!declined_benign);
+
+         struct radv_shader fake_vs, fake_fs;
+         memset(&fake_vs, 0, sizeof(fake_vs));
+         memset(&fake_fs, 0, sizeof(fake_fs));
+         fake_vs.info.stage = MESA_SHADER_VERTEX;
+         fake_vs.info.outinfo.writes_primitive_shading_rate = true;
+         fake_vs.info.outinfo.bc250_psr_route = RADV_RATE_DEDICATED;
+         fake_fs.info = binaries[MESA_SHADER_FRAGMENT]->info;
+
+         struct radv_bc250_sw_vrs_lazy lazy;
+         memset(&lazy, 0, sizeof(lazy));
+         lazy.serialized_nir = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir;
+         lazy.serialized_nir_size = stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size;
+         lazy.stage_key = stages[MESA_SHADER_FRAGMENT].key;
+         lazy.layout = stages[MESA_SHADER_FRAGMENT].layout;
+         lazy.gfx_state = lazy_in.gfx_state;
+
+         struct radv_graphics_pipeline fake_pipe;
+         memset(&fake_pipe, 0, sizeof(fake_pipe));
+         fake_pipe.last_vgt_api_stage = MESA_SHADER_VERTEX;
+         fake_pipe.base.shaders[MESA_SHADER_VERTEX] = &fake_vs;
+         fake_pipe.base.shaders[MESA_SHADER_FRAGMENT] = &fake_fs;
+         fake_pipe.bc250_sw_vrs_lazy = &lazy;
+
+         /* Both pre-check (num_inputs == 32) and deep compile check (33 > 32) fail closed. */
+         CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_dyn_fsr, false, false, true) ==
+               VK_ERROR_FEATURE_NOT_PRESENT);
+         fake_fs.info.ps.num_inputs = 31;
+         CHECK(radv_bc250_pipeline_link_vrs(&fake_dev, &fake_pipe, &vk_dyn_fsr, false, false, true) ==
+               VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+      free(binaries[MESA_SHADER_FRAGMENT]);
+      free(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir);
+      ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+   }
+}
+
+static void
+test_tier2_ps_input_slot_order_prim_id_viewport_psr(void)
+{
+   struct radeon_info gpu;
+   struct radv_compiler_info ci;
+   init_bc250_test_compiler_info(&gpu, &ci, true);
+   ci.key.use_ngg = 1;
+
+   struct radv_physical_device pdev;
+   memset(&pdev, 0, sizeof(pdev));
+   pdev.info = gpu;
+   pdev.bc250_sw_vrs = true;
+   pdev.bc250_sw_vrs_tier2 = true;
+
+   struct radv_device fake_dev;
+   memset(&fake_dev, 0, sizeof(fake_dev));
+   fake_dev.vk.physical = &pdev.vk;
+   fake_dev.compiler_info = ci;
+
+   /* Part A: FS reading VAR0 + PRIMITIVE_ID + VIEWPORT + PRIMITIVE_SHADING_RATE.
+    * Verify radv_precompute_ps_inputs() matches ac_nir_assign_fs_input_locations() for all slots. */
+   {
+      struct radv_graphics_state_key gfx_state;
+      init_test_gfx_state(&ci, true, false, &gfx_state);
+
+      nir_builder b =
+         nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &ci.nir_options[MESA_SHADER_FRAGMENT], "slot_order_fs");
+      set_test_wave64(b.shader);
+
+      nir_variable *v0 = nir_variable_create(b.shader, nir_var_shader_in, glsl_vec4_type(), "v0");
+      v0->data.location = VARYING_SLOT_VAR0;
+      v0->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_variable *pid = nir_variable_create(b.shader, nir_var_shader_in, glsl_uint_type(), "pid");
+      pid->data.location = VARYING_SLOT_PRIMITIVE_ID;
+      pid->data.interpolation = INTERP_MODE_FLAT;
+      nir_variable *vp = nir_variable_create(b.shader, nir_var_shader_in, glsl_uint_type(), "vp");
+      vp->data.location = VARYING_SLOT_VIEWPORT;
+      vp->data.interpolation = INTERP_MODE_FLAT;
+
+      nir_def *c = nir_load_var(&b, v0);
+      nir_def *sum = nir_u2f32(&b, nir_iadd(&b, nir_load_var(&b, pid), nir_load_var(&b, vp)));
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "out_color");
+      out->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&b, out, nir_fadd(&b, c, nir_vec4(&b, sum, sum, sum, sum)), 0xf);
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+      radv_nir_lower_io(b.shader);
+      CHECK(radv_nir_lower_sw_vrs(b.shader, true, RADV_RATE_DEDICATED));
+      nir_lower_vars_to_ssa(b.shader);
+      nir_opt_dce(b.shader);
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+      ac_nir_assign_fs_input_locations(b.shader);
+
+      struct radv_shader_stage st;
+      memset(&st, 0, sizeof(st));
+      st.stage = MESA_SHADER_FRAGMENT;
+      st.next_stage = MESA_SHADER_NONE;
+      st.nir = b.shader;
+      radv_nir_shader_info_init(MESA_SHADER_FRAGMENT, MESA_SHADER_NONE, &st.info);
+      radv_nir_shader_info_pass(&ci, st.nir, &st.layout, &st.key, &gfx_state, false, &st.info);
+
+      struct radv_shader fake_fs;
+      memset(&fake_fs, 0, sizeof(fake_fs));
+      fake_fs.info = st.info;
+      radv_precompute_registers_hw_fs(&fake_dev, &fake_fs);
+
+      const struct radv_ps_inputs_regs *in = &fake_fs.regs.ps.inputs;
+      CHECK(in->num == 4);
+      unsigned seen_mask = 0;
+      unsigned prim_id_base = 99, viewport_base = 99, psr_base = 99;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (!nir_is_input_load(intr))
+                  continue;
+               const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+               const unsigned base = nir_intrinsic_base(intr);
+               CHECK(base < in->num);
+               if (base < in->num)
+                  CHECK(in->slot[base] == loc);
+               if (loc == VARYING_SLOT_VAR0)
+                  seen_mask |= 1u;
+               else if (loc == VARYING_SLOT_PRIMITIVE_ID) {
+                  seen_mask |= 2u;
+                  prim_id_base = base;
+               } else if (loc == VARYING_SLOT_VIEWPORT) {
+                  seen_mask |= 4u;
+                  viewport_base = base;
+               } else if (loc == VARYING_SLOT_PRIMITIVE_SHADING_RATE) {
+                  seen_mask |= 8u;
+                  psr_base = base;
+               }
+            }
+         }
+      }
+      CHECK(seen_mask == 0xfu);
+      CHECK(prim_id_base < viewport_base && viewport_base < psr_base);
+      CHECK(in->prim_id_index == prim_id_base);
+      CHECK(in->viewport_index == viewport_base);
+      ralloc_free(b.shader);
+   }
+
+   /* Part B: Standalone GPL pre-raster VS packing PSR into PRIMITIVE_ID.y linked with a
+    * VIEWPORT-reading FS: verify PRIMITIVE_ID (21) precedes VIEWPORT (23) in SPI_PS_INPUT_CNTL. */
+   {
+      struct radv_graphics_state_key vs_state;
+      init_test_gfx_state(&ci, false, true, &vs_state);
+      vs_state.lib_flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+
+      struct radv_shader_stage vs_stages[MESA_VULKAN_SHADER_STAGES];
+      memset(vs_stages, 0, sizeof(vs_stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         vs_stages[i].stage = MESA_SHADER_NONE;
+         vs_stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      vs_stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      vs_stages[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci.nir_options[MESA_SHADER_VERTEX], 1, 0, true, true, 0, "gpl_pid_vs");
+
+      struct radv_shader_binary *vs_bins[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info vs_dbg[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs_copy = NULL;
+      struct radv_shader_debug_info gs_dbg = {0};
+
+      CHECK(radv_graphics_shaders_compile(&ci, vs_stages, &vs_state, false, false, vs_dbg, vs_bins, &gs_dbg,
+                                          &gs_copy) == VK_SUCCESS);
+      CHECK(vs_bins[MESA_SHADER_VERTEX] != NULL);
+      const uint16_t expected_pid_y = (uint16_t)(RADV_RATE_PACKED + 4 * VARYING_SLOT_PRIMITIVE_ID + 1);
+      if (vs_bins[MESA_SHADER_VERTEX])
+         CHECK(vs_bins[MESA_SHADER_VERTEX]->info.outinfo.bc250_psr_route == expected_pid_y);
+
+      struct radv_graphics_state_key fs_state;
+      init_test_gfx_state(&ci, false, true, &fs_state);
+      fs_state.lib_flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+
+      struct radv_shader_stage fs_stages[MESA_VULKAN_SHADER_STAGES];
+      memset(fs_stages, 0, sizeof(fs_stages));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         fs_stages[i].stage = MESA_SHADER_NONE;
+         fs_stages[i].next_stage = MESA_SHADER_NONE;
+      }
+      nir_builder fs_b =
+         nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &ci.nir_options[MESA_SHADER_FRAGMENT], "gpl_vp_fs");
+      set_test_wave64(fs_b.shader);
+      nir_variable *fv0 = nir_variable_create(fs_b.shader, nir_var_shader_in, glsl_vec4_type(), "fv0");
+      fv0->data.location = VARYING_SLOT_VAR0;
+      fv0->data.interpolation = INTERP_MODE_SMOOTH;
+      nir_variable *fvp = nir_variable_create(fs_b.shader, nir_var_shader_in, glsl_uint_type(), "fvp");
+      fvp->data.location = VARYING_SLOT_VIEWPORT;
+      fvp->data.interpolation = INTERP_MODE_FLAT;
+      nir_def *vf = nir_u2f32(&fs_b, nir_load_var(&fs_b, fvp));
+      nir_def *c = nir_fadd(&fs_b, nir_load_var(&fs_b, fv0), nir_vec4(&fs_b, vf, vf, vf, vf));
+      nir_variable *out = nir_variable_create(fs_b.shader, nir_var_shader_out, glsl_vec4_type(), "out_color");
+      out->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&fs_b, out, c, 0xf);
+      nir_shader_gather_info(fs_b.shader, nir_shader_get_entrypoint(fs_b.shader));
+      fs_stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      fs_stages[MESA_SHADER_FRAGMENT].nir = fs_b.shader;
+
+      struct radv_shader_binary *fs_bins[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info fs_dbg[MESA_VULKAN_SHADER_STAGES] = {0};
+      CHECK(radv_graphics_shaders_compile(&ci, fs_stages, &fs_state, false, false, fs_dbg, fs_bins, &gs_dbg,
+                                          &gs_copy) == VK_SUCCESS);
+      CHECK(fs_stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir != NULL);
+
+      struct radv_bc250_sw_vrs_compile_input lazy_in;
+      memset(&lazy_in, 0, sizeof(lazy_in));
+      lazy_in.serialized_nir = fs_stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir;
+      lazy_in.serialized_nir_size = fs_stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir_size;
+      lazy_in.stage_key = fs_stages[MESA_SHADER_FRAGMENT].key;
+      lazy_in.layout = fs_stages[MESA_SHADER_FRAGMENT].layout;
+      lazy_in.gfx_state = fs_state;
+      lazy_in.gfx_state.vrs_may_be_enabled = true;
+      lazy_in.gfx_state.bc250_sw_vrs_lazy = false;
+      lazy_in.rate_route = expected_pid_y;
+
+      struct radv_shader_debug_info spec_dbg = {0};
+      bool spec_declined = true;
+      struct radv_shader_binary *spec_fs =
+         radv_compile_bc250_sw_vrs_fs_binary(&ci, &lazy_in, &spec_dbg, &spec_declined);
+      CHECK(spec_fs != NULL);
+      CHECK(!spec_declined);
+      if (spec_fs) {
+         CHECK(spec_fs->info.ps.prim_id_input);
+         CHECK(spec_fs->info.ps.viewport_index_input);
+         CHECK(!spec_fs->info.ps.prim_shading_rate_input);
+
+         struct radv_shader fake_fs;
+         memset(&fake_fs, 0, sizeof(fake_fs));
+         fake_fs.info = spec_fs->info;
+         radv_precompute_registers_hw_fs(&fake_dev, &fake_fs);
+         const struct radv_ps_inputs_regs *in = &fake_fs.regs.ps.inputs;
+         CHECK(in->num == 3);
+         CHECK(in->slot[0] == VARYING_SLOT_VAR0);
+         CHECK(in->slot[1] == VARYING_SLOT_PRIMITIVE_ID);
+         CHECK(in->slot[2] == VARYING_SLOT_VIEWPORT);
+         CHECK(in->prim_id_index == 1);
+         CHECK(in->viewport_index == 2);
+         free(spec_fs);
+      }
+
+      free(vs_bins[MESA_SHADER_VERTEX]);
+      free(fs_bins[MESA_SHADER_FRAGMENT]);
+      free(fs_stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir);
+      ralloc_free(vs_stages[MESA_SHADER_VERTEX].nir);
+      ralloc_free(fs_stages[MESA_SHADER_FRAGMENT].nir);
+   }
+}
+
+static void
 test_ps_input_slot_order_prim_id_before_viewport(void)
 {
    /* Standalone regression test: an FS reading BOTH VARYING_SLOT_PRIMITIVE_ID (21) and
     * VARYING_SLOT_VIEWPORT (23) gets driver_location(PRIMITIVE_ID) < driver_location(VIEWPORT)
     * from ac_nir_assign_fs_input_locations(). radv_precompute_ps_inputs() must emit them in
-    * that exact slot order. */
+    * that exact slot order regardless of SW-VRS Tier 2. */
    struct radeon_info gpu;
-   memset(&gpu, 0, sizeof(gpu));
-   gpu.gfx_level = GFX10;
-   gpu.family = CHIP_GFX1013;
-   gpu.pc_lines = 64;
-   ac_fill_compiler_info(&gpu, NULL, false);
-
    struct radv_compiler_info ci;
-   memset(&ci, 0, sizeof(ci));
-   ci.ac = &gpu.compiler_info;
-   ci.key.ps_wave_size = 64;
-   ci.key.ge_wave_size = 64;
-   ci.key.use_ngg = 1;
-   ci.debug.family = CHIP_GFX1013;
-   radv_init_ps_epilog_format_infos(&ci);
-   radv_get_nir_options(&ci);
+   init_bc250_test_compiler_info(&gpu, &ci, false);
 
    nir_builder b =
       nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &ci.nir_options[MESA_SHADER_FRAGMENT], "pid_vp_order_fs");
@@ -1651,7 +2800,7 @@ test_ps_input_slot_order_prim_id_before_viewport(void)
    memset(&fake_fs, 0, sizeof(fake_fs));
    radv_nir_shader_info_init(MESA_SHADER_FRAGMENT, MESA_SHADER_NONE, &fake_fs.info);
    struct radv_graphics_state_key gfx_state;
-   radv_graphics_state_key_init(&ci, &gfx_state);
+   init_test_gfx_state(&ci, false, false, &gfx_state);
    struct radv_shader_layout layout = {0};
    struct radv_shader_stage_key skey = {0};
    radv_nir_shader_info_pass(&ci, b.shader, &layout, &skey, &gfx_state, false, &fake_fs.info);
@@ -1665,6 +2814,379 @@ test_ps_input_slot_order_prim_id_before_viewport(void)
    CHECK(in->prim_id_index == pid_base);
    CHECK(in->viewport_index == vp_base);
    ralloc_free(b.shader);
+}
+
+static void
+test_bary_ref_masked_pos_store_split(void)
+{
+   /* Test masked VARYING_SLOT_POS stores (comp == 0, wmask == 0xe (.yzw) and 0x6 (.yz)):
+    * - With omit_z_for_psr == true (Tier 2): flat_slot receives .y at component 1 (wmask 0x1)
+    *   and .w at component 3 (wmask 0x1), leaving .x (bit 0) and .z (bit 2) untouched.
+    * - With omit_z_for_psr == false (Tier 1 / release): flat_slot keeps the exact unsplit store
+    *   including .z (bit-identical to baseline). */
+   const unsigned masks[] = {0xeu, 0x6u};
+   const unsigned expected_flat_masks[] = {0xau, 0x2u};
+
+   for (unsigned k = 0; k < ARRAY_SIZE(masks); k++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &test_nir_options, "bary_mask_vs");
+      nir_def *vid = nir_u2f32(&b, nir_load_vertex_id_zero_base(&b));
+      nir_def *vec = nir_vec4(&b, nir_fadd_imm(&b, vid, 1.0f), nir_fadd_imm(&b, vid, 2.0f),
+                              nir_fadd_imm(&b, vid, 3.0f), nir_fadd_imm(&b, vid, 4.0f));
+      nir_io_semantics sem = {0};
+      sem.location = VARYING_SLOT_POS;
+      sem.num_slots = 1;
+      nir_store_output(&b, vec, nir_imm_int(&b, 0), .base = 0, .component = 0, .write_mask = masks[k],
+                       .src_type = nir_type_float32, .io_semantics = sem);
+
+      CHECK(radv_nir_bc250_export_bary_ref(b.shader, VARYING_SLOT_VAR0, VARYING_SLOT_VAR1, true));
+      nir_validate_shader(b.shader, "bary_ref_masked_pos_store_split");
+
+      unsigned flat_written_mask = 0;
+      unsigned y_stores = 0, w_stores = 0;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_output)
+                  continue;
+               if (nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_VAR1)
+                  continue;
+               const unsigned c = nir_intrinsic_component(intr);
+               const unsigned wm = nir_intrinsic_write_mask(intr);
+               CHECK(intr->num_components == 1);
+               CHECK(wm == 0x1u);
+               flat_written_mask |= (wm << c);
+               if (c == 1)
+                  y_stores++;
+               else if (c == 3)
+                  w_stores++;
+            }
+         }
+      }
+      CHECK(flat_written_mask == expected_flat_masks[k]);
+      CHECK(y_stores == 1);
+      CHECK(w_stores == ((masks[k] & 0x8u) ? 1u : 0u));
+      ralloc_free(b.shader);
+
+      /* Tier 1 / release parity: omit_z_for_psr == false preserves the unsplit store including .z. */
+      nir_builder bt1 = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &test_nir_options, "bary_mask_t1_vs");
+      nir_def *vid1 = nir_u2f32(&bt1, nir_load_vertex_id_zero_base(&bt1));
+      nir_def *vec1 = nir_vec4(&bt1, nir_fadd_imm(&bt1, vid1, 1.0f), nir_fadd_imm(&bt1, vid1, 2.0f),
+                               nir_fadd_imm(&bt1, vid1, 3.0f), nir_fadd_imm(&bt1, vid1, 4.0f));
+      nir_store_output(&bt1, vec1, nir_imm_int(&bt1, 0), .base = 0, .component = 0, .write_mask = masks[k],
+                       .src_type = nir_type_float32, .io_semantics = sem);
+      CHECK(radv_nir_bc250_export_bary_ref(bt1.shader, VARYING_SLOT_VAR0, VARYING_SLOT_VAR1, false));
+      nir_validate_shader(bt1.shader, "bary_ref_masked_pos_store_tier1");
+      unsigned t1_flat_stores = 0, t1_flat_mask = 0;
+      nir_foreach_block (block, nir_shader_get_entrypoint(bt1.shader)) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_output &&
+                nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_VAR1) {
+               t1_flat_stores++;
+               t1_flat_mask |= (nir_intrinsic_write_mask(intr) << nir_intrinsic_component(intr));
+            }
+         }
+      }
+      CHECK(t1_flat_stores == 1);
+      CHECK(t1_flat_mask == masks[k]);
+      ralloc_free(bt1.shader);
+   }
+}
+
+static void
+test_gfx10_tier1_no_pos1_for_psr(void)
+{
+   /* On < GFX10_3 with bc250_sw_vrs_tier2 == false, writes_primitive_shading_rate alone must
+    * NOT set POS1_EXPORT_FORMAT, VS_OUT_MISC_VEC_ENA, USE_VTX_VRS_RATE, or IDX0 2-comp. */
+   struct radeon_info gpu;
+   struct radv_compiler_info ci;
+   init_bc250_test_compiler_info(&gpu, &ci, false);
+
+   struct radv_physical_device pdev;
+   memset(&pdev, 0, sizeof(pdev));
+   pdev.info = gpu;
+   pdev.bc250_sw_vrs = true;
+   pdev.bc250_sw_vrs_tier2 = false;
+
+   struct radv_device fake_dev;
+   memset(&fake_dev, 0, sizeof(fake_dev));
+   fake_dev.vk.physical = &pdev.vk;
+   fake_dev.compiler_info = ci;
+
+   struct radv_shader fake_vs;
+   memset(&fake_vs, 0, sizeof(fake_vs));
+   fake_vs.info.stage = MESA_SHADER_VERTEX;
+   fake_vs.info.outinfo.writes_primitive_shading_rate = true;
+   fake_vs.info.outinfo.writes_primitive_shading_rate_per_primitive = true;
+   fake_vs.info.outinfo.param_exports = 1;
+
+   radv_precompute_registers_hw_vs(&fake_dev, &fake_vs);
+   CHECK(G_02870C_POS1_EXPORT_FORMAT(fake_vs.regs.spi_shader_pos_format) == V_02870C_SPI_SHADER_NONE);
+   CHECK(G_02881C_VS_OUT_MISC_VEC_ENA(fake_vs.regs.pa_cl_vs_out_cntl) == 0);
+   CHECK(G_02881C_USE_VTX_VRS_RATE(fake_vs.regs.pa_cl_vs_out_cntl) == 0);
+
+   memset(&fake_vs.regs, 0, sizeof(fake_vs.regs));
+   radv_precompute_registers_hw_ngg(&fake_dev, &fake_vs);
+   CHECK(G_02870C_POS1_EXPORT_FORMAT(fake_vs.regs.spi_shader_pos_format) == V_02870C_SPI_SHADER_NONE);
+   CHECK(G_02881C_VS_OUT_MISC_VEC_ENA(fake_vs.regs.pa_cl_vs_out_cntl) == 0);
+   CHECK(G_02881C_USE_VTX_VRS_RATE(fake_vs.regs.pa_cl_vs_out_cntl) == 0);
+   CHECK(G_028708_IDX0_EXPORT_FORMAT(fake_vs.regs.ngg.spi_shader_idx_format) == V_028708_SPI_SHADER_1COMP);
+
+   /* Positive control: GFX10_3 with sw_vrs_tier2 == false DOES emit hardware VRS POS1/MISC. */
+   struct radeon_info gpu103;
+   memset(&gpu103, 0, sizeof(gpu103));
+   gpu103.gfx_level = GFX10_3;
+   gpu103.family = CHIP_NAVI21;
+   gpu103.pc_lines = 64;
+   ac_fill_compiler_info(&gpu103, NULL, false);
+   pdev.info = gpu103;
+   pdev.bc250_sw_vrs = false;
+   pdev.bc250_sw_vrs_tier2 = false;
+
+   memset(&fake_vs.regs, 0, sizeof(fake_vs.regs));
+   radv_precompute_registers_hw_ngg(&fake_dev, &fake_vs);
+   CHECK(G_02870C_POS1_EXPORT_FORMAT(fake_vs.regs.spi_shader_pos_format) == V_02870C_SPI_SHADER_4COMP);
+   CHECK(G_02881C_VS_OUT_MISC_VEC_ENA(fake_vs.regs.pa_cl_vs_out_cntl) == 1);
+   CHECK(G_02881C_USE_VTX_VRS_RATE(fake_vs.regs.pa_cl_vs_out_cntl) == 1);
+   CHECK(G_028708_IDX0_EXPORT_FORMAT(fake_vs.regs.ngg.spi_shader_idx_format) == V_028708_SPI_SHADER_2COMP);
+}
+
+static void
+test_tier2_multislot_varying_disqualified(void)
+{
+   /* Multi-slot (num_slots == 2) flat array varying at VAR0..VAR1 indexed uniformly in FS:
+    * slot VAR1 (location + 1) must ALSO be disqualified from PACKED_FLAT32 even when a direct
+    * scalar load/store also touches VAR1.x, so PSR selects DEDICATED instead of VAR1.y. */
+   struct radeon_info gpu;
+   struct radv_compiler_info ci;
+   init_bc250_test_compiler_info(&gpu, &ci, true);
+   ci.key.use_ngg = 1;
+
+   struct radv_graphics_state_key gfx_state;
+   init_test_gfx_state(&ci, true, false, &gfx_state);
+
+   struct radv_shader_stage stages[MESA_VULKAN_SHADER_STAGES];
+   memset(stages, 0, sizeof(stages));
+   for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+      stages[i].stage = MESA_SHADER_NONE;
+      stages[i].next_stage = MESA_SHADER_NONE;
+   }
+
+   nir_builder vs_b =
+      nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &ci.nir_options[MESA_SHADER_VERTEX], "mslot_vs");
+   set_test_wave64(vs_b.shader);
+   nir_def *vid_u = nir_load_vertex_id_zero_base(&vs_b);
+   nir_def *vid = nir_u2f32(&vs_b, vid_u);
+   nir_variable *pos = nir_variable_create(vs_b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_store_var(&vs_b, pos, nir_vec4(&vs_b, vid, vid, nir_imm_float(&vs_b, 0.5f), nir_imm_float(&vs_b, 1.0f)), 0xf);
+
+   nir_variable *v_arr =
+      nir_variable_create(vs_b.shader, nir_var_shader_out, glsl_array_type(glsl_uint_type(), 2, 0), "vs_arr");
+   v_arr->data.location = VARYING_SLOT_VAR0;
+   v_arr->data.interpolation = INTERP_MODE_FLAT;
+   nir_deref_instr *v_arr_d = nir_build_deref_var(&vs_b, v_arr);
+   nir_store_deref(&vs_b, nir_build_deref_array_imm(&vs_b, v_arr_d, 0), vid_u, 0x1);
+   nir_store_deref(&vs_b, nir_build_deref_array_imm(&vs_b, v_arr_d, 1), nir_iadd_imm(&vs_b, vid_u, 1), 0x1);
+
+   nir_variable *psr = nir_variable_create(vs_b.shader, nir_var_shader_out, glsl_uint_type(), "psr");
+   psr->data.location = VARYING_SLOT_PRIMITIVE_SHADING_RATE;
+   nir_store_var(&vs_b, psr, nir_imm_int(&vs_b, 5), 0x1);
+   nir_shader_gather_info(vs_b.shader, nir_shader_get_entrypoint(vs_b.shader));
+
+   nir_builder fs_b =
+      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &ci.nir_options[MESA_SHADER_FRAGMENT], "mslot_fs");
+   set_test_wave64(fs_b.shader);
+   nir_variable *f_arr =
+      nir_variable_create(fs_b.shader, nir_var_shader_in, glsl_array_type(glsl_uint_type(), 2, 0), "fs_arr");
+   f_arr->data.location = VARYING_SLOT_VAR0;
+   f_arr->data.interpolation = INTERP_MODE_FLAT;
+   nir_deref_instr *f_arr_d = nir_build_deref_var(&fs_b, f_arr);
+   nir_def *idx = nir_iand_imm(&fs_b, nir_load_push_constant(&fs_b, 1, 32, nir_imm_int(&fs_b, 0), .range = 4), 1);
+   /* Uniform dynamic index into VAR0..VAR1 (num_slots == 2) + direct scalar read of VAR1.x. */
+   nir_def *a_dyn = nir_load_deref(&fs_b, nir_build_deref_array(&fs_b, f_arr_d, idx));
+   nir_def *a1 = nir_load_deref(&fs_b, nir_build_deref_array_imm(&fs_b, f_arr_d, 1));
+   nir_def *s = nir_u2f32(&fs_b, nir_iadd(&fs_b, a_dyn, a1));
+   nir_variable *out = nir_variable_create(fs_b.shader, nir_var_shader_out, glsl_vec4_type(), "out_color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&fs_b, out, nir_vec4(&fs_b, s, s, s, s), 0xf);
+   nir_shader_gather_info(fs_b.shader, nir_shader_get_entrypoint(fs_b.shader));
+
+   stages[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+   stages[MESA_SHADER_VERTEX].nir = vs_b.shader;
+   stages[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+   stages[MESA_SHADER_FRAGMENT].nir = fs_b.shader;
+
+   struct radv_shader_binary *binaries[MESA_VULKAN_SHADER_STAGES] = {NULL};
+   struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
+   struct radv_shader_binary *gs_copy_binary = NULL;
+   struct radv_shader_debug_info gs_copy_debug = {0};
+
+   VkResult res = radv_graphics_shaders_compile(&ci, stages, &gfx_state, false, false, debug, binaries,
+                                                &gs_copy_debug, &gs_copy_binary);
+   CHECK(res == VK_SUCCESS);
+   if (binaries[MESA_SHADER_VERTEX] && binaries[MESA_SHADER_FRAGMENT]) {
+      /* VAR0 and VAR1 are both covered by num_slots == 2, so neither may be packed. */
+      CHECK(binaries[MESA_SHADER_VERTEX]->info.outinfo.bc250_psr_route == RADV_RATE_DEDICATED);
+      CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.bc250_psr_route == RADV_RATE_DEDICATED);
+      CHECK(binaries[MESA_SHADER_FRAGMENT]->info.ps.prim_shading_rate_input);
+   }
+   free(binaries[MESA_SHADER_VERTEX]);
+   free(binaries[MESA_SHADER_FRAGMENT]);
+   ralloc_free(stages[MESA_SHADER_VERTEX].nir);
+   ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
+}
+
+static void
+test_non_vrs_bit_identical_binary(void)
+{
+   /* 1. GFX10.1 (CHIP_GFX1013): Tier 1 (sw_vrs_tier2 = 0) vs Tier 2 (sw_vrs_tier2 = 1) must
+    *    produce bit-identical VS and FS binaries when VRS/PSR is inactive. */
+   {
+      struct radeon_info gpu0, gpu1;
+      struct radv_compiler_info ci0, ci1;
+      init_bc250_test_compiler_info(&gpu0, &ci0, false);
+      init_bc250_test_compiler_info(&gpu1, &ci1, true);
+      ci0.key.use_ngg = 1;
+      ci1.key.use_ngg = 1;
+
+      struct radv_graphics_state_key key0, key1;
+      init_test_gfx_state(&ci0, false, true, &key0);
+      init_test_gfx_state(&ci1, false, true, &key1);
+
+      struct radv_shader_stage st0[MESA_VULKAN_SHADER_STAGES], st1[MESA_VULKAN_SHADER_STAGES];
+      memset(st0, 0, sizeof(st0));
+      memset(st1, 0, sizeof(st1));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         st0[i].stage = MESA_SHADER_NONE;
+         st0[i].next_stage = MESA_SHADER_NONE;
+         st1[i].stage = MESA_SHADER_NONE;
+         st1[i].next_stage = MESA_SHADER_NONE;
+      }
+      st0[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      st0[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci0.nir_options[MESA_SHADER_VERTEX], 2, 1, false, false, 0, "novrs_vs");
+      st0[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      st0[MESA_SHADER_FRAGMENT].nir =
+         build_sample_and_fragcoord_fs(&ci0.nir_options[MESA_SHADER_FRAGMENT], false, "novrs_fs");
+      set_test_wave64(st0[MESA_SHADER_FRAGMENT].nir);
+
+      st1[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      st1[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci1.nir_options[MESA_SHADER_VERTEX], 2, 1, false, false, 0, "novrs_vs");
+      st1[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      st1[MESA_SHADER_FRAGMENT].nir =
+         build_sample_and_fragcoord_fs(&ci1.nir_options[MESA_SHADER_FRAGMENT], false, "novrs_fs");
+      set_test_wave64(st1[MESA_SHADER_FRAGMENT].nir);
+
+      struct radv_shader_binary *bin0[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_binary *bin1[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info dbg0[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_debug_info dbg1[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs0 = NULL, *gs1 = NULL;
+      struct radv_shader_debug_info gsd0 = {0}, gsd1 = {0};
+
+      CHECK(radv_graphics_shaders_compile(&ci0, st0, &key0, false, false, dbg0, bin0, &gsd0, &gs0) == VK_SUCCESS);
+      CHECK(radv_graphics_shaders_compile(&ci1, st1, &key1, false, false, dbg1, bin1, &gsd1, &gs1) == VK_SUCCESS);
+
+      const mesa_shader_stage check_stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT};
+      for (unsigned idx = 0; idx < ARRAY_SIZE(check_stages); idx++) {
+         const mesa_shader_stage s = check_stages[idx];
+         CHECK(bin0[s] != NULL && bin1[s] != NULL);
+         if (!bin0[s] || !bin1[s])
+            continue;
+         CHECK(bin0[s]->type == RADV_BINARY_TYPE_LEGACY && bin1[s]->type == RADV_BINARY_TYPE_LEGACY);
+         const struct radv_shader_binary_legacy *l0 = (const struct radv_shader_binary_legacy *)bin0[s];
+         const struct radv_shader_binary_legacy *l1 = (const struct radv_shader_binary_legacy *)bin1[s];
+         CHECK(l0->code_size == l1->code_size);
+         CHECK(l0->exec_size == l1->exec_size);
+         CHECK(l0->exec_size > 0);
+         CHECK(memcmp(l0->data + l0->stats_size, l1->data + l1->stats_size, l0->code_size) == 0);
+         CHECK(bin0[s]->config.num_sgprs == bin1[s]->config.num_sgprs);
+         CHECK(bin0[s]->config.num_vgprs == bin1[s]->config.num_vgprs);
+         CHECK(memcmp(&bin0[s]->info.user_sgprs_locs, &bin1[s]->info.user_sgprs_locs,
+                      sizeof(bin0[s]->info.user_sgprs_locs)) == 0);
+      }
+
+      for (unsigned idx = 0; idx < ARRAY_SIZE(check_stages); idx++) {
+         const mesa_shader_stage s = check_stages[idx];
+         free(bin0[s]);
+         free(bin1[s]);
+         free(st0[s].bc250_sw_vrs_nir);
+         free(st1[s].bc250_sw_vrs_nir);
+         ralloc_free(st0[s].nir);
+         ralloc_free(st1[s].nir);
+      }
+   }
+
+   /* 2. GFX11 (CHIP_PHOENIX): verify clean compilation with zero BC-250 SW-VRS info/args
+    *    leakage (bc250_sw_vrs = 0, sw_vrs_tier2 = 0). */
+   {
+      struct radeon_info gpu;
+      memset(&gpu, 0, sizeof(gpu));
+      gpu.gfx_level = GFX11;
+      gpu.family = CHIP_PHOENIX;
+      gpu.pc_lines = 64;
+      ac_fill_compiler_info(&gpu, NULL, false);
+
+      struct radv_compiler_info ci;
+      memset(&ci, 0, sizeof(ci));
+      ci.ac = &gpu.compiler_info;
+      ci.hw.address32_hi = 0x1000u;
+      ci.key.ps_wave_size = 64;
+      ci.key.ge_wave_size = 64;
+      ci.key.use_ngg = 1;
+      ci.debug.family = CHIP_PHOENIX;
+      radv_init_ps_epilog_format_infos(&ci);
+      radv_get_nir_options(&ci);
+
+      struct radv_graphics_state_key key;
+      init_test_gfx_state(&ci, false, true, &key);
+      CHECK(key.vrs_may_be_enabled && !key.bc250_sw_vrs_lazy);
+
+      struct radv_shader_stage st[MESA_VULKAN_SHADER_STAGES];
+      memset(st, 0, sizeof(st));
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+         st[i].stage = MESA_SHADER_NONE;
+         st[i].next_stage = MESA_SHADER_NONE;
+      }
+      st[MESA_SHADER_VERTEX].stage = MESA_SHADER_VERTEX;
+      st[MESA_SHADER_VERTEX].nir =
+         build_vs_with_vars(&ci.nir_options[MESA_SHADER_VERTEX], 2, 1, false, false, 0, "gfx11_novrs_vs");
+      st[MESA_SHADER_FRAGMENT].stage = MESA_SHADER_FRAGMENT;
+      st[MESA_SHADER_FRAGMENT].nir =
+         build_sample_and_fragcoord_fs(&ci.nir_options[MESA_SHADER_FRAGMENT], false, "gfx11_novrs_fs");
+      set_test_wave64(st[MESA_SHADER_FRAGMENT].nir);
+
+      struct radv_shader_binary *bin[MESA_VULKAN_SHADER_STAGES] = {NULL};
+      struct radv_shader_debug_info dbg[MESA_VULKAN_SHADER_STAGES] = {0};
+      struct radv_shader_binary *gs = NULL;
+      struct radv_shader_debug_info gsd = {0};
+
+      CHECK(radv_graphics_shaders_compile(&ci, st, &key, false, false, dbg, bin, &gsd, &gs) == VK_SUCCESS);
+      CHECK(bin[MESA_SHADER_VERTEX] != NULL && bin[MESA_SHADER_FRAGMENT] != NULL);
+      if (bin[MESA_SHADER_VERTEX] && bin[MESA_SHADER_FRAGMENT]) {
+         const struct radv_shader_binary_legacy *lvs = (const struct radv_shader_binary_legacy *)bin[MESA_SHADER_VERTEX];
+         const struct radv_shader_binary_legacy *lfs =
+            (const struct radv_shader_binary_legacy *)bin[MESA_SHADER_FRAGMENT];
+         CHECK(lvs->exec_size > 0 && lfs->exec_size > 0);
+         CHECK(bin[MESA_SHADER_VERTEX]->info.outinfo.bc250_psr_route == RADV_RATE_NONE);
+         CHECK(!bin[MESA_SHADER_FRAGMENT]->info.ps.uses_bc250_sw_vrs);
+         CHECK(bin[MESA_SHADER_FRAGMENT]->info.ps.bc250_psr_route == RADV_RATE_NONE);
+         CHECK(!bin[MESA_SHADER_FRAGMENT]->info.ps.prim_shading_rate_input);
+         CHECK(bin[MESA_SHADER_FRAGMENT]->info.user_sgprs_locs.shader_data[AC_UD_PS_SW_VRS_STATE].sgpr_idx == -1);
+         CHECK(st[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir == NULL);
+      }
+      free(bin[MESA_SHADER_VERTEX]);
+      free(bin[MESA_SHADER_FRAGMENT]);
+      ralloc_free(st[MESA_SHADER_VERTEX].nir);
+      ralloc_free(st[MESA_SHADER_FRAGMENT].nir);
+   }
 }
 
 int
@@ -1684,7 +3206,14 @@ main(void)
    test_quad_math_invariants();
    test_lazy_sw_vrs_specialization();
    test_layer_viewport_no_phantom_param_exports();
+   test_tier2_psr_producer_consumer_and_counterexamples();
+   test_tier2_static_1x1_and_elect_bailout();
+   test_tier2_ps_input_slot_order_prim_id_viewport_psr();
    test_ps_input_slot_order_prim_id_before_viewport();
+   test_bary_ref_masked_pos_store_split();
+   test_gfx10_tier1_no_pos1_for_psr();
+   test_tier2_multislot_varying_disqualified();
+   test_non_vrs_bit_identical_binary();
 
    glsl_type_singleton_decref();
 
