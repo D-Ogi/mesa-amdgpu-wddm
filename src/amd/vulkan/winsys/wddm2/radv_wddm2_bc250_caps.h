@@ -75,7 +75,7 @@ radv_wddm2_parse_bc250_caps_blob(const uint8_t *blob, size_t capacity, bool has_
       return false;
 
    const uint32_t version = bc250_rd32(blob, 4);
-   if (bc250_rd32(blob, 0) != BC250_CAPS_MAGIC || version < 3)
+   if (bc250_rd32(blob, 0) != BC250_CAPS_MAGIC || !bc250_umd_private_version_supported(version))
       return false;
 
    memcpy(dev, blob + BC250_OFF_DEVICE, sizeof(*dev));

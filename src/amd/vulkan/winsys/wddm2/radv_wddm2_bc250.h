@@ -10,6 +10,7 @@
 #ifndef RADV_WDDM2_BC250_H
 #define RADV_WDDM2_BC250_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define BC250_ALLOC_MAGIC   0x41324342u /* "BC2A" */
@@ -43,13 +44,20 @@
 #define BC250_COMPUTE_NODE 2u
 #define BC250_VCN_NODE     3u
 
-/* BC25 caps v4 VCN extension (exact wire offsets inside the 1472-byte struct). */
+/* BC25 caps v3/v4 contract versions (exact wire offsets inside the 1472-byte struct). */
+#define BC250_UMD_PRIVATE_VERSION     3u
 #define BC250_UMD_PRIVATE_VERSION_VCN 4u
 #define BC250_OFF_VCN_FW_VERSION      1412u
 #define BC250_OFF_VCN_DEC_VERSION     1416u
 #define BC250_OFF_VCN_ENC_VERSION     1420u
 #define BC250_OFF_VCN_UNIFIED_QUEUES  1424u
 #define BC250_OFF_VCN_NODE_ORDINAL    1428u
+
+static inline bool
+bc250_umd_private_version_supported(uint32_t version)
+{
+   return version == BC250_UMD_PRIVATE_VERSION || version == BC250_UMD_PRIVATE_VERSION_VCN;
+}
 
 #define BC250_A_EXACT_VA                   0x01u
 #define BC250_A_SHARED                     0x08u

@@ -158,8 +158,14 @@ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device
                                          (uint32_t)(RADV_WDDM2_32BIT_HEAP_START >> 32),
                                          RADV_WDDM2_PRT_CONTROL_BIT,
                                          dev, mem, info, &ws->bc250_multi_ib_submit)) {
-      if (bc250_rd32(blob, 0) == BC250_CAPS_MAGIC && bc250_rd32(blob, 4) >= 3)
-         amdgpu_wddm_log("bc250: caps blob refused (unidentified chip or unsupported graphics family)\n");
+      if (bc250_rd32(blob, 0) == BC250_CAPS_MAGIC) {
+         const uint32_t version = bc250_rd32(blob, 4);
+         if (!bc250_umd_private_version_supported(version))
+            amdgpu_wddm_log("bc250: caps blob version %u unsupported (expected %u or %u)\n",
+                            version, BC250_UMD_PRIVATE_VERSION, BC250_UMD_PRIVATE_VERSION_VCN);
+         else
+            amdgpu_wddm_log("bc250: caps blob refused (unidentified chip or unsupported graphics family)\n");
+      }
       return false;
    }
 

@@ -292,13 +292,29 @@ test_phoenix_negative_controls(void)
    CHECK(info.l2_cache_size == 0u);
    CHECK(info.attribute_ring_size_per_se == 0u);
 
-   /* Negative 3: bad magic or version < 3 rejected cleanly. */
+   /* Negative 3: bad magic or unsupported version (only v3 and v4 are accepted) rejected cleanly. */
    build_phoenix_blob(blob, false, false, false, 0x0b0001u);
    wr32(blob, 0, 0x12345678u);
    CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL));
    wr32(blob, 0, BC250_CAPS_MAGIC);
-   wr32(blob, 4, 2u);
-   CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   const uint32_t bad_versions[] = { 0u, 1u, 2u, 5u, UINT32_MAX };
+   for (size_t vi = 0; vi < sizeof(bad_versions) / sizeof(bad_versions[0]); ++vi) {
+      CHECK(!bc250_umd_private_version_supported(bad_versions[vi]));
+      wr32(blob, 4, bad_versions[vi]);
+      CHECK(!radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   }
+   CHECK(bc250_umd_private_version_supported(BC250_UMD_PRIVATE_VERSION));
+   CHECK(bc250_umd_private_version_supported(BC250_UMD_PRIVATE_VERSION_VCN));
+   wr32(blob, 4, BC250_UMD_PRIVATE_VERSION_VCN);
+   memset(&dev, 0, sizeof(dev));
+   memset(&mem, 0, sizeof(mem));
+   memset(&info, 0, sizeof(info));
+   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL));
+   wr32(blob, 4, BC250_UMD_PRIVATE_VERSION);
+   memset(&dev, 0, sizeof(dev));
+   memset(&mem, 0, sizeof(mem));
+   memset(&info, 0, sizeof(info));
+   CHECK(radv_wddm2_parse_bc250_caps_blob(blob, sizeof(blob), false, true, 1u, 46u, &dev, &mem, &info, NULL));
 
    /* Negative 4: unsupported graphics family (GFX1200 > GFX11 and Vega10 GFX9 < GFX10)
     * both pass ac_identify_chip and must fail closed at the GFX10..GFX11 family gate. */
