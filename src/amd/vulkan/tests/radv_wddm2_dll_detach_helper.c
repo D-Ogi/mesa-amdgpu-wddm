@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
 /* Helper DLL for radv_wddm2_dll_detach_test.
- * Compiled twice: once without /ENTRY:radv_wddm2_dll_entry (unpatched control)
- * and once with radv_wddm2_dll_entry (fixed). Including os_misc.c directly gives
+ * Compiled twice: once without /ENTRY:mesa_win32_dll_entry (unpatched control)
+ * and once with mesa_win32_dll_entry (fixed). Including os_misc.c directly gives
  * deterministic access to the real static options_tbl_mtx and options_tbl_fini
  * without modifying src/util/.
  */

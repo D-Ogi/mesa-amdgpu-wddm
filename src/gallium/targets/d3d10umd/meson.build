@@ -19,11 +19,12 @@ libgallium_d3d10 = shared_library(
   ],
   link_whole : [libd3d10umd],
   link_with : [
-    libgallium, libwsgdi
+    libgallium, libwsgdi, libmesa_win32_dll_entry
   ],
   dependencies : [
     dep_ws2_32, idep_nir, driver_swrast, idep_mesautil
   ],
+  link_args : mesa_win32_dll_entry_link_args,
   name_prefix: '',
   install : true,
 )

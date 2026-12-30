@@ -420,6 +420,27 @@ idep_mesautil = declare_dependency(
   dependencies : deps_for_libmesa_util,
 )
 
+# Shared Windows PE entry-point wrapper skipping CRT atexit() teardown on
+# process exit (DLL_PROCESS_DETACH with lpvReserved != NULL). Kept outside
+# libmesa_util and idep_mesautil so executable targets never inherit
+# _DllMainCRTStartup.
+libmesa_win32_dll_entry = []
+mesa_win32_dll_entry_link_args = []
+if host_machine.system() == 'windows' and cc.get_argument_syntax() == 'msvc'
+  libmesa_win32_dll_entry = [static_library(
+    'mesa_win32_dll_entry',
+    files('u_win32_dll_entry.c'),
+    c_args : [c_msvc_compat_args],
+    gnu_symbol_visibility : 'hidden',
+    build_by_default : false,
+  )]
+  if host_machine.cpu_family() == 'x86'
+    mesa_win32_dll_entry_link_args = ['/ENTRY:mesa_win32_dll_entry@12']
+  else
+    mesa_win32_dll_entry_link_args = ['/ENTRY:mesa_win32_dll_entry']
+  endif
+endif
+
 # Only install the drirc file if we build with support for parsing drirc files
 if use_xmlconfig
    install_data(files_drirc, install_dir : join_paths(get_option('datadir'), 'drirc.d'), install_tag : 'runtime')

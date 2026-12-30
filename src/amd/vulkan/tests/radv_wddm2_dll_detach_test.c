@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 /* Headless Windows child-process regression test for DLL_PROCESS_DETACH
- * process-exit deadlock avoidance via /ENTRY:radv_wddm2_dll_entry.
+ * process-exit deadlock avoidance via /ENTRY:mesa_win32_dll_entry.
  */
 #include <windows.h>
 #include <stdint.h>
@@ -30,12 +30,42 @@ worker_thread_proc(LPVOID param)
 }
 
 static int
-run_child_mode(const char *mode, const char *dll_path)
+verify_symbols_present(HMODULE mod, const char *symbols_csv)
+{
+   if (!symbols_csv || !symbols_csv[0])
+      return 1;
+   char buf[1024];
+   snprintf(buf, sizeof(buf), "%s", symbols_csv);
+   char *p = buf;
+   while (*p) {
+      char *comma = strchr(p, ',');
+      if (comma)
+         *comma = '\0';
+      if (*p && GetProcAddress(mod, p) == NULL) {
+         fprintf(stderr, "missing export symbol %s\n", p);
+         return 0;
+      }
+      if (!comma)
+         break;
+      p = comma + 1;
+   }
+   return 1;
+}
+
+static int
+run_child_mode(const char *mode, const char *dll_path, const char *extra_arg)
 {
    HMODULE mod = LoadLibraryA(dll_path);
    if (!mod) {
       fprintf(stderr, "child: LoadLibraryA(%s) failed (err=%lu)\n", dll_path, (unsigned long)GetLastError());
       return 10;
+   }
+
+   if (strcmp(mode, "generic") == 0) {
+      if (!verify_symbols_present(mod, extra_arg))
+         return 19;
+      /* Intentionally exit without FreeLibrary to exercise DLL_PROCESS_DETACH with lpvReserved != NULL. */
+      ExitProcess(0);
    }
 
    if (strcmp(mode, "radv") == 0) {
@@ -100,11 +130,15 @@ run_child_mode(const char *mode, const char *dll_path)
 }
 
 static int
-spawn_and_wait(const char *self_exe, const char *mode, const char *dll_path, DWORD timeout_ms, DWORD *out_wait,
-               DWORD *out_exit_code, ULONGLONG *out_elapsed_ms)
+spawn_and_wait(const char *self_exe, const char *mode, const char *dll_path, const char *extra_arg,
+               DWORD timeout_ms, DWORD *out_wait, DWORD *out_exit_code, ULONGLONG *out_elapsed_ms)
 {
    char cmdline[2048];
-   int n = snprintf(cmdline, sizeof(cmdline), "\"%s\" --child %s \"%s\"", self_exe, mode, dll_path);
+   int n;
+   if (extra_arg && extra_arg[0])
+      n = snprintf(cmdline, sizeof(cmdline), "\"%s\" --child %s \"%s\" \"%s\"", self_exe, mode, dll_path, extra_arg);
+   else
+      n = snprintf(cmdline, sizeof(cmdline), "\"%s\" --child %s \"%s\"", self_exe, mode, dll_path);
    if (n < 0 || (size_t)n >= sizeof(cmdline))
       return 0;
 
@@ -166,21 +200,28 @@ int
 main(int argc, char **argv)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
-   if (argc == 4 && strcmp(argv[1], "--child") == 0)
-      return run_child_mode(argv[2], argv[3]);
+   if ((argc == 4 || argc == 5) && strcmp(argv[1], "--child") == 0)
+      return run_child_mode(argv[2], argv[3], argc == 5 ? argv[4] : NULL);
 
    int verify_red = 0;
    const char *radv_override = NULL;
+   const char *generic_dll = NULL;
+   const char *generic_syms = NULL;
    DWORD timeout_ms = 10000;
    for (int i = 1; i < argc; i++) {
       if (strcmp(argv[i], "--verify-red") == 0) {
          verify_red = 1;
       } else if (strcmp(argv[i], "--radv") == 0 && i + 1 < argc) {
          radv_override = argv[++i];
+      } else if (strcmp(argv[i], "--dll") == 0 && i + 1 < argc) {
+         generic_dll = argv[++i];
+      } else if (strcmp(argv[i], "--symbol") == 0 && i + 1 < argc) {
+         generic_syms = argv[++i];
       } else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) {
          timeout_ms = (DWORD)strtoul(argv[++i], NULL, 10);
       } else {
-         fprintf(stderr, "usage: %s [--verify-red] [--radv <vulkan_radeon.dll>] [--timeout-ms <ms>]\n", argv[0]);
+         fprintf(stderr, "usage: %s [--verify-red] [--radv <dll>] [--dll <dll> --symbol <csv>] [--timeout-ms <ms>]\n",
+                 argv[0]);
          return 2;
       }
    }
@@ -208,14 +249,48 @@ main(int argc, char **argv)
    int failures = 0;
    int checks = 0;
 
+   if (generic_dll) {
+      for (int cycle = 0; cycle < 3; cycle++) {
+         checks++;
+         HMODULE mod = LoadLibraryA(generic_dll);
+         int ok = mod != NULL && verify_symbols_present(mod, generic_syms);
+         BOOL freed = mod ? FreeLibrary(mod) : FALSE;
+         if (ok && freed) {
+            printf("PASS [dll freelib cycle %d] %s loaded, symbols verified (%s), FreeLibrary clean\n",
+                   cycle, generic_dll, generic_syms ? generic_syms : "none");
+         } else {
+            fprintf(stderr, "FAIL [dll freelib cycle %d] %s ok=%d freed=%d err=%lu\n",
+                    cycle, generic_dll, ok, (int)freed, (unsigned long)GetLastError());
+            failures++;
+         }
+      }
+      checks++;
+      DWORD w = 0, ec = 0;
+      ULONGLONG ms = 0;
+      if (spawn_and_wait(self_exe, "generic", generic_dll, generic_syms, timeout_ms, &w, &ec, &ms) &&
+          w == WAIT_OBJECT_0 && ec == 0 && ms < 2000) {
+         printf("PASS [dll child exit] %s exited cleanly in %llu ms (ec=0)\n", generic_dll, (unsigned long long)ms);
+      } else {
+         fprintf(stderr, "FAIL [dll child exit] %s wait=%lu ec=%lu elapsed=%llu ms\n",
+                 generic_dll, (unsigned long)w, (unsigned long)ec, (unsigned long long)ms);
+         failures++;
+      }
+      if (failures) {
+         fprintf(stderr, "radv_wddm2_dll_detach_test (--dll): %d/%d checks FAILED\n", failures, checks);
+         return 1;
+      }
+      printf("radv_wddm2_dll_detach_test (--dll): %d/%d checks PASSED\n", checks, checks);
+      return 0;
+   }
+
    if (verify_red) {
-      /* RED control proof: unpatched DLL without /ENTRY:radv_wddm2_dll_entry MUST hang until timeout. */
+      /* RED control proof: unpatched DLL without /ENTRY:mesa_win32_dll_entry MUST hang until timeout. */
       const char *modes[2] = {"options", "uqueue"};
       for (int i = 0; i < 2; i++) {
          DWORD w = 0, ec = 0;
          ULONGLONG ms = 0;
          checks++;
-         if (!spawn_and_wait(self_exe, modes[i], unpatched_dll, timeout_ms, &w, &ec, &ms)) {
+         if (!spawn_and_wait(self_exe, modes[i], unpatched_dll, NULL, timeout_ms, &w, &ec, &ms)) {
             failures++;
             continue;
          }
@@ -239,7 +314,7 @@ main(int argc, char **argv)
       DWORD w = 0, ec = 0;
       ULONGLONG ms = 0;
       checks++;
-      if (!spawn_and_wait(self_exe, modes[i], fixed_dll, timeout_ms, &w, &ec, &ms)) {
+      if (!spawn_and_wait(self_exe, modes[i], fixed_dll, NULL, timeout_ms, &w, &ec, &ms)) {
          failures++;
          continue;
       }
@@ -303,7 +378,7 @@ main(int argc, char **argv)
       checks++;
       DWORD w = 0, ec = 0;
       ULONGLONG ms = 0;
-      if (spawn_and_wait(self_exe, "radv", radv_dll, timeout_ms, &w, &ec, &ms) &&
+      if (spawn_and_wait(self_exe, "radv", radv_dll, NULL, timeout_ms, &w, &ec, &ms) &&
           w == WAIT_OBJECT_0 && ec == 0 && ms < 2000) {
          printf("PASS [radv child exit] %s exited cleanly in %llu ms (ec=0)\n", radv_dll, (unsigned long long)ms);
       } else {

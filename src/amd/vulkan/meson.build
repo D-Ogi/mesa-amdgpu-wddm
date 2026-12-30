@@ -326,7 +326,6 @@ if radv_u_trace
 endif
 
 radv_link_args = [ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, vulkan_icd_link_args]
-radv_dll_entry_libs = []
 radv_vscrt_link_args = []
 if cc.get_argument_syntax() == 'msvc'
   # Keep the other C runtime out of the link: a static archive may still name it as a default library.
@@ -337,21 +336,7 @@ if cc.get_argument_syntax() == 'msvc'
   endif
   radv_link_args += radv_vscrt_link_args
 endif
-
-if host_machine.system() == 'windows' and cc.get_argument_syntax() == 'msvc'
-  libradv_wddm2_dll_entry = static_library(
-    'radv_wddm2_dll_entry',
-    files('winsys/wddm2/radv_wddm2_dll_entry.c'),
-    c_args : [c_msvc_compat_args],
-    gnu_symbol_visibility : 'hidden',
-  )
-  radv_dll_entry_libs += libradv_wddm2_dll_entry
-  if host_machine.cpu_family() == 'x86'
-    radv_link_args += ['/ENTRY:radv_wddm2_dll_entry@12']
-  else
-    radv_link_args += ['/ENTRY:radv_wddm2_dll_entry']
-  endif
-endif
+radv_link_args += mesa_win32_dll_entry_link_args
 
 if with_platform_windows
   # MinGW appears to link a dynamic version implicitly which is not desired for cross builds
@@ -368,7 +353,7 @@ libvulkan_radeon = shared_library(
   ],
   link_with : [
     libamd_common, libamd_common_llvm, libamd_common_rdp, libamdgpu_addrlib,
-    radv_dll_entry_libs,
+    libmesa_win32_dll_entry,
   ],
   dependencies : [
     dep_llvm, dep_libdrm_amdgpu, dep_thread, dep_elf, dep_dl, dep_m,
@@ -1240,15 +1225,14 @@ if with_tests
     protocol : 'gtest',
   )
   if host_machine.system() == 'windows' and cc.get_argument_syntax() == 'msvc'
-    radv_detach_entry_arg = host_machine.cpu_family() == 'x86' ? '/ENTRY:radv_wddm2_dll_entry@12' : '/ENTRY:radv_wddm2_dll_entry'
     radv_detach_fixed_dll = shared_library(
       'radv_wddm2_dll_detach_fixed',
       files('tests/radv_wddm2_dll_detach_helper.c'),
       include_directories : [inc_include, inc_src, inc_util],
-      link_with : [libradv_wddm2_dll_entry],
+      link_with : [libmesa_win32_dll_entry],
       dependencies : [dep_thread, idep_mesautil],
       c_args : [c_msvc_compat_args],
-      link_args : [radv_vscrt_link_args, radv_detach_entry_arg],
+      link_args : [radv_vscrt_link_args, mesa_win32_dll_entry_link_args],
       name_prefix : '',
     )
     radv_detach_unpatched_dll = shared_library(

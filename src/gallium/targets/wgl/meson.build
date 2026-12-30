@@ -1,7 +1,7 @@
 # Copyright © Microsoft Corporation
 # SPDX-License-Identifier: MIT
 
-gallium_wgl_link_args = []
+gallium_wgl_link_args = [mesa_win32_dll_entry_link_args]
 
 if with_unified_zink_wgl_d3d10
   wgl_def = custom_target(
@@ -52,6 +52,7 @@ libgallium_wgl = shared_library(
   link_whole : gallium_wgl_link_whole,
   link_with : [
     libgallium, libglsl, libmesa, libwsgdi, libglapi_bridge, libglapi, libgalliumvl_stub,
+    libmesa_win32_dll_entry,
   ],
   dependencies : gallium_wgl_deps,
   link_args : gallium_wgl_link_args,
