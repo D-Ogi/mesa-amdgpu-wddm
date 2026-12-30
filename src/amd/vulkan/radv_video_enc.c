@@ -3133,15 +3133,18 @@ radv_vcn_encode_video(struct radv_cmd_buffer *cmd_buffer, const VkVideoEncodeInf
       ac_emit_video_write_memory(cs->b, &pdev->info, cs->hw_ip, feedback_query_va + cmd_buffer->video.status_offset, 1);
 }
 
-void
+VkResult
 radv_video_enc_init_cdf(struct radv_device *device, struct radv_video_session *vid)
 {
    if (vid->enc_standard == RENCODE_ENCODE_STANDARD_AV1) {
       uint8_t *cdfptr = radv_buffer_map(device->ws, vid->default_cdf.mem->bo);
+      if (!cdfptr)
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       cdfptr += vid->default_cdf.offset;
       memcpy(cdfptr, rvcn_av1_cdf_default_table, VCN_ENC_AV1_DEFAULT_CDF_SIZE);
       device->ws->buffer_unmap(device->ws, vid->default_cdf.mem->bo, false);
    }
+   return VK_SUCCESS;
 }
 
 void

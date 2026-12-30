@@ -1162,6 +1162,8 @@ radv_BindVideoSessionMemoryKHR(VkDevice _device, VkVideoSessionKHR videoSession,
          copy_bind(&vid->sessionctx, &pBindSessionMemoryInfos[i]);
          if (vid->dec && vid->dec->init_session_buf) {
             uint8_t *ptr = radv_buffer_map(device->ws, vid->sessionctx.mem->bo);
+            if (!ptr)
+               return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
             ptr += vid->sessionctx.offset;
             vid->dec->init_session_buf(vid->dec, ptr);
             device->ws->buffer_unmap(device->ws, vid->sessionctx.mem->bo, false);
@@ -1172,8 +1174,11 @@ radv_BindVideoSessionMemoryKHR(VkDevice _device, VkVideoSessionKHR videoSession,
          break;
       case RADV_BIND_ENCODE_AV1_CDF_STORE:
          copy_bind(&vid->default_cdf, &pBindSessionMemoryInfos[i]);
-         if (vid->encode)
-            radv_video_enc_init_cdf(device, vid);
+         if (vid->encode) {
+            VkResult result = radv_video_enc_init_cdf(device, vid);
+            if (result != VK_SUCCESS)
+               return result;
+         }
          break;
       case RADV_BIND_INTRA_ONLY: {
          VkBindImageMemoryInfo bind_image = {

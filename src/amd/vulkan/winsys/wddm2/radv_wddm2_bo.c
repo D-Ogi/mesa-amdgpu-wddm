@@ -144,12 +144,15 @@ radv_wddm2_bo_struct_alloc(struct radv_wddm2_winsys *ws)
       memset(bo, 0, sizeof(*bo));
    else
       bo = CALLOC_STRUCT(radv_wddm2_bo);
+   if (bo)
+      simple_mtx_init(&bo->map_lock, mtx_plain);
    return bo;
 }
 
 static void
 radv_wddm2_bo_struct_free(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo)
 {
+   simple_mtx_destroy(&bo->map_lock);
    bo->destroyed = true;
    simple_mtx_lock(&ws->deferred.pool_lock);
    list_addtail(&bo->pool_link, &ws->deferred.pool);
@@ -1328,7 +1331,9 @@ radv_wddm2_bo_get_kmt_allocation(struct radeon_winsys *_ws, struct radeon_winsys
    if (!bo || bo->borrowed || bo->resource_handle || bo->base.is_virtual || bo->destroyed || !bo->base.handle)
       return false;
    *allocation = bo->base.handle;
+   simple_mtx_lock(&bo->map_lock);
    *cpu_mapped = bo->map != NULL;
+   simple_mtx_unlock(&bo->map_lock);
    return true;
 }
 
@@ -1569,16 +1574,17 @@ radv_wddm2_bo_get_metadata(struct radeon_winsys *_ws, struct radeon_winsys_bo *_
    return true;
 }
 
-/* The CPU mapping of bo. On a NULL result *lock_status is the refused Lock2's status, or STATUS_SUCCESS when no
- * Lock2 was asked (a BO that cannot be mapped). */
+/* The CPU mapping of bo (caller holds bo->map_lock). On a NULL result *lock_status is the refused Lock2's
+ * status, or STATUS_SUCCESS when no Lock2 was asked (a BO that cannot be mapped). */
 static void *
-radv_wddm2_bo_lock(struct radv_wddm2_bo *bo, void *fixed_addr, NTSTATUS *lock_status)
+radv_wddm2_bo_lock_locked(struct radv_wddm2_bo *bo, void *fixed_addr, NTSTATUS *lock_status)
 {
    NTSTATUS status;
 
    *lock_status = STATUS_SUCCESS;
    /* A borrowed allocation is mapped only when its import asked for it. */
-   if (bo->borrowed && !bo->host_mappable) return NULL;
+   if (bo->borrowed && !bo->host_mappable)
+      return NULL;
 
    if (bo->paging_fence) {
       status = radv_wddm2_wait_paging_fence_cpu(bo->ws, bo->paging_fence);
@@ -1614,20 +1620,42 @@ radv_wddm2_bo_lock(struct radv_wddm2_bo *bo, void *fixed_addr, NTSTATUS *lock_st
 }
 
 static void *
+radv_wddm2_bo_lock(struct radv_wddm2_bo *bo, void *fixed_addr, NTSTATUS *lock_status)
+{
+   simple_mtx_lock(&bo->map_lock);
+   void *ptr = radv_wddm2_bo_lock_locked(bo, fixed_addr, lock_status);
+   simple_mtx_unlock(&bo->map_lock);
+   return ptr;
+}
+
+static void *
 radv_wddm2_bo_map(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo,
                   bool use_fixed_addr, void *fixed_addr)
 {
+   struct radv_wddm2_bo *bo = radv_wddm2_bo(_bo);
    NTSTATUS status;
-   return radv_wddm2_bo_lock(radv_wddm2_bo(_bo), fixed_addr, &status);
+
+   simple_mtx_lock(&bo->map_lock);
+   void *ptr = radv_wddm2_bo_lock_locked(bo, fixed_addr, &status);
+   if (ptr)
+      bo->map_count++;
+   simple_mtx_unlock(&bo->map_lock);
+   return ptr;
 }
 
-/* Releases the BO's CPU lock. False if Unlock2 failed: the lock and the mapping are then still valid, and
- * bo->map keeps them, so a later map returns the same pointer and a later destroy retries (BD-045). */
+/* Releases the BO's CPU lock (caller holds bo->map_lock). False if Unlock2 failed: the lock and the mapping
+ * are then still valid, and bo->map keeps them, so a later map returns the same pointer and a later destroy
+ * retries. */
 static bool
-radv_wddm2_bo_unlock(struct radv_wddm2_bo *bo)
+radv_wddm2_bo_unlock_locked(struct radv_wddm2_bo *bo)
 {
    if (bo->map == NULL)
       return true;
+
+   /* Flush write-combined stores before releasing the CPU mapping. */
+#if defined(_WIN32) && defined(_MSC_VER)
+   _mm_sfence();
+#endif
 
    const D3DKMT_UNLOCK2 unlock = {
       .hDevice = bo->ws->device_h,
@@ -1646,9 +1674,34 @@ radv_wddm2_bo_unlock(struct radv_wddm2_bo *bo)
 }
 
 static bool
+radv_wddm2_bo_unlock(struct radv_wddm2_bo *bo)
+{
+   simple_mtx_lock(&bo->map_lock);
+   bool ok = radv_wddm2_bo_unlock_locked(bo);
+   if (ok)
+      bo->map_count = 0;
+   simple_mtx_unlock(&bo->map_lock);
+   return ok;
+}
+
+static bool
 radv_wddm2_bo_unmap(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo, bool replace)
 {
-   radv_wddm2_bo_unlock(radv_wddm2_bo(_bo));
+   struct radv_wddm2_bo *bo = radv_wddm2_bo(_bo);
+
+   simple_mtx_lock(&bo->map_lock);
+   if (bo->map_count == 0) {
+      simple_mtx_unlock(&bo->map_lock);
+      return true;
+   }
+   if (bo->map_count > 1) {
+      bo->map_count--;
+      simple_mtx_unlock(&bo->map_lock);
+      return true;
+   }
+   bo->map_count = 0;
+   radv_wddm2_bo_unlock_locked(bo);
+   simple_mtx_unlock(&bo->map_lock);
    return true;
 }
 
@@ -1861,7 +1914,10 @@ radv_wddm2_bo_destroy_now_status(struct radv_wddm2_winsys *ws, struct radv_wddm2
       }
       /* A host import: the allocation and its lock are the host's, which releases both with the
        * allocation. The ICD only forgets its pointer. */
+      simple_mtx_lock(&bo->map_lock);
       bo->map = NULL;
+      bo->map_count = 0;
+      simple_mtx_unlock(&bo->map_lock);
    }
 
    if (bo->borrowed) {
@@ -2678,6 +2734,9 @@ radv_wddm2_bo_cache_try_insert(struct radv_wddm2_winsys *ws, struct radv_wddm2_b
    bo->cache_wait_count = waits;
    bo->cache_flags = key_flags;
    bo->cache_entered_ns = now;
+   simple_mtx_lock(&bo->map_lock);
+   bo->map_count = 0;
+   simple_mtx_unlock(&bo->map_lock);
    bo->destroyed = true;
    bo->cached = true;
    if (!p_atomic_read(&ws->bo_cache.trim_next_ns)) {

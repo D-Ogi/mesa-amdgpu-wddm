@@ -382,7 +382,7 @@ static struct {
    unsigned violations;
 
    unsigned n_ev; /* host calls, for "no host call happened" checks */
-   unsigned evicts, va_frees, destroys, cpu_waits, creates, locks;
+   unsigned evicts, va_frees, destroys, cpu_waits, creates, locks, unlocks;
    unsigned retag_releases, retag_acquires;
    bool retag_unsupported;
    unsigned dead_alloc_use, dead_fence_use, unexpected;
@@ -1096,6 +1096,7 @@ dispatch_locked(void *userdata, uint32_t op, void *arg)
    }
    case BC250_HOST_Unlock2: {
       const D3DKMT_UNLOCK2 *u = arg;
+      h.unlocks++;
       if (gpu_wait_unmet())
          blocked_call("Unlock2");
       struct obj *o = find(h.allocs, h.n_allocs, u->hAllocation);
@@ -3811,6 +3812,102 @@ test_cs_add_buffer_and_drain_fastpath(void)
    free(ws);
 }
 
+static void
+test_map_refcount(void)
+{
+   struct radv_wddm2_winsys *ws = make_ws();
+   const enum radeon_bo_flag app_flags = RADEON_FLAG_GTT_WC | RADEON_FLAG_CPU_ACCESS | PLAIN_FLAGS;
+   const enum radeon_bo_flag cs_flags = RADEON_FLAG_GTT_WC | RADEON_FLAG_CPU_ACCESS |
+                                        RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_INTERNAL |
+                                        RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_READ_ONLY;
+   struct radeon_winsys_bo *bo = NULL;
+   struct radeon_winsys_bo *bo2 = NULL;
+   struct radeon_winsys_bo *cbo = NULL;
+
+   /* 1. Nested map -> map -> unmap -> unmap (e.g. persistent app slab + transient video init map). */
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, app_flags,
+                                RADV_BO_PRIORITY_APPLICATION_MAX, 0, NULL, &bo) == VK_SUCCESS && bo,
+         "map_refcount: create app BO");
+   struct obj *o = find(h.allocs, h.n_allocs, bo->handle);
+   check(o != NULL && !o->locked, "map_refcount: fresh BO starts unlocked");
+
+   const unsigned locks0 = h.locks;
+   const unsigned unlocks0 = h.unlocks;
+   void *p1 = ws->base.buffer_map(&ws->base, bo, false, NULL);
+   check(p1 != NULL && h.locks == locks0 + 1 && h.unlocks == unlocks0 && o->locked,
+         "map_refcount: 1st map calls Lock2 once");
+   void *p2 = ws->base.buffer_map(&ws->base, bo, false, NULL);
+   check(p2 == p1 && h.locks == locks0 + 1 && h.unlocks == unlocks0 && o->locked,
+         "map_refcount: 2nd nested map returns same pointer with 0 extra Lock2");
+
+   ws->base.buffer_unmap(&ws->base, bo, false);
+   check(h.unlocks == unlocks0 && o->locked && radv_wddm2_bo(bo)->map == p1,
+         "map_refcount: 1st unmap keeps mapping alive (unlocks=%u expected=%u locked=%d map=%p)",
+         h.unlocks, unlocks0, (int)o->locked, radv_wddm2_bo(bo)->map);
+
+   ws->base.buffer_unmap(&ws->base, bo, false);
+   check(h.unlocks == unlocks0 + 1 && !o->locked && radv_wddm2_bo(bo)->map == NULL,
+         "map_refcount: 2nd unmap calls Unlock2 once and clears bo->map");
+
+   /* 2. Extra unmap at count 0 must not underflow or call Unlock2; subsequent map/unmap still works. */
+   ws->base.buffer_unmap(&ws->base, bo, false);
+   check(h.unlocks == unlocks0 + 1 && h.unexpected == 0 && !o->locked,
+         "map_refcount: unmap at zero is a safe no-op");
+   void *p3 = ws->base.buffer_map(&ws->base, bo, false, NULL);
+   check(p3 != NULL && h.locks == locks0 + 2 && o->locked,
+         "map_refcount: remap after underflow guard succeeds");
+   ws->base.buffer_unmap(&ws->base, bo, false);
+   check(h.unlocks == unlocks0 + 2 && !o->locked,
+         "map_refcount: single unmap after remap calls Unlock2");
+   ws->base.buffer_destroy(&ws->base, bo);
+
+   /* 3. Destroy while nested-mapped (map_count == 2) cleanly unlocks once with no leak. */
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, app_flags,
+                                RADV_BO_PRIORITY_APPLICATION_MAX, 0, NULL, &bo2) == VK_SUCCESS && bo2,
+         "map_refcount: create BO2 for destroy-while-mapped");
+   struct obj *o2 = find(h.allocs, h.n_allocs, bo2->handle);
+   const unsigned u2 = h.unlocks;
+   void *q1 = ws->base.buffer_map(&ws->base, bo2, false, NULL);
+   void *q2 = ws->base.buffer_map(&ws->base, bo2, false, NULL);
+   check(q1 != NULL && q2 == q1 && o2 && o2->locked,
+         "map_refcount: BO2 nested mapped before destroy");
+   ws->base.buffer_destroy(&ws->base, bo2);
+   check(h.unlocks == u2 + 1 && !o2->locked && h.unexpected == 0,
+         "map_refcount: destroy while nested-mapped unlocks cleanly once");
+
+   /* 4. bo_cache warm-map reuse resets caller map_count cleanly while avoiding redundant Lock2. */
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags,
+                                RADV_BO_PRIORITY_CS, 0, NULL, &cbo) == VK_SUCCESS && cbo,
+         "map_refcount: create cacheable CS BO");
+   void *cm1 = ws->base.buffer_map(&ws->base, cbo, false, NULL);
+   check(cm1 != NULL, "map_refcount: initial CS BO map succeeds");
+   ws->base.buffer_destroy(&ws->base, cbo);
+   check(ws->bo_cache.count == 1, "map_refcount: CS BO parked warm in bo_cache");
+
+   const unsigned cl0 = h.locks;
+   const unsigned cu0 = h.unlocks;
+   cbo = NULL;
+   check(ws->base.buffer_create(&ws->base, 65536, 4096, RADEON_DOMAIN_GTT, cs_flags,
+                                RADV_BO_PRIORITY_CS, 0, NULL, &cbo) == VK_SUCCESS && cbo,
+         "map_refcount: re-acquire warm CS BO from bo_cache");
+   void *cm2 = ws->base.buffer_map(&ws->base, cbo, false, NULL);
+   void *cm3 = ws->base.buffer_map(&ws->base, cbo, false, NULL);
+   check(cm2 == cm1 && cm3 == cm1 && h.locks == cl0 && h.unlocks == cu0,
+         "map_refcount: warm cache hit returns warm map with 0 Lock2");
+   ws->base.buffer_unmap(&ws->base, cbo, false);
+   check(h.unlocks == cu0 && radv_wddm2_bo(cbo)->map == cm1,
+         "map_refcount: 1st unmap on warm cached BO keeps mapping");
+   ws->base.buffer_unmap(&ws->base, cbo, false);
+   check(h.unlocks == cu0 + 1 && radv_wddm2_bo(cbo)->map == NULL,
+         "map_refcount: 2nd unmap on warm cached BO unlocks cleanly");
+   ws->base.buffer_destroy(&ws->base, cbo);
+
+   radv_wddm2_deferred_finish(ws);
+   radv_wddm2_bo_pool_finish(ws);
+   contract();
+   free(ws);
+}
+
 static const struct {
    const char *name;
    void (*fn)(void);
@@ -3841,6 +3938,7 @@ static const struct {
    {"preamble_flags_refused", test_preamble_flags_refused},
    {"bo_cache", test_bo_cache},
    {"cs_add_buffer_and_drain_fastpath", test_cs_add_buffer_and_drain_fastpath},
+   {"map_refcount", test_map_refcount},
 };
 
 int

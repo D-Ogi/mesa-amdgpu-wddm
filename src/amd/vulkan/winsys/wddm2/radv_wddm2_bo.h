@@ -30,6 +30,7 @@
 
 #include "radv_wddm2_winsys.h"
 #include "util/os_time.h"
+#include "util/simple_mtx.h"
 #if defined(_WIN32) && defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -67,7 +68,9 @@ struct radv_wddm2_bo {
    /* A WDDM2 HistoryBuffer allocation created with BC250_A_HISTORY_BUFFER (BD-506). */
    bool is_history_buffer;
 
+   simple_mtx_t map_lock;
    void *map;
+   uint32_t map_count;
    uint32_t handle;
    uint32_t resource_handle; /* nonzero for an opened shared WDDM resource */
    uint64_t paging_fence;    /* pending map/residency fence on ws->paging_fence_h */
