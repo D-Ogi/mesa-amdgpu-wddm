@@ -9,10 +9,10 @@
 #include "util/set.h"
 #include "util/u_dynarray.h"
 
-/* GFX10's TRUNC_COORD also truncates linear-filter coordinates. Mixed image
- * filters therefore need two uniform sampler variants and a result select.
- * The per-lane LOD must never enter a sampler handle: ACO expects that handle
- * to be uniform after descriptor waterfalls.
+/* GFX10's TRUNC_COORD also truncates linear-filter coordinates. For mixed
+ * filters, select a sampler before sampling if the entire wave agrees on
+ * the filter. Otherwise select between results: ACO expects a uniform
+ * sampler handle after descriptor waterfalls.
  *
  * This experimental pass covers explicit LOD/gradients and implicit/bias modes
  * in fragment shaders or shaders with declared derivative groups.
@@ -226,6 +226,37 @@ tex_eligible_for_point_rounding(const nir_shader *shader, nir_tex_instr *tex)
    return true;
 }
 
+static bool
+can_select_sampler(nir_function_impl *impl, nir_tex_instr *tex)
+{
+   /* Implicit and biased samples use a per-quad LOD query. */
+   if ((tex->op != nir_texop_txl && tex->op != nir_texop_txd) ||
+       tex->sampler_non_uniform || tex->texture_non_uniform)
+      return false;
+
+   /* Check all inputs to effective_lod() and the filter bits at this use,
+    * including any instruction MinLOD and the image view's base level.
+    * Coordinates may vary independently of the explicit LOD or gradients.
+    */
+   nir_metadata_require(impl, nir_metadata_divergence);
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      switch (tex->src[i].src_type) {
+      case nir_tex_src_sampler_handle:
+      case nir_tex_src_texture_handle:
+      case nir_tex_src_lod:
+      case nir_tex_src_min_lod:
+      case nir_tex_src_ddx:
+      case nir_tex_src_ddy:
+         if (nir_src_is_divergent(&tex->src[i].src))
+            return false;
+         break;
+      default:
+         break;
+      }
+   }
+   return true;
+}
+
 static nir_def *
 emit_mixed_sample(nir_builder *b, nir_tex_instr *tex, nir_def *sampler, nir_def *image)
 {
@@ -236,8 +267,17 @@ emit_mixed_sample(nir_builder *b, nir_tex_instr *tex, nir_def *sampler, nir_def 
    nir_def *lod = effective_lod(b, tex, sampler, image);
    nir_def *is_minifying = nir_flt(b, nir_imm_float(b, 0.0f), lod);
    nir_def *want_point = nir_bcsel(b, is_minifying, min_point, mag_point);
-   nir_def *point = emit_sample(b, tex, sampler_variant(b, sampler, true));
-   nir_def *linear = emit_sample(b, tex, sampler_variant(b, sampler, false));
+   nir_def *point_sampler = sampler_variant(b, sampler, true);
+   nir_def *linear_sampler = sampler_variant(b, sampler, false);
+
+   /* Use the saved uniformity proof here. Once we emit two samples with
+    * different sampler operands, ACO cannot eliminate either as redundant.
+    */
+   if (tex->instr.pass_flags)
+      return emit_sample(b, tex, nir_bcsel(b, want_point, point_sampler, linear_sampler));
+
+   nir_def *point = emit_sample(b, tex, point_sampler);
+   nir_def *linear = emit_sample(b, tex, linear_sampler);
    /* Select every component, including sparse residency, from the same sample. */
    return nir_bcsel(b, want_point, point, linear);
 }
@@ -498,6 +538,17 @@ radv_nir_lower_point_rounding(nir_shader *shader, enum amd_gfx_level gfx_level)
 
    bool progress = false;
    nir_foreach_function_impl (impl, shader) {
+      /* Snapshot each decision before changing control flow or replacing
+       * samples used by later LODs. New SSA definitions have no divergence
+       * information, and a batch can contain both uniform and varying LODs.
+       */
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               instr->pass_flags = can_select_sampler(impl, nir_instr_as_tex(instr));
+         }
+      }
+
       struct point_rounding_state st = {
          .impl = impl,
          .sampler_preds = _mesa_pointer_hash_table_create(NULL),
