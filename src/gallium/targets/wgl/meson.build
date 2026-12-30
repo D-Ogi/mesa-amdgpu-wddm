@@ -103,3 +103,33 @@ if with_unified_zink_wgl_d3d10
       suite: ['wgl'])
   endif
 endif
+
+if with_tests and host_machine.system() == 'windows' and cc.get_argument_syntax() == 'msvc' and with_gallium_softpipe
+  wgl_opengl32_sim_dll = shared_library(
+    'wgl_opengl32_sim',
+    files('tests/wgl_opengl32_sim.c'),
+    c_args : [c_msvc_compat_args],
+    include_directories : [inc_include, inc_src, inc_wgl],
+    name_prefix : '',
+    install : false,
+  )
+
+  wgl_dll_detach_test = executable(
+    'wgl_dll_detach_test',
+    files('tests/wgl_dll_detach_test.c'),
+    c_args : [c_msvc_compat_args],
+    include_directories : [
+      inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux, inc_wgl,
+    ],
+    dependencies : [cc.find_library('user32'), cc.find_library('gdi32'), idep_nir_headers, idep_mesautil],
+    install : false,
+  )
+
+  test(
+    'wgl_dll_detach',
+    wgl_dll_detach_test,
+    args : [libgallium_wgl.full_path(), wgl_opengl32_sim_dll.full_path()],
+    depends : [libgallium_wgl, wgl_opengl32_sim_dll],
+    suite : ['wgl'],
+  )
+endif

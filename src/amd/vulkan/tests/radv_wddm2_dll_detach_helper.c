@@ -13,6 +13,38 @@
 
 static struct util_queue g_test_queue;
 static volatile int *g_freelibrary_sentinel;
+static volatile LONG *g_detach_shared_flag;
+static volatile LONG *g_freelib_dllmain_flag;
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved);
+__declspec(dllexport) void helper_hold_options_tbl_mtx_forever(HANDLE ready_evt);
+__declspec(dllexport) void helper_hold_u_queue_finish_lock_forever(HANDLE ready_evt);
+__declspec(dllexport) int helper_exercise_freelibrary_cleanup(volatile int *sentinel_ptr);
+__declspec(dllexport) int helper_sanity_check(void);
+__declspec(dllexport) int helper_register_detach_shared_flag(const char *mapping_name);
+__declspec(dllexport) void helper_set_freelib_dllmain_flag(volatile LONG *flag_ptr);
+
+/* Lock-free, CRT-free DllMain mirroring libgallium_wgl's stw_on_process_detach(true)
+ * contract on DLL_PROCESS_DETACH with reserved != NULL. */
+BOOL WINAPI
+DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
+{
+   (void)inst;
+   if (reason == DLL_PROCESS_DETACH) {
+      if (reserved != NULL) {
+         volatile LONG *p = (volatile LONG *)InterlockedCompareExchangePointer(
+            (PVOID volatile *)&g_detach_shared_flag, NULL, NULL);
+         if (p)
+            InterlockedExchange(p, 1);
+      } else {
+         volatile LONG *p = (volatile LONG *)InterlockedCompareExchangePointer(
+            (PVOID volatile *)&g_freelib_dllmain_flag, NULL, NULL);
+         if (p)
+            InterlockedExchange(p, 1);
+      }
+   }
+   return TRUE;
+}
 
 static void
 sentinel_atexit(void)
@@ -29,10 +61,27 @@ noop_job_execute(void *job, void *gdata, int thread_index)
    (void)thread_index;
 }
 
-__declspec(dllexport) void helper_hold_options_tbl_mtx_forever(HANDLE ready_evt);
-__declspec(dllexport) void helper_hold_u_queue_finish_lock_forever(HANDLE ready_evt);
-__declspec(dllexport) int helper_exercise_freelibrary_cleanup(volatile int *sentinel_ptr);
-__declspec(dllexport) int helper_sanity_check(void);
+__declspec(dllexport) int
+helper_register_detach_shared_flag(const char *mapping_name)
+{
+   if (!mapping_name || !mapping_name[0])
+      return 0;
+   HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, mapping_name);
+   if (!h)
+      return 0;
+   volatile LONG *view = (volatile LONG *)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LONG));
+   CloseHandle(h);
+   if (!view)
+      return 0;
+   InterlockedExchangePointer((PVOID volatile *)&g_detach_shared_flag, (PVOID)view);
+   return 1;
+}
+
+__declspec(dllexport) void
+helper_set_freelib_dllmain_flag(volatile LONG *flag_ptr)
+{
+   InterlockedExchangePointer((PVOID volatile *)&g_freelib_dllmain_flag, (PVOID)flag_ptr);
+}
 
 __declspec(dllexport) void
 helper_hold_options_tbl_mtx_forever(HANDLE ready_evt)
