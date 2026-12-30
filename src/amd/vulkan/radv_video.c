@@ -1301,7 +1301,7 @@ radv_CmdEndVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVideoEndCodingI
 {
 }
 
-static void
+static uint32_t
 get_h264_param(struct radv_video_session *vid, struct vk_video_session_parameters *params,
                const struct VkVideoDecodeInfoKHR *frame_info, struct ac_video_dec_decode_cmd *cmd)
 {
@@ -1312,8 +1312,6 @@ get_h264_param(struct radv_video_session *vid, struct vk_video_session_parameter
    const StdVideoH264PictureParameterSet *pps;
 
    vk_video_get_h264_parameters(&vid->vk, params, frame_info, h264_pic_info, &sps, &pps);
-
-   cmd->bitstream_va += h264_pic_info->pSliceOffsets[0];
 
    avc->sps_flags.direct_8x8_inference_flag = sps->flags.direct_8x8_inference_flag;
    avc->sps_flags.frame_mbs_only_flag = sps->flags.frame_mbs_only_flag;
@@ -1389,6 +1387,7 @@ get_h264_param(struct radv_video_session *vid, struct vk_video_session_parameter
          avc->non_existing_frame_flags |= 1 << i;
    }
    avc->curr_pic_ref_frame_num = frame_info->referenceSlotCount;
+   return h264_pic_info->pSliceOffsets[0];
 }
 
 static void
@@ -1998,7 +1997,6 @@ radv_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer, const VkVideoDecodeInfoKHR
 
    struct ac_video_dec_decode_cmd cmd = {
       .cmd_buffer = cs->b->buf + cs->b->cdw,
-      .bitstream_size = frame_info->srcBufferRange,
       .width = frame_info->dstPictureResource.codedExtent.width,
       .height = frame_info->dstPictureResource.codedExtent.height,
       .tier = select_tier(vid),
@@ -2014,9 +2012,10 @@ radv_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer, const VkVideoDecodeInfoKHR
        !radv_vid_buffer_upload_alloc(cmd_buffer, vid->dec->embedded_size, &cmd.embedded_va, &cmd.embedded_ptr))
       return;
 
+   uint32_t bitstream_offset = 0;
    switch (vid->vk.op) {
    case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
-      get_h264_param(vid, params, frame_info, &cmd);
+      bitstream_offset = get_h264_param(vid, params, frame_info, &cmd);
       break;
    case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
       get_h265_param(vid, params, frame_info, &cmd);
@@ -2031,7 +2030,14 @@ radv_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer, const VkVideoDecodeInfoKHR
       UNREACHABLE("Invalid op");
    }
 
-   cmd.bitstream_va += vk_buffer_address(&src_buffer->vk, frame_info->srcBufferOffset);
+   /* VCN reads bsd_size bytes starting at the address of the first slice. */
+   if (bitstream_offset >= frame_info->srcBufferRange ||
+       frame_info->srcBufferRange - bitstream_offset > UINT32_MAX) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+   cmd.bitstream_size = frame_info->srcBufferRange - bitstream_offset;
+   cmd.bitstream_va = vk_buffer_address(&src_buffer->vk, frame_info->srcBufferOffset) + bitstream_offset;
    radv_cs_add_buffer(device->ws, cs->b, src_buffer->bo);
 
    VK_FROM_HANDLE(radv_image_view, db, frame_info->dstPictureResource.imageViewBinding);
