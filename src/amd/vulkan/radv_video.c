@@ -1128,7 +1128,7 @@ radv_GetVideoSessionMemoryRequirementsKHR(VkDevice _device, VkVideoSessionKHR vi
       {
          m->memoryBindIndex = RADV_BIND_SESSION_CTX;
          m->memoryRequirements.size = vid->dec->session_size;
-         m->memoryRequirements.alignment = 0;
+         m->memoryRequirements.alignment = VID_DEFAULT_ALIGNMENT;
          m->memoryRequirements.memoryTypeBits = memory_type_bits;
 
          if (vid->dec->init_session_buf) {
