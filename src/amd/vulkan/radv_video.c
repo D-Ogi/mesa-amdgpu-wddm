@@ -1256,8 +1256,9 @@ radv_CmdControlVideoCodingKHR(VkCommandBuffer commandBuffer, const VkVideoCoding
       radv_cs_add_buffer(device->ws, cs->b, vid->sessionctx.mem->bo);
    }
 
-   if (vid->dec->embedded_size)
-      radv_vid_buffer_upload_alloc(cmd_buffer, vid->dec->embedded_size, &cmd.embedded_va, &cmd.embedded_ptr);
+   if (vid->dec->embedded_size &&
+       !radv_vid_buffer_upload_alloc(cmd_buffer, vid->dec->embedded_size, &cmd.embedded_va, &cmd.embedded_ptr))
+      return;
 
    ASSERTED int ret = vid->dec->build_create_cmd(vid->dec, &cmd);
    cs->b->cdw += cmd.out.cmd_dw;
@@ -1978,8 +1979,9 @@ radv_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer, const VkVideoDecodeInfoKHR
       radv_cs_add_buffer(device->ws, cs->b, vid->sessionctx.mem->bo);
    }
 
-   if (vid->dec->embedded_size)
-      radv_vid_buffer_upload_alloc(cmd_buffer, vid->dec->embedded_size, &cmd.embedded_va, &cmd.embedded_ptr);
+   if (vid->dec->embedded_size &&
+       !radv_vid_buffer_upload_alloc(cmd_buffer, vid->dec->embedded_size, &cmd.embedded_va, &cmd.embedded_ptr))
+      return;
 
    switch (vid->vk.op) {
    case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
