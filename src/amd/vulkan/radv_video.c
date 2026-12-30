@@ -409,9 +409,40 @@ radv_DestroyVideoSessionParametersKHR(VkDevice _device, VkVideoSessionParameters
    vk_video_session_parameters_destroy(&device->vk, pAllocator, params);
 }
 
+VkVideoCodecOperationFlagsKHR
+radv_video_get_codec_operations(const struct radv_physical_device *pdev, VkQueueFlags queue_flags)
+{
+   const struct vk_device_extension_table *ext = &pdev->vk.supported_extensions;
+   VkVideoCodecOperationFlagsKHR ops = 0;
+
+   if (queue_flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) {
+      if (ext->KHR_video_decode_h264)
+         ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+      if (ext->KHR_video_decode_h265)
+         ops |= VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
+      if (ext->KHR_video_decode_av1)
+         ops |= VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
+      if (ext->KHR_video_decode_vp9)
+         ops |= VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+   }
+   if (queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) {
+      if (ext->KHR_video_encode_h264)
+         ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
+      if (ext->KHR_video_encode_h265)
+         ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
+      if (ext->KHR_video_encode_av1)
+         ops |= VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
+   }
+   return ops;
+}
+
 static VkResult
 radv_video_is_profile_supported(struct radv_physical_device *pdev, const VkVideoProfileInfoKHR *pVideoProfile)
 {
+   const VkQueueFlags video_queues = VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR;
+   if (!(radv_video_get_codec_operations(pdev, video_queues) & pVideoProfile->videoCodecOperation))
+      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+
    VkResult result = vk_video_is_profile_supported(pVideoProfile);
    if (result != VK_SUCCESS)
       return result;
