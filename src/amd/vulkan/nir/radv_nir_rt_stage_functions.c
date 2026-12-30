@@ -930,15 +930,6 @@ radv_nir_lower_rt_io_functions(nir_shader *nir)
    NIR_PASS(_, nir, radv_nir_lower_ray_payload_derefs, 0);
 }
 
-nir_function_impl *
-radv_get_rt_shader_entrypoint(nir_shader *shader)
-{
-   nir_foreach_function_impl (impl, shader)
-      if (impl->function->is_entrypoint || impl->function->is_exported)
-         return impl;
-   return NULL;
-}
-
 void
 radv_nir_lower_rt_abi_functions(nir_shader *shader, const struct radv_shader_info *info, uint32_t payload_size,
                                 uint32_t hit_attrib_size, const struct radv_compiler_info *compiler_info,

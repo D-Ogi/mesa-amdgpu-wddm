@@ -19,6 +19,16 @@ path = ["bin/bitfield-overlay-unions-allow.txt"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 D-Ogi"
 SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0"
+# Golden CSV manifests read by src/amd/compiler/tools/dot4/run.py.
+[[annotations]]
+path = [
+  "src/amd/compiler/tools/dot4/fsr412.csv",
+  "src/amd/compiler/tools/dot4/reference.csv",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 D-Ogi"
+SPDX-License-Identifier = "PolyForm-Noncommercial-1.0.0"
+
 # A file of Mesa with changes of D-Ogi states the change in its own first lines. A file whose
 # format holds no comment, such as strict JSON, states it in a `<name>.license` file beside it, as
 # REUSE 3.3 describes. Such files are not listed here.

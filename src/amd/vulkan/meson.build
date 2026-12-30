@@ -122,6 +122,7 @@ libradv_files = files(
   'nir/radv_nir_rt_common.c',
   'nir/radv_nir_rt_stage_common.c',
   'nir/radv_nir_rt_stage_cps.c',
+  'nir/radv_nir_optimize.c',
   'nir/radv_nir_rt_stage_functions.c',
   'nir/radv_nir_rt_stage_monolithic.c',
   'nir/radv_nir_rt_traversal_shader.c',

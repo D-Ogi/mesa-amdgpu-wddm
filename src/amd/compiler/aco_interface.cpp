@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "aco_interface.h"
 
@@ -243,6 +244,16 @@ aco_compile_shader_part(const struct aco_compiler_options* options,
 }
 
 } /* end namespace */
+
+#ifdef ACO_DOT4_COUNT
+/* Only linked into builds with the offline analysis target enabled. */
+#include "tools/aco_dot4_internal.h"
+void
+aco::dot4_postprocess(const aco_compiler_options* options, std::unique_ptr<Program>& program)
+{
+   aco_postprocess_shader(options, program);
+}
+#endif
 
 void
 aco_compile_shader(const struct aco_compiler_options* options, const struct aco_shader_info* info,

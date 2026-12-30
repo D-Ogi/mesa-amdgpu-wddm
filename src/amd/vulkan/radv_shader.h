@@ -28,6 +28,7 @@
 #include "vk_pipeline_cache.h"
 
 #include "nir/nir_shader_compiler_options.h"
+#include "nir/radv_nir_optimize.h"
 #include "spirv/spirv_info.h"
 
 #include "aco_interface.h"
@@ -996,10 +997,6 @@ struct radv_shader_upload {
    cnd_t dma_submission_list_cond;
 };
 
-void radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively);
-void radv_optimize_nir_algebraic_early(nir_shader *shader);
-void radv_optimize_nir_algebraic_late(nir_shader *shader);
-void radv_optimize_nir_algebraic(nir_shader *shader, bool opt_offsets, bool opt_mqsad, enum amd_gfx_level gfx_level);
 
 void radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info, nir_shader *nir,
                                       const struct radv_shader_stage_key *stage_key, unsigned spirv_version);

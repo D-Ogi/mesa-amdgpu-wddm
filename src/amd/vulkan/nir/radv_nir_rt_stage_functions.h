@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 /* This file contains the public interface for all RT pipeline stage lowering. */
 
@@ -11,7 +12,7 @@
 
 #include "radv_pipeline_rt.h"
 
-nir_function_impl *radv_get_rt_shader_entrypoint(nir_shader *shader);
+#include "radv_nir_optimize.h"
 
 void radv_nir_init_rt_function_params(nir_function *function, mesa_shader_stage stage, unsigned payload_size,
                                       unsigned hit_attrib_size, bool uses_descriptor_heap);

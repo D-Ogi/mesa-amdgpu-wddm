@@ -1,7 +1,7 @@
 /*
  * Copyright 2026 The BC-250 Windows driver project
  *
-// Copyright (c) 2026 D-Ogi
+ * Copyright (c) 2026 D-Ogi
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Offline instruction-count harness for the packed 4x8 integer dot products on
@@ -31,20 +31,19 @@
  *
  * - simple (the default for basic): the NIR optimiser to a fixed point, then
  *   the late algebraic loop. This is the pipeline of the first measurements.
- * - radv (--pipeline radv, the default for dense): a copy of the pass order of
- *   radv_optimize_nir(), radv_postprocess_nir() and
- *   radv_optimize_nir_algebraic() for a compute shader, without the passes that
- *   need RADV state (descriptors, ABI). --defer-sdot runs the first
- *   radv_optimize_nir() round with has_sdot_4x8 set in a copy of the options,
- *   as radv_shader_spirv_to_nir() does in a tree that defers the software
- *   lowering. --dense-prepass mad3|twochain runs the dense signed-dot prepass of
- *   bc250-fsr4 v3 on every run-time x run-time sdot_4x8_iadd first, without
- *   its shader-specific gate. Both need a tree whose ACO selects imad24_ir3.
+ * - radv (--pipeline radv, the default for dense): shared optimizer, modelled ABI.
+ *   --no-defer-sdot disables the standard compute round that delays signed
+ *   lowering. --dense-prepass mad3|twochain tries an alternative lowering
+ *   for signed runtime pairs after the deferred round. These experiments
+ *   are mutually exclusive with --no-defer-sdot.
  *
  * Build: meson -Dbuild-aco-dot4-count=true, target src/amd/compiler/aco_dot4_count
  */
 
-#include "aco_ir.h"
+#include "aco_dot4_internal.h"
+#include "vulkan/nir/radv_nir_optimize.h"
+#include "vulkan/nir/radv_nir_dot4_lab.h"
+#include "nir_constant_expressions.h"
 
 #include "common/ac_gpu_info.h"
 #include "common/amd_family.h"
@@ -67,7 +66,11 @@ using namespace aco;
 
 static bool pipeline_radv = false;
 static bool pipeline_set = false;
-static bool defer_sdot = false;
+static bool defer_sdot = true;
+static bool verify_aco = false;
+static bool metrics = false;
+static unsigned matched = 0;
+static const char* dump_code = nullptr;
 enum class Prepass { none, mad3, twochain };
 static Prepass dense_prepass = Prepass::none;
 
@@ -216,6 +219,9 @@ struct Counts {
    unsigned ds = 0;
    unsigned other = 0;
    unsigned code_bytes = 0;
+   unsigned exec_bytes = 0;
+   unsigned mad_i24 = 0, mad_u24 = 0, mul_i24 = 0, mul_u24 = 0;
+   unsigned add3 = 0, add2 = 0;
 };
 
 struct Pressure {
@@ -227,67 +233,22 @@ struct Pressure {
    unsigned spilled_sgprs = 0;
    unsigned scratch_bytes_per_wave = 0;
    unsigned lds_bytes = 0;
-   unsigned waves_per_simd = 0;
-   /* ACO's own estimates (aco_statistics.cpp), only in the corpus mode. */
+   unsigned waves_per_simd = 0; /* Legacy VGPR-only bound. */
+   unsigned aco_waves = 0;
+   /* ACO estimates only, never hardware timings. */
    unsigned latency = 0;
    unsigned inv_throughput = 0;
 };
 
-/* Replicates aco_interface.cpp's aco_postprocess_shader(), which is file-local
- * there. Kept in the same order; no option is changed. It also records the
- * register demand before scheduling and spilling, as RADV's "Pre-Sched VGPRs"
- * statistic does.
- */
 static void
-postprocess(Program* program, Pressure* p)
+check_opcode(aco_opcode op)
 {
-   dominator_tree(program);
-   if (program->should_repair_ssa)
-      repair_ssa(program);
-   lower_phis(program);
-
-   value_numbering(program);
-   optimize(program);
-   if (program->should_repair_ssa && repair_ssa(program))
-      lower_phis(program);
-
-   setup_reduce_temp(program);
-   insert_exec_mask(program);
-
-   live_var_analysis(program);
-   p->presched_vgpr = program->max_reg_demand.vgpr;
-   p->presched_sgpr = program->max_reg_demand.sgpr;
-   if (program->collect_statistics)
-      collect_presched_stats(program);
-   spill(program);
-
-   schedule_program(program);
-
-   register_allocation(program);
-
-   optimize_postRA(program);
-
-   spill_preserved(program);
-
-   ssa_elimination(program);
-   lower_to_hw_instr(program);
-   lower_branches(program);
-
-   schedule_vopd(program);
-   schedule_ilp(program);
-
-   disable_wqm(program);
-
-   if (program->needs_fp_mode_insertion)
-      insert_fp_mode(program);
-
-   insert_waitcnt(program);
-   insert_NOPs(program);
-   if (program->gfx_level >= GFX10)
-      form_hard_clauses(program);
-
-   if (program->collect_statistics)
-      collect_preasm_stats(program);
+   const char* name = instr_info.name[(int)op];
+   if (!name || strstr(name, "_dot")) {
+      fprintf(stderr, "FATAL: contract violated: %s emitted for CHIP_GFX1013\n",
+              name ? name : "unknown instruction");
+      exit(9);
+   }
 }
 
 static Counts
@@ -302,10 +263,16 @@ classify(Program* program)
           * not on a capability bit: no v_dot* instruction may appear, because every
           * one of them is wrong on this silicon (M865).
           */
-         const char* opname = instr_info.name[(int)instr->opcode];
-         if (opname && strstr(opname, "_dot")) {
-            fprintf(stderr, "FATAL: contract violated: %s emitted for CHIP_GFX1013\n", opname);
-            exit(9);
+         check_opcode(instr->opcode);
+         switch (instr->opcode) {
+         case aco_opcode::v_mad_i32_i24: c.mad_i24++; break;
+         case aco_opcode::v_mad_u32_u24: c.mad_u24++; break;
+         case aco_opcode::v_mul_i32_i24: c.mul_i24++; break;
+         case aco_opcode::v_mul_u32_u24: c.mul_u24++; break;
+         case aco_opcode::v_add3_u32: c.add3++; break;
+         case aco_opcode::v_add_u32:
+         case aco_opcode::v_add_i32: c.add2++; break;
+         default: break;
          }
          c.all++;
          if (instr->isVALU()) {
@@ -400,7 +367,7 @@ require_no_hw_dot(const radeon_info& rad_info, const nir_shader_compiler_options
       const char* name;
       bool value;
    } bits[] = {
-      {"has_accelerated_dot_product", rad_info.compiler_info.has_accelerated_dot_product},
+      {"has_accelerated_dot_product", !!rad_info.compiler_info.has_accelerated_dot_product},
       {"has_sdot_4x8", o.has_sdot_4x8},
       {"has_udot_4x8", o.has_udot_4x8},
       {"has_sudot_4x8", o.has_sudot_4x8},
@@ -446,7 +413,6 @@ simple_pipeline(nir_shader* s)
       progress |= nir_opt_constant_folding(s);
       progress |= nir_opt_cse(s);
       progress |= nir_opt_dce(s);
-      progress |= nir_opt_generate_bfi(s);
       progress |= nir_opt_algebraic(s);
    } while (progress);
 
@@ -463,166 +429,24 @@ simple_pipeline(nir_shader* s)
    } while (progress);
 }
 
-static uint8_t
-vectorize_vec2_16bit(const nir_instr* instr, const void*)
-{
-   if (instr->type != nir_instr_type_alu)
-      return 0;
-   const unsigned bit_size = nir_instr_as_alu(instr)->def.bit_size;
-   return bit_size == 16 ? 2 : bit_size == 8 ? 4 : 1;
-}
-
-/* The pass order of radv_optimize_nir() at the measured tree, without the
- * variable passes (the harness builds SSA) and without gather_info.
- */
 static void
-radv_optimize_nir_copy(nir_shader* s)
+initial_optimize(nir_shader* s)
 {
-   nir_lower_alu_width(s, vectorize_vec2_16bit, NULL);
-   nir_opt_fp_math_ctrl(s);
-
-   bool progress;
-   do {
-      progress = false;
-      nir_lower_phis_to_scalar(s, ac_nir_lower_phis_to_scalar_cb, NULL);
-      progress |= nir_opt_copy_prop(s);
-      progress |= nir_opt_remove_phis(s);
-      progress |= nir_opt_dce(s);
-      progress |= nir_opt_dead_cf(s);
-      if (nir_opt_loop(s)) {
-         progress = true;
-         nir_opt_copy_prop(s);
-         nir_opt_remove_phis(s);
-         nir_opt_dce(s);
-      }
-      progress |= nir_opt_if(s, nir_opt_if_optimize_phi_true_false);
-      progress |= nir_opt_cse(s);
-      nir_opt_uub_options uub = {};
-      progress |= nir_opt_uub(s, &uub);
-      nir_opt_peephole_select_options ps = {};
-      ps.limit = 8;
-      ps.indirect_load_ok = true;
-      ps.expensive_alu_ok = true;
-      ps.discard_ok = true;
-      progress |= nir_opt_peephole_select(s, &ps);
-      progress |= nir_opt_constant_folding(s);
-      progress |= nir_opt_intrinsics(s);
-      progress |= nir_opt_algebraic(s);
-      progress |= nir_opt_phi_to_bool(s);
-      progress |= nir_opt_phi_precision(s);
-      progress |= nir_opt_undef(s);
-      if (s->options->max_unroll_iterations && nir_opt_loop_unroll(s)) {
-         progress = true;
-         nir_opt_remove_phis(s);
-      }
-   } while (progress);
-
-   nir_opt_shrink_vectors(s, true);
-}
-
-static void
-radv_algebraic_early_copy(nir_shader* s)
-{
-   bool progress = true;
-   bool had_fp_math_ctrl = false;
-   while (progress) {
-      progress = false;
-      nir_opt_copy_prop(s);
-      nir_opt_dce(s);
-      nir_opt_constant_folding(s);
-      nir_opt_cse(s);
-      nir_opt_peephole_select_options ps = {};
-      ps.limit = 8;
-      ps.indirect_load_ok = true;
-      ps.expensive_alu_ok = true;
-      ps.discard_ok = true;
-      progress |= nir_opt_peephole_select(s, &ps);
-      nir_opt_undef(s);
-      nir_opt_phi_to_bool(s);
-      nir_opt_generate_bfi(s);
-      progress |= nir_opt_remove_phis(s);
-      progress |= nir_opt_dead_cf(s);
-      progress |= nir_opt_algebraic(s);
-      if (!had_fp_math_ctrl) {
-         progress |= nir_opt_fp_math_ctrl(s);
-         had_fp_math_ctrl = true;
-      }
+   if (!s->options->has_imad24_ir3) {
+      fprintf(stderr, "No imad24_ir3 lowering available\n");
+      exit(3);
    }
-}
-
-static void
-radv_algebraic_late_copy(nir_shader* s)
-{
-   bool more = true;
-   while (more) {
-      more = false;
-      more |= nir_opt_algebraic_late(s);
-      nir_opt_constant_folding(s);
-      nir_opt_copy_prop(s);
-      nir_opt_dce(s);
-      nir_opt_cse(s);
-   }
-   nir_opt_uadd_carry(s, 32 | 64);
-}
-
-/* The dense signed-dot prepass of bc250-fsr4 v3 (radv_shader.c,
- * bc250_lower_dense_sdot4x8_one), applied to every run-time x run-time
- * sdot_4x8_iadd and without the gate on the number of dot products in the
- * shader, so that its two lowering shapes can be measured on any case.
- */
-static bool
-prepass_one(nir_builder* b, nir_alu_instr* alu, void* data)
-{
-   const bool two_chain = *(const bool*)data;
-   if (alu->op != nir_op_sdot_4x8_iadd)
-      return false;
-   if (nir_src_is_const(alu->src[0].src) || nir_src_is_const(alu->src[1].src))
-      return false;
-
-   b->cursor = nir_before_instr(&alu->instr);
-   nir_def* a = nir_ssa_for_alu_src(b, alu, 0);
-   nir_def* bv = nir_ssa_for_alu_src(b, alu, 1);
-   nir_def* c = nir_ssa_for_alu_src(b, alu, 2);
-   nir_def* r;
-   if (two_chain) {
-      nir_def* r01 = nir_build_alu2(b, nir_op_imul24_relaxed, nir_extract_i8_imm(b, a, 0),
-                                    nir_extract_i8_imm(b, bv, 0));
-      r01 = nir_imad24_ir3(b, nir_extract_i8_imm(b, a, 1), nir_extract_i8_imm(b, bv, 1), r01);
-      nir_def* r23 = nir_build_alu2(b, nir_op_imul24_relaxed, nir_extract_i8_imm(b, a, 2),
-                                    nir_extract_i8_imm(b, bv, 2));
-      r23 = nir_imad24_ir3(b, nir_extract_i8_imm(b, a, 3), nir_extract_i8_imm(b, bv, 3), r23);
-      r = nir_iadd(b, r01, r23);
-   } else {
-      r = nir_build_alu2(b, nir_op_imul24_relaxed, nir_extract_i8_imm(b, a, 0),
-                         nir_extract_i8_imm(b, bv, 0));
-      for (unsigned i = 1; i < 4; i++)
-         r = nir_imad24_ir3(b, nir_extract_i8_imm(b, a, i), nir_extract_i8_imm(b, bv, i), r);
-   }
-   r = nir_iadd(b, r, c);
-   nir_def_replace(&alu->def, r);
-   return true;
+   radv_dot4_variant variant = !defer_sdot ? RADV_DOT4_EARLY
+                               : dense_prepass == Prepass::mad3 ? RADV_DOT4_MAD3
+                               : dense_prepass == Prepass::twochain ? RADV_DOT4_TWOCHAIN
+                               : RADV_DOT4_DEFAULT;
+   radv_nir_dot4_initial(s, variant);
 }
 
 static void
 radv_pipeline(nir_shader* s, amd_gfx_level gfx)
 {
-   if (dense_prepass != Prepass::none) {
-      bool two_chain = dense_prepass == Prepass::twochain;
-      nir_shader_alu_pass(s, prepass_one, nir_metadata_control_flow, &two_chain);
-   }
-
-   /* radv_shader_spirv_to_nir(): the first radv_optimize_nir(), optionally
-    * after a round in which the signed packed dot products stay unlowered.
-    */
-   if (defer_sdot) {
-      const nir_shader_compiler_options* saved = s->options;
-      nir_shader_compiler_options deferred = *saved;
-      deferred.has_sdot_4x8 = true;
-      s->options = &deferred;
-      radv_optimize_nir_copy(s);
-      s->options = saved;
-   }
-   radv_optimize_nir_copy(s);
+   initial_optimize(s);
 
    /* radv_postprocess_nir() for a compute shader. */
    ac_nir_flag_smem_for_loads(s, gfx, false);
@@ -643,12 +467,12 @@ radv_pipeline(nir_shader* s, amd_gfx_level gfx)
    nir_opt_if(s, nir_opt_if_optimize_phi_true_false);
    nir_opt_shrink_vectors(s, true);
    ac_nir_flag_smem_for_loads(s, gfx, false);
+   nir_opt_algebraic_sorts(s);
    nir_opt_intrinsics(s);
    nir_opt_uub_options uub = {};
    nir_opt_uub(s, &uub);
 
-   radv_algebraic_early_copy(s);
-   radv_algebraic_late_copy(s);
+   radv_optimize_nir_algebraic(s, true, true, gfx);
    nir_opt_dce(s);
 
    sink_opts = (nir_move_options)(sink_opts | nir_move_comparisons | nir_move_load_ubo |
@@ -680,6 +504,14 @@ init_target(Target* t)
    /* What get_nir_options_for_stage() in radv_shader.c adds for a compute shader. */
    t->nir_options.max_unroll_iterations = 32;
    t->nir_options.max_unroll_iterations_aggressive = 128;
+   t->nir_options.lower_doubles_options =
+      (nir_lower_doubles_options)(nir_lower_dsqrt | nir_lower_drsq);
+   t->nir_options.has_fdiv64 = true;
+   t->nir_options.frag_coord_form =
+      (nir_frag_coord_form)(nir_frag_coord_xy_z_w_separate | nir_frag_coord_use_w_rcp);
+   t->nir_options.io_options = (nir_io_options)(t->nir_options.io_options | nir_io_mediump_is_32bit |
+                                                nir_io_radv_intrinsic_component_workaround);
+   t->nir_options.varying_expression_max_cost = ac_nir_varying_expression_max_cost;
    require_no_hw_dot(t->rad_info, t->nir_options);
 }
 
@@ -692,7 +524,6 @@ struct AcoParams {
    unsigned lds_size = 0;
    bool wgp_mode = false;
    bool full_subgroups = false;
-   bool stats = false;
    uint32_t address32_hi = 0;
    const ac_shader_args* args = NULL;
 };
@@ -710,11 +541,9 @@ compile(Target& t, nir_shader* shader, bool use_radv, bool print_ir)
    return compile_aco(t, shader, AcoParams(), print_ir);
 }
 
-static Result
-compile_aco(Target& t, nir_shader* shader, const AcoParams& ap, bool print_ir)
+static void
+check_nir(nir_shader* shader)
 {
-   nir_validate_shader(shader, "aco_dot4_count");
-   nir_lower_continue_constructs(shader);
 
    /* Every packed dot product must be lowered in NIR before ACO: ACO would
     * select a v_dot* instruction for any that is left.
@@ -728,6 +557,44 @@ compile_aco(Target& t, nir_shader* shader, const AcoParams& ap, bool print_ir)
          exit(9);
       }
    }
+}
+
+/* Compare every byte, including embedded constants, with a second compile
+ * via the public ACO entry point on a clone of precisely the same NIR.
+ */
+struct BinaryCheck {
+   const std::vector<uint32_t>& code;
+   uint32_t exec_size;
+   const ac_shader_config& config;
+   bool matched = false;
+   unsigned calls = 0;
+};
+
+static void
+check_binary(void** ctx, const aco_callback_params* p)
+{
+   auto* ref = static_cast<BinaryCheck*>(*ctx);
+   const ac_shader_config& a = ref->config;
+   const ac_shader_config& b = p->config;
+   ref->matched = ++ref->calls == 1 && p->code && p->code_dw == ref->code.size() &&
+                  p->exec_size == ref->exec_size &&
+                  !memcmp(p->code, ref->code.data(), p->code_dw * sizeof(uint32_t)) &&
+                  a.num_vgprs == b.num_vgprs && a.num_sgprs == b.num_sgprs &&
+                  a.spilled_vgprs == b.spilled_vgprs && a.spilled_sgprs == b.spilled_sgprs &&
+                  a.scratch_bytes_per_wave == b.scratch_bytes_per_wave && a.lds_size == b.lds_size;
+}
+
+static Result
+compile_aco(Target& t, nir_shader* shader, const AcoParams& ap, bool print_ir)
+{
+   if (shader->options != &t.nir_options) {
+      fprintf(stderr, "FATAL: temporary NIR options escaped the optimizer\n");
+      exit(9);
+   }
+   nir_validate_shader(shader, "aco_dot4_count");
+   nir_lower_continue_constructs(shader);
+   require_no_hw_dot(t.rad_info, *shader->options);
+   check_nir(shader);
 
    Result res = {};
    res.nir_alu = count_nir_alu(shader);
@@ -749,20 +616,22 @@ compile_aco(Target& t, nir_shader* shader, const AcoParams& ap, bool print_ir)
    options.compiler_info = &t.rad_info.compiler_info;
    options.wgp_mode = ap.wgp_mode;
    options.address32_hi = ap.address32_hi;
-   options.record_stats = ap.stats;
+   options.record_stats = true;
 
    ac_shader_args empty_args = {};
    const ac_shader_args* args = ap.args ? ap.args : &empty_args;
    nir_shader* shaders[1] = {shader};
 
-   Program program;
-   program.collect_statistics = ap.stats;
+   nir_shader* ref = verify_aco ? nir_shader_clone(nullptr, shader) : nullptr;
+   std::unique_ptr<Program> owner{new Program};
+   Program& program = *owner;
+   program.collect_statistics = true;
    memset(&program.statistics, 0, sizeof(program.statistics));
    program.debug.func = NULL;
    program.debug.private_data = NULL;
 
    select_program(&program, 1, shaders, &config, &options, &info, args);
-   postprocess(&program, &res.pressure);
+   dot4_postprocess(&options, owner);
 
    if (!validate_ir(&program)) {
       fprintf(stderr, "FATAL: ACO IR validation failed\n");
@@ -777,10 +646,41 @@ compile_aco(Target& t, nir_shader* shader, const AcoParams& ap, bool print_ir)
    aco_callback_params params = {};
    emit_program(&program, code, symbols, true, &params);
 
+   if (code.empty() || !params.exec_size || params.exec_size > code.size() * sizeof(uint32_t)) {
+      fprintf(stderr, "FATAL: invalid ACO code size\n");
+      exit(2);
+   }
+   if (ref) {
+      BinaryCheck compare{code, params.exec_size, config};
+      void* ctx = &compare;
+      aco_compile_shader(&options, &info, 1, &ref, args, check_binary, &ctx);
+      ralloc_free(ref);
+      if (!compare.matched) {
+         fprintf(stderr, "FATAL: ACO binary/config mismatch\n");
+         exit(2);
+      }
+      fprintf(stderr, "public ACO binary/config match\n");
+   }
    res.counts = classify(&program);
+   res.counts.exec_bytes = params.exec_size;
+   if (dump_code) {
+      FILE* file = fopen(dump_code, "wbx");
+      bool ok = file && fwrite(code.data(), sizeof(uint32_t), code.size(), file) == code.size();
+      if (file && (fclose(file) != 0 || !ok)) {
+         remove(dump_code);
+         ok = false;
+      }
+      if (!ok) {
+         fprintf(stderr, "cannot write ACO code to %s\n", dump_code);
+         exit(1);
+      }
+   }
    res.counts.code_bytes = (unsigned)code.size() * 4u;
 
    Pressure& p = res.pressure;
+   p.presched_vgpr = program.statistics.prevgprs;
+   p.presched_sgpr = program.statistics.presgprs;
+   p.aco_waves = program.num_waves;
    p.vgprs = config.num_vgprs;
    p.sgprs = config.num_sgprs;
    p.spilled_vgprs = config.spilled_vgprs;
@@ -791,11 +691,25 @@ compile_aco(Target& t, nir_shader* shader, const AcoParams& ap, bool print_ir)
    const unsigned alloc = MAX2(granule, DIV_ROUND_UP(p.vgprs, granule) * granule);
    p.waves_per_simd = MIN2((unsigned)program.dev.max_waves_per_simd,
                            (unsigned)program.dev.physical_vgprs / alloc);
-   if (ap.stats) {
-      p.latency = program.statistics.latency;
-      p.inv_throughput = program.statistics.invthroughput;
-   }
+   p.latency = program.statistics.latency;
+   p.inv_throughput = program.statistics.invthroughput;
    return res;
+}
+
+/* --metrics appends columns. For basic these are the nine-dot sample. */
+static void
+extra_columns(const Result* r = nullptr)
+{
+   if (metrics) {
+      if (!r) {
+         printf(",mad_i24,mad_u24,mul_i24,mul_u24,add3,add2,exec_bytes,aco_waves,presched_sgpr");
+      } else {
+         const Counts& c = r->counts;
+         printf(",%u,%u,%u,%u,%u,%u,%u,%u,%u", c.mad_i24, c.mad_u24, c.mul_i24, c.mul_u24,
+                c.add3, c.add2, c.exec_bytes, r->pressure.aco_waves, r->pressure.presched_sgpr);
+      }
+   }
+   putchar('\n');
 }
 
 /* ------------------------------------------------------------ basic suite */
@@ -854,7 +768,8 @@ run_basic(Target& t, const char* only, bool print_ir)
    static const DotKind kinds[3] = {DotKind::sdot, DotKind::udot, DotKind::sudot};
 
    printf("case,nir_alu_1,nir_alu_9,nir_alu_per_dot,valu_1,valu_9,valu_per_dot,vop1,vop2,vop3,"
-          "vop3p,sdwa,salu_9,flat_9,bytes_1,bytes_9,bytes_per_dot\n");
+          "vop3p,sdwa,salu_9,flat_9,bytes_1,bytes_9,bytes_per_dot");
+   extra_columns();
 
    for (DotKind kind : kinds) {
       for (bool sat : {false, true}) {
@@ -869,13 +784,15 @@ run_basic(Target& t, const char* only, bool print_ir)
             Result r1 = measure_basic(t, cs, 1, print_ir);
             Result r9 = measure_basic(t, cs, 9, print_ir);
 
-            printf("%s,%u,%u,%.3f,%u,%u,%.3f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.3f\n", name, r1.nir_alu,
+            printf("%s,%u,%u,%.3f,%u,%u,%.3f,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.3f", name, r1.nir_alu,
                    r9.nir_alu, (r9.nir_alu - (double)r1.nir_alu) / 8.0, r1.counts.valu,
                    r9.counts.valu, (r9.counts.valu - (double)r1.counts.valu) / 8.0,
                    r9.counts.vop1, r9.counts.vop2, r9.counts.vop3, r9.counts.vop3p,
                    r9.counts.sdwa, r9.counts.salu, r9.counts.flat, r1.counts.code_bytes,
                    r9.counts.code_bytes,
                    (r9.counts.code_bytes - (double)r1.counts.code_bytes) / 8.0);
+            extra_columns(&r9);
+            matched++;
             fflush(stdout);
          }
       }
@@ -1057,7 +974,7 @@ measure_dense(Target& t, const DenseCase& dc, bool print_ir, unsigned* nir_sdots
 
    *nir_sdots = count_nir_op(b.shader, nir_op_sdot_4x8_iadd) * MAX2(dc.trips, 1u);
 
-   Result r = compile(t, b.shader, true, print_ir);
+   Result r = compile(t, b.shader, pipeline_radv, print_ir);
    ralloc_free(b.shader);
    return r;
 }
@@ -1088,7 +1005,8 @@ run_dense(Target& t, const char* only, bool print_ir)
    };
 
    printf("case,sdots,nir_alu,instrs,valu,salu,smem,vmem,vop3,sdwa,presched_vgpr,vgprs,sgprs,"
-          "spilled_vgprs,spilled_sgprs,scratch_bytes_per_wave,lds_bytes,waves_per_simd,code_bytes\n");
+          "spilled_vgprs,spilled_sgprs,scratch_bytes_per_wave,lds_bytes,waves_per_simd,code_bytes");
+   extra_columns();
    for (const DenseCase& dc : cases) {
       if (only && !strstr(dc.name, only))
          continue;
@@ -1096,10 +1014,12 @@ run_dense(Target& t, const char* only, bool print_ir)
       Result r = measure_dense(t, dc, print_ir, &sdots);
       const Counts& c = r.counts;
       const Pressure& p = r.pressure;
-      printf("%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", dc.name, sdots,
+      printf("%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u", dc.name, sdots,
              r.nir_alu, c.all, c.valu, c.salu, c.smem, c.vmem + c.flat, c.vop3, c.sdwa,
              p.presched_vgpr, p.vgprs, p.sgprs, p.spilled_vgprs, p.spilled_sgprs,
              p.scratch_bytes_per_wave, p.lds_bytes, p.waves_per_simd, c.code_bytes);
+      extra_columns(&r);
+      matched++;
       fflush(stdout);
    }
 }
@@ -1125,8 +1045,6 @@ run_dense(Target& t, const char* only, bool print_ir)
  * - Compute-queue border colours: the BC-250 enables them
  *   (has_bc250_compute_node), so no cs_state argument is declared.
  */
-
-static bool corpus_defer_sdot = false;
 
 #define CORPUS_ADDRESS32_HI 0xffff8000u
 #define CORPUS_MAX_SETS     32
@@ -1160,65 +1078,6 @@ corpus_shared_var_info(const struct glsl_type* type, unsigned* size, unsigned* a
    *align = comp_size;
 }
 
-/* radv_optimize_nir(), with the variable passes. The skip set of
- * NIR_LOOP_PASS only saves time: it skips a pass that cannot make progress.
- */
-static void
-corpus_optimize_nir(nir_shader* s)
-{
-   nir_lower_alu_width(s, vectorize_vec2_16bit, NULL);
-   nir_opt_fp_math_ctrl(s);
-
-   bool progress;
-   do {
-      progress = false;
-      progress |= nir_split_array_vars(s, nir_var_function_temp);
-      progress |= nir_shrink_vec_array_vars(s, nir_var_function_temp | nir_var_mem_shared);
-      progress |= nir_opt_copy_prop_vars(s);
-      progress |= nir_opt_dead_write_vars(s);
-
-      nir_lower_phis_to_scalar(s, ac_nir_lower_phis_to_scalar_cb, NULL);
-      progress |= nir_opt_copy_prop(s);
-      progress |= nir_opt_remove_phis(s);
-      progress |= nir_opt_dce(s);
-      progress |= nir_opt_dead_cf(s);
-      if (nir_opt_loop(s)) {
-         progress = true;
-         nir_opt_copy_prop(s);
-         nir_opt_remove_phis(s);
-         nir_opt_dce(s);
-      }
-      progress |= nir_opt_if(s, nir_opt_if_optimize_phi_true_false);
-      progress |= nir_opt_cse(s);
-      nir_opt_uub_options uub = {};
-      progress |= nir_opt_uub(s, &uub);
-      nir_opt_peephole_select_options ps = {};
-      ps.limit = 8;
-      ps.indirect_load_ok = true;
-      ps.expensive_alu_ok = true;
-      ps.discard_ok = true;
-      progress |= nir_opt_peephole_select(s, &ps);
-      progress |= nir_opt_constant_folding(s);
-      progress |= nir_opt_intrinsics(s);
-      progress |= nir_opt_algebraic(s);
-      progress |= nir_opt_phi_to_bool(s);
-      progress |= nir_opt_phi_precision(s);
-      progress |= nir_opt_undef(s);
-      if (s->options->max_unroll_iterations && nir_opt_loop_unroll(s)) {
-         progress = true;
-         nir_opt_remove_phis(s);
-      }
-   } while (progress);
-
-   nir_opt_shrink_vectors(s, true);
-   nir_remove_dead_variables(s,
-                             (nir_variable_mode)(nir_var_function_temp | nir_var_shader_in |
-                                                 nir_var_shader_out | nir_var_mem_shared),
-                             NULL);
-   nir_opt_move(s, nir_move_load_ubo);
-   nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
-}
-
 static nir_lower_subgroups_options
 corpus_subgroup_options(nir_shader* s)
 {
@@ -1246,9 +1105,11 @@ corpus_subgroup_options(nir_shader* s)
 /* radv_shader_spirv_to_nir() for a compute shader, then the first part of
  * radv_compile_cs().
  */
+static unsigned count_const_dots(nir_shader* s, unsigned* total);
+
 static nir_shader*
 corpus_front_end(Target& t, const std::vector<uint32_t>& words, const char* entry,
-                 unsigned wave_override)
+                 unsigned wave_override, unsigned* dots, unsigned* constant)
 {
    spirv_to_nir_options so = {};
    so.environment = NIR_SPIRV_VULKAN;
@@ -1278,6 +1139,14 @@ corpus_front_end(Target& t, const std::vector<uint32_t>& words, const char* entr
       corpus_fail("spirv_to_nir failed");
    nir_validate_shader(s, "after spirv_to_nir");
 
+   /* Preserve the original counting point, with identical SPIR-V options. */
+   nir_shader* raw = nir_shader_clone(nullptr, s);
+   nir_inline_functions(raw);
+   nir_opt_copy_prop(raw);
+   nir_opt_constant_folding(raw);
+   *constant = count_const_dots(raw, dots);
+   ralloc_free(raw);
+
    nir_lower_variable_initializers(s, nir_var_function_temp);
    nir_lower_returns(s);
    if (nir_inline_functions(s)) {
@@ -1296,6 +1165,8 @@ corpus_front_end(Target& t, const std::vector<uint32_t>& words, const char* entr
     */
    const unsigned local_size =
       s->info.workgroup_size[0] * s->info.workgroup_size[1] * s->info.workgroup_size[2];
+   if (!local_size || local_size > 1024 || s->info.workgroup_size_variable)
+      corpus_fail("static compute local size required");
    unsigned wave = wave_override ? wave_override : (local_size <= 32 ? 32 : 64);
    if (!s->info.api_subgroup_size)
       s->info.api_subgroup_size = wave;
@@ -1303,7 +1174,6 @@ corpus_front_end(Target& t, const std::vector<uint32_t>& words, const char* entr
    s->info.min_subgroup_size = wave;
 
    nir_lower_disordered_control_barriers(s);
-   nir_split_var_copies(s);
    nir_split_per_member_structs(s);
    nir_remove_dead_variables(s,
                              (nir_variable_mode)(nir_var_shader_in | nir_var_shader_out |
@@ -1353,7 +1223,6 @@ corpus_front_end(Target& t, const std::vector<uint32_t>& words, const char* entr
    img.lower_cube_size = true;
    nir_lower_image(s, &img);
 
-   nir_split_var_copies(s);
    nir_lower_global_vars_to_local(s);
    nir_remove_dead_variables(s, nir_var_function_temp, NULL);
 
@@ -1367,18 +1236,7 @@ corpus_front_end(Target& t, const std::vector<uint32_t>& words, const char* entr
 
    nir_opt_find_array_copies(s);
    nir_lower_vars_to_ssa(s);
-   /* --defer-sdot: the first radv_optimize_nir() round keeps the signed packed
-    * dot products, as in a tree with the deferral hunk.
-    */
-   if (corpus_defer_sdot) {
-      const nir_shader_compiler_options* saved = s->options;
-      nir_shader_compiler_options deferred = *saved;
-      deferred.has_sdot_4x8 = true;
-      s->options = &deferred;
-      corpus_optimize_nir(s);
-      s->options = saved;
-   }
-   corpus_optimize_nir(s);
+   initial_optimize(s);
    nir_opt_scalar_array_vars_to_vec(s, (nir_variable_mode)(nir_var_function_temp | nir_var_mem_shared));
    nir_opt_memcpy(s);
    nir_opt_deref(s);
@@ -1418,7 +1276,7 @@ corpus_front_end(Target& t, const std::vector<uint32_t>& words, const char* entr
    /* radv_compile_cs() */
    ac_nir_lower_indirect_derefs(s);
    nir_lower_vars_to_ssa(s);
-   corpus_optimize_nir(s);
+   radv_optimize_nir(s, false);
    return s;
 }
 
@@ -1701,7 +1559,6 @@ corpus_postprocess(Target& t, nir_shader* s, CorpusShader* cs)
    ac_nir_lower_mem_access_bit_sizes(s, gfx, false);
 
    ac_nir_lower_tex_coords_options tco = {};
-   tco.gfx_level = gfx;
    tco.lower_array_layer_round_even = !t.rad_info.compiler_info.conformant_trunc_coord;
    tco.fix_derivs_in_divergent_cf = false;
    tco.max_wqm_vgprs = 64;
@@ -1760,22 +1617,12 @@ corpus_postprocess(Target& t, nir_shader* s, CorpusShader* cs)
    ac_nir_lower_mem_access_bit_sizes(s, gfx, false);
    ac_nir_lower_global_access(s, gfx);
    nir_lower_int64(s);
+   nir_opt_algebraic_sorts(s);
+   nir_opt_intrinsics(s);
    nir_opt_uub_options uub = {};
    nir_opt_uub(s, &uub);
 
-   /* radv_optimize_nir_algebraic(nir, true, true, gfx) */
-   radv_algebraic_early_copy(s);
-   nir_opt_offsets_options off = {};
-   off.uniform_max = 0;
-   off.buffer_max = ~0u;
-   off.shared_max = UINT16_MAX;
-   off.shared_atomic_max = UINT16_MAX;
-   off.allow_offset_wrap_cb = ac_nir_allow_offset_wrap_cb;
-   off.cb_data = &gfx;
-   nir_opt_offsets(s, &off);
-   nir_opt_mqsad(s);
-   nir_opt_reassociate_for_fma(s);
-   radv_algebraic_late_copy(s);
+   radv_optimize_nir_algebraic(s, true, true, gfx);
 
    nir_lower_fp16_casts(s, nir_lower_fp16_split_fp64);
    if (ac_nir_might_lower_bit_size(s)) {
@@ -1821,7 +1668,7 @@ corpus_postprocess(Target& t, nir_shader* s, CorpusShader* cs)
 }
 
 static unsigned
-count_const_sdots(nir_shader* s, unsigned* total)
+count_const_dots(nir_shader* s, unsigned* total)
 {
    unsigned n = 0, all = 0;
    nir_foreach_function_impl(impl, s)
@@ -1854,7 +1701,8 @@ run_corpus(Target& t, const char* path, const char* entry, unsigned wave, bool p
    if (header) {
       printf("file,dots_spirv,dots_const_spirv,workgroup,wave,instrs,valu,salu,smem,vmem,vop3,sdwa,"
              "presched_vgpr,vgprs,sgprs,spilled_vgprs,spilled_sgprs,scratch_bytes_per_wave,lds_bytes,"
-             "waves_per_simd,code_bytes,latency,inv_throughput\n");
+             "waves_per_simd,code_bytes,latency,inv_throughput");
+      extra_columns();
       fflush(stdout);
    }
    if (!path)
@@ -1865,40 +1713,25 @@ run_corpus(Target& t, const char* path, const char* entry, unsigned wave, bool p
       fprintf(stderr, "cannot open %s\n", path);
       return 1;
    }
-   std::vector<uint32_t> words;
-   uint32_t w;
-   while (fread(&w, 4, 1, f) == 1)
-      words.push_back(w);
+   if (fseek(f, 0, SEEK_END) != 0) {
+      fclose(f);
+      return 1;
+   }
+   const long length = ftell(f);
+   if (length < 20 || length % 4 || length > (128 << 20) || fseek(f, 0, SEEK_SET) != 0) {
+      fprintf(stderr, "invalid SPIR-V length\n");
+      fclose(f);
+      return 1;
+   }
+   std::vector<uint32_t> words(length / 4);
+   const bool read_ok = fread(words.data(), sizeof(uint32_t), words.size(), f) == words.size();
    fclose(f);
-   if (words.size() < 5 || words[0] != 0x07230203u) {
+   if (!read_ok || words[0] != 0x07230203u || !words[3] || words[4]) {
       fprintf(stderr, "%s is not a SPIR-V binary\n", path);
       return 1;
    }
-
-   nir_shader* s = corpus_front_end(t, words, entry, wave);
-
-   /* The packed dot products as the SPIR-V gave them, before the first
-    * radv_optimize_nir() lowered them: count them on a fresh translation.
-    */
    unsigned dots = 0, dots_const = 0;
-   {
-      spirv_to_nir_options so = {};
-      so.environment = NIR_SPIRV_VULKAN;
-      so.ubo_addr_format = nir_address_format_vec2_index_32bit_offset;
-      so.ssbo_addr_format = nir_address_format_vec2_index_32bit_offset;
-      so.phys_ssbo_addr_format = nir_address_format_64bit_global;
-      so.push_const_addr_format = nir_address_format_logical;
-      so.shared_addr_format = nir_address_format_32bit_offset;
-      so.constant_addr_format = nir_address_format_64bit_global;
-      so.skip_os_break_in_debug_build = true;
-      nir_shader* raw = spirv_to_nir(words.data(), words.size(), NULL, MESA_SHADER_COMPUTE, entry,
-                                     &so, &t.nir_options);
-      nir_inline_functions(raw);
-      nir_opt_copy_prop(raw);
-      nir_opt_constant_folding(raw);
-      dots_const = count_const_sdots(raw, &dots);
-      ralloc_free(raw);
-   }
+   nir_shader* s = corpus_front_end(t, words, entry, wave, &dots, &dots_const);
 
    CorpusShader* cs = new CorpusShader;
    corpus_declare_args(t, s, cs);
@@ -1910,144 +1743,172 @@ run_corpus(Target& t, const char* path, const char* entry, unsigned wave, bool p
    ap.lds_size = s->info.shared_size;
    ap.wgp_mode = s->info.shared_size == 0; /* radv_should_use_wgp_mode() */
    ap.full_subgroups = (cs->workgroup_size % cs->wave_size) == 0;
-   ap.stats = true;
    ap.address32_hi = CORPUS_ADDRESS32_HI;
    ap.args = &cs->args;
    Result r = compile_aco(t, s, ap, print_ir);
 
    const char* base = strrchr(path, '/');
    const char* base2 = strrchr(path, '\\');
-   if (base2 > base)
+   if (base2 && (!base || base2 > base))
       base = base2;
    base = base ? base + 1 : path;
    const Counts& c = r.counts;
    const Pressure& p = r.pressure;
-   printf("%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n", base, dots,
+   if (strpbrk(base, ",\"\r\n")) {
+      putchar('"');
+      for (const char* q = base; *q; ++q) {
+         if (*q == '"')
+            putchar('"');
+         putchar(*q);
+      }
+      putchar('"');
+   } else {
+      printf("%s", base);
+   }
+   printf(",%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u", dots,
           dots_const, cs->workgroup_size, cs->wave_size, c.all, c.valu, c.salu, c.smem,
           c.vmem + c.flat, c.vop3, c.sdwa, p.presched_vgpr, p.vgprs, p.sgprs, p.spilled_vgprs,
           p.spilled_sgprs, p.scratch_bytes_per_wave, p.lds_bytes, p.waves_per_simd, c.code_bytes,
           p.latency, p.inv_throughput);
+   extra_columns(&r);
    fflush(stdout);
    delete cs;
    ralloc_free(s);
    return 0;
 }
 
-/* ---------------------------------------------------------------------- main */
+#include "aco_dot4_semantics.h"
+
+static int
+usage()
+{
+   fprintf(stderr,
+           "usage: aco_dot4_count [--suite basic|dense] [--pipeline simple|radv] [--only text]\n"
+           "                       [--nopow2-weights] [options]\n"
+           "       aco_dot4_count --spirv file [--wave 32|64] [--entry name] [--corpus-header]\n"
+           "                       [--dump-code path] [options]\n"
+           "       aco_dot4_count --corpus-header [--metrics]\n"
+           "       aco_dot4_count --selftest-gate|--selftest-opcode|--selftest-nir|--check-math\n"
+           "options: [--metrics] [--ir] [--verify-aco] [--defer-sdot|--no-defer-sdot]\n"
+           "         [--dense-prepass none|mad3|twochain] (latter two switches need RADV)\n");
+   return 1;
+}
+
+static int
+run(Target& t, int argc, char** argv)
+{
+   if (argc == 2 && !strcmp(argv[1], "--selftest-gate")) {
+      t.rad_info.compiler_info.has_accelerated_dot_product = true;
+      t.nir_options.has_sdot_4x8 = true;
+      t.nir_options.has_sudot_4x8_sat = true;
+      require_no_hw_dot(t.rad_info, t.nir_options);
+      return 10;
+   }
+   if (argc == 2 && !strcmp(argv[1], "--selftest-opcode")) {
+      check_opcode(aco_opcode::v_dot4_i32_i8);
+      return 10;
+   }
+   if (argc == 2 && !strcmp(argv[1], "--selftest-nir")) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &t.nir_options, "bad");
+      nir_def* x = lane_index(&b);
+      nir_sdot_4x8_iadd(&b, x, x, x);
+      check_nir(b.shader);
+      ralloc_free(b.shader);
+      return 10;
+   }
+   if (argc == 2 && !strcmp(argv[1], "--check-math"))
+      return check_math(t);
+
+   bool print_ir = false, dense = false, header = false, suite = false;
+   bool defer_set = false, prepass_set = false;
+   const char* only = nullptr;
+   const char* spirv = nullptr;
+   const char* entry = nullptr;
+   unsigned wave = 0;
+   for (int i = 1; i < argc; ++i) {
+      const char* key = argv[i];
+      if (!strcmp(key, "--verify-aco"))
+         verify_aco = true;
+      else if (!strcmp(key, "--metrics"))
+         metrics = true;
+      else if (!strcmp(key, "--corpus-header"))
+         header = true;
+      else if (!strcmp(key, "--ir"))
+         print_ir = true;
+      else if (!strcmp(key, "--nopow2-weights"))
+         weights = weights_nopow2;
+      else if (!defer_set && (!strcmp(key, "--defer-sdot") || !strcmp(key, "--no-defer-sdot"))) {
+         defer_set = true;
+         defer_sdot = !strcmp(key, "--defer-sdot");
+      } else {
+         if (++i == argc || !argv[i][0] || !strncmp(argv[i], "--", 2))
+            return usage();
+         const char* arg = argv[i];
+         if (!strcmp(key, "--spirv") && !spirv)
+            spirv = arg;
+         else if (!strcmp(key, "--entry") && !entry)
+            entry = arg;
+         else if (!strcmp(key, "--dump-code") && !dump_code)
+            dump_code = arg;
+         else if (!strcmp(key, "--only") && !only)
+            only = arg;
+         else if (!strcmp(key, "--wave") && !wave && (!strcmp(arg, "32") || !strcmp(arg, "64")))
+            wave = !strcmp(arg, "32") ? 32 : 64;
+         else if (!strcmp(key, "--suite") && !suite && (!strcmp(arg, "dense") || !strcmp(arg, "basic"))) {
+            suite = true;
+            dense = !strcmp(arg, "dense");
+         } else if (!strcmp(key, "--pipeline") && !pipeline_set &&
+                    (!strcmp(arg, "radv") || !strcmp(arg, "simple"))) {
+            pipeline_set = true;
+            pipeline_radv = !strcmp(arg, "radv");
+         } else if (!strcmp(key, "--dense-prepass") && !prepass_set) {
+            prepass_set = true;
+            if (!strcmp(arg, "mad3"))
+               dense_prepass = Prepass::mad3;
+            else if (!strcmp(arg, "twochain"))
+               dense_prepass = Prepass::twochain;
+            else if (strcmp(arg, "none"))
+               return usage();
+         } else
+            return usage();
+      }
+   }
+   if ((spirv || header) && (pipeline_set || suite || only || weights != weights_main))
+      return usage();
+   if (!spirv && (entry || wave || dump_code || (header && (verify_aco || print_ir))))
+      return usage();
+   if (!pipeline_set)
+      pipeline_radv = dense || spirv;
+   if ((!pipeline_radv && (defer_set || prepass_set)) ||
+       (!defer_sdot && dense_prepass != Prepass::none))
+      return usage();
+   defer_sdot &= pipeline_radv;
+   fprintf(stderr, "mode=%s pipeline=%s defer_sdot=%d dense_prepass=%s\n",
+           spirv ? "spirv" : header ? "header" : dense ? "dense" : "basic",
+           pipeline_radv ? "radv" : "simple", defer_sdot,
+           dense_prepass == Prepass::none ? "none"
+           : dense_prepass == Prepass::mad3 ? "mad3" : "twochain");
+   if (spirv || header)
+      return run_corpus(t, spirv, entry ? entry : "main", wave, print_ir, header);
+   if (dense)
+      run_dense(t, only, print_ir);
+   else
+      run_basic(t, only, print_ir);
+   if (!matched) {
+      fprintf(stderr, "no matching cases\n");
+      return 1;
+   }
+   return 0;
+}
 
 int
 main(int argc, char** argv)
 {
-   bool print_ir = false;
-   bool selftest_gate = false;
-   bool dense = false;
-   const char* only = NULL;
-   const char* spirv = NULL;
-   const char* entry = "main";
-   unsigned wave = 0;
-   bool corpus_header = false;
-   for (int i = 1; i < argc; i++) {
-      if (!strcmp(argv[i], "--spirv") && i + 1 < argc)
-         spirv = argv[++i];
-      else if (!strcmp(argv[i], "--entry") && i + 1 < argc)
-         entry = argv[++i];
-      else if (!strcmp(argv[i], "--wave") && i + 1 < argc)
-         wave = (unsigned)atoi(argv[++i]);
-      else if (!strcmp(argv[i], "--corpus-header"))
-         corpus_header = true;
-      else if (!strcmp(argv[i], "--ir"))
-         print_ir = true;
-      else if (!strcmp(argv[i], "--only") && i + 1 < argc)
-         only = argv[++i];
-      else if (!strcmp(argv[i], "--nopow2-weights"))
-         weights = weights_nopow2;
-      else if (!strcmp(argv[i], "--selftest-gate"))
-         selftest_gate = true;
-      else if (!strcmp(argv[i], "--suite") && i + 1 < argc && !strcmp(argv[i + 1], "dense"))
-         dense = true, i++;
-      else if (!strcmp(argv[i], "--suite") && i + 1 < argc && !strcmp(argv[i + 1], "basic"))
-         dense = false, i++;
-      else if (!strcmp(argv[i], "--pipeline") && i + 1 < argc && !strcmp(argv[i + 1], "radv"))
-         pipeline_radv = true, pipeline_set = true, i++;
-      else if (!strcmp(argv[i], "--pipeline") && i + 1 < argc && !strcmp(argv[i + 1], "simple"))
-         pipeline_radv = false, pipeline_set = true, i++;
-      else if (!strcmp(argv[i], "--defer-sdot"))
-         defer_sdot = true;
-      else if (!strcmp(argv[i], "--dense-prepass") && i + 1 < argc && !strcmp(argv[i + 1], "mad3"))
-         dense_prepass = Prepass::mad3, i++;
-      else if (!strcmp(argv[i], "--dense-prepass") && i + 1 < argc &&
-               !strcmp(argv[i + 1], "twochain"))
-         dense_prepass = Prepass::twochain, i++;
-      else {
-         fprintf(stderr, "usage: aco_dot4_count [--suite basic|dense] [--pipeline simple|radv] "
-                         "[--defer-sdot] [--dense-prepass mad3|twochain] [--ir] "
-                         "[--nopow2-weights] [--only <case substring>] [--selftest-gate]\n"
-                         "       aco_dot4_count --spirv <file.spv> [--entry <name>] [--wave 32|64] "
-                         "[--defer-sdot] [--ir] [--corpus-header]\n"
-                         "       aco_dot4_count --corpus-header\n");
-         return 1;
-      }
-   }
-
-   if (wave && wave != 32 && wave != 64) {
-      fprintf(stderr, "--wave takes 32 or 64\n");
-      return 1;
-   }
-   if (spirv || corpus_header) {
-      if (dense_prepass != Prepass::none || pipeline_set || dense || only) {
-         fprintf(stderr, "--spirv takes only --entry, --wave, --defer-sdot, --ir and --corpus-header\n");
-         return 1;
-      }
-      corpus_defer_sdot = defer_sdot;
-      fprintf(stderr, "corpus file=%s entry=%s wave=%u defer_sdot=%d\n", spirv ? spirv : "-", entry,
-              wave, defer_sdot);
-      aco::init();
-      glsl_type_singleton_init_or_ref();
-      Target* t = new Target;
-      init_target(t);
-      int rc = run_corpus(*t, spirv, entry, wave, print_ir, corpus_header);
-      delete t;
-      glsl_type_singleton_decref();
-      return rc;
-   }
-
-   /* The negative control for the contract gate: feed it a violating input and
-    * it must kill the process with exit 9. A gate that cannot be shown to fire
-    * is not a gate.
-    */
-   if (selftest_gate) {
-      radeon_info fake_info = {};
-      fake_info.compiler_info.has_accelerated_dot_product = true;
-      nir_shader_compiler_options fake_options = {};
-      fake_options.has_sdot_4x8 = true;
-      fake_options.has_sudot_4x8_sat = true;
-      require_no_hw_dot(fake_info, fake_options);
-      fprintf(stderr, "FATAL: the contract gate returned on a violating input\n");
-      return 10;
-   }
-
-   if (!pipeline_set)
-      pipeline_radv = dense;
-   if ((defer_sdot || dense_prepass != Prepass::none) && !pipeline_radv) {
-      fprintf(stderr, "--defer-sdot and --dense-prepass need --pipeline radv\n");
-      return 1;
-   }
-   fprintf(stderr, "suite=%s pipeline=%s defer_sdot=%d dense_prepass=%s\n",
-           dense ? "dense" : "basic", pipeline_radv ? "radv" : "simple", defer_sdot,
-           dense_prepass == Prepass::none ? "none"
-           : dense_prepass == Prepass::mad3 ? "mad3" : "twochain");
-
    aco::init();
    glsl_type_singleton_init_or_ref();
-
-   Target* t = new Target;
-   init_target(t);
-   if (dense)
-      run_dense(*t, only, print_ir);
-   else
-      run_basic(*t, only, print_ir);
-   delete t;
-
+   auto t = std::make_unique<Target>();
+   init_target(t.get());
+   int result = run(*t, argc, argv);
    glsl_type_singleton_decref();
-   return 0;
+   return result;
 }

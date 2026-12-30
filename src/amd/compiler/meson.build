@@ -94,6 +94,10 @@ cpp_args_aco = cpp.get_supported_arguments(['-fno-exceptions', '-fno-rtti', '-Wi
 # Avoid losing modifier bits when updating overlapping bitfield helpers.
 cpp_args_aco += cpp.get_supported_arguments(['-fno-strict-aliasing'])
 
+if get_option('build-aco-dot4-count')
+  cpp_args_aco += ['-DACO_DOT4_COUNT']
+endif
+
 _libaco = static_library(
   'aco',
   [libaco_files, aco_opcodes_c, aco_opcodes_h, aco_builder_h],
@@ -116,12 +120,13 @@ idep_aco = declare_dependency(
 )
 
 # Offline instruction-count harness for the packed 4x8 integer dot products on
-# parts whose hardware dot instructions are unusable. No GPU, no RADV, no
+# parts whose hardware dot instructions are unusable. No GPU, no Vulkan driver, no
 # glslang, no LLVM; off by default, so a release build is unaffected.
 if get_option('build-aco-dot4-count')
-  executable(
+  dot4_count = executable(
     'aco_dot4_count',
-    files('tools/aco_dot4_count.cpp'),
+    files('tools/aco_dot4_count.cpp', '../vulkan/nir/radv_nir_optimize.c',
+          '../vulkan/nir/radv_nir_dot4_lab.c'),
     include_directories : [inc_include, inc_src, inc_amd, inc_amd_common],
     link_with : [libamd_common, libamd_common_llvm],
     dependencies : [
@@ -131,4 +136,19 @@ if get_option('build-aco-dot4-count')
     cpp_args : [cpp_args_aco, cpp_msvc_compat_args],
     build_by_default : true,
   )
+  if meson.can_run_host_binaries()
+    dot4_test = files('tools/dot4/run.py')
+    test('aco-dot4-math', dot4_count, args : ['--check-math'], suite : 'aco-dot4', timeout : 300)
+    test('aco-dot4-synthetic', prog_python,
+         args : [dot4_test, dot4_count, '--synthetic'], suite : 'aco-dot4', timeout : 1800)
+    dot4_val = find_program('spirv-val', native : true, required : false)
+    if dot4_val.found()
+      test('aco-dot4-spirv', prog_python,
+           args : [dot4_test, dot4_count, '--validator', dot4_val.full_path(),
+                   '--baseline', files('tools/dot4/reference.csv')],
+           suite : 'aco-dot4', timeout : 1200)
+    else
+      warning('spirv-val is required to run the aco-dot4-spirv corpus test')
+    endif
+  endif
 endif
