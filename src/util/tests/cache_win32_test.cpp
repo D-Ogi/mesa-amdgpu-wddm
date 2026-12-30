@@ -694,9 +694,11 @@ index_record(const key &k, uint64_t offset, uint32_t payload_size = sizeof(uint6
  * the pieces of index_bytes when it is given); makes the files with their magic if they do not exist.
  */
 void
-append(const fs::path &dir, uint64_t first, uint64_t count, std::string *index_bytes = nullptr)
+append(const fs::path &dir, uint64_t first, uint64_t count, std::string *index_bytes = nullptr,
+       const char *prefix = "foz_g1")
 {
-   fs::path data_path = dir / "foz_cache.foz", index_path = dir / "foz_cache_idx.foz";
+   fs::path data_path = dir / (std::string(prefix) + ".foz");
+   fs::path index_path = dir / (std::string(prefix) + "_idx.foz");
    std::error_code ec;
    bool exists = fs::exists(data_path, ec);
    uint64_t offset = exists ? fs::file_size(data_path, ec) : 0;
@@ -728,9 +730,10 @@ append(const fs::path &dir, uint64_t first, uint64_t count, std::string *index_b
 }
 
 void
-append_index_bytes(const fs::path &dir, const std::string &bytes)
+append_index_bytes(const fs::path &dir, const std::string &bytes, const char *prefix = "foz_g1")
 {
-   std::ofstream(dir / "foz_cache_idx.foz", std::ios::binary | std::ios::app).write(bytes.data(), bytes.size());
+   std::ofstream(dir / (std::string(prefix) + "_idx.foz"), std::ios::binary | std::ios::app)
+      .write(bytes.data(), bytes.size());
 }
 
 /* Whether the database holds entry i with its payload. */
@@ -918,7 +921,7 @@ run_writers(const fs::path &log_dir)
       std::wstring cmd = L"\"" + std::wstring(exe) +
                          L"\" --gtest_filter=CacheWin32Child.DISABLED_Writer --gtest_also_run_disabled_tests";
       PROCESS_INFORMATION pi;
-      BOOL created = CreateProcessW(exe, cmd.data(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+      BOOL created = CreateProcessW(exe, cmd.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
       CloseHandle(out);
       ASSERT_TRUE(created) << "CreateProcess: error " << GetLastError();
 
@@ -1018,6 +1021,1039 @@ TEST(CacheWin32Child, DISABLED_Writer)
    disk_cache_destroy(cache);
    CloseHandle(ready);
    CloseHandle(start);
+}
+
+TEST(CacheWin32Child, DISABLED_HoldOpen)
+{
+   std::wstring ready_name = get_env(L"CACHE_WIN32_READY");
+   std::wstring stop_name = get_env(L"CACHE_WIN32_START");
+   if (ready_name.empty() || stop_name.empty())
+      GTEST_SKIP() << "started by a parent multi-process test";
+
+   std::wstring raw_file = get_env(L"CACHE_WIN32_HOLD_RAW");
+   if (!raw_file.empty()) {
+      HANDLE h = CreateFileW(raw_file.c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL, NULL);
+      ASSERT_NE(h, INVALID_HANDLE_VALUE);
+      HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_name.c_str());
+      HANDLE stop = OpenEventW(SYNCHRONIZE, FALSE, stop_name.c_str());
+      ASSERT_TRUE(ready && stop);
+      SetEvent(ready);
+      ASSERT_EQ(WaitForSingleObject(stop, 60000), WAIT_OBJECT_0);
+      CloseHandle(h);
+      CloseHandle(ready);
+      CloseHandle(stop);
+      return;
+   }
+
+   struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(cache && !cache->path_init_failed);
+
+   HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_name.c_str());
+   HANDLE stop = OpenEventW(SYNCHRONIZE, FALSE, stop_name.c_str());
+   ASSERT_TRUE(ready && stop);
+   SetEvent(ready);
+   ASSERT_EQ(WaitForSingleObject(stop, 60000), WAIT_OBJECT_0);
+
+   /* Verify an entry that existed before rotation stays readable while held. */
+   std::wstring check_seed = get_env(L"CACHE_WIN32_CHECK_SEED");
+   if (!check_seed.empty()) {
+      unsigned seed = wcstoul(check_seed.c_str(), NULL, 10);
+      std::vector<uint8_t> data = make_data(seed, 4 * 1024);
+      cache_key key;
+      disk_cache_compute_key(cache, data.data(), data.size(), key);
+      EXPECT_TRUE(holds(cache, key, data)) << "held process must keep reading its opened generation";
+   }
+
+   disk_cache_destroy(cache);
+   CloseHandle(ready);
+   CloseHandle(stop);
+}
+
+TEST(CacheWin32Child, DISABLED_RolloverRacer)
+{
+   std::wstring child = get_env(L"CACHE_WIN32_CHILD");
+   std::wstring ready_name = get_env(L"CACHE_WIN32_READY");
+   std::wstring start_name = get_env(L"CACHE_WIN32_START");
+   if (child.empty() || ready_name.empty() || start_name.empty())
+      GTEST_SKIP() << "started by ConcurrentDualProcessRolloverRace";
+
+   unsigned index = wcstoul(child.c_str(), NULL, 10);
+   struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(cache && !cache->path_init_failed);
+
+   HANDLE ready = OpenSemaphoreW(SEMAPHORE_MODIFY_STATE, FALSE, ready_name.c_str());
+   HANDLE start = OpenEventW(SYNCHRONIZE, FALSE, start_name.c_str());
+   ASSERT_TRUE(ready && start);
+   ReleaseSemaphore(ready, 1, NULL);
+   ASSERT_EQ(WaitForSingleObject(start, 60000), WAIT_OBJECT_0);
+
+   /* Both racers simultaneously push entries across the 32 KiB generation boundary. */
+   cache_key key;
+   for (unsigned i = 0; i < 3; i++)
+      put(cache, make_data(0xF100 + index * 16 + i, 5 * 1024), key);
+   disk_cache_wait_for_idle(cache);
+
+   for (unsigned i = 0; i < 3; i++) {
+      std::vector<uint8_t> data = make_data(0xF100 + index * 16 + i, 5 * 1024);
+      disk_cache_compute_key(cache, data.data(), data.size(), key);
+      EXPECT_TRUE(holds(cache, key, data)) << "racer " << index << " entry " << i;
+   }
+
+   disk_cache_destroy(cache);
+   CloseHandle(ready);
+   CloseHandle(start);
+}
+
+TEST(CacheWin32Child, DISABLED_FreshChecker)
+{
+   std::wstring seed_str = get_env(L"CACHE_WIN32_CHECK_SEED");
+   if (seed_str.empty())
+      GTEST_SKIP() << "started by ThreeProcessDeletePendingImmunity";
+
+   unsigned seed = wcstoul(seed_str.c_str(), NULL, 10);
+   struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(cache && !cache->path_init_failed);
+
+   std::vector<uint8_t> data = make_data(seed, 6 * 1024);
+   cache_key key;
+   disk_cache_compute_key(cache, data.data(), data.size(), key);
+   EXPECT_TRUE(holds(cache, key, data)) << "fresh Process C must open active generation cleanly";
+
+   disk_cache_destroy(cache);
+}
+
+TEST(CacheWin32Child, DISABLED_ExclusiveHoldTimed)
+{
+   std::wstring raw_file = get_env(L"CACHE_WIN32_HOLD_RAW");
+   std::wstring ready_name = get_env(L"CACHE_WIN32_READY");
+   std::wstring ms_str = get_env(L"CACHE_WIN32_HOLD_MS");
+   if (raw_file.empty() || ready_name.empty())
+      GTEST_SKIP() << "started by TransientExclusiveHoldDoesNotWipeActiveGen";
+
+   DWORD hold_ms = ms_str.empty() ? 300u : wcstoul(ms_str.c_str(), NULL, 10);
+   HANDLE h = CreateFileW(raw_file.c_str(), GENERIC_READ | GENERIC_WRITE, 0 /* exclusive */, NULL, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL, NULL);
+   ASSERT_NE(h, INVALID_HANDLE_VALUE) << "exclusive open error " << GetLastError();
+
+   HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_name.c_str());
+   ASSERT_TRUE(ready);
+   SetEvent(ready);
+   Sleep(hold_ms);
+
+   CloseHandle(h);
+   CloseHandle(ready);
+}
+
+TEST(CacheWin32Child, DISABLED_ReadLoop)
+{
+   std::wstring ready_name = get_env(L"CACHE_WIN32_READY");
+   std::wstring stop_name = get_env(L"CACHE_WIN32_START");
+   if (ready_name.empty() || stop_name.empty())
+      GTEST_SKIP() << "started by ConcurrentReadLoopWhileRollingG1ToG5";
+
+   struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(cache && !cache->path_init_failed);
+
+   HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_name.c_str());
+   HANDLE stop = OpenEventW(SYNCHRONIZE, FALSE, stop_name.c_str());
+   ASSERT_TRUE(ready && stop);
+   SetEvent(ready);
+
+   /* Tight read loop while parent rolls g1 -> g5 concurrently: every returned
+    * payload must match its expected bytes with zero crashes or corruption.
+    */
+   cache_key key;
+   while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
+      for (unsigned i = 0; i < 4; i++) {
+         std::vector<uint8_t> expected = make_data(0xFB00 + i, 3 * 1024);
+         disk_cache_compute_key(cache, expected.data(), expected.size(), key);
+         size_t got_size = 0;
+         void *got = disk_cache_get(cache, key, &got_size);
+         if (got) {
+            EXPECT_EQ(got_size, expected.size());
+            EXPECT_EQ(memcmp(got, expected.data(), expected.size()), 0) << "corrupt read during rollover";
+            free(got);
+         }
+      }
+   }
+
+   disk_cache_destroy(cache);
+   CloseHandle(ready);
+   CloseHandle(stop);
+}
+
+TEST_F(CacheWin32SingleFile, TransientExclusiveHoldDoesNotWipeActiveGen)
+{
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64K", true);
+
+   const unsigned count = 6;
+   std::vector<std::vector<uint8_t>> payloads;
+   std::vector<std::array<uint8_t, CACHE_KEY_SIZE>> keys(count);
+   {
+      struct disk_cache *seed = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(seed && !seed->path_init_failed);
+      for (unsigned i = 0; i < count; i++) {
+         payloads.push_back(make_data(0xFC00 + i, 4 * 1024));
+         put(seed, payloads.back(), keys[i].data());
+      }
+      disk_cache_wait_for_idle(seed);
+      disk_cache_destroy(seed);
+   }
+
+   wchar_t exe[MAX_PATH];
+   DWORD exe_len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+   ASSERT_TRUE(exe_len > 0 && exe_len < MAX_PATH);
+
+   /* Phase 1: 300 ms exclusive hold (> 100 ms open retry): Process 3 must fail closed
+    * without truncating g1.
+    * Phase 2: 140 ms exclusive hold (releases right after OPEN_EXISTING 100 ms timeout):
+    * must STILL fail closed rather than falling through to CREATE_ALWAYS and wiping g1.
+    */
+   for (unsigned hold_ms : { 300u, 140u }) {
+      const std::wstring suffix = std::to_wstring(GetCurrentProcessId()) + L"-ex-" + std::to_wstring(hold_ms);
+      const std::wstring ready_name = L"Local\\mesa-cache-ex-ready-" + suffix;
+      HANDLE ready = CreateEventW(NULL, TRUE, FALSE, ready_name.c_str());
+      ASSERT_TRUE(ready);
+      set_env(L"CACHE_WIN32_READY", ready_name);
+      set_env(L"CACHE_WIN32_HOLD_RAW", (sf_dir() / "foz_g1.foz").wstring());
+      set_env(L"CACHE_WIN32_HOLD_MS", std::to_wstring(hold_ms));
+
+      STARTUPINFOW si = {};
+      si.cb = sizeof(si);
+      std::wstring cmd = L"\"" + std::wstring(exe) +
+                         L"\" --gtest_filter=CacheWin32Child.DISABLED_ExclusiveHoldTimed --gtest_also_run_disabled_tests";
+      PROCESS_INFORMATION pi = {};
+      ASSERT_TRUE(CreateProcessW(exe, cmd.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi));
+      CloseHandle(pi.hThread);
+      ASSERT_EQ(WaitForSingleObject(ready, 30000), WAIT_OBJECT_0);
+
+      struct disk_cache *blocked = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_NE(blocked, nullptr);
+      EXPECT_TRUE(blocked->path_init_failed) << "transient exclusive lock (" << hold_ms << " ms) must fail closed";
+      disk_cache_destroy(blocked);
+
+      ASSERT_EQ(WaitForSingleObject(pi.hProcess, 30000), WAIT_OBJECT_0);
+      CloseHandle(pi.hProcess);
+      CloseHandle(ready);
+   }
+   unset_env(L"CACHE_WIN32_READY");
+   unset_env(L"CACHE_WIN32_HOLD_RAW");
+   unset_env(L"CACHE_WIN32_HOLD_MS");
+
+   /* After exclusive holds release, 100% of g1 entries must still be alive and readable. */
+   struct disk_cache *after = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(after && !after->path_init_failed);
+   unsigned alive = 0;
+   for (unsigned i = 0; i < count; i++) {
+      if (holds(after, keys[i].data(), payloads[i]))
+         alive++;
+   }
+   EXPECT_EQ(alive, count) << "transient open failure must never wipe live g1 entries";
+   disk_cache_destroy(after);
+
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+TEST_F(CacheWin32SingleFile, CorruptActiveGenAdvancesToNextGen)
+{
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64K", true);
+
+   /* Seed g1 (4 entries) and roll to g2 (keeping g1 as prev). */
+   std::vector<std::vector<uint8_t>> g1_data;
+   std::vector<std::array<uint8_t, CACHE_KEY_SIZE>> g1_keys(4);
+   {
+      struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(c && !c->path_init_failed);
+      for (unsigned i = 0; i < 4; i++) {
+         g1_data.push_back(make_data(0xFD00 + i, 7 * 1024));
+         put(c, g1_data.back(), g1_keys[i].data());
+      }
+      disk_cache_wait_for_idle(c);
+      cache_key roll_k;
+      put(c, make_data(0xFD10, 7 * 1024), roll_k);
+      disk_cache_wait_for_idle(c);
+      ASSERT_EQ(foz_of(c)->active.gen, 2u);
+      disk_cache_destroy(c);
+   }
+
+   /* Corrupt active g2 header (truncate to 4 bytes) while foz_state still points to active_gen=2, prev_gen=1. */
+   {
+      std::ofstream f(sf_dir() / "foz_g2.foz", std::ios::binary | std::ios::trunc);
+      f.write("BAD!", 4);
+   }
+
+   /* Reopen must advance to a NEW generation (g3) rather than truncating/overwriting g2 in place,
+    * while preserving g1 entries in prev.
+    */
+   std::vector<uint8_t> g3_entry = make_data(0xFD20, 4 * 1024);
+   cache_key g3_key;
+   {
+      struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(c && !c->path_init_failed);
+      EXPECT_EQ(foz_of(c)->active.gen, 3u) << "corrupt active g2 must advance to new g3";
+      put(c, g3_entry, g3_key);
+      disk_cache_wait_for_idle(c);
+      EXPECT_TRUE(holds(c, g3_key, g3_entry));
+      for (unsigned i = 0; i < 4; i++)
+         EXPECT_TRUE(holds(c, g1_keys[i].data(), g1_data[i])) << "prev g1 entry " << i;
+      disk_cache_wait_for_idle(c);
+      EXPECT_EQ(foz_of(c)->active.gen, 3u) << "promotions alone must not roll g3 -> g4";
+      disk_cache_destroy(c);
+   }
+
+   /* Also verify corrupt foz_state recovery finds the highest valid numbered generation (g3). */
+   {
+      std::ofstream f(sf_dir() / "foz_state", std::ios::binary | std::ios::trunc);
+      f.write("CORRUPT", 7);
+   }
+   {
+      struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(c && !c->path_init_failed);
+      EXPECT_EQ(foz_of(c)->active.gen, 3u);
+      EXPECT_TRUE(holds(c, g3_key, g3_entry));
+      disk_cache_destroy(c);
+   }
+
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+TEST_F(CacheWin32SingleFile, TornIndexTailRepairedBeforeNextWrite)
+{
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64K", true);
+
+   const unsigned prior_count = 4;
+   std::vector<std::vector<uint8_t>> prior_data;
+   std::vector<std::array<uint8_t, CACHE_KEY_SIZE>> prior_keys(prior_count);
+   {
+      struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(c && !c->path_init_failed);
+      for (unsigned i = 0; i < prior_count; i++) {
+         prior_data.push_back(make_data(0xFE00 + i, 3 * 1024));
+         put(c, prior_data.back(), prior_keys[i].data());
+      }
+      disk_cache_wait_for_idle(c);
+      disk_cache_destroy(c);
+   }
+
+   /* Simulate power-cut torn tail: append 50 zero bytes to foz_g1_idx.foz. */
+   {
+      std::string zeros(50, '\0');
+      std::ofstream(sf_dir() / "foz_g1_idx.foz", std::ios::binary | std::ios::app).write(zeros.data(), zeros.size());
+   }
+
+   /* Write a new entry after the torn tail: write path must truncate the torn tail first. */
+   std::vector<uint8_t> new_data = make_data(0xFE10, 3 * 1024);
+   cache_key new_key;
+   {
+      struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(c && !c->path_init_failed);
+      put(c, new_data, new_key);
+      disk_cache_wait_for_idle(c);
+      disk_cache_destroy(c);
+   }
+
+   /* Fresh open must read ALL prior entries AND the new entry written after the torn tail. */
+   {
+      struct disk_cache *fresh = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(fresh && !fresh->path_init_failed);
+      for (unsigned i = 0; i < prior_count; i++)
+         EXPECT_TRUE(holds(fresh, prior_keys[i].data(), prior_data[i])) << "prior entry " << i;
+      EXPECT_TRUE(holds(fresh, new_key, new_data))
+         << "entry written after 50-byte torn index tail must be readable on fresh open";
+      disk_cache_destroy(fresh);
+   }
+
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+TEST_F(CacheWin32SingleFile, ConcurrentReadLoopWhileRollingG1ToG5)
+{
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64K", true);
+   set_env(L"MESA_SHADER_CACHE_MAX_SIZE", L"64K");
+
+   /* Part A: Cross-process promotion starvation check (Process B lags 1 generation behind,
+    * hits hot entries in stale active g1 after > 1 s without any miss -> must sync foz_state,
+    * demote g1 -> prev, and promote hot entries into g2 so they survive g2 -> g3).
+    */
+   const unsigned hot_count = 4;
+   std::vector<std::vector<uint8_t>> hot_data;
+   std::vector<std::array<uint8_t, CACHE_KEY_SIZE>> hot_keys(hot_count);
+   {
+      struct disk_cache *seed = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(seed && !seed->path_init_failed);
+      for (unsigned i = 0; i < hot_count; i++) {
+         hot_data.push_back(make_data(0xFB00 + i, 3 * 1024));
+         put(seed, hot_data.back(), hot_keys[i].data());
+      }
+      /* Add padding entries so g1 is near 32 KiB. */
+      cache_key pad;
+      for (unsigned i = 0; i < 4; i++)
+         put(seed, make_data(0xFB20 + i, 4 * 1024), pad);
+      disk_cache_wait_for_idle(seed);
+      disk_cache_destroy(seed);
+   }
+
+   /* Simulate Process B opening the cache at g1, then a separate database handle (different cap
+    * or child process) rolling g1 -> g2; here spawn a child for Part B after checking periodic
+    * sync on a separate process rolling g1 -> g2.
+    */
+   struct disk_cache *reader_b = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(reader_b && !reader_b->path_init_failed);
+   ASSERT_EQ(foz_of(reader_b)->active.gen, 1u);
+
+   /* Child rolls g1 -> g2 while reader_b stays open at g1. */
+   wchar_t exe[MAX_PATH];
+   DWORD exe_len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+   ASSERT_TRUE(exe_len > 0 && exe_len < MAX_PATH);
+   {
+      const std::wstring suffix = std::to_wstring(GetCurrentProcessId()) + L"-syncroll";
+      const std::wstring ready_name = L"Local\\mesa-cache-sr-ready-" + suffix;
+      const std::wstring start_name = L"Local\\mesa-cache-sr-start-" + suffix;
+      HANDLE ready = CreateSemaphoreW(NULL, 0, 1, ready_name.c_str());
+      HANDLE start = CreateEventW(NULL, TRUE, FALSE, start_name.c_str());
+      ASSERT_TRUE(ready && start);
+      set_env(L"CACHE_WIN32_CHILD", L"0");
+      set_env(L"CACHE_WIN32_READY", ready_name);
+      set_env(L"CACHE_WIN32_START", start_name);
+      STARTUPINFOW si = {};
+      si.cb = sizeof(si);
+      std::wstring cmd = L"\"" + std::wstring(exe) +
+                         L"\" --gtest_filter=CacheWin32Child.DISABLED_RolloverRacer --gtest_also_run_disabled_tests";
+      PROCESS_INFORMATION pi = {};
+      ASSERT_TRUE(CreateProcessW(exe, cmd.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi));
+      CloseHandle(pi.hThread);
+      ASSERT_EQ(WaitForSingleObject(ready, 30000), WAIT_OBJECT_0);
+      SetEvent(start);
+      ASSERT_EQ(WaitForSingleObject(pi.hProcess, 30000), WAIT_OBJECT_0);
+      CloseHandle(pi.hProcess);
+      CloseHandle(ready);
+      CloseHandle(start);
+      unset_env(L"CACHE_WIN32_CHILD");
+      unset_env(L"CACHE_WIN32_READY");
+      unset_env(L"CACHE_WIN32_START");
+   }
+
+   /* Wait past the 1 s periodic state-check window, then reader_b reads ONLY hot_keys (all hits!). */
+   Sleep(1100);
+   for (unsigned i = 0; i < hot_count; i++)
+      EXPECT_TRUE(holds(reader_b, hot_keys[i].data(), hot_data[i])) << "reader_b hit " << i;
+   disk_cache_wait_for_idle(reader_b);
+   EXPECT_GE(foz_of(reader_b)->active.gen, 2u)
+      << "reader_b must periodically sync foz_state on hits so g1 demotes to prev and promotes hot entries";
+
+   /* Roll g2 -> g3: hot entries promoted by reader_b must survive g1 retirement. */
+   cache_key roll_k;
+   for (unsigned i = 0; i < 6; i++)
+      put(reader_b, make_data(0xFB40 + i, 5 * 1024), roll_k);
+   disk_cache_wait_for_idle(reader_b);
+   EXPECT_GE(foz_of(reader_b)->active.gen, 3u);
+   unsigned promoted_survived = 0;
+   for (unsigned i = 0; i < hot_count; i++) {
+      if (holds(reader_b, hot_keys[i].data(), hot_data[i]))
+         promoted_survived++;
+   }
+   EXPECT_EQ(promoted_survived, hot_count) << "hot entries promoted after periodic sync must survive g2 -> g3";
+   disk_cache_destroy(reader_b);
+
+   /* Part B: Tight concurrent read loop in child Process B while Process A rolls up through >= g5. */
+   const std::wstring suffix = std::to_wstring(GetCurrentProcessId()) + L"-stress";
+   const std::wstring ready_name = L"Local\\mesa-cache-st-ready-" + suffix;
+   const std::wstring stop_name = L"Local\\mesa-cache-st-stop-" + suffix;
+   HANDLE ready = CreateEventW(NULL, TRUE, FALSE, ready_name.c_str());
+   HANDLE stop = CreateEventW(NULL, TRUE, FALSE, stop_name.c_str());
+   ASSERT_TRUE(ready && stop);
+   set_env(L"CACHE_WIN32_READY", ready_name);
+   set_env(L"CACHE_WIN32_START", stop_name);
+   STARTUPINFOW si = {};
+   si.cb = sizeof(si);
+   std::wstring cmd = L"\"" + std::wstring(exe) +
+                      L"\" --gtest_filter=CacheWin32Child.DISABLED_ReadLoop --gtest_also_run_disabled_tests";
+   PROCESS_INFORMATION pi = {};
+   ASSERT_TRUE(CreateProcessW(exe, cmd.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi));
+   CloseHandle(pi.hThread);
+   ASSERT_EQ(WaitForSingleObject(ready, 30000), WAIT_OBJECT_0);
+
+   struct disk_cache *writer_a = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(writer_a && !writer_a->path_init_failed);
+   for (unsigned i = 0; i < 24; i++) {
+      put(writer_a, make_data(0xFB60 + i, 5 * 1024), roll_k);
+      if (i % 4 == 3)
+         disk_cache_wait_for_idle(writer_a);
+   }
+   disk_cache_wait_for_idle(writer_a);
+   EXPECT_GE(foz_of(writer_a)->active.gen, 5u) << "rolled through at least g5 under concurrent reads";
+
+   SetEvent(stop);
+   ASSERT_EQ(WaitForSingleObject(pi.hProcess, 30000), WAIT_OBJECT_0);
+   DWORD child_code = 1;
+   GetExitCodeProcess(pi.hProcess, &child_code);
+   EXPECT_EQ(child_code, 0u) << "concurrent reader child had zero errors/corruption";
+   CloseHandle(pi.hProcess);
+   CloseHandle(ready);
+   CloseHandle(stop);
+   unset_env(L"CACHE_WIN32_READY");
+   unset_env(L"CACHE_WIN32_START");
+   unset_env(L"MESA_SHADER_CACHE_MAX_SIZE");
+
+   EXPECT_TRUE(holds(writer_a, roll_k, make_data(0xFB60 + 23, 5 * 1024)));
+   disk_cache_destroy(writer_a);
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+TEST_F(CacheWin32SingleFile, LegacyFullCacheTakeoverAndNoWipe)
+{
+   /* Oversized legacy foz_cache.foz (> 64 KiB) + .full marker + Process B holding
+    * legacy foz_cache.foz open: Process A adopts legacy as g0 RO without wiping,
+    * writes immediately into g1 RW, removes .full, and retires legacy after g1 -> g2.
+    */
+   const unsigned legacy_count = 12;
+   const size_t blob_size = 6 * 1024;
+   std::vector<std::vector<uint8_t>> legacy_data;
+   std::vector<std::array<uint8_t, CACHE_KEY_SIZE>> legacy_keys(legacy_count);
+   {
+      os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "1M", true);
+      struct disk_cache *seed = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(seed && !seed->path_init_failed);
+      for (unsigned i = 0; i < legacy_count; i++) {
+         legacy_data.push_back(make_data(0xE100 + i, blob_size));
+         put(seed, legacy_data.back(), legacy_keys[i].data());
+      }
+      disk_cache_wait_for_idle(seed);
+      disk_cache_destroy(seed);
+   }
+   /* Convert seeded g1 into an exact legacy v10 directory (foz_cache.foz + .full, no foz_state). */
+   std::error_code ec;
+   fs::rename(sf_dir() / "foz_g1.foz", sf_dir() / "foz_cache.foz", ec);
+   ASSERT_FALSE(ec) << ec.message();
+   fs::rename(sf_dir() / "foz_g1_idx.foz", sf_dir() / "foz_cache_idx.foz", ec);
+   ASSERT_FALSE(ec) << ec.message();
+   fs::remove(sf_dir() / "foz_state", ec);
+   ASSERT_GT(size_on_disk(sf_dir() / "foz_cache.foz"), 64u * 1024);
+   {
+      std::ofstream marker(sf_dir() / "foz_cache.foz.full", std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(marker.good());
+   }
+
+   /* Spawn child Process B holding legacy foz_cache.foz open directly. */
+   const std::wstring suffix = std::to_wstring(GetCurrentProcessId()) + L"-hold";
+   const std::wstring ready_name = L"Local\\mesa-cache-hold-ready-" + suffix;
+   const std::wstring stop_name = L"Local\\mesa-cache-hold-stop-" + suffix;
+   HANDLE ready = CreateEventW(NULL, TRUE, FALSE, ready_name.c_str());
+   HANDLE stop = CreateEventW(NULL, TRUE, FALSE, stop_name.c_str());
+   ASSERT_TRUE(ready && stop);
+   set_env(L"CACHE_WIN32_READY", ready_name);
+   set_env(L"CACHE_WIN32_START", stop_name);
+   set_env(L"CACHE_WIN32_HOLD_RAW", (sf_dir() / "foz_cache.foz").wstring());
+
+   wchar_t exe[MAX_PATH];
+   DWORD exe_len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+   ASSERT_TRUE(exe_len > 0 && exe_len < MAX_PATH);
+   STARTUPINFOW si = {};
+   si.cb = sizeof(si);
+   std::wstring cmd = L"\"" + std::wstring(exe) +
+                      L"\" --gtest_filter=CacheWin32Child.DISABLED_HoldOpen --gtest_also_run_disabled_tests";
+   PROCESS_INFORMATION pi = {};
+   ASSERT_TRUE(CreateProcessW(exe, cmd.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi));
+   CloseHandle(pi.hThread);
+   ASSERT_EQ(WaitForSingleObject(ready, 30000), WAIT_OBJECT_0);
+   unset_env(L"CACHE_WIN32_HOLD_RAW");
+
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64K", true);
+   ASSERT_TRUE(open_counter::install());
+   open_counter::start(sf_dir());
+
+   std::vector<uint8_t> new_data = make_data(0xE200, 4 * 1024);
+   cache_key new_key;
+   {
+      struct disk_cache *a = disk_cache_create(gpu_name, driver_id, 0);
+      unsigned adoption_opens = open_counter::stop();
+      ASSERT_TRUE(a && !a->path_init_failed);
+      EXPECT_LE(adoption_opens, 8u) << "legacy adoption open budget";
+      EXPECT_FALSE(fs::exists(sf_dir() / "foz_cache.foz.full", ec)) << "stale .full marker removed";
+      EXPECT_TRUE(fs::is_regular_file(sf_dir() / "foz_g1.foz", ec));
+
+      put(a, new_data, new_key);
+      disk_cache_wait_for_idle(a);
+      EXPECT_TRUE(holds(a, new_key, new_data))
+         << "new writes succeed immediately while Process B holds oversized legacy foz_cache.foz";
+
+      /* Read all 12 legacy entries: anti-cascade keeps promotions from rolling g1 -> g2. */
+      unsigned legacy_hits = 0;
+      for (unsigned i = 0; i < legacy_count; i++) {
+         if (holds(a, legacy_keys[i].data(), legacy_data[i]))
+            legacy_hits++;
+      }
+      disk_cache_wait_for_idle(a);
+      EXPECT_EQ(legacy_hits, legacy_count) << "all legacy entries stay readable on takeover";
+      EXPECT_EQ(foz_of(a)->active.gen, 1u) << "promotions alone must not cascade a rollover";
+      disk_cache_destroy(a);
+   }
+
+   /* Close Process B, then verify restart preserves legacy g0 + new g1, and g1 -> g2 retires legacy. */
+   SetEvent(stop);
+   ASSERT_EQ(WaitForSingleObject(pi.hProcess, 30000), WAIT_OBJECT_0);
+   CloseHandle(pi.hProcess);
+   CloseHandle(ready);
+   CloseHandle(stop);
+   unset_env(L"CACHE_WIN32_READY");
+   unset_env(L"CACHE_WIN32_START");
+
+   {
+      struct disk_cache *a2 = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(a2 && !a2->path_init_failed);
+      unsigned survived = 0;
+      for (unsigned i = 0; i < legacy_count; i++) {
+         if (holds(a2, legacy_keys[i].data(), legacy_data[i]))
+            survived++;
+      }
+      EXPECT_EQ(survived, legacy_count) << "legacy entries survive restart without full wipe";
+      EXPECT_TRUE(holds(a2, new_key, new_data)) << "new entry written in g1 survives restart";
+
+      /* Write genuine new entries past 32 KiB to trigger g1 -> g2 rollover, retiring legacy g0. */
+      cache_key fill_key;
+      for (unsigned i = 0; i < 2; i++)
+         put(a2, make_data(0xE300 + i, 6 * 1024), fill_key);
+      disk_cache_wait_for_idle(a2);
+      EXPECT_EQ(foz_of(a2)->active.gen, 2u);
+      disk_cache_destroy(a2);
+   }
+
+   EXPECT_TRUE(fs::is_regular_file(sf_dir() / "foz_g2.foz", ec));
+   EXPECT_FALSE(fs::exists(sf_dir() / "foz_cache.foz", ec)) << "legacy foz_cache.foz retired after g1 -> g2";
+   EXPECT_FALSE(fs::exists(sf_dir() / "foz_cache_idx.foz", ec)) << "legacy foz_cache_idx.foz retired";
+
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+TEST_F(CacheWin32SingleFile, ConcurrentDualProcessRolloverRace)
+{
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64K", true);
+   set_env(L"MESA_SHADER_CACHE_MAX_SIZE", L"64K");
+
+   /* Fill g1 close to its 32 KiB generation limit (5 x 5 KiB = ~25 KiB). */
+   {
+      struct disk_cache *seed = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(seed && !seed->path_init_failed);
+      cache_key k;
+      for (unsigned i = 0; i < 5; i++)
+         put(seed, make_data(0xF000 + i, 5 * 1024), k);
+      disk_cache_wait_for_idle(seed);
+      disk_cache_destroy(seed);
+   }
+
+   const std::wstring suffix = std::to_wstring(GetCurrentProcessId()) + L"-race";
+   const std::wstring ready_name = L"Local\\mesa-cache-race-ready-" + suffix;
+   const std::wstring start_name = L"Local\\mesa-cache-race-start-" + suffix;
+   HANDLE ready = CreateSemaphoreW(NULL, 0, 2, ready_name.c_str());
+   HANDLE start = CreateEventW(NULL, TRUE, FALSE, start_name.c_str());
+   ASSERT_TRUE(ready && start);
+   set_env(L"CACHE_WIN32_READY", ready_name);
+   set_env(L"CACHE_WIN32_START", start_name);
+
+   wchar_t exe[MAX_PATH];
+   DWORD exe_len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+   ASSERT_TRUE(exe_len > 0 && exe_len < MAX_PATH);
+
+   HANDLE procs[2] = {};
+   for (unsigned i = 0; i < 2; i++) {
+      set_env(L"CACHE_WIN32_CHILD", std::to_wstring(i));
+      STARTUPINFOW si = {};
+      si.cb = sizeof(si);
+      std::wstring cmd = L"\"" + std::wstring(exe) +
+                         L"\" --gtest_filter=CacheWin32Child.DISABLED_RolloverRacer --gtest_also_run_disabled_tests";
+      PROCESS_INFORMATION pi = {};
+      ASSERT_TRUE(CreateProcessW(exe, cmd.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi));
+      CloseHandle(pi.hThread);
+      procs[i] = pi.hProcess;
+   }
+   unset_env(L"CACHE_WIN32_CHILD");
+
+   for (unsigned i = 0; i < 2; i++)
+      ASSERT_EQ(WaitForSingleObject(ready, 30000), WAIT_OBJECT_0);
+   SetEvent(start);
+
+   ASSERT_EQ(WaitForMultipleObjects(2, procs, TRUE, 60000), WAIT_OBJECT_0);
+   for (unsigned i = 0; i < 2; i++) {
+      DWORD code = 1;
+      GetExitCodeProcess(procs[i], &code);
+      EXPECT_EQ(code, 0u) << "racer " << i;
+      CloseHandle(procs[i]);
+   }
+   CloseHandle(ready);
+   CloseHandle(start);
+   unset_env(L"CACHE_WIN32_READY");
+   unset_env(L"CACHE_WIN32_START");
+   unset_env(L"MESA_SHADER_CACHE_MAX_SIZE");
+
+   std::error_code ec;
+   EXPECT_TRUE(fs::is_regular_file(sf_dir() / "foz_g2.foz", ec));
+   EXPECT_FALSE(fs::exists(sf_dir() / "foz_g3.foz", ec)) << "no double-rollover g3";
+
+   struct disk_cache *check = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(check && !check->path_init_failed);
+   cache_key key;
+   for (unsigned c = 0; c < 2; c++) {
+      for (unsigned i = 0; i < 3; i++) {
+         std::vector<uint8_t> data = make_data(0xF100 + c * 16 + i, 5 * 1024);
+         disk_cache_compute_key(check, data.data(), data.size(), key);
+         EXPECT_TRUE(holds(check, key, data)) << "racer " << c << " entry " << i;
+      }
+   }
+   disk_cache_destroy(check);
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+TEST_F(CacheWin32SingleFile, MidCreationCrashRecovery)
+{
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64K", true);
+
+   /* Seed g1 with 4 entries (~20 KiB). */
+   std::vector<std::vector<uint8_t>> g1_data;
+   std::vector<std::array<uint8_t, CACHE_KEY_SIZE>> g1_keys(4);
+   {
+      struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(c && !c->path_init_failed);
+      for (unsigned i = 0; i < 4; i++) {
+         g1_data.push_back(make_data(0xF200 + i, 5 * 1024));
+         put(c, g1_data.back(), g1_keys[i].data());
+      }
+      disk_cache_wait_for_idle(c);
+      disk_cache_destroy(c);
+   }
+
+   /* Case A (pre-commit): 0-byte foz_g2.foz without _idx, while foz_state is still at g1. */
+   {
+      std::ofstream(sf_dir() / "foz_g2.foz", std::ios::binary | std::ios::trunc);
+      struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(c && !c->path_init_failed);
+      for (unsigned i = 0; i < 4; i++)
+         EXPECT_TRUE(holds(c, g1_keys[i].data(), g1_data[i])) << "case A entry " << i;
+      disk_cache_destroy(c);
+   }
+
+   /* Case B (pre-commit): valid 16-byte foz_g2.foz without _idx, then trigger real rollover to g2. */
+   {
+      std::ofstream f(sf_dir() / "foz_g2.foz", std::ios::binary | std::ios::trunc);
+      f.write((const char *)foz_file::magic, sizeof(foz_file::magic));
+   }
+   /* Case C (pre-commit): truncated 8-byte foz_g2_idx.foz. */
+   {
+      std::ofstream f(sf_dir() / "foz_g2_idx.foz", std::ios::binary | std::ios::trunc);
+      f.write((const char *)foz_file::magic, 8);
+   }
+   {
+      struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(c && !c->path_init_failed);
+      for (unsigned i = 0; i < 4; i++)
+         EXPECT_TRUE(holds(c, g1_keys[i].data(), g1_data[i])) << "case B/C entry " << i;
+
+      /* Push past 32 KiB: must cleanly recreate g2 with valid headers and preserve g1 as prev. */
+      cache_key k;
+      for (unsigned i = 0; i < 4; i++)
+         put(c, make_data(0xF300 + i, 5 * 1024), k);
+      disk_cache_wait_for_idle(c);
+      for (unsigned i = 0; i < 4; i++)
+         EXPECT_TRUE(holds(c, g1_keys[i].data(), g1_data[i])) << "g1 preserved after clean g2 rollover " << i;
+      EXPECT_TRUE(holds(c, k, make_data(0xF303, 5 * 1024)));
+      disk_cache_destroy(c);
+   }
+
+   /* Case D (post-commit): foz_state is at g2, simulate un-deleted stray legacy foz_cache.foz. */
+   {
+      std::ofstream(sf_dir() / "foz_cache.foz", std::ios::binary | std::ios::trunc)
+         .write((const char *)foz_file::magic, sizeof(foz_file::magic));
+      std::ofstream(sf_dir() / "foz_cache_idx.foz", std::ios::binary | std::ios::trunc)
+         .write((const char *)foz_file::magic, sizeof(foz_file::magic));
+      struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(c && !c->path_init_failed);
+      for (unsigned i = 0; i < 4; i++)
+         EXPECT_TRUE(holds(c, g1_keys[i].data(), g1_data[i])) << "case D g1 entry " << i;
+      disk_cache_destroy(c);
+   }
+   std::error_code ec;
+   EXPECT_FALSE(fs::exists(sf_dir() / "foz_cache.foz", ec)) << "post-commit startup swept stray g0";
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+TEST_F(CacheWin32SingleFile, MeasuredRetentionAcrossTwoRollovers)
+{
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64K", true);
+
+   const unsigned hot_count = 4;
+   const unsigned cold_count = 6;
+   const size_t hot_size = 3 * 1024;
+   const size_t cold_size = 3 * 1024;
+   std::vector<std::vector<uint8_t>> hot_data, cold_data, g2_data;
+   std::vector<std::array<uint8_t, CACHE_KEY_SIZE>> hot_keys(hot_count), cold_keys(cold_count);
+
+   struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(c && !c->path_init_failed);
+
+   /* Populate g1 with 4 hot + 6 cold entries (~30 KiB <= 32 KiB). */
+   for (unsigned i = 0; i < hot_count; i++) {
+      hot_data.push_back(make_data(0xF400 + i, hot_size));
+      put(c, hot_data.back(), hot_keys[i].data());
+   }
+   for (unsigned i = 0; i < cold_count; i++) {
+      cold_data.push_back(make_data(0xF500 + i, cold_size));
+      put(c, cold_data.back(), cold_keys[i].data());
+   }
+   disk_cache_wait_for_idle(c);
+
+   /* Trigger rollover #1 (g1 -> g2) with one new entry. */
+   cache_key roll1_key;
+   std::vector<uint8_t> roll1_data = make_data(0xF600, 4 * 1024);
+   put(c, roll1_data, roll1_key);
+   disk_cache_wait_for_idle(c);
+   ASSERT_EQ(foz_of(c)->active.gen, 2u);
+
+   /* Touch hot entries during g2 (triggering async promotion g1 -> g2), leave cold entries untouched. */
+   for (unsigned i = 0; i < hot_count; i++)
+      EXPECT_TRUE(holds(c, hot_keys[i].data(), hot_data[i])) << "hot entry " << i << " readable in g2";
+   disk_cache_wait_for_idle(c);
+
+   /* Fill remaining g2 headroom to trigger rollover #2 (g2 -> g3, retiring g1). */
+   std::vector<std::array<uint8_t, CACHE_KEY_SIZE>> g2_keys;
+   for (unsigned i = 0; i < 6; i++) {
+      g2_data.push_back(make_data(0xF700 + i, 4 * 1024));
+      g2_keys.emplace_back();
+      put(c, g2_data.back(), g2_keys.back().data());
+   }
+   disk_cache_wait_for_idle(c);
+   EXPECT_GE(foz_of(c)->active.gen, 3u);
+   disk_cache_destroy(c);
+
+   /* Reopen fresh and measure exact survival counts across two rollovers. */
+   struct disk_cache *fresh = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(fresh && !fresh->path_init_failed);
+
+   unsigned hot_survived = 0, cold_survived = 0, g2_survived = 0;
+   for (unsigned i = 0; i < hot_count; i++) {
+      if (holds(fresh, hot_keys[i].data(), hot_data[i]))
+         hot_survived++;
+   }
+   for (unsigned i = 0; i < cold_count; i++) {
+      if (holds(fresh, cold_keys[i].data(), cold_data[i]))
+         cold_survived++;
+   }
+   for (unsigned i = 0; i < g2_data.size(); i++) {
+      if (holds(fresh, g2_keys[i].data(), g2_data[i]))
+         g2_survived++;
+   }
+   disk_cache_destroy(fresh);
+
+   uint64_t total_data_bytes = 0;
+   std::error_code ec;
+   for (const fs::directory_entry &e : fs::directory_iterator(sf_dir(), ec)) {
+      std::string name = e.path().filename().string();
+      if (name.rfind("foz_g", 0) == 0 && name.find("_idx") == std::string::npos)
+         total_data_bytes += e.file_size(ec);
+   }
+
+   printf("numbered-gen retention after 2 rollovers: hot %u/%u, cold %u/%u, g2 %u/%zu, total_data_bytes=%llu\n",
+          hot_survived, hot_count, cold_survived, cold_count, g2_survived, g2_data.size(),
+          (unsigned long long)total_data_bytes);
+   RecordProperty("retention_hot", std::to_string(hot_survived) + "/" + std::to_string(hot_count));
+   RecordProperty("retention_cold", std::to_string(cold_survived) + "/" + std::to_string(cold_count));
+   RecordProperty("retention_g2", std::to_string(g2_survived) + "/" + std::to_string(g2_data.size()));
+
+   EXPECT_EQ(hot_survived, hot_count) << "all promoted hot entries survive g1 retirement";
+   EXPECT_EQ(cold_survived, 0u) << "untouched cold entries retired with g1";
+   EXPECT_EQ(g2_survived, g2_data.size()) << "all g2/g3 entries survive";
+   EXPECT_LE(total_data_bytes, 64u * 1024) << "total on-disk generation data stays within max_size";
+   EXPECT_FALSE(fs::exists(sf_dir() / "foz_g1.foz", ec)) << "g1 retired after g2 -> g3";
+
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+TEST_F(CacheWin32SingleFile, ThreeProcessDeletePendingImmunity)
+{
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64K", true);
+   set_env(L"MESA_SHADER_CACHE_MAX_SIZE", L"64K");
+
+   /* Seed g1 with an entry that Process B will keep reading. */
+   const unsigned held_seed = 0xF800;
+   {
+      struct disk_cache *seed = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(seed && !seed->path_init_failed);
+      cache_key k;
+      put(seed, make_data(held_seed, 4 * 1024), k);
+      disk_cache_wait_for_idle(seed);
+      disk_cache_destroy(seed);
+   }
+
+   /* Spawn Process B holding g1 open. */
+   const std::wstring suffix = std::to_wstring(GetCurrentProcessId()) + L"-delpend";
+   const std::wstring ready_name = L"Local\\mesa-cache-dp-ready-" + suffix;
+   const std::wstring stop_name = L"Local\\mesa-cache-dp-stop-" + suffix;
+   HANDLE ready = CreateEventW(NULL, TRUE, FALSE, ready_name.c_str());
+   HANDLE stop = CreateEventW(NULL, TRUE, FALSE, stop_name.c_str());
+   ASSERT_TRUE(ready && stop);
+   set_env(L"CACHE_WIN32_READY", ready_name);
+   set_env(L"CACHE_WIN32_START", stop_name);
+   set_env(L"CACHE_WIN32_CHECK_SEED", std::to_wstring(held_seed));
+
+   wchar_t exe[MAX_PATH];
+   DWORD exe_len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+   ASSERT_TRUE(exe_len > 0 && exe_len < MAX_PATH);
+   STARTUPINFOW si = {};
+   si.cb = sizeof(si);
+   std::wstring cmdB = L"\"" + std::wstring(exe) +
+                       L"\" --gtest_filter=CacheWin32Child.DISABLED_HoldOpen --gtest_also_run_disabled_tests";
+   PROCESS_INFORMATION piB = {};
+   ASSERT_TRUE(CreateProcessW(exe, cmdB.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &piB));
+   CloseHandle(piB.hThread);
+   ASSERT_EQ(WaitForSingleObject(ready, 30000), WAIT_OBJECT_0);
+
+   /* Process A rolls g1 -> g2 -> g3 while Process B still holds g1 open (g1 unlinked/DELETE_PENDING). */
+   const unsigned latest_seed = 0xF910;
+   {
+      struct disk_cache *a = disk_cache_create(gpu_name, driver_id, 0);
+      ASSERT_TRUE(a && !a->path_init_failed);
+      cache_key k;
+      for (unsigned i = 0; i < 16; i++)
+         put(a, make_data(0xF900 + i, 6 * 1024), k);
+      put(a, make_data(latest_seed, 6 * 1024), k);
+      disk_cache_wait_for_idle(a);
+      EXPECT_GE(foz_of(a)->active.gen, 3u);
+      disk_cache_destroy(a);
+   }
+
+   /* Launch fresh Process C while Process B STILL holds unlinked g1 open. */
+   set_env(L"CACHE_WIN32_CHECK_SEED", std::to_wstring(latest_seed));
+   std::wstring cmdC = L"\"" + std::wstring(exe) +
+                       L"\" --gtest_filter=CacheWin32Child.DISABLED_FreshChecker --gtest_also_run_disabled_tests";
+   PROCESS_INFORMATION piC = {};
+   ASSERT_TRUE(CreateProcessW(exe, cmdC.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &piC));
+   CloseHandle(piC.hThread);
+   ASSERT_EQ(WaitForSingleObject(piC.hProcess, 30000), WAIT_OBJECT_0);
+   DWORD codeC = 1;
+   GetExitCodeProcess(piC.hProcess, &codeC);
+   EXPECT_EQ(codeC, 0u) << "Process C must start and read cleanly despite DELETE_PENDING g1";
+   CloseHandle(piC.hProcess);
+
+   /* Release Process B: it verifies g1 stayed readable, then exits, letting NTFS reclaim g1. */
+   SetEvent(stop);
+   ASSERT_EQ(WaitForSingleObject(piB.hProcess, 30000), WAIT_OBJECT_0);
+   DWORD codeB = 1;
+   GetExitCodeProcess(piB.hProcess, &codeB);
+   EXPECT_EQ(codeB, 0u) << "Process B must keep reading held g1 without error";
+   CloseHandle(piB.hProcess);
+   CloseHandle(ready);
+   CloseHandle(stop);
+   unset_env(L"CACHE_WIN32_READY");
+   unset_env(L"CACHE_WIN32_START");
+   unset_env(L"CACHE_WIN32_CHECK_SEED");
+   unset_env(L"MESA_SHADER_CACHE_MAX_SIZE");
+
+   std::error_code ec;
+   EXPECT_FALSE(fs::exists(sf_dir() / "foz_g1.foz", ec)) << "g1 disappears once Process B closes";
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+static std::atomic<bool> g_fail_next_write { false };
+
+static bool
+test_enospc_hook(const char *cache_path, uint64_t offset, uint32_t len)
+{
+   (void)cache_path;
+   (void)offset;
+   (void)len;
+   return g_fail_next_write.load();
+}
+
+TEST_F(CacheWin32SingleFile, TornTailEnospcRollbackAndReadHardening)
+{
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "64K", true);
+
+   struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(c && !c->path_init_failed);
+
+   std::vector<uint8_t> d0 = make_data(0xFA00, 3 * 1024);
+   std::vector<uint8_t> d1 = make_data(0xFA01, 3 * 1024);
+   cache_key k0, k1;
+   put(c, d0, k0);
+   put(c, d1, k1);
+   disk_cache_wait_for_idle(c);
+
+   const uint64_t data_eof_before = size_on_disk(sf_dir() / "foz_g1.foz");
+   const uint64_t idx_eof_before = size_on_disk(sf_dir() / "foz_g1_idx.foz");
+
+   /* Simulated ENOSPC: write fails cleanly, EOF rolls back, no .full, 100% prior entries stay. */
+   foz_set_write_fail_hook(test_enospc_hook);
+   g_fail_next_write.store(true);
+   std::vector<uint8_t> d_fail = make_data(0xFA02, 3 * 1024);
+   cache_key k_fail;
+   put(c, d_fail, k_fail);
+   disk_cache_wait_for_idle(c);
+   g_fail_next_write.store(false);
+   foz_set_write_fail_hook(NULL);
+
+   EXPECT_EQ(disk_cache_get(c, k_fail, NULL), nullptr);
+   EXPECT_EQ(size_on_disk(sf_dir() / "foz_g1.foz"), data_eof_before) << "data EOF rolled back on ENOSPC";
+   EXPECT_EQ(size_on_disk(sf_dir() / "foz_g1_idx.foz"), idx_eof_before) << "index EOF rolled back on ENOSPC";
+   std::error_code ec;
+   EXPECT_FALSE(fs::exists(sf_dir() / "foz_cache.foz.full", ec)) << "never emit .full";
+   EXPECT_TRUE(holds(c, k0, d0));
+   EXPECT_TRUE(holds(c, k1, d1));
+   disk_cache_destroy(c);
+
+   /* Torn tail (half-written data + half-written index) ignored cleanly on reopen. */
+   {
+      std::ofstream(sf_dir() / "foz_g1.foz", std::ios::binary | std::ios::app).write("TORN_DATA", 9);
+      std::ofstream(sf_dir() / "foz_g1_idx.foz", std::ios::binary | std::ios::app).write("TORN_IDX", 8);
+   }
+   c = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(c && !c->path_init_failed);
+   EXPECT_TRUE(holds(c, k0, d0));
+   EXPECT_TRUE(holds(c, k1, d1));
+   disk_cache_destroy(c);
+
+   /* Read hardening: corrupt header.crc == 0 and oversize payload_size both fail cleanly. */
+   fs::path hard_dir = dir / "read_hardening";
+   fs::create_directories(hard_dir, ec);
+   foz_file::append(hard_dir, 0, 2, nullptr, "foz_g1");
+   {
+      std::fstream f(hard_dir / "foz_g1.foz", std::ios::binary | std::ios::in | std::ios::out);
+      /* Entry 0 payload header starts at magic(16) + hex(40) = 56; zero header.crc at offset 56 + 8. */
+      uint32_t zero = 0;
+      f.seekp(16 + FOSSILIZE_BLOB_HASH_LENGTH + offsetof(struct foz_payload_header, crc));
+      f.write((const char *)&zero, sizeof(zero));
+
+      /* Entry 1 payload header: set payload_size to 0x7FFFFFFF (past EOF). */
+      const uint64_t entry0_len = FOSSILIZE_BLOB_HASH_LENGTH + sizeof(struct foz_payload_header) + 16;
+      uint32_t huge = 0x7FFFFFFFu;
+      f.seekp(16 + entry0_len + FOSSILIZE_BLOB_HASH_LENGTH + offsetof(struct foz_payload_header, payload_size));
+      f.write((const char *)&huge, sizeof(huge));
+   }
+   struct foz_db *hdb = foz_open(hard_dir.string().c_str(), 64 * 1024);
+   ASSERT_NE(hdb, nullptr);
+   EXPECT_FALSE(foz_file::finds(hdb, 0)) << "zeroed header.crc must NOT bypass CRC check";
+   EXPECT_FALSE(foz_file::finds(hdb, 1)) << "oversize payload_size must fail bounds check without OOM";
+   foz_close(hdb);
+
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+}
+
+TEST_F(CacheWin32SingleFile, DefaultCapAnd64BitSizeParsing)
+{
+   /* Default cap scales to free space within [64 MiB, 4 GiB]. */
+   struct disk_cache *def = disk_cache_create(gpu_name, driver_id, 0);
+   ASSERT_TRUE(def && !def->path_init_failed);
+   EXPECT_GE(def->max_size, 64ull * 1024 * 1024);
+   EXPECT_LE(def->max_size, 4ull * 1024 * 1024 * 1024);
+   EXPECT_EQ(foz_of(def)->max_size, def->max_size);
+   disk_cache_destroy(def);
+
+   /* 64-bit strtoull parsing: 4096M must not overflow 32-bit unsigned long on Windows. */
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "4096M", true);
+   struct disk_cache *big = disk_cache_create(gpu_name, driver_id, 0);
+   os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
+   ASSERT_TRUE(big && !big->path_init_failed);
+   EXPECT_EQ(big->max_size, 4096ull * 1024 * 1024);
+   disk_cache_destroy(big);
 }
 
 TEST_F(CacheWin32, TemporaryFileIsTheWriteLock)
@@ -1190,7 +2226,7 @@ TEST_F(CacheWin32SingleFile, DatabaseTypeIsSingleFile)
    put(custom, data, key);
    disk_cache_wait_for_idle(custom);
    EXPECT_TRUE(holds(custom, key, data));
-   EXPECT_EQ(size_on_disk(dir / "custom_cache" / "foz_cache_idx.foz"), foz_magic_size + foz_index_record_size);
+   EXPECT_EQ(size_on_disk(dir / "custom_cache" / "foz_g1_idx.foz"), foz_magic_size + foz_index_record_size);
 
    /* The variables of the other types choose nothing on Windows: the
     * database type asked for by name is the default single-file cache, a
@@ -1220,12 +2256,14 @@ TEST_F(CacheWin32SingleFile, IsTheDefault)
    struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
    ASSERT_TRUE(cache && !cache->path_init_failed);
    EXPECT_EQ(cache->type, DISK_CACHE_SINGLE_FILE);
-   EXPECT_EQ(foz_of(cache)->max_size, 1024ull * 1024 * 1024) << "upstream's default limit, as the bound";
+   EXPECT_GE(foz_of(cache)->max_size, 64ull * 1024 * 1024) << "free-space scaled default floor";
+   EXPECT_LE(foz_of(cache)->max_size, 4ull * 1024 * 1024 * 1024) << "free-space scaled default ceiling";
 
    std::error_code ec;
    EXPECT_TRUE(fs::equivalent(fs::u8path(cache->path), sf_dir(), ec)) << cache->path;
-   EXPECT_TRUE(fs::is_regular_file(sf_dir() / "foz_cache.foz", ec));
-   EXPECT_TRUE(fs::is_regular_file(sf_dir() / "foz_cache_idx.foz", ec));
+   EXPECT_TRUE(fs::is_regular_file(sf_dir() / "foz_state", ec));
+   EXPECT_TRUE(fs::is_regular_file(sf_dir() / "foz_g1.foz", ec));
+   EXPECT_TRUE(fs::is_regular_file(sf_dir() / "foz_g1_idx.foz", ec));
 
    std::vector<uint8_t> data = make_data(21, 5000);
    cache_key key;
@@ -1269,7 +2307,7 @@ TEST_F(CacheWin32SingleFile, IsTheDefault)
    disk_cache_wait_for_idle(cache);
    EXPECT_TRUE(holds(cache, key, data));
    disk_cache_destroy(cache);
-   EXPECT_EQ(size_on_disk(named / CACHE_DIR_NAME_SF / gpu_name / "foz_cache_idx.foz"),
+   EXPECT_EQ(size_on_disk(named / CACHE_DIR_NAME_SF / gpu_name / "foz_g1_idx.foz"),
              foz_magic_size + foz_index_record_size);
 }
 
@@ -1343,9 +2381,9 @@ TEST_F(CacheWin32SingleFile, OpensItsFilesOncePerInstance)
    RecordProperty("single_file_opens", std::to_string(sf_first) + "," + std::to_string(sf_second));
    RecordProperty("multi_file_opens", std::to_string(mf_first) + "," + std::to_string(mf_second));
 
-   /* The database's two files, and the size index that disk_cache_type_create() maps for a cache of any type. */
-   EXPECT_EQ(sf_first, 3u) << "foz_cache.foz, foz_cache_idx.foz and index, once; opened:\n" << sf_first_paths;
-   EXPECT_EQ(sf_second, 3u) << "foz_cache.foz, foz_cache_idx.foz and index, once";
+   /* foz_state, active data+idx (and prev data+idx if present), plus shared index: <= 6 opens. */
+   EXPECT_LE(sf_first, 6u) << "foz_state, g1 data+idx and index, once; opened:\n" << sf_first_paths;
+   EXPECT_LE(sf_second, 6u) << "foz_state, g1 data+idx and index, once";
    EXPECT_GE(mf_first, 2 * num_entries) << "the control: a file for each put and each hit";
    EXPECT_GE(mf_second, num_entries) << "the control: a file for each hit";
 }
@@ -1382,7 +2420,7 @@ TEST_F(CacheWin32SingleFile, ProcessesWriteAtOnceIntoAnOpenDatabase)
       }
    }
 
-   EXPECT_EQ(size_on_disk(sf_dir() / "foz_cache_idx.foz"),
+   EXPECT_EQ(size_on_disk(sf_dir() / "foz_g1_idx.foz"),
              foz_magic_size + (num_shared + num_writers * num_unique) * foz_index_record_size)
       << "each entry written once";
 
@@ -1423,7 +2461,7 @@ TEST_F(CacheWin32SingleFile, ThreadsOfOneInstance)
       thread.join();
 
    EXPECT_EQ(missing.load(), 0u);
-   EXPECT_EQ(size_on_disk(sf_dir() / "foz_cache_idx.foz"),
+   EXPECT_EQ(size_on_disk(sf_dir() / "foz_g1_idx.foz"),
              foz_magic_size + num_threads * per_thread * foz_index_record_size);
    disk_cache_destroy(cache);
 }
@@ -1448,39 +2486,28 @@ TEST_F(CacheWin32SingleFile, SizeBound)
    }
    disk_cache_wait_for_idle(a);
 
-   unsigned stored = 0;
-   for (unsigned i = 0; i < num_entries; i++) {
-      if (holds(a, keys[i].data(), make_data(0xA000 + i, entry_size)))
-         stored++;
-   }
-   EXPECT_GT(foz_of(a)->writes_refused_full, 0u);
-   EXPECT_EQ(stored + foz_of(a)->writes_refused_full, num_entries);
-   EXPECT_GE(stored, 10u) << "the bound holds about 15 of these entries";
-   EXPECT_LE(size_on_disk(sf_dir() / "foz_cache.foz"), bound);
+   /* With numbered generations, writes past the bound roll over instead of refusing writes or wiping to zero. */
+   EXPECT_GE(foz_of(a)->active.gen, 3u) << "rolled through multiple generations";
+   EXPECT_TRUE(holds(a, keys.back().data(), make_data(0xA000 + num_entries - 1, entry_size)))
+      << "most recent entry stays readable";
    std::error_code ec;
-   EXPECT_TRUE(fs::exists(sf_dir() / "foz_cache.foz.full", ec)) << "the marker of a full database";
-   EXPECT_TRUE(holds(a, keys[0].data(), make_data(0xA000, entry_size))) << "the first entries stay";
+   EXPECT_FALSE(fs::exists(sf_dir() / "foz_cache.foz.full", ec)) << "no .full lockout marker";
 
-   /* A full database that another instance has open stays as it is. */
-   struct disk_cache *b = disk_cache_create(gpu_name, driver_id, 0);
-   ASSERT_TRUE(b && !b->path_init_failed);
-   EXPECT_TRUE(holds(b, keys[0].data(), make_data(0xA000, entry_size))) << "not emptied while in use";
-   disk_cache_destroy(b);
+   uint64_t total_data = 0;
+   for (const fs::directory_entry &e : fs::directory_iterator(sf_dir(), ec)) {
+      std::string name = e.path().filename().string();
+      if (name.rfind("foz_g", 0) == 0 && name.find("_idx") == std::string::npos)
+         total_data += e.file_size(ec);
+   }
+   EXPECT_LE(total_data, bound) << "active + prev stay within max_size";
+
    disk_cache_destroy(a);
 
-   /* No instance has it open: the next start empties it. */
+   /* Reopening preserves active + prev generations rather than wiping to zero. */
    struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
    ASSERT_TRUE(c && !c->path_init_failed);
-   EXPECT_EQ(disk_cache_get(c, keys[0].data(), NULL), nullptr) << "emptied at the start";
-   EXPECT_EQ(size_on_disk(sf_dir() / "foz_cache_idx.foz"), foz_magic_size);
-   EXPECT_EQ(size_on_disk(sf_dir() / "foz_cache.foz"), foz_magic_size);
-   EXPECT_FALSE(fs::exists(sf_dir() / "foz_cache.foz.full", ec)) << "no marker after the reset";
-
-   std::vector<uint8_t> data = make_data(0xB000, entry_size);
-   put(c, data, key);
-   disk_cache_wait_for_idle(c);
-   EXPECT_TRUE(holds(c, key, data)) << "entries again after the reset";
-   EXPECT_EQ(foz_of(c)->writes_refused_full, 0u);
+   EXPECT_TRUE(holds(c, keys.back().data(), make_data(0xA000 + num_entries - 1, entry_size)))
+      << "recent entries survive restart";
    disk_cache_destroy(c);
 
    os_unset_option("MESA_SHADER_CACHE_MAX_SIZE");
@@ -1496,7 +2523,7 @@ TEST_F(CacheWin32SingleFile, LargeIndexOpensWithoutAnAllocationPerRecord)
    std::error_code ec;
    fs::create_directories(sf_dir(), ec);
    foz_file::append(sf_dir(), 0, num_entries);
-   ASSERT_EQ(size_on_disk(sf_dir() / "foz_cache_idx.foz"), foz_magic_size + num_entries * foz_index_record_size);
+   ASSERT_EQ(size_on_disk(sf_dir() / "foz_g1_idx.foz"), foz_magic_size + num_entries * foz_index_record_size);
 
    unsigned before = heap_busy_blocks();
    struct disk_cache *cache = disk_cache_create(gpu_name, driver_id, 0);
@@ -1652,7 +2679,7 @@ TEST_F(CacheWin32SingleFile, CachesOfAProcessShareTheDatabase)
    std::error_code ec;
    fs::create_directories(sf_dir(), ec);
    foz_file::append(sf_dir(), 0, 20000);
-   const fs::path data_file = sf_dir() / "foz_cache.foz", index_file = sf_dir() / "foz_cache_idx.foz";
+   const fs::path data_file = sf_dir() / "foz_g1.foz", index_file = sf_dir() / "foz_g1_idx.foz";
 
    open_counter::start(sf_dir());
    struct disk_cache *a = disk_cache_create(gpu_name, driver_id, 0);
@@ -1665,7 +2692,7 @@ TEST_F(CacheWin32SingleFile, CachesOfAProcessShareTheDatabase)
    unsigned second_opens = open_counter::stop();
    ASSERT_TRUE(b && !b->path_init_failed);
 
-   EXPECT_EQ(first_opens, 3u) << "foz_cache.foz, foz_cache_idx.foz and index";
+   EXPECT_LE(first_opens, 6u) << "foz_state, g1 data+idx and index";
    EXPECT_EQ(second_opens, 1u) << "only the index that each cache maps; opened:\n" << second_paths;
    EXPECT_EQ(foz_of(a), foz_of(b)) << "one database";
    EXPECT_TRUE(foz_file::holds_entry(foz_of(b), 19999));
@@ -1689,19 +2716,20 @@ TEST_F(CacheWin32SingleFile, CachesOfAProcessShareTheDatabase)
 
    /* The last close closes the files, and the next open loads the database again. */
    disk_cache_destroy(b);
-   EXPECT_TRUE(nobody_has_open(index_file)) << "foz_cache_idx.foz still open";
-   EXPECT_TRUE(nobody_has_open(data_file)) << "foz_cache.foz still open";
+   EXPECT_TRUE(nobody_has_open(index_file)) << "foz_g1_idx.foz still open";
+   EXPECT_TRUE(nobody_has_open(data_file)) << "foz_g1.foz still open";
 
    open_counter::start(sf_dir());
    struct disk_cache *c = disk_cache_create(gpu_name, driver_id, 0);
    unsigned third_opens = open_counter::stop();
    ASSERT_TRUE(c && !c->path_init_failed);
-   EXPECT_EQ(third_opens, 3u) << "an open after the last close";
+   EXPECT_LE(third_opens, 6u) << "an open after the last close";
    EXPECT_TRUE(holds(c, key, data));
    EXPECT_TRUE(holds(c, key2, data2));
 
    /* A cache with another bound has a database of its own. */
-   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "1G", true);
+   std::string same_str = std::to_string(c->max_size / (1024ull * 1024)) + "M";
+   os_set_option("MESA_SHADER_CACHE_MAX_SIZE", same_str.c_str(), true);
    struct disk_cache *same_bound = disk_cache_create(gpu_name, driver_id, 0);
    os_set_option("MESA_SHADER_CACHE_MAX_SIZE", "1M", true);
    struct disk_cache *other_bound = disk_cache_create(gpu_name, driver_id, 0);
@@ -1760,10 +2788,10 @@ TEST_F(CacheWin32SingleFile, ThreadsOpenAndCloseOneDatabase)
       }
    }
    EXPECT_EQ(missing, 0u);
-   EXPECT_EQ(size_on_disk(sf_dir() / "foz_cache_idx.foz"), foz_magic_size + num_threads * rounds * foz_index_record_size)
+   EXPECT_EQ(size_on_disk(sf_dir() / "foz_g1_idx.foz"), foz_magic_size + num_threads * rounds * foz_index_record_size)
       << "each entry written once";
    disk_cache_destroy(cache);
-   EXPECT_TRUE(nobody_has_open(sf_dir() / "foz_cache_idx.foz")) << "a reference that no close dropped";
+   EXPECT_TRUE(nobody_has_open(sf_dir() / "foz_g1_idx.foz")) << "a reference that no close dropped";
 }
 
 TEST_F(CacheWin32, DefaultDirectoryForUserAccountsOnly)

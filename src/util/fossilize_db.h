@@ -91,6 +91,17 @@ struct foz_dbs_list_updater {
    thrd_t thrd;
 };
 
+#if DETECT_OS_WINDOWS
+struct foz_gen_slot {
+   uint64_t gen;                 /* 0 = legacy foz_cache.foz, >= 1 = foz_g<N>.foz; UINT64_MAX = closed */
+   void *data_handle;            /* Win32 HANDLE */
+   void *idx_handle;             /* Win32 HANDLE */
+   uint64_t idx_parsed_offset;   /* Byte offset parsed in idx_handle */
+   void *mem_ctx;                /* Per-generation ralloc context for index entries */
+   struct hash_table *index_db;  /* Per-generation hash table (key = &foz_db_entry::hash) */
+};
+#endif
+
 struct foz_db {
    FILE *file[FOZ_MAX_DBS];          /* An array of all foz dbs */
    FILE *db_idx;                     /* The default writable foz db idx */
@@ -100,12 +111,17 @@ struct foz_db {
    struct hash_table *index_db;      /* All foz db entries, by &foz_db_entry::hash */
    bool alive;
    const char *cache_path;
-   /* amdgpu-wddm BD-216: the size bound of the writable database on Windows (0: none), from foz_open(). A full
-    * database takes no new entry (writes_refused_full counts them), and a later first open empties it when no
-    * other process has it open. */
+   /* Size bound of the writable database on Windows (0: unbounded), from foz_open(). */
    uint64_t max_size;
    unsigned writes_refused_full;
    struct foz_dbs_list_updater updater;
+
+#if DETECT_OS_WINDOWS
+   void *state_handle;               /* Win32 HANDLE for foz_state coordination and locking */
+   int64_t last_state_check_ns;      /* Monotonic timestamp of last foz_state read-side refresh */
+   struct foz_gen_slot active;       /* Active read-write generation (g<N>) */
+   struct foz_gen_slot prev;         /* Previous read-only generation (g<N-1>, or g0 legacy) */
+#endif
 
    /* What the open read from the environment besides the path and the bound. Opens share a database only when
     * all of it is the same. */
@@ -131,9 +147,26 @@ void *
 foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
                size_t *size);
 
+void *
+foz_read_entry_ex(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                  size_t *size, bool *from_prev);
+
 bool
 foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
                 const void *blob, size_t size);
+
+bool
+foz_write_entry_ex(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                   const void *blob, size_t size, bool is_promotion);
+
+#if DETECT_OS_WINDOWS
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+typedef bool (*foz_write_fail_hook_fn)(const char *cache_path, uint64_t offset, uint32_t len);
+
+void
+foz_set_write_fail_hook(foz_write_fail_hook_fn hook);
+#endif
+#endif
 
 /* The index records that a read of the index from offset to len parses: the complete ones, or none when there are
  * more than the count of one allocation (an unsigned int) holds.

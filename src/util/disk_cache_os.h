@@ -194,6 +194,12 @@ disk_cache_delete_old_cache(void);
  */
 bool
 disk_cache_account_has_default_dir(const void *sid);
+
+/* Default maximum size for a Windows single-file cache, scaled to available
+ * disk space on the volume holding cache_path.
+ */
+uint64_t
+disk_cache_default_max_size_win32(const char *cache_path);
 #endif
 
 #ifdef __cplusplus

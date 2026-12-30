@@ -2047,17 +2047,104 @@ disk_cache_enabled()
    return true;
 }
 
+#if DETECT_OS_WINDOWS
+struct foz_promote_job {
+   struct util_queue_fence fence;
+   struct foz_db *foz_db;
+   cache_key key;
+   void *blob;
+   size_t size;
+};
+
+static void
+foz_promote_execute(void *job, void *gdata, int thread_index)
+{
+   struct foz_promote_job *pjob = (struct foz_promote_job *)job;
+   foz_write_entry_ex(pjob->foz_db, pjob->key, pjob->blob, pjob->size, true);
+}
+
+static void
+foz_promote_cleanup(void *job, void *gdata, int thread_index)
+{
+   struct foz_promote_job *pjob = (struct foz_promote_job *)job;
+   free(pjob->blob);
+   free(pjob);
+}
+
+/* Default cache size scaled to available space on the target volume:
+ * clamp(free_avail / 20, MIN2(1 GiB, free_avail / 4), 4 GiB) with a 64 MiB floor,
+ * rounded down to a 64 MiB step so repeated opens in one process share the same bound.
+ */
+uint64_t
+disk_cache_default_max_size_win32(const char *cache_path)
+{
+   const uint64_t one_gib = 1024ull * 1024 * 1024;
+   const uint64_t four_gib = 4ull * one_gib;
+   const uint64_t floor_64m = 64ull * 1024 * 1024;
+
+   if (!cache_path || !*cache_path)
+      return one_gib;
+
+   wchar_t *wpath = utf8_to_wide(cache_path);
+   if (!wpath)
+      return one_gib;
+
+   ULARGE_INTEGER free_avail = { 0 };
+   BOOL ok = GetDiskFreeSpaceExW(wpath, &free_avail, NULL, NULL);
+   free(wpath);
+   if (!ok)
+      return one_gib;
+
+   uint64_t avail = free_avail.QuadPart;
+   uint64_t low = MIN2(one_gib, avail / 4);
+   uint64_t cap = avail / 20;
+   if (cap < low)
+      cap = low;
+   if (cap > four_gib)
+      cap = four_gib;
+   if (cap < floor_64m)
+      cap = floor_64m;
+   else
+      cap &= ~(floor_64m - 1);
+
+   return cap;
+}
+#endif
+
 void *
 disk_cache_load_item_foz(struct disk_cache *cache, const cache_key key,
                          size_t *size)
 {
    size_t cache_tem_size = 0;
-   void *cache_item = foz_read_entry(cache->foz_db, key, &cache_tem_size);
+   bool from_prev = false;
+   void *cache_item = foz_read_entry_ex(cache->foz_db, key, &cache_tem_size, &from_prev);
    if (!cache_item)
       return NULL;
 
    uint8_t *uncompressed_data =
        parse_and_validate_cache_item(cache, cache_item, cache_tem_size, size);
+
+#if DETECT_OS_WINDOWS
+   /* Promote valid hits from the previous generation into the active generation
+    * asynchronously using the already-compressed blob, after all foz_db locks are
+    * released. Keep promotion backlog bounded so new shader writes are not starved.
+    */
+   if (uncompressed_data && from_prev && util_queue_is_initialized(&cache->cache_queue) &&
+       p_atomic_read_relaxed(&cache->cache_queue.num_queued) <= 32) {
+      struct foz_promote_job *pjob = malloc(sizeof(*pjob));
+      if (pjob) {
+         util_queue_fence_init(&pjob->fence);
+         pjob->foz_db = cache->foz_db;
+         memcpy(pjob->key, key, sizeof(pjob->key));
+         pjob->blob = cache_item;
+         pjob->size = cache_tem_size;
+         util_queue_add_job(&cache->cache_queue, pjob, &pjob->fence,
+                            foz_promote_execute, foz_promote_cleanup, pjob->size);
+         return uncompressed_data;
+      }
+   }
+#endif
+
    free(cache_item);
 
    return uncompressed_data;

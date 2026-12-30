@@ -165,7 +165,19 @@ disk_cache_type_create(const char *gpu_name,
    if (strcmp(driver_id, "make_check_uncompressed") == 0)
       cache->compression_disabled = true;
 
-   /* amdgpu-wddm BD-216: also the bound of the Windows single-file database, which its open takes */
+   /* Resolve default cache size bound after cache->path is known so Windows
+    * single-file caches can scale to the free space of the actual volume.
+    */
+   if (max_size == 0) {
+#if DETECT_OS_WINDOWS
+      if (cache_type == DISK_CACHE_SINGLE_FILE)
+         max_size = disk_cache_default_max_size_win32(cache->path);
+      else
+         max_size = 1024ull * 1024 * 1024;
+#else
+      max_size = 1024ull * 1024 * 1024;
+#endif
+   }
    cache->max_size = max_size;
 
    if (cache_type == DISK_CACHE_SINGLE_FILE) {
@@ -316,33 +328,35 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
 
    if (max_size_str) {
       char *end;
-      max_size = strtoul(max_size_str, &end, 10);
+      max_size = strtoull(max_size_str, &end, 10);
       if (end == max_size_str) {
          max_size = 0;
       } else {
          switch (*end) {
          case 'K':
          case 'k':
-            max_size *= 1024;
+            max_size *= 1024ull;
             break;
          case 'M':
          case 'm':
-            max_size *= 1024*1024;
+            max_size *= 1024ull * 1024ull;
             break;
          case '\0':
          case 'G':
          case 'g':
          default:
-            max_size *= 1024*1024*1024;
+            max_size *= 1024ull * 1024ull * 1024ull;
             break;
          }
       }
    }
 
+#if !DETECT_OS_WINDOWS
    /* Default to 1GB for maximum cache size. */
    if (max_size == 0) {
-      max_size = 1024*1024*1024;
+      max_size = 1024ull * 1024 * 1024;
    }
+#endif
 
    /* Create main writable cache. */
    cache = disk_cache_type_create(gpu_name, driver_id, NULL, driver_flags,

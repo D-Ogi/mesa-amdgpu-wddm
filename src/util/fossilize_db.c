@@ -69,55 +69,48 @@
 #include "strndup.h"
 #include "u_string.h"
 
-/* amdgpu-wddm BD-216: the Windows port of the single-file cache.
+/* Windows numbered-generation Fossilize database.
  *
- * The multi-file cache opens one file for each entry it reads or writes, and on Windows the real-time scanner of
- * an antivirus product (Microsoft Defender's WdFilter) scans the file at each of those opens: about 7 ms each on the
- * BC-250, where a CS2 start opened thousands of them inside pipeline compiles. This database is two files that a
- * process opens once and then reads and appends to through the open handles.
+ * Keeps a small fixed set of persistent Win32 HANDLEs opened with
+ * FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE and positional
+ * OVERLAPPED ReadFile / WriteFile I/O:
+ *   - foz_state: 40-byte state record + byte-range lock past EOF
+ *   - active (g<N>): read-write generation capped at max_size / 2
+ *   - prev (g<N-1>, or legacy foz_cache.foz as g0): read-only generation
  *
- * - Paths are UTF-8, as elsewhere in Mesa, and are widened for the file system: a profile path need not fit the
- *   ANSI code page.
- * - ftell() and fseek() take a 32-bit long on Windows; the offsets below are 64-bit.
- * - flock() is an exclusive byte-range lock of one byte far past the end of the data file. A range lock on
- *   Windows is mandatory, not advisory, so a lock inside the file would refuse the reads of other processes; past
- *   the end it guards nothing but itself. Like flock(), it excludes another handle of the same process too.
- * - The upstream format has no eviction. Here the database has a size bound (foz_db::max_size): foz_write_entry()
- *   adds nothing past it and leaves a marker file at the first refusal, and the first open of a process empties a
- *   full database while no other process has it open.
+ * Generations never truncate in place and never rename. Rollover commits new
+ * flushed v6 headers for g<N+1>, updates foz_state with FlushFileBuffers, and
+ * unlinks g<N-1> using POSIX delete semantics with DeleteFileW fallback.
  */
-#define ftell(f) _ftelli64(f)
-#define fseek(f, offset, whence) _fseeki64(f, offset, whence)
+#define FOZ_GEN_NONE UINT64_MAX
+#define FOZ_STATE_LOCK_OFFSET_HIGH 0x40000000u
+#define FOZ_STATE_VERSION 1u
 
-#define LOCK_EX 2
-#define LOCK_NB 4
-#define LOCK_UN 8
+struct foz_state_record {
+   char magic[8];
+   uint32_t version;
+   uint32_t reserved;
+   uint64_t active_gen;
+   uint64_t prev_gen;
+   uint32_t crc32;
+   uint32_t pad;
+};
+static_assert(sizeof(struct foz_state_record) == 40, "foz_state_record size");
 
-/* 2^62: no database gets there, and NTFS allows a lock past the end of a file. */
-#define FOZ_LOCK_OFFSET_HIGH 0x40000000u
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+static foz_write_fail_hook_fn foz_write_fail_hook;
 
-static int
-flock(int fd, int op)
+void
+foz_set_write_fail_hook(foz_write_fail_hook_fn hook)
 {
-   HANDLE handle = (HANDLE)_get_osfhandle(fd);
-   OVERLAPPED range = { .Offset = 0, .OffsetHigh = FOZ_LOCK_OFFSET_HIGH };
+   foz_write_fail_hook = hook;
+}
+#endif
 
-   if (handle == INVALID_HANDLE_VALUE) {
-      errno = EBADF;
-      return -1;
-   }
-
-   if (op & LOCK_UN) {
-      /* As flock(), unlocking a lock this handle does not hold is not an error the callers act on */
-      return UnlockFileEx(handle, 0, 1, 0, &range) ? 0 : -1;
-   }
-
-   DWORD flags = LOCKFILE_EXCLUSIVE_LOCK | ((op & LOCK_NB) ? LOCKFILE_FAIL_IMMEDIATELY : 0);
-   if (LockFileEx(handle, flags, 0, 1, 0, &range))
-      return 0;
-
-   errno = GetLastError() == ERROR_LOCK_VIOLATION ? EAGAIN : EIO;
-   return -1;
+static inline bool
+foz_handle_valid(void *h)
+{
+   return h != NULL && h != INVALID_HANDLE_VALUE;
 }
 
 static wchar_t *
@@ -127,7 +120,7 @@ foz_wide_path(const char *path)
    if (len <= 0)
       return NULL;
 
-   wchar_t *wpath = malloc(len * sizeof(wchar_t));
+   wchar_t *wpath = malloc((size_t)len * sizeof(wchar_t));
    if (wpath && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, len)) {
       free(wpath);
       return NULL;
@@ -136,118 +129,248 @@ foz_wide_path(const char *path)
    return wpath;
 }
 
-/* fopen() of a UTF-8 path. Another process's foz_reset_if_full() holds the files without sharing for a moment:
- * a sharing violation is retried for up to 100 ms. */
-static FILE *
-foz_fopen(const char *path, const char *mode)
+static HANDLE
+foz_win_open_checked(const char *path, DWORD access, DWORD disp, DWORD *out_err)
 {
-   wchar_t wmode[8];
-   size_t i;
-
-   for (i = 0; mode[i] && i < ARRAY_SIZE(wmode) - 1; i++)
-      wmode[i] = mode[i];
-   wmode[i] = L'\0';
+   if (out_err)
+      *out_err = ERROR_SUCCESS;
 
    wchar_t *wpath = foz_wide_path(path);
-   if (!wpath)
-      return NULL;
+   if (!wpath) {
+      if (out_err)
+         *out_err = ERROR_OUTOFMEMORY;
+      return INVALID_HANDLE_VALUE;
+   }
 
-   FILE *file = NULL;
+   HANDLE h = INVALID_HANDLE_VALUE;
+   DWORD err = ERROR_SUCCESS;
+   const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
    int64_t deadline = os_time_get_nano() + 100 * 1000000ll;
 
    for (;;) {
-      file = _wfsopen(wpath, wmode, _SH_DENYNO);
-      if (file || errno != EACCES || os_time_get_nano() >= deadline)
+      h = CreateFileW(wpath, access, share, NULL, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (h != INVALID_HANDLE_VALUE) {
+         err = ERROR_SUCCESS;
+         break;
+      }
+      err = GetLastError();
+      if (err != ERROR_SHARING_VIOLATION || os_time_get_nano() >= deadline)
          break;
       Sleep(1);
    }
 
    free(wpath);
-   return file;
+   if (out_err)
+      *out_err = err;
+   return h;
+}
+
+static HANDLE
+foz_win_open(const char *path, DWORD access, DWORD disp)
+{
+   return foz_win_open_checked(path, access, disp, NULL);
+}
+
+static void
+foz_win_close(void **slot_handle)
+{
+   if (foz_handle_valid(*slot_handle))
+      CloseHandle((HANDLE)*slot_handle);
+   *slot_handle = NULL;
 }
 
 static bool
-foz_truncate_handle(HANDLE handle)
+foz_win_filesize(void *h, uint64_t *out_size)
 {
-   LARGE_INTEGER zero = { 0 };
-   return SetFilePointerEx(handle, zero, NULL, FILE_BEGIN) && SetEndOfFile(handle);
+   LARGE_INTEGER li;
+   if (!foz_handle_valid(h) || !GetFileSizeEx((HANDLE)h, &li) || li.QuadPart < 0)
+      return false;
+   *out_size = (uint64_t)li.QuadPart;
+   return true;
 }
 
-/* The marker of a full database: an empty file next to the data file, made when foz_write_entry() refuses an entry
- * for the size bound. The data file of a full database is smaller than the bound by less than one entry, so its size
- * alone does not tell a full database from one that still takes entries. */
-static wchar_t *
-foz_full_marker_path(const char *filename)
+static bool
+foz_win_truncate(void *h, uint64_t size)
 {
-   char *marker = NULL;
-   if (asprintf(&marker, "%s.full", filename) == -1)
-      return NULL;
+   LARGE_INTEGER li;
+   li.QuadPart = (LONGLONG)size;
+   return foz_handle_valid(h) && SetFilePointerEx((HANDLE)h, li, NULL, FILE_BEGIN) &&
+          SetEndOfFile((HANDLE)h);
+}
 
-   wchar_t *wmarker = foz_wide_path(marker);
-   free(marker);
-   return wmarker;
+static uint32_t
+foz_win_pread_checked(void *h, uint64_t off, void *buf, uint32_t len, bool *io_err)
+{
+   if (io_err)
+      *io_err = false;
+
+   uint8_t *dst = (uint8_t *)buf;
+   uint32_t total = 0;
+
+   while (total < len) {
+      OVERLAPPED ov = { 0 };
+      uint64_t pos = off + total;
+      ov.Offset = (DWORD)(pos & 0xFFFFFFFFu);
+      ov.OffsetHigh = (DWORD)(pos >> 32);
+
+      DWORD got = 0;
+      BOOL ok = ReadFile((HANDLE)h, dst + total, len - total, &got, &ov);
+      if (!ok) {
+         DWORD err = GetLastError();
+         if (err != ERROR_HANDLE_EOF && io_err)
+            *io_err = true;
+         break;
+      }
+      if (got == 0)
+         break;
+      total += got;
+   }
+   return total;
+}
+
+static uint32_t
+foz_win_pread(void *h, uint64_t off, void *buf, uint32_t len)
+{
+   return foz_win_pread_checked(h, off, buf, len, NULL);
+}
+
+static bool
+foz_win_pwrite(const char *cache_path, void *h, uint64_t off, const void *buf, uint32_t len)
+{
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+   if (foz_write_fail_hook && foz_write_fail_hook(cache_path, off, len)) {
+      SetLastError(ERROR_DISK_FULL);
+      return false;
+   }
+#else
+   (void)cache_path;
+#endif
+
+   const uint8_t *src = (const uint8_t *)buf;
+   uint32_t total = 0;
+
+   while (total < len) {
+      OVERLAPPED ov = { 0 };
+      uint64_t pos = off + total;
+      ov.Offset = (DWORD)(pos & 0xFFFFFFFFu);
+      ov.OffsetHigh = (DWORD)(pos >> 32);
+
+      DWORD written = 0;
+      if (!WriteFile((HANDLE)h, src + total, len - total, &written, &ov) || written == 0)
+         return false;
+      total += written;
+   }
+   return true;
+}
+
+static bool
+foz_win_state_lock(void *state_handle, int64_t timeout_ns)
+{
+   if (!foz_handle_valid(state_handle))
+      return false;
+
+   int64_t deadline = os_time_get_nano() + timeout_ns;
+   for (;;) {
+      OVERLAPPED ov = { 0 };
+      ov.Offset = 0;
+      ov.OffsetHigh = FOZ_STATE_LOCK_OFFSET_HIGH;
+      if (LockFileEx((HANDLE)state_handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov))
+         return true;
+      DWORD err = GetLastError();
+      if (err != ERROR_LOCK_VIOLATION || os_time_get_nano() >= deadline)
+         return false;
+      Sleep(1);
+   }
 }
 
 static void
-foz_mark_full(const char *cache_path)
+foz_win_state_unlock(void *state_handle)
 {
-   char *filename = NULL;
-   if (asprintf(&filename, "%s/foz_cache.foz", cache_path) == -1)
+   if (!foz_handle_valid(state_handle))
       return;
-
-   wchar_t *wmarker = foz_full_marker_path(filename);
-   free(filename);
-   if (!wmarker)
-      return;
-
-   HANDLE marker = CreateFileW(wmarker, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-   if (marker != INVALID_HANDLE_VALUE)
-      CloseHandle(marker);
-   free(wmarker);
+   OVERLAPPED ov = { 0 };
+   ov.Offset = 0;
+   ov.OffsetHigh = FOZ_STATE_LOCK_OFFSET_HIGH;
+   UnlockFileEx((HANDLE)state_handle, 0, 1, 0, &ov);
 }
 
-/* Empties the database at the two paths if it is full (its marker, or a data file at max_size) and no other process
- * has either file open: both opens here share nothing, so they fail while any other handle is open. The index goes
- * first and the marker last; a process stopped between the steps leaves an empty index beside a full data file, or
- * an empty database with its marker, and the next start empties it again. A database that is still in use stays as
- * it is, and foz_write_entry() adds nothing to it. */
 static void
-foz_reset_if_full(const char *filename, const char *idx_filename, uint64_t max_size)
+foz_win_unlink_path(const char *path)
 {
-   WIN32_FILE_ATTRIBUTE_DATA attributes;
-   wchar_t *wdata = foz_wide_path(filename);
-   wchar_t *widx = foz_wide_path(idx_filename);
-   wchar_t *wmarker = foz_full_marker_path(filename);
-   HANDLE data = INVALID_HANDLE_VALUE, idx = INVALID_HANDLE_VALUE;
+   wchar_t *wpath = foz_wide_path(path);
+   if (!wpath)
+      return;
 
-   if (!max_size || !wdata || !widx || !wmarker ||
-       !GetFileAttributesExW(wdata, GetFileExInfoStandard, &attributes))
-      goto done;
+   bool unlinked = false;
+#ifdef FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+   HANDLE h = CreateFileW(wpath, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+   if (h != INVALID_HANDLE_VALUE) {
+      FILE_DISPOSITION_INFO_EX info = { FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS };
+      unlinked = SetFileInformationByHandle(h, FileDispositionInfoEx, &info, sizeof(info)) != FALSE;
+      CloseHandle(h);
+   } else if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+      unlinked = true;
+   }
+#endif
+   if (!unlinked)
+      DeleteFileW(wpath);
 
-   uint64_t size = ((uint64_t)attributes.nFileSizeHigh << 32) | attributes.nFileSizeLow;
-   if (size < max_size && GetFileAttributesW(wmarker) == INVALID_FILE_ATTRIBUTES)
-      goto done;
+   free(wpath);
+}
 
-   data = CreateFileW(wdata, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-   if (data == INVALID_HANDLE_VALUE)
-      goto done;
+static bool
+foz_win_path_exists(const char *path)
+{
+   wchar_t *wpath = foz_wide_path(path);
+   if (!wpath)
+      return false;
+   DWORD attrs = GetFileAttributesW(wpath);
+   free(wpath);
+   return attrs != INVALID_FILE_ATTRIBUTES;
+}
 
-   idx = CreateFileW(widx, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-   if (idx == INVALID_HANDLE_VALUE)
-      goto done;
+static bool
+foz_win_gen_paths(const char *cache_path, uint64_t gen, char **data_path, char **idx_path)
+{
+   if (gen == 0) {
+      if (asprintf(data_path, "%s/foz_cache.foz", cache_path) == -1)
+         return false;
+      if (asprintf(idx_path, "%s/foz_cache_idx.foz", cache_path) == -1) {
+         free(*data_path);
+         return false;
+      }
+      return true;
+   }
 
-   if (foz_truncate_handle(idx) && foz_truncate_handle(data))
-      DeleteFileW(wmarker);
+   if (asprintf(data_path, "%s/foz_g%" PRIu64 ".foz", cache_path, gen) == -1)
+      return false;
+   if (asprintf(idx_path, "%s/foz_g%" PRIu64 "_idx.foz", cache_path, gen) == -1) {
+      free(*data_path);
+      return false;
+   }
+   return true;
+}
 
-done:
-   if (idx != INVALID_HANDLE_VALUE)
-      CloseHandle(idx);
-   if (data != INVALID_HANDLE_VALUE)
-      CloseHandle(data);
-   free(wmarker);
-   free(widx);
-   free(wdata);
+static void
+foz_win_unlink_gen(const char *cache_path, uint64_t gen)
+{
+   char *data_path = NULL;
+   char *idx_path = NULL;
+   if (foz_win_gen_paths(cache_path, gen, &data_path, &idx_path)) {
+      foz_win_unlink_path(idx_path);
+      foz_win_unlink_path(data_path);
+      free(data_path);
+      free(idx_path);
+   }
+   if (gen == 0) {
+      char *marker = NULL;
+      if (asprintf(&marker, "%s/foz_cache.foz.full", cache_path) != -1) {
+         if (foz_win_path_exists(marker))
+            foz_win_unlink_path(marker);
+         free(marker);
+      }
+   }
 }
 #else
 #define foz_fopen(path, mode) fopen(path, mode)
@@ -279,6 +402,7 @@ truncate_hash_to_64bits(const uint8_t *cache_key)
    return hash;
 }
 
+#if !DETECT_OS_WINDOWS
 static bool
 check_files_opened_successfully(FILE *file, FILE *db_idx)
 {
@@ -313,6 +437,7 @@ create_foz_db_filenames(const char *cache_path,
 
    return true;
 }
+#endif
 
 
 /* An index record: the entry's key as FOSSILIZE_BLOB_HASH_LENGTH lower case hex digits, a payload header, and the
@@ -340,12 +465,14 @@ init_foz_db_entry(struct foz_db_entry *entry, const char *hash_str, uint64_t off
    entry->file_idx = file_idx;
 }
 
+#if !DETECT_OS_WINDOWS
 static struct foz_db_entry *
 find_foz_db_entry(struct foz_db *foz_db, uint64_t hash)
 {
    struct hash_entry *found = _mesa_hash_table_search(foz_db->index_db, &hash);
    return found ? found->data : NULL;
 }
+#endif
 
 uint64_t
 foz_index_records_to_parse(uint64_t offset, uint64_t len)
@@ -376,6 +503,7 @@ foz_index_record_offset(const uint8_t *record, uint64_t *cache_offset)
    return true;
 }
 
+#if !DETECT_OS_WINDOWS
 /* This looks at stuff that was added to the index since the last time we looked at it. This is safe
  * to do without locking the file as we assume the file is append only.
  *
@@ -807,10 +935,6 @@ foz_load(struct foz_db *foz_db)
                                    &filename, &idx_filename))
          return false;
 
-#if DETECT_OS_WINDOWS
-      foz_reset_if_full(filename, idx_filename, foz_db->max_size);
-#endif
-
       foz_db->file[0] = foz_fopen(filename, "a+b");
       foz_db->db_idx = foz_fopen(idx_filename, "a+b");
 
@@ -835,6 +959,697 @@ foz_load(struct foz_db *foz_db)
    return true;
 }
 
+#else /* DETECT_OS_WINDOWS */
+
+static bool
+foz_win_header_valid(const uint8_t magic[FOZ_REF_MAGIC_SIZE])
+{
+   if (memcmp(magic, stream_reference_magic_and_version, FOZ_REF_MAGIC_SIZE - 1) != 0)
+      return false;
+   int version = magic[FOZ_REF_MAGIC_SIZE - 1];
+   return version >= FOSSILIZE_FORMAT_MIN_COMPAT_VERSION && version <= FOSSILIZE_FORMAT_VERSION;
+}
+
+static bool
+foz_win_state_read(void *state_handle, struct foz_state_record *out)
+{
+   struct foz_state_record rec;
+   if (foz_win_pread(state_handle, 0, &rec, sizeof(rec)) != sizeof(rec))
+      return false;
+   if (memcmp(rec.magic, "FOZSTATE", 8) != 0 || rec.version != FOZ_STATE_VERSION || rec.active_gen == 0)
+      return false;
+   uint32_t expected_crc = util_hash_crc32(&rec, offsetof(struct foz_state_record, crc32));
+   if (rec.crc32 != expected_crc)
+      return false;
+   *out = rec;
+   return true;
+}
+
+static bool
+foz_win_state_write(const char *cache_path, void *state_handle, uint64_t active_gen, uint64_t prev_gen)
+{
+   struct foz_state_record rec;
+   memset(&rec, 0, sizeof(rec));
+   memcpy(rec.magic, "FOZSTATE", 8);
+   rec.version = FOZ_STATE_VERSION;
+   rec.active_gen = active_gen;
+   rec.prev_gen = prev_gen;
+   rec.crc32 = util_hash_crc32(&rec, offsetof(struct foz_state_record, crc32));
+
+   if (!foz_win_pwrite(cache_path, state_handle, 0, &rec, sizeof(rec)))
+      return false;
+   return FlushFileBuffers((HANDLE)state_handle) != FALSE;
+}
+
+static void
+foz_win_slot_init_empty(struct foz_gen_slot *slot)
+{
+   memset(slot, 0, sizeof(*slot));
+   slot->gen = FOZ_GEN_NONE;
+}
+
+static void
+foz_win_slot_close(struct foz_gen_slot *slot)
+{
+   foz_win_close(&slot->idx_handle);
+   foz_win_close(&slot->data_handle);
+   if (slot->mem_ctx) {
+      ralloc_free(slot->mem_ctx);
+      slot->mem_ctx = NULL;
+   }
+   slot->index_db = NULL;
+   slot->idx_parsed_offset = 0;
+   slot->gen = FOZ_GEN_NONE;
+}
+
+static struct foz_db_entry *
+foz_win_slot_find(struct foz_gen_slot *slot, uint64_t hash)
+{
+   if (!slot->index_db)
+      return NULL;
+   struct hash_entry *found = _mesa_hash_table_search(slot->index_db, &hash);
+   return found ? found->data : NULL;
+}
+
+enum foz_open_status {
+   FOZ_OPEN_OK = 0,
+   FOZ_OPEN_MISSING_OR_CORRUPT_HEADER,
+   FOZ_OPEN_TRANSIENT_ERROR,
+};
+
+enum foz_idx_status {
+   FOZ_IDX_OK = 0,
+   FOZ_IDX_TAIL_CORRUPT,
+   FOZ_IDX_IO_OR_OOM_ERROR,
+};
+
+static enum foz_idx_status
+foz_win_slot_update_index(struct foz_gen_slot *slot)
+{
+   if (!foz_handle_valid(slot->idx_handle) || !slot->index_db)
+      return FOZ_IDX_IO_OR_OOM_ERROR;
+
+   uint64_t len = 0;
+   if (!foz_win_filesize(slot->idx_handle, &len))
+      return FOZ_IDX_IO_OR_OOM_ERROR;
+
+   uint64_t offset = slot->idx_parsed_offset;
+   if (len < offset)
+      return FOZ_IDX_TAIL_CORRUPT;
+
+   uint64_t records = foz_index_records_to_parse(offset, len);
+   if (!records) {
+      if (len > offset && (len - offset) < FOZ_INDEX_RECORD_SIZE)
+         return FOZ_IDX_TAIL_CORRUPT;
+      return FOZ_IDX_OK;
+   }
+
+   uint8_t first[FOZ_INDEX_RECORD_SIZE];
+   uint64_t first_offset = 0;
+   bool io_err = false;
+   uint32_t first_got = foz_win_pread_checked(slot->idx_handle, offset, first, sizeof(first), &io_err);
+   if (io_err)
+      return FOZ_IDX_IO_OR_OOM_ERROR;
+   if (first_got != sizeof(first) || !foz_index_record_offset(first, &first_offset))
+      return FOZ_IDX_TAIL_CORRUPT;
+
+   unsigned records_per_read = MIN2(records, FOZ_INDEX_RECORDS_PER_READ);
+   uint8_t *buffer = malloc((size_t)records_per_read * FOZ_INDEX_RECORD_SIZE);
+   struct foz_db_entry *entries = ralloc_array(slot->mem_ctx, struct foz_db_entry, (size_t)records);
+   if (!buffer || !entries) {
+      free(buffer);
+      ralloc_free(entries);
+      return FOZ_IDX_IO_OR_OOM_ERROR;
+   }
+
+   _mesa_hash_table_reserve(slot->index_db,
+                            MIN2(_mesa_hash_table_num_entries(slot->index_db) + records, UINT32_MAX));
+
+   uint64_t parsed = 0;
+   uint64_t parsed_offset = offset;
+   bool corrupt = false;
+   while (parsed < records && !corrupt) {
+      size_t wanted = MIN2(records - parsed, (uint64_t)records_per_read);
+      uint32_t want_bytes = (uint32_t)(wanted * FOZ_INDEX_RECORD_SIZE);
+      uint32_t got_bytes = foz_win_pread_checked(slot->idx_handle, parsed_offset, buffer, want_bytes, &io_err);
+      if (io_err) {
+         free(buffer);
+         if (!parsed)
+            ralloc_free(entries);
+         slot->idx_parsed_offset = parsed_offset;
+         return FOZ_IDX_IO_OR_OOM_ERROR;
+      }
+      size_t got = got_bytes / FOZ_INDEX_RECORD_SIZE;
+      uint64_t block_start = parsed;
+
+      for (size_t i = 0; i < got; i++) {
+         const uint8_t *record = buffer + i * FOZ_INDEX_RECORD_SIZE;
+         uint64_t cache_offset = 0;
+
+         if (!foz_index_record_offset(record, &cache_offset)) {
+            corrupt = true;
+            break;
+         }
+
+         init_foz_db_entry(&entries[parsed++], (const char *)record, cache_offset, 0);
+         parsed_offset += FOZ_INDEX_RECORD_SIZE;
+      }
+
+      for (uint64_t i = block_start; i < parsed; i++)
+         _mesa_hash_table_insert(slot->index_db, &entries[i].hash, &entries[i]);
+
+      if (got < wanted) {
+         corrupt = true;
+         break;
+      }
+   }
+
+   free(buffer);
+   if (!parsed)
+      ralloc_free(entries);
+   slot->idx_parsed_offset = parsed_offset;
+
+   if (corrupt || parsed_offset < len)
+      return FOZ_IDX_TAIL_CORRUPT;
+   return FOZ_IDX_OK;
+}
+
+static enum foz_open_status
+foz_win_slot_open(struct foz_gen_slot *slot, const char *cache_path, uint64_t gen, bool writable)
+{
+   foz_win_slot_init_empty(slot);
+
+   char *data_path = NULL;
+   char *idx_path = NULL;
+   if (!foz_win_gen_paths(cache_path, gen, &data_path, &idx_path))
+      return FOZ_OPEN_TRANSIENT_ERROR;
+
+   DWORD access = writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+   DWORD data_err = ERROR_SUCCESS;
+   DWORD idx_err = ERROR_SUCCESS;
+   HANDLE data_h = foz_win_open_checked(data_path, access, OPEN_EXISTING, &data_err);
+   HANDLE idx_h = INVALID_HANDLE_VALUE;
+   if (data_h != INVALID_HANDLE_VALUE)
+      idx_h = foz_win_open_checked(idx_path, access, OPEN_EXISTING, &idx_err);
+
+   free(data_path);
+   free(idx_path);
+
+   if (data_h == INVALID_HANDLE_VALUE) {
+      if (data_err == ERROR_FILE_NOT_FOUND || data_err == ERROR_PATH_NOT_FOUND)
+         return FOZ_OPEN_MISSING_OR_CORRUPT_HEADER;
+      return FOZ_OPEN_TRANSIENT_ERROR;
+   }
+   if (idx_h == INVALID_HANDLE_VALUE) {
+      CloseHandle(data_h);
+      if (idx_err == ERROR_FILE_NOT_FOUND || idx_err == ERROR_PATH_NOT_FOUND)
+         return FOZ_OPEN_MISSING_OR_CORRUPT_HEADER;
+      return FOZ_OPEN_TRANSIENT_ERROR;
+   }
+
+   uint8_t data_magic[FOZ_REF_MAGIC_SIZE];
+   uint8_t idx_magic[FOZ_REF_MAGIC_SIZE];
+   bool data_io_err = false;
+   bool idx_io_err = false;
+   uint32_t data_got = foz_win_pread_checked(data_h, 0, data_magic, FOZ_REF_MAGIC_SIZE, &data_io_err);
+   uint32_t idx_got = foz_win_pread_checked(idx_h, 0, idx_magic, FOZ_REF_MAGIC_SIZE, &idx_io_err);
+   if (data_io_err || idx_io_err) {
+      CloseHandle(idx_h);
+      CloseHandle(data_h);
+      return FOZ_OPEN_TRANSIENT_ERROR;
+   }
+   if (data_got != FOZ_REF_MAGIC_SIZE || idx_got != FOZ_REF_MAGIC_SIZE ||
+       !foz_win_header_valid(data_magic) || !foz_win_header_valid(idx_magic)) {
+      CloseHandle(idx_h);
+      CloseHandle(data_h);
+      return FOZ_OPEN_MISSING_OR_CORRUPT_HEADER;
+   }
+
+   slot->mem_ctx = ralloc_context(NULL);
+   if (slot->mem_ctx)
+      slot->index_db = _mesa_hash_table_create(slot->mem_ctx, _mesa_hash_u64, _mesa_key_u64_equal);
+   if (!slot->mem_ctx || !slot->index_db) {
+      CloseHandle(idx_h);
+      CloseHandle(data_h);
+      if (slot->mem_ctx)
+         ralloc_free(slot->mem_ctx);
+      foz_win_slot_init_empty(slot);
+      return FOZ_OPEN_TRANSIENT_ERROR;
+   }
+
+   slot->gen = gen;
+   slot->data_handle = data_h;
+   slot->idx_handle = idx_h;
+   slot->idx_parsed_offset = FOZ_REF_MAGIC_SIZE;
+   if (foz_win_slot_update_index(slot) == FOZ_IDX_IO_OR_OOM_ERROR) {
+      foz_win_slot_close(slot);
+      return FOZ_OPEN_TRANSIENT_ERROR;
+   }
+   return FOZ_OPEN_OK;
+}
+
+static bool
+foz_win_slot_create(struct foz_gen_slot *slot, const char *cache_path, uint64_t gen)
+{
+   foz_win_slot_init_empty(slot);
+
+   char *data_path = NULL;
+   char *idx_path = NULL;
+   if (!foz_win_gen_paths(cache_path, gen, &data_path, &idx_path))
+      return false;
+
+   bool created_data = false;
+   bool created_idx = false;
+   HANDLE data_h = foz_win_open(data_path, GENERIC_READ | GENERIC_WRITE, CREATE_ALWAYS);
+   HANDLE idx_h = INVALID_HANDLE_VALUE;
+   if (data_h != INVALID_HANDLE_VALUE) {
+      created_data = true;
+      if (!foz_win_pwrite(cache_path, data_h, 0, stream_reference_magic_and_version, FOZ_REF_MAGIC_SIZE) ||
+          !FlushFileBuffers(data_h)) {
+         CloseHandle(data_h);
+         data_h = INVALID_HANDLE_VALUE;
+      } else {
+         idx_h = foz_win_open(idx_path, GENERIC_READ | GENERIC_WRITE, CREATE_ALWAYS);
+         if (idx_h != INVALID_HANDLE_VALUE) {
+            created_idx = true;
+            if (!foz_win_pwrite(cache_path, idx_h, 0, stream_reference_magic_and_version, FOZ_REF_MAGIC_SIZE) ||
+                !FlushFileBuffers(idx_h)) {
+               CloseHandle(idx_h);
+               idx_h = INVALID_HANDLE_VALUE;
+            }
+         }
+      }
+   }
+
+   if (data_h == INVALID_HANDLE_VALUE || idx_h == INVALID_HANDLE_VALUE) {
+      if (data_h != INVALID_HANDLE_VALUE)
+         CloseHandle(data_h);
+      if (idx_h != INVALID_HANDLE_VALUE)
+         CloseHandle(idx_h);
+      if (created_idx)
+         foz_win_unlink_path(idx_path);
+      if (created_data)
+         foz_win_unlink_path(data_path);
+      free(data_path);
+      free(idx_path);
+      return false;
+   }
+
+   slot->mem_ctx = ralloc_context(NULL);
+   if (slot->mem_ctx)
+      slot->index_db = _mesa_hash_table_create(slot->mem_ctx, _mesa_hash_u64, _mesa_key_u64_equal);
+   if (!slot->mem_ctx || !slot->index_db) {
+      CloseHandle(idx_h);
+      CloseHandle(data_h);
+      foz_win_unlink_path(idx_path);
+      foz_win_unlink_path(data_path);
+      free(data_path);
+      free(idx_path);
+      if (slot->mem_ctx)
+         ralloc_free(slot->mem_ctx);
+      foz_win_slot_init_empty(slot);
+      return false;
+   }
+
+   free(data_path);
+   free(idx_path);
+   slot->gen = gen;
+   slot->data_handle = data_h;
+   slot->idx_handle = idx_h;
+   slot->idx_parsed_offset = FOZ_REF_MAGIC_SIZE;
+   return true;
+}
+
+static bool
+foz_win_parse_gen_filename(const wchar_t *name, uint64_t *out_gen, bool *is_idx)
+{
+   if (wcsncmp(name, L"foz_g", 5) != 0)
+      return false;
+   const wchar_t *p = name + 5;
+   if (*p < L'0' || *p > L'9')
+      return false;
+
+   uint64_t gen = 0;
+   while (*p >= L'0' && *p <= L'9') {
+      uint64_t digit = (uint64_t)(*p - L'0');
+      if (gen > (UINT64_MAX - digit) / 10)
+         return false;
+      gen = gen * 10 + digit;
+      p++;
+   }
+   if (gen == 0)
+      return false;
+
+   if (wcscmp(p, L".foz") == 0) {
+      *out_gen = gen;
+      if (is_idx)
+         *is_idx = false;
+      return true;
+   }
+   if (wcscmp(p, L"_idx.foz") == 0) {
+      *out_gen = gen;
+      if (is_idx)
+         *is_idx = true;
+      return true;
+   }
+   return false;
+}
+
+static void
+foz_win_sweep_obsolete(const char *cache_path, uint64_t min_keep_gen)
+{
+   char *pattern = NULL;
+   if (asprintf(&pattern, "%s/foz_g*.foz", cache_path) == -1)
+      return;
+   wchar_t *wpattern = foz_wide_path(pattern);
+   free(pattern);
+   if (!wpattern)
+      return;
+
+   WIN32_FIND_DATAW fd;
+   HANDLE find = FindFirstFileW(wpattern, &fd);
+   free(wpattern);
+   if (find != INVALID_HANDLE_VALUE) {
+      do {
+         uint64_t gen = 0;
+         bool is_idx = false;
+         if (foz_win_parse_gen_filename(fd.cFileName, &gen, &is_idx) && gen < min_keep_gen) {
+            char *full = NULL;
+            if (is_idx) {
+               if (asprintf(&full, "%s/foz_g%" PRIu64 "_idx.foz", cache_path, gen) != -1) {
+                  foz_win_unlink_path(full);
+                  free(full);
+               }
+            } else {
+               if (asprintf(&full, "%s/foz_g%" PRIu64 ".foz", cache_path, gen) != -1) {
+                  foz_win_unlink_path(full);
+                  free(full);
+               }
+            }
+         }
+      } while (FindNextFileW(find, &fd));
+      FindClose(find);
+   }
+
+   /* Always clear any obsolete .full marker once numbered generations are active. */
+   char *marker = NULL;
+   if (asprintf(&marker, "%s/foz_cache.foz.full", cache_path) != -1) {
+      if (foz_win_path_exists(marker))
+         foz_win_unlink_path(marker);
+      free(marker);
+   }
+
+   if (min_keep_gen >= 1) {
+      char *legacy_data = NULL;
+      char *legacy_idx = NULL;
+      if (foz_win_gen_paths(cache_path, 0, &legacy_data, &legacy_idx)) {
+         if (foz_win_path_exists(legacy_idx))
+            foz_win_unlink_path(legacy_idx);
+         if (foz_win_path_exists(legacy_data))
+            foz_win_unlink_path(legacy_data);
+         free(legacy_data);
+         free(legacy_idx);
+      }
+   }
+}
+
+static int
+foz_cmp_u64_desc(const void *a, const void *b)
+{
+   uint64_t va = *(const uint64_t *)a;
+   uint64_t vb = *(const uint64_t *)b;
+   return (va < vb) ? 1 : (va > vb ? -1 : 0);
+}
+
+static bool
+foz_win_recover_without_state(struct foz_db *foz_db)
+{
+   char *pattern = NULL;
+   if (asprintf(&pattern, "%s/foz_g*.foz", foz_db->cache_path) == -1)
+      return false;
+   wchar_t *wpattern = foz_wide_path(pattern);
+   free(pattern);
+   if (!wpattern)
+      return false;
+
+   uint64_t *cands = NULL;
+   size_t cand_count = 0;
+   size_t cand_cap = 0;
+
+   WIN32_FIND_DATAW fd;
+   HANDLE find = FindFirstFileW(wpattern, &fd);
+   free(wpattern);
+   if (find != INVALID_HANDLE_VALUE) {
+      do {
+         uint64_t gen = 0;
+         bool is_idx = false;
+         if (!foz_win_parse_gen_filename(fd.cFileName, &gen, &is_idx) || is_idx)
+            continue;
+         if (cand_count == cand_cap) {
+            size_t new_cap = cand_cap ? cand_cap * 2 : 8;
+            uint64_t *next = realloc(cands, new_cap * sizeof(*next));
+            if (!next)
+               break;
+            cands = next;
+            cand_cap = new_cap;
+         }
+         cands[cand_count++] = gen;
+      } while (FindNextFileW(find, &fd));
+      FindClose(find);
+   }
+
+   if (cand_count > 1)
+      qsort(cands, cand_count, sizeof(*cands), foz_cmp_u64_desc);
+
+   /* Validate candidates from highest generation downward, stopping as soon as
+    * the top two valid generations are found so older DELETE_PENDING files are
+    * never opened.
+    */
+   bool found_active = false;
+   bool found_prev = false;
+   for (size_t i = 0; i < cand_count; i++) {
+      if (i > 0 && cands[i] == cands[i - 1])
+         continue;
+      if (!found_active) {
+         enum foz_open_status st = foz_win_slot_open(&foz_db->active, foz_db->cache_path, cands[i], true);
+         if (st == FOZ_OPEN_OK) {
+            found_active = true;
+         } else if (st == FOZ_OPEN_TRANSIENT_ERROR) {
+            free(cands);
+            return false;
+         }
+      } else if (!found_prev) {
+         enum foz_open_status st = foz_win_slot_open(&foz_db->prev, foz_db->cache_path, cands[i], false);
+         if (st == FOZ_OPEN_OK) {
+            found_prev = true;
+            break;
+         }
+      }
+   }
+   free(cands);
+
+   if (found_active) {
+      if (!found_prev && foz_db->active.gen == 1) {
+         char *legacy_data = NULL;
+         char *legacy_idx = NULL;
+         if (foz_win_gen_paths(foz_db->cache_path, 0, &legacy_data, &legacy_idx)) {
+            if (foz_win_path_exists(legacy_data) && foz_win_path_exists(legacy_idx))
+               foz_win_slot_open(&foz_db->prev, foz_db->cache_path, 0, false);
+            free(legacy_data);
+            free(legacy_idx);
+         }
+      }
+      uint64_t prev_gen = foz_db->prev.gen;
+      if (!foz_win_state_write(foz_db->cache_path, foz_db->state_handle, foz_db->active.gen, prev_gen))
+         return false;
+      foz_win_sweep_obsolete(foz_db->cache_path, prev_gen != FOZ_GEN_NONE ? prev_gen : foz_db->active.gen);
+      return true;
+   }
+
+   /* No numbered generation exists yet: check whether legacy foz_cache.foz is
+    * present and valid, and if so adopt it read-only as g0 while creating g1 RW.
+    */
+   bool has_legacy = false;
+   char *legacy_data = NULL;
+   char *legacy_idx = NULL;
+   if (foz_win_gen_paths(foz_db->cache_path, 0, &legacy_data, &legacy_idx)) {
+      if (foz_win_path_exists(legacy_data) && foz_win_path_exists(legacy_idx)) {
+         enum foz_open_status st = foz_win_slot_open(&foz_db->prev, foz_db->cache_path, 0, false);
+         if (st == FOZ_OPEN_TRANSIENT_ERROR) {
+            free(legacy_data);
+            free(legacy_idx);
+            return false;
+         }
+         has_legacy = (st == FOZ_OPEN_OK);
+      }
+      free(legacy_data);
+      free(legacy_idx);
+   }
+
+   if (!foz_win_slot_create(&foz_db->active, foz_db->cache_path, 1))
+      return false;
+
+   uint64_t prev_gen = has_legacy ? 0 : FOZ_GEN_NONE;
+   if (!foz_win_state_write(foz_db->cache_path, foz_db->state_handle, 1, prev_gen)) {
+      foz_win_slot_close(&foz_db->active);
+      foz_win_unlink_gen(foz_db->cache_path, 1);
+      return false;
+   }
+
+   /* Clean up any stale .full marker immediately once g1 is committed. */
+   char *marker = NULL;
+   if (asprintf(&marker, "%s/foz_cache.foz.full", foz_db->cache_path) != -1) {
+      if (foz_win_path_exists(marker))
+         foz_win_unlink_path(marker);
+      free(marker);
+   }
+   return true;
+}
+
+static bool
+foz_win_sync_state_locked(struct foz_db *foz_db)
+{
+   foz_db->last_state_check_ns = os_time_get_nano();
+
+   struct foz_state_record state;
+   if (!foz_win_state_read(foz_db->state_handle, &state))
+      return false;
+   if (state.active_gen == foz_db->active.gen)
+      return false;
+
+   struct foz_gen_slot new_active;
+   if (foz_win_slot_open(&new_active, foz_db->cache_path, state.active_gen, true) != FOZ_OPEN_OK)
+      return false;
+
+   if (state.prev_gen == foz_db->active.gen) {
+      foz_win_slot_close(&foz_db->prev);
+      foz_db->prev = foz_db->active;
+      foz_db->active = new_active;
+   } else {
+      foz_win_slot_close(&foz_db->prev);
+      foz_win_slot_close(&foz_db->active);
+      foz_db->active = new_active;
+      if (state.prev_gen != FOZ_GEN_NONE)
+         foz_win_slot_open(&foz_db->prev, foz_db->cache_path, state.prev_gen, false);
+   }
+   return true;
+}
+
+static bool
+foz_win_rollover_locked(struct foz_db *foz_db)
+{
+   uint64_t next_gen = foz_db->active.gen + 1;
+   uint64_t prev_gen = foz_db->active.gen;
+   uint64_t retire_gen = foz_db->prev.gen;
+
+   struct foz_gen_slot next_slot;
+   if (!foz_win_slot_create(&next_slot, foz_db->cache_path, next_gen))
+      return false;
+
+   if (!foz_win_state_write(foz_db->cache_path, foz_db->state_handle, next_gen, prev_gen)) {
+      foz_win_slot_close(&next_slot);
+      foz_win_unlink_gen(foz_db->cache_path, next_gen);
+      return false;
+   }
+
+   foz_db->last_state_check_ns = os_time_get_nano();
+   foz_win_slot_close(&foz_db->prev);
+   foz_db->prev = foz_db->active;
+   foz_db->active = next_slot;
+
+   if (retire_gen != FOZ_GEN_NONE)
+      foz_win_unlink_gen(foz_db->cache_path, retire_gen);
+   foz_win_sweep_obsolete(foz_db->cache_path, prev_gen);
+   return true;
+}
+
+static bool
+foz_load(struct foz_db *foz_db)
+{
+   foz_win_slot_init_empty(&foz_db->active);
+   foz_win_slot_init_empty(&foz_db->prev);
+
+   if (!foz_db->writable)
+      return false;
+
+   char *state_path = NULL;
+   if (asprintf(&state_path, "%s/foz_state", foz_db->cache_path) == -1)
+      return false;
+
+   foz_db->state_handle = foz_win_open(state_path, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS);
+   free(state_path);
+   if (!foz_handle_valid(foz_db->state_handle)) {
+      foz_db->state_handle = NULL;
+      return false;
+   }
+
+   if (!foz_win_state_lock(foz_db->state_handle, 5000000000ll))
+      return false;
+
+   bool ok = false;
+   struct foz_state_record state;
+   if (foz_win_state_read(foz_db->state_handle, &state)) {
+      enum foz_open_status active_st = foz_win_slot_open(&foz_db->active, foz_db->cache_path, state.active_gen, true);
+      if (active_st == FOZ_OPEN_OK) {
+         ok = true;
+         if (state.prev_gen != FOZ_GEN_NONE)
+            foz_win_slot_open(&foz_db->prev, foz_db->cache_path, state.prev_gen, false);
+         uint64_t min_keep = state.prev_gen != FOZ_GEN_NONE ? state.prev_gen : state.active_gen;
+         foz_win_sweep_obsolete(foz_db->cache_path, min_keep);
+      } else if (active_st == FOZ_OPEN_MISSING_OR_CORRUPT_HEADER) {
+         /* Active generation is genuinely missing or has a corrupt header: advance
+          * to a new generation (active_gen + 1) instead of overwriting active_gen in place.
+          */
+         uint64_t keep_prev = FOZ_GEN_NONE;
+         if (state.prev_gen != FOZ_GEN_NONE) {
+            enum foz_open_status prev_st = foz_win_slot_open(&foz_db->prev, foz_db->cache_path, state.prev_gen, false);
+            if (prev_st == FOZ_OPEN_TRANSIENT_ERROR) {
+               ok = false;
+            } else {
+               if (prev_st == FOZ_OPEN_OK)
+                  keep_prev = state.prev_gen;
+               uint64_t next_gen = state.active_gen + 1;
+               if (foz_win_slot_create(&foz_db->active, foz_db->cache_path, next_gen)) {
+                  if (foz_win_state_write(foz_db->cache_path, foz_db->state_handle, next_gen, keep_prev)) {
+                     foz_win_unlink_gen(foz_db->cache_path, state.active_gen);
+                     uint64_t min_keep = keep_prev != FOZ_GEN_NONE ? keep_prev : next_gen;
+                     foz_win_sweep_obsolete(foz_db->cache_path, min_keep);
+                     ok = true;
+                  } else {
+                     foz_win_slot_close(&foz_db->active);
+                     foz_win_unlink_gen(foz_db->cache_path, next_gen);
+                  }
+               }
+            }
+         } else {
+            uint64_t next_gen = state.active_gen + 1;
+            if (foz_win_slot_create(&foz_db->active, foz_db->cache_path, next_gen)) {
+               if (foz_win_state_write(foz_db->cache_path, foz_db->state_handle, next_gen, FOZ_GEN_NONE)) {
+                  foz_win_unlink_gen(foz_db->cache_path, state.active_gen);
+                  foz_win_sweep_obsolete(foz_db->cache_path, next_gen);
+                  ok = true;
+               } else {
+                  foz_win_slot_close(&foz_db->active);
+                  foz_win_unlink_gen(foz_db->cache_path, next_gen);
+               }
+            }
+         }
+      }
+      /* FOZ_OPEN_TRANSIENT_ERROR: fail closed without touching or truncating any file. */
+   } else {
+      ok = foz_win_recover_without_state(foz_db);
+   }
+
+   foz_win_state_unlock(foz_db->state_handle);
+
+   if (ok) {
+      foz_db->last_state_check_ns = os_time_get_nano();
+      foz_db->alive = true;
+   }
+   return ok;
+}
+#endif /* !DETECT_OS_WINDOWS */
+
 static void
 foz_free(struct foz_db *foz_db)
 {
@@ -856,6 +1671,11 @@ foz_free(struct foz_db *foz_db)
       if (foz_db->file[i])
          fclose(foz_db->file[i]);
    }
+#if DETECT_OS_WINDOWS
+   foz_win_slot_close(&foz_db->prev);
+   foz_win_slot_close(&foz_db->active);
+   foz_win_close(&foz_db->state_handle);
+#endif
 
    ralloc_free(foz_db->mem_ctx);
    simple_mtx_destroy(&foz_db->flock_mtx);
@@ -878,15 +1698,24 @@ foz_create(const char *cache_path, uint64_t max_size, bool writable,
    foz_db->writable = writable;
    foz_db->refcount = 1;
 
-   /* The database can outlive the cache whose open created it: it keeps its own copies of the strings. */
+   /* The database can outlive the cache whose open created it: it keeps its own copies of the strings.
+    * On Windows, each generation slot owns its own index_db; ro_dbs is unused on Windows and kept in
+    * lab builds for release-flavour option coverage checks.
+    */
    if (foz_db->mem_ctx) {
+#if !DETECT_OS_WINDOWS
       foz_db->index_db = _mesa_hash_table_create(foz_db->mem_ctx, _mesa_hash_u64, _mesa_key_u64_equal);
+#endif
       foz_db->cache_path = ralloc_strdup(foz_db->mem_ctx, cache_path);
       foz_db->ro_dbs = ro_dbs ? ralloc_strdup(foz_db->mem_ctx, ro_dbs) : NULL;
       foz_db->dbs_list = dbs_list ? ralloc_strdup(foz_db->mem_ctx, dbs_list) : NULL;
    }
 
-   if (!foz_db->index_db || !foz_db->cache_path || (ro_dbs && !foz_db->ro_dbs) ||
+   if (
+#if !DETECT_OS_WINDOWS
+       !foz_db->index_db ||
+#endif
+       !foz_db->cache_path || (ro_dbs && !foz_db->ro_dbs) ||
        (dbs_list && !foz_db->dbs_list) || !foz_load(foz_db)) {
       foz_free(foz_db);
       return NULL;
@@ -932,8 +1761,10 @@ foz_open(const char *cache_path, uint64_t max_size)
 
    /* amdgpu-wddm BD-167: no database list from the environment in the release flavour */
    const char *dbs_list = NULL;
-#if defined(FOZ_DB_UTIL_DYNAMIC_LIST) && defined(AMDGPU_WDDM_LAB_FLAVOUR)
+#ifdef FOZ_DB_UTIL_DYNAMIC_LIST
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
    dbs_list = os_get_option("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST");
+#endif
 #endif
 
    simple_mtx_lock(&foz_dbs_mtx);
@@ -986,6 +1817,249 @@ foz_close(struct foz_db *foz_db)
 /* Here we lookup a cache entry in the index hash table. If an entry is found
  * we use the retrieved offset to read the cache entry from disk.
  */
+#if DETECT_OS_WINDOWS
+static void *
+foz_win_read_from_slot(struct foz_gen_slot *slot, const uint8_t *cache_key_160bit,
+                       struct foz_db_entry *entry, size_t *size)
+{
+   uint64_t file_size = 0;
+   if (!foz_win_filesize(slot->data_handle, &file_size))
+      return NULL;
+
+   struct foz_payload_header header;
+   if (entry->offset > file_size || sizeof(header) > file_size - entry->offset)
+      return NULL;
+
+   if (foz_win_pread(slot->data_handle, entry->offset, &header, sizeof(header)) != sizeof(header))
+      return NULL;
+
+   for (int i = 0; i < 20; i++) {
+      if (cache_key_160bit[i] != entry->key[i])
+         return NULL;
+   }
+
+   uint32_t data_sz = header.payload_size;
+   uint64_t data_off = entry->offset + sizeof(header);
+   if (data_sz > file_size - data_off)
+      return NULL;
+
+   void *data = malloc(data_sz ? data_sz : 1);
+   if (!data)
+      return NULL;
+
+   if (data_sz > 0 && foz_win_pread(slot->data_handle, data_off, data, data_sz) != data_sz) {
+      free(data);
+      return NULL;
+   }
+
+   if (util_hash_crc32(data, data_sz) != header.crc) {
+      free(data);
+      return NULL;
+   }
+
+   if (size)
+      *size = data_sz;
+   return data;
+}
+
+void *
+foz_read_entry_ex(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                  size_t *size, bool *from_prev)
+{
+   if (from_prev)
+      *from_prev = false;
+
+   if (!foz_db || !foz_db->alive)
+      return NULL;
+
+   uint64_t hash = truncate_hash_to_64bits(cache_key_160bit);
+   void *data = NULL;
+
+   simple_mtx_lock(&foz_db->mtx);
+
+   /* Periodically refresh foz_state on reads so a process lagging one generation
+    * behind discovers a rollover even when all lookups hit its stale active slot.
+    */
+   int64_t now_ns = os_time_get_nano();
+   if (now_ns - foz_db->last_state_check_ns >= 1000000000ll)
+      foz_win_sync_state_locked(foz_db);
+
+   struct foz_gen_slot *slot = &foz_db->active;
+   struct foz_db_entry *entry = foz_win_slot_find(slot, hash);
+   if (!entry) {
+      foz_win_slot_update_index(slot);
+      entry = foz_win_slot_find(slot, hash);
+   }
+
+   if (!entry && foz_db->prev.gen != FOZ_GEN_NONE) {
+      slot = &foz_db->prev;
+      entry = foz_win_slot_find(slot, hash);
+      if (!entry) {
+         foz_win_slot_update_index(slot);
+         entry = foz_win_slot_find(slot, hash);
+      }
+   }
+
+   /* If another process rolled over to a newer generation, sync local handles
+    * from foz_state (using the already-open handle) and search again.
+    */
+   if (!entry && foz_win_sync_state_locked(foz_db)) {
+      slot = &foz_db->active;
+      entry = foz_win_slot_find(slot, hash);
+      if (!entry && foz_db->prev.gen != FOZ_GEN_NONE) {
+         slot = &foz_db->prev;
+         entry = foz_win_slot_find(slot, hash);
+      }
+   }
+
+   if (entry) {
+      data = foz_win_read_from_slot(slot, cache_key_160bit, entry, size);
+      if (data && from_prev)
+         *from_prev = (slot == &foz_db->prev);
+   }
+
+   simple_mtx_unlock(&foz_db->mtx);
+   return data;
+}
+
+void *
+foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+               size_t *size)
+{
+   return foz_read_entry_ex(foz_db, cache_key_160bit, size, NULL);
+}
+
+bool
+foz_write_entry_ex(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                   const void *blob, size_t blob_size, bool is_promotion)
+{
+   if (!foz_db || !foz_db->alive || !foz_handle_valid(foz_db->state_handle) || blob_size > UINT32_MAX)
+      return false;
+
+   uint64_t hash = truncate_hash_to_64bits(cache_key_160bit);
+
+   simple_mtx_lock(&foz_db->flock_mtx);
+   if (!foz_win_state_lock(foz_db->state_handle, 5000000000ll)) {
+      simple_mtx_unlock(&foz_db->flock_mtx);
+      return false;
+   }
+
+   simple_mtx_lock(&foz_db->mtx);
+
+   foz_win_sync_state_locked(foz_db);
+
+   if (!foz_handle_valid(foz_db->active.data_handle) || !foz_handle_valid(foz_db->active.idx_handle))
+      goto fail;
+
+   enum foz_idx_status idx_st = foz_win_slot_update_index(&foz_db->active);
+   if (idx_st == FOZ_IDX_IO_OR_OOM_ERROR)
+      goto fail;
+
+   if (foz_win_slot_find(&foz_db->active, hash))
+      goto fail;
+
+   uint64_t saved_data_eof = 0;
+   uint64_t saved_idx_eof = 0;
+   if (!foz_win_filesize(foz_db->active.data_handle, &saved_data_eof) ||
+       !foz_win_filesize(foz_db->active.idx_handle, &saved_idx_eof))
+      goto fail;
+
+   /* Under the exclusive foz_state lock no other writer is in flight; if a prior
+    * crash left a truncated or corrupt index tail, truncate back to the last valid
+    * parsed record before appending so new entries remain reachable.
+    */
+   if (idx_st == FOZ_IDX_TAIL_CORRUPT || saved_idx_eof > foz_db->active.idx_parsed_offset) {
+      if (!foz_win_truncate(foz_db->active.idx_handle, foz_db->active.idx_parsed_offset))
+         goto fail;
+      saved_idx_eof = foz_db->active.idx_parsed_offset;
+   }
+
+   uint64_t entry_bytes = FOSSILIZE_BLOB_HASH_LENGTH + sizeof(struct foz_payload_header) + (uint64_t)blob_size;
+   if (foz_db->max_size) {
+      uint64_t gen_limit = MAX2(foz_db->max_size / 2, (uint64_t)FOZ_REF_MAGIC_SIZE);
+      bool active_empty = saved_data_eof <= FOZ_REF_MAGIC_SIZE;
+      bool fits_current = active_empty
+                             ? (FOZ_REF_MAGIC_SIZE + entry_bytes <= foz_db->max_size)
+                             : (saved_data_eof + entry_bytes <= gen_limit);
+      if (!fits_current) {
+         if (is_promotion)
+            goto fail;
+         if (FOZ_REF_MAGIC_SIZE + entry_bytes > foz_db->max_size)
+            goto fail;
+         if (!foz_win_rollover_locked(foz_db))
+            goto fail;
+         if (!foz_win_filesize(foz_db->active.data_handle, &saved_data_eof) ||
+             !foz_win_filesize(foz_db->active.idx_handle, &saved_idx_eof))
+            goto fail;
+      }
+   }
+
+   char hash_str[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(hash_str, cache_key_160bit);
+
+   struct foz_payload_header header;
+   header.uncompressed_size = (uint32_t)blob_size;
+   header.format = FOSSILIZE_COMPRESSION_NONE;
+   header.payload_size = (uint32_t)blob_size;
+   header.crc = util_hash_crc32(blob, blob_size);
+
+   uint8_t prefix[FOSSILIZE_BLOB_HASH_LENGTH + sizeof(struct foz_payload_header)];
+   memcpy(prefix, hash_str, FOSSILIZE_BLOB_HASH_LENGTH);
+   memcpy(prefix + FOSSILIZE_BLOB_HASH_LENGTH, &header, sizeof(header));
+
+   uint64_t offset = saved_data_eof + FOSSILIZE_BLOB_HASH_LENGTH;
+   if (!foz_win_pwrite(foz_db->cache_path, foz_db->active.data_handle, saved_data_eof, prefix, sizeof(prefix)) ||
+       (blob_size > 0 && !foz_win_pwrite(foz_db->cache_path, foz_db->active.data_handle,
+                                         saved_data_eof + sizeof(prefix), blob, (uint32_t)blob_size))) {
+      foz_win_truncate(foz_db->active.data_handle, saved_data_eof);
+      goto fail;
+   }
+
+   struct foz_payload_header idx_header;
+   idx_header.uncompressed_size = sizeof(uint64_t);
+   idx_header.format = FOSSILIZE_COMPRESSION_NONE;
+   idx_header.payload_size = sizeof(uint64_t);
+   idx_header.crc = 0;
+
+   uint8_t idx_rec[FOZ_INDEX_RECORD_SIZE];
+   memcpy(idx_rec, hash_str, FOSSILIZE_BLOB_HASH_LENGTH);
+   memcpy(idx_rec + FOSSILIZE_BLOB_HASH_LENGTH, &idx_header, sizeof(idx_header));
+   memcpy(idx_rec + FOSSILIZE_BLOB_HASH_LENGTH + sizeof(idx_header), &offset, sizeof(offset));
+
+   if (!foz_win_pwrite(foz_db->cache_path, foz_db->active.idx_handle, saved_idx_eof, idx_rec, sizeof(idx_rec))) {
+      foz_win_truncate(foz_db->active.idx_handle, saved_idx_eof);
+      foz_win_truncate(foz_db->active.data_handle, saved_data_eof);
+      goto fail;
+   }
+
+   struct foz_db_entry *entry = ralloc(foz_db->active.mem_ctx, struct foz_db_entry);
+   if (entry) {
+      init_foz_db_entry(entry, hash_str, offset, 0);
+      _mesa_hash_table_insert(foz_db->active.index_db, &entry->hash, entry);
+      foz_db->active.idx_parsed_offset = saved_idx_eof + FOZ_INDEX_RECORD_SIZE;
+   }
+
+   simple_mtx_unlock(&foz_db->mtx);
+   foz_win_state_unlock(foz_db->state_handle);
+   simple_mtx_unlock(&foz_db->flock_mtx);
+   return true;
+
+fail:
+   simple_mtx_unlock(&foz_db->mtx);
+   foz_win_state_unlock(foz_db->state_handle);
+   simple_mtx_unlock(&foz_db->flock_mtx);
+   return false;
+}
+
+bool
+foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                const void *blob, size_t blob_size)
+{
+   return foz_write_entry_ex(foz_db, cache_key_160bit, blob, blob_size, false);
+}
+
+#else /* !DETECT_OS_WINDOWS */
+
 void *
 foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
                size_t *size)
@@ -1029,7 +2103,7 @@ foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
 
    uint32_t data_sz = header.payload_size;
    data = malloc(data_sz);
-   if (fread(data, 1, data_sz, foz_db->file[file_idx]) != data_sz)
+   if (!data || fread(data, 1, data_sz, foz_db->file[file_idx]) != data_sz)
       goto fail;
 
    /* verify checksum */
@@ -1052,6 +2126,15 @@ fail:
    simple_mtx_unlock(&foz_db->mtx);
 
    return NULL;
+}
+
+void *
+foz_read_entry_ex(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                  size_t *size, bool *from_prev)
+{
+   if (from_prev)
+      *from_prev = false;
+   return foz_read_entry(foz_db, cache_key_160bit, size);
 }
 
 /* Here we write the cache entry to disk and store its offset in the index db.
@@ -1096,20 +2179,6 @@ foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
    header.crc = util_hash_crc32(blob, blob_size);
 
    fseek(foz_db->file[0], 0, SEEK_END);
-
-#if DETECT_OS_WINDOWS
-   /* amdgpu-wddm BD-216: the size bound (foz_reset_if_full empties the database at a later start) */
-   if (foz_db->max_size &&
-       (uint64_t)ftell(foz_db->file[0]) + FOSSILIZE_BLOB_HASH_LENGTH + sizeof(header) + blob_size >
-          foz_db->max_size) {
-      if (foz_db->writes_refused_full++ == 0) {
-         foz_mark_full(foz_db->cache_path);
-         mesa_logw("shader cache %s is full (%" PRIu64 " bytes): no new entries until a start empties it",
-                   foz_db->cache_path, foz_db->max_size);
-      }
-      goto fail;
-   }
-#endif
 
    /* Write hash header to db */
    char hash_str[BLAKE3_HEX_LEN];
@@ -1169,6 +2238,15 @@ fail_file:
    simple_mtx_unlock(&foz_db->flock_mtx);
    return false;
 }
+
+bool
+foz_write_entry_ex(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                   const void *blob, size_t blob_size, bool is_promotion)
+{
+   (void)is_promotion;
+   return foz_write_entry(foz_db, cache_key_160bit, blob, blob_size);
+}
+#endif /* DETECT_OS_WINDOWS */
 #else
 
 struct foz_db *
@@ -1189,13 +2267,30 @@ void *
 foz_read_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
                size_t *size)
 {
-   return false;
+   return NULL;
+}
+
+void *
+foz_read_entry_ex(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                  size_t *size, bool *from_prev)
+{
+   if (from_prev)
+      *from_prev = false;
+   return NULL;
 }
 
 bool
 foz_write_entry(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
                 const void *blob, size_t size)
 {
+   return false;
+}
+
+bool
+foz_write_entry_ex(struct foz_db *foz_db, const uint8_t *cache_key_160bit,
+                   const void *blob, size_t size, bool is_promotion)
+{
+   (void)is_promotion;
    return false;
 }
 
