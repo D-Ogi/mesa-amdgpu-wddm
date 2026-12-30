@@ -40,6 +40,7 @@ struct radv_winsys_cs {
    struct radv_winsys_cs *chained_to;
    bool chain_ib;
    bool next_ib_chained;
+   bool in_conditional_loop;
    unsigned chain_ib_size;
    uint64_t chain_ib_va;
    bool is_secondary;
@@ -377,6 +378,7 @@ radv_winsys_cs_reset(struct radv_winsys_cs *cs)
    cs->last_cp_dma_header = NULL;
    cs->chained_to = NULL;
    cs->next_ib_chained = false;
+   cs->in_conditional_loop = false;
 
    /* When the CS is finalized and IBs are not allowed, use last IB. */
    assert(cs->ib_buffer || cs->num_ib_buffers);
@@ -455,7 +457,7 @@ radv_winsys_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
 
    radv_cs_add_buffer(cs->ws, &cs->base, cs->ib_buffer);
 
-   if (cs->chain_ib) {
+   if (cs->chain_ib || cs->in_conditional_loop) {
       cs->base.buf[cs->base.cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
       cs->base.buf[cs->base.cdw - 3] = cs->ib_buffer->va;
       cs->base.buf[cs->base.cdw - 2] = cs->ib_buffer->va >> 32;
@@ -498,7 +500,7 @@ radv_winsys_cs_finalize_ib(struct ac_cmdbuf *_cs, bool force_chain_space)
    if (cs->status != VK_SUCCESS || !cs->ib_buffer)
       return cs->status != VK_SUCCESS ? cs->status : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   const bool reserve_chain_space = cs->chain_ib || force_chain_space;
+   const bool reserve_chain_space = cs->chain_ib || force_chain_space || cs->in_conditional_loop;
 
    assert(cs->base.cdw <= cs->base.reserved_dw);
 
@@ -902,6 +904,190 @@ radv_winsys_cs_chain_dgc_ib(struct ac_cmdbuf *_cs, uint64_t va, uint32_t cdw, ui
       cs->base.max_dw = ib_size / 4 - 4;
       cs->last_cp_dma_header = NULL;
    }
+}
+
+static VkResult
+radv_winsys_cs_begin_conditional_loop(struct ac_cmdbuf *_cs, uint64_t *loop_va_out, uint32_t *loop_chunk_idx_out)
+{
+   struct radv_winsys_cs *cs = radv_winsys_cs(_cs);
+
+   if (cs->status != VK_SUCCESS || cs->in_conditional_loop)
+      return cs->status != VK_SUCCESS ? cs->status : VK_ERROR_INITIALIZATION_FAILED;
+
+   radv_winsys_cs_finalize_ib(_cs, true);
+   if (cs->status != VK_SUCCESS)
+      return cs->status;
+
+   uint32_t *prev_tail = cs->base.buf + cs->base.cdw - 4;
+   const unsigned prev_idx = cs->num_ib_buffers - 1;
+
+   const uint64_t ib_size = radv_winsys_cs_get_initial_size(cs->ws, cs->hw_ip);
+   VkResult result = radv_winsys_cs_bo_create(cs, ib_size);
+   if (result != VK_SUCCESS) {
+      cs->base.cdw = 0;
+      cs->base.reserved_dw = 0;
+      cs->last_cp_dma_header = NULL;
+      cs->status = result;
+      if (cs->num_ib_buffers > 0)
+         radv_winsys_restore_last_ib(cs);
+      return result;
+   }
+
+   uint8_t *mapped = radv_buffer_map(cs->ws, cs->ib_buffer);
+   if (!mapped) {
+      cs->ws->buffer_destroy(cs->ws, cs->ib_buffer);
+      cs->ib_buffer = NULL;
+      cs->base.cdw = 0;
+      cs->base.reserved_dw = 0;
+      cs->last_cp_dma_header = NULL;
+      cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      if (cs->num_ib_buffers > 0)
+         radv_winsys_restore_last_ib(cs);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   cs->ib_mapped = mapped;
+   radv_cs_add_buffer(cs->ws, &cs->base, cs->ib_buffer);
+
+   prev_tail[0] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
+   prev_tail[1] = (uint32_t)cs->ib_buffer->va;
+   prev_tail[2] = (uint32_t)(cs->ib_buffer->va >> 32);
+   prev_tail[3] = S_3F3_CHAIN(1) | S_3F3_VALID(1);
+   cs->ib_buffers[prev_idx].chains_out = true;
+   cs->ib_size_ptr = prev_tail + 3;
+   cs->calls_ib2 = true;
+   cs->next_ib_chained = true;
+   cs->in_conditional_loop = true;
+
+   cs->base.buf = (uint32_t *)cs->ib_mapped;
+   cs->base.cdw = 0;
+   cs->base.reserved_dw = 0;
+   cs->base.max_dw = ib_size / 4 - 4;
+   cs->last_cp_dma_header = NULL;
+
+   *loop_va_out = cs->ib_buffer->va;
+   *loop_chunk_idx_out = cs->num_ib_buffers;
+   return VK_SUCCESS;
+}
+
+static VkResult
+radv_winsys_cs_end_conditional_loop(struct ac_cmdbuf *_cs, uint64_t trailer_va, uint32_t trailer_cdw,
+                                    uint32_t loop_chunk_idx, uint32_t *loop_cdw_out, uint64_t *exit_va_out,
+                                    uint32_t *exit_cdw_out)
+{
+   struct radv_winsys_cs *cs = radv_winsys_cs(_cs);
+   struct radeon_info *info = cs->ws->query_info(cs->ws);
+
+   if (cs->status != VK_SUCCESS || !cs->in_conditional_loop)
+      return cs->status != VK_SUCCESS ? cs->status : VK_ERROR_INITIALIZATION_FAILED;
+
+   cs->in_conditional_loop = false;
+
+   radv_winsys_cs_finalize_ib(_cs, true);
+   if (cs->status != VK_SUCCESS)
+      return cs->status;
+
+   assert(loop_chunk_idx < cs->num_ib_buffers);
+   const uint32_t loop_cdw = cs->ib_buffers[loop_chunk_idx].cdw;
+
+   uint32_t *loop_tail = cs->base.buf + cs->base.cdw - 4;
+   loop_tail[0] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
+   loop_tail[1] = (uint32_t)trailer_va;
+   loop_tail[2] = (uint32_t)(trailer_va >> 32);
+   loop_tail[3] = S_3F3_CHAIN(1) | S_3F3_VALID(1) | trailer_cdw;
+   cs->ib_buffers[cs->num_ib_buffers - 1].chains_out = true;
+
+   const uint32_t pad_dw = info->ip[cs->hw_ip].ib_pad_dw_mask + 1;
+   const uint32_t bridge_dw = MAX2(pad_dw, 8u);
+   const uint64_t bridge_bytes = align(bridge_dw * 4u, info->ip[cs->hw_ip].ib_alignment);
+
+   VkResult result = radv_winsys_cs_bo_create(cs, bridge_bytes);
+   if (result != VK_SUCCESS) {
+      cs->base.cdw = 0;
+      cs->base.reserved_dw = 0;
+      cs->last_cp_dma_header = NULL;
+      cs->status = result;
+      if (cs->num_ib_buffers > 0)
+         radv_winsys_restore_last_ib(cs);
+      return result;
+   }
+
+   uint8_t *bridge_map = radv_buffer_map(cs->ws, cs->ib_buffer);
+   if (!bridge_map) {
+      cs->ws->buffer_destroy(cs->ws, cs->ib_buffer);
+      cs->ib_buffer = NULL;
+      cs->base.cdw = 0;
+      cs->base.reserved_dw = 0;
+      cs->last_cp_dma_header = NULL;
+      cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      if (cs->num_ib_buffers > 0)
+         radv_winsys_restore_last_ib(cs);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   memset(bridge_map, 0, bridge_dw * 4u);
+   cs->ib_mapped = bridge_map;
+   radv_cs_add_buffer(cs->ws, &cs->base, cs->ib_buffer);
+
+   const uint64_t exit_va = cs->ib_buffer->va;
+   cs->base.buf = (uint32_t *)bridge_map;
+   cs->base.cdw = 0;
+   cs->base.reserved_dw = 0;
+   cs->base.max_dw = bridge_bytes / 4 - 4;
+   cs->last_cp_dma_header = NULL;
+   cs->next_ib_chained = true;
+
+   radv_winsys_cs_finalize_ib(_cs, true);
+   if (cs->status != VK_SUCCESS)
+      return cs->status;
+
+   const uint32_t exit_cdw = cs->base.cdw;
+   uint32_t *bridge_tail = cs->base.buf + cs->base.cdw - 4;
+   const unsigned bridge_idx = cs->num_ib_buffers - 1;
+
+   const uint64_t post_size = radv_winsys_cs_get_initial_size(cs->ws, cs->hw_ip);
+   result = radv_winsys_cs_bo_create(cs, post_size);
+   if (result != VK_SUCCESS) {
+      cs->base.cdw = 0;
+      cs->base.reserved_dw = 0;
+      cs->last_cp_dma_header = NULL;
+      cs->status = result;
+      if (cs->num_ib_buffers > 0)
+         radv_winsys_restore_last_ib(cs);
+      return result;
+   }
+
+   uint8_t *post_map = radv_buffer_map(cs->ws, cs->ib_buffer);
+   if (!post_map) {
+      cs->ws->buffer_destroy(cs->ws, cs->ib_buffer);
+      cs->ib_buffer = NULL;
+      cs->base.cdw = 0;
+      cs->base.reserved_dw = 0;
+      cs->last_cp_dma_header = NULL;
+      cs->status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      if (cs->num_ib_buffers > 0)
+         radv_winsys_restore_last_ib(cs);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   cs->ib_mapped = post_map;
+   radv_cs_add_buffer(cs->ws, &cs->base, cs->ib_buffer);
+
+   bridge_tail[0] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
+   bridge_tail[1] = (uint32_t)cs->ib_buffer->va;
+   bridge_tail[2] = (uint32_t)(cs->ib_buffer->va >> 32);
+   bridge_tail[3] = S_3F3_CHAIN(1) | S_3F3_VALID(1);
+   cs->ib_buffers[bridge_idx].chains_out = true;
+   cs->ib_size_ptr = bridge_tail + 3;
+   cs->next_ib_chained = true;
+
+   cs->base.buf = (uint32_t *)cs->ib_mapped;
+   cs->base.cdw = 0;
+   cs->base.reserved_dw = 0;
+   cs->base.max_dw = post_size / 4 - 4;
+   cs->last_cp_dma_header = NULL;
+
+   *loop_cdw_out = loop_cdw;
+   *exit_va_out = exit_va;
+   *exit_cdw_out = exit_cdw;
+   return VK_SUCCESS;
 }
 
 static bool

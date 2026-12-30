@@ -19,8 +19,10 @@
 #endif
 
 #include "vk_drm_syncobj.h"
+#include "vk_common_entrypoints.h"
 #include "vk_log.h"
 #include "vk_shader_module.h"
+#include "radv_conditional_loop.h"
 
 #include "tools/radv_debug.h"
 #include "util/disk_cache.h"
@@ -4258,6 +4260,37 @@ radv_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
    VK_FROM_HANDLE(radv_physical_device, pdev, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, out, pProperties, pPropertyCount);
    fill_array_sizes_structs(pdev, &out.base, fill_flexible_matrix_prop_nv, NULL);
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+radv_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const char *pLayerName,
+                                        uint32_t *pPropertyCount, VkExtensionProperties *pProperties)
+{
+   VK_FROM_HANDLE(radv_physical_device, pdev, physicalDevice);
+
+   if (pLayerName != NULL || pdev->info.gfx_level < GFX10)
+      return vk_common_EnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pPropertyCount, pProperties);
+
+   VK_OUTARRAY_MAKE_TYPED(VkExtensionProperties, out, pProperties, pPropertyCount);
+
+   for (int i = 0; i < VK_DEVICE_EXTENSION_COUNT; i++) {
+      if (!pdev->vk.supported_extensions.extensions[i])
+         continue;
+#ifdef MESA_ANDROID_STRICT
+      if (!vk_android_allowed_device_extensions.extensions[i])
+         continue;
+#endif
+      vk_outarray_append_typed(VkExtensionProperties, &out, prop) {
+         *prop = vk_device_extensions[i];
+      }
+   }
+
+   vk_outarray_append_typed(VkExtensionProperties, &out, prop) {
+      snprintf(prop->extensionName, sizeof(prop->extensionName), "%s", VK_AMDGPU_CONDITIONAL_LOOP_EXTENSION_NAME);
+      prop->specVersion = VK_AMDGPU_CONDITIONAL_LOOP_SPEC_VERSION;
+   }
+
    return vk_outarray_status(&out);
 }
 

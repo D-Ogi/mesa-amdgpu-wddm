@@ -364,6 +364,17 @@ struct radv_cmd_state {
    uint64_t vb_desc_va;
    struct radv_index_buffer_state index_buffer;
    struct radv_cond_render_state cond_render;
+
+   struct {
+      bool active;
+      uint64_t trailer_va;
+      uint32_t trailer_cdw;
+      uint64_t loop_va;
+      uint32_t loop_chunk_idx;
+      uint32_t *init_exit_va_lo;
+      uint32_t *init_exit_va_hi;
+      uint32_t *init_exit_sz;
+   } conditional_loop;
    struct radv_rendering_state render;
    struct radv_meta_saved_state meta;
 
@@ -1348,6 +1359,13 @@ struct radv_dispatch_info {
 };
 
 void radv_compute_dispatch(struct radv_cmd_buffer *cmd_buffer, const struct radv_dispatch_info *info);
+
+VKAPI_ATTR void VKAPI_CALL radv_CmdBeginConditionalLoopAMDGPU(VkCommandBuffer commandBuffer,
+                                                              VkDeviceAddress trailerVa, uint32_t maxTrailerBytes);
+
+VKAPI_ATTR void VKAPI_CALL radv_CmdEndConditionalLoopAMDGPU(VkCommandBuffer commandBuffer, VkDeviceAddress *pLoopVaOut,
+                                                            uint32_t *pLoopCdwOut, VkDeviceAddress *pExitVaOut,
+                                                            uint32_t *pExitCdwOut);
 
 /*
  * Takes x,y,z as exact numbers of invocations, instead of blocks.

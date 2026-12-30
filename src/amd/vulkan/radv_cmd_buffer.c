@@ -10,6 +10,7 @@
 /* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "radv_cmd_buffer.h"
+#include "radv_conditional_loop.h"
 #include "radv_pgp_view.h"
 #include "radv_pgp_so.h"
 #include "radv_directmesh.h"
@@ -10983,6 +10984,11 @@ radv_end_command_buffer(struct radv_cmd_buffer *cmd_buffer)
    if (cmd_buffer->qf == RADV_QUEUE_SPARSE)
       return vk_command_buffer_end(&cmd_buffer->vk);
 
+   if (cmd_buffer->state.conditional_loop.active) {
+      cmd_buffer->state.conditional_loop.active = false;
+      return vk_error(cmd_buffer, VK_ERROR_INITIALIZATION_FAILED);
+   }
+
    if (radv_draw_stats_recording(cmd_buffer)) {
       radv_draw_stats_after_end(cmd_buffer, RADV_DRAW_STAT_end_close);
       cmd_buffer->draw_stats.counts[RADV_DRAW_STAT_cmdbufs]++;
@@ -20862,6 +20868,166 @@ radv_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
 
    radv_end_conditional_rendering(cmd_buffer);
+}
+
+static void
+radv_invalidate_conditional_loop_state(struct radv_cmd_buffer *cmd_buffer)
+{
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   cmd_buffer->state.dirty |= RADV_CMD_DIRTY(COMPUTE_PIPELINE) | RADV_CMD_DIRTY(RAY_TRACING_PIPELINE);
+   radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE);
+   cmd_buffer->push_constant_stages |= VK_SHADER_STAGE_COMPUTE_BIT;
+   ac_init_tracked_regs(&cmd_buffer->cs->tracked_regs, &pdev->info, false);
+}
+
+/* VK_AMDGPU_conditional_loop */
+_Static_assert(VK_AMDGPU_CONDITIONAL_LOOP_IB_HDR == PKT3(PKT3_INDIRECT_BUFFER, 2, 0),
+               "VK_AMDGPU_CONDITIONAL_LOOP_IB_HDR matches PKT3_INDIRECT_BUFFER");
+_Static_assert(VK_AMDGPU_CONDITIONAL_LOOP_IB_CHAIN_VALID == (S_3F3_CHAIN(1) | S_3F3_VALID(1)),
+               "VK_AMDGPU_CONDITIONAL_LOOP_IB_CHAIN_VALID matches S_3F3_CHAIN(1) | S_3F3_VALID(1)");
+VKAPI_ATTR void VKAPI_CALL
+radv_CmdBeginConditionalLoopAMDGPU(VkCommandBuffer commandBuffer, VkDeviceAddress trailerVa, uint32_t maxTrailerBytes)
+{
+   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+   if (cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE) ||
+       cmd_buffer->state.render.active || cmd_buffer->state.conditional_loop.active ||
+       pdev->info.gfx_level < GFX10 || !device->ws->cs_begin_conditional_loop ||
+       !device->ws->cs_end_conditional_loop || trailerVa == 0 || (trailerVa & 3u) != 0 || maxTrailerBytes < 16u) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
+      return;
+   }
+
+   radv_bc250_split_batch_close(cmd_buffer);
+   radv_bc250_idx_batch_close(cmd_buffer, false);
+
+   /* Flush any pending pre-loop barriers in the pre-loop chunk. */
+   radv_emit_cache_flush(cmd_buffer, false);
+
+   const uint32_t pad_dw = pdev->info.ip[cs->hw_ip].ib_pad_dw_mask + 1u;
+   const uint32_t trailer_cdw = (maxTrailerBytes >= pad_dw * 4u && pad_dw == 8u) ? 8u : 4u;
+
+   /* Reserve space for WRITE_DATA + visibility barrier so cs_grow cannot split them. */
+   radeon_check_space(device->ws, cs->b, 4u + trailer_cdw + 32u);
+
+   uint32_t init_data[8];
+   unsigned pkt_off = 0;
+   if (trailer_cdw == 8u) {
+      init_data[0] = PKT3(PKT3_NOP, 2, 0);
+      init_data[1] = 0;
+      init_data[2] = 0;
+      init_data[3] = 0;
+      pkt_off = 4u;
+   }
+   init_data[pkt_off + 0] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
+   init_data[pkt_off + 1] = 0;
+   init_data[pkt_off + 2] = 0;
+   init_data[pkt_off + 3] = S_3F3_CHAIN(1) | S_3F3_VALID(1);
+
+   /* Unpredicated WRITE_DATA seeds trailerVa to exitVa so SetPredication==0 exits cleanly. */
+   ac_emit_cp_write_data(cs->b, V_371_MICRO_ENGINE, V_371_MEMORY, trailerVa, trailer_cdw, init_data, false);
+   uint32_t *init_va_lo = &cs->b->buf[cs->b->cdw - 3];
+   uint32_t *init_va_hi = &cs->b->buf[cs->b->cdw - 2];
+   uint32_t *init_sz = &cs->b->buf[cs->b->cdw - 1];
+
+   /* Ensure seeded trailerVa is coherent before entering the loop body. */
+   cmd_buffer->state.flush_bits |=
+      AC_BARRIER_INV_L2 | AC_BARRIER_INV_VMEM | AC_BARRIER_INV_SMEM | AC_BARRIER_PFP_SYNC_ME;
+   radv_emit_cache_flush(cmd_buffer, false);
+   if (cs->hw_ip == AMD_IP_GFX)
+      ac_emit_cp_pfp_sync_me(cs->b, false);
+
+   uint64_t loop_va = 0;
+   uint32_t loop_chunk_idx = 0;
+   VkResult res = device->ws->cs_begin_conditional_loop(cs->b, &loop_va, &loop_chunk_idx);
+   if (res != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, res);
+      return;
+   }
+
+   cmd_buffer->state.conditional_loop.active = true;
+   cmd_buffer->state.conditional_loop.trailer_va = trailerVa;
+   cmd_buffer->state.conditional_loop.trailer_cdw = trailer_cdw;
+   cmd_buffer->state.conditional_loop.loop_va = loop_va;
+   cmd_buffer->state.conditional_loop.loop_chunk_idx = loop_chunk_idx;
+   cmd_buffer->state.conditional_loop.init_exit_va_lo = init_va_lo;
+   cmd_buffer->state.conditional_loop.init_exit_va_hi = init_va_hi;
+   cmd_buffer->state.conditional_loop.init_exit_sz = init_sz;
+
+   radv_invalidate_conditional_loop_state(cmd_buffer);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+radv_CmdEndConditionalLoopAMDGPU(VkCommandBuffer commandBuffer, VkDeviceAddress *pLoopVaOut, uint32_t *pLoopCdwOut,
+                                 VkDeviceAddress *pExitVaOut, uint32_t *pExitCdwOut)
+{
+   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+   if (pLoopVaOut)
+      *pLoopVaOut = 0;
+   if (pLoopCdwOut)
+      *pLoopCdwOut = 0;
+   if (pExitVaOut)
+      *pExitVaOut = 0;
+   if (pExitCdwOut)
+      *pExitCdwOut = 0;
+
+   if (!cmd_buffer->state.conditional_loop.active) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
+      return;
+   }
+
+   const uint64_t trailer_va = cmd_buffer->state.conditional_loop.trailer_va;
+   const uint32_t trailer_cdw = cmd_buffer->state.conditional_loop.trailer_cdw;
+   const uint64_t loop_va = cmd_buffer->state.conditional_loop.loop_va;
+   const uint32_t loop_chunk_idx = cmd_buffer->state.conditional_loop.loop_chunk_idx;
+   uint32_t *init_va_lo = cmd_buffer->state.conditional_loop.init_exit_va_lo;
+   uint32_t *init_va_hi = cmd_buffer->state.conditional_loop.init_exit_va_hi;
+   uint32_t *init_sz = cmd_buffer->state.conditional_loop.init_exit_sz;
+
+   /* Loop epilogue barrier: drain CS, write back & invalidate L2/L1/L0, and sync PFP on GFX. */
+   cmd_buffer->state.flush_bits |=
+      AC_BARRIER_SYNC_CS | AC_BARRIER_INV_L2 | AC_BARRIER_INV_VMEM | AC_BARRIER_INV_SMEM | AC_BARRIER_PFP_SYNC_ME;
+   radv_emit_cache_flush(cmd_buffer, false);
+   if (cs->hw_ip == AMD_IP_GFX) {
+      radeon_check_space(device->ws, cs->b, 2);
+      ac_emit_cp_pfp_sync_me(cs->b, false);
+   }
+
+   uint32_t loop_cdw = 0;
+   uint64_t exit_va = 0;
+   uint32_t exit_cdw = 0;
+   VkResult res = device->ws->cs_end_conditional_loop(cs->b, trailer_va, trailer_cdw, loop_chunk_idx, &loop_cdw,
+                                                      &exit_va, &exit_cdw);
+   cmd_buffer->state.conditional_loop.active = false;
+   if (res != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, res);
+      return;
+   }
+
+   /* Patch pre-loop WRITE_DATA to seed trailerVa with the now-known exit bridge IB. */
+   *init_va_lo = (uint32_t)exit_va;
+   *init_va_hi = (uint32_t)(exit_va >> 32);
+   *init_sz = S_3F3_CHAIN(1) | S_3F3_VALID(1) | exit_cdw;
+
+   radv_invalidate_conditional_loop_state(cmd_buffer);
+
+   if (pLoopVaOut)
+      *pLoopVaOut = loop_va;
+   if (pLoopCdwOut)
+      *pLoopCdwOut = loop_cdw;
+   if (pExitVaOut)
+      *pExitVaOut = exit_va;
+   if (pExitCdwOut)
+      *pExitCdwOut = exit_cdw;
 }
 
 /* VK_EXT_transform_feedback */

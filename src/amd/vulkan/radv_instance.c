@@ -36,6 +36,8 @@
 #include "radv_rtas_tools_vis.h"
 #include "radv_pipeline_query_suspend.h"
 #include "radv_bc250_vrs.h"
+#include "radv_cmd_buffer.h"
+#include "radv_conditional_loop.h"
 #include "radv_device.h"
 #include "radv_device_memory.h"
 
@@ -794,6 +796,10 @@ radv_GetInstanceProcAddr(VkInstance _instance, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_query_physical_device_history_buffer_support;
    if (pName && !strcmp(pName, BC250_SET_QUEUE_PIPELINE_SYNC_NAME))
       return (PFN_vkVoidFunction)radv_bc250_set_queue_pipeline_sync;
+   if (pName && !strcmp(pName, VK_AMDGPU_CMD_BEGIN_CONDITIONAL_LOOP_NAME))
+      return (PFN_vkVoidFunction)radv_CmdBeginConditionalLoopAMDGPU;
+   if (pName && !strcmp(pName, VK_AMDGPU_CMD_END_CONDITIONAL_LOOP_NAME))
+      return (PFN_vkVoidFunction)radv_CmdEndConditionalLoopAMDGPU;
    if (!_instance && pName && !strcmp(pName, BC250_PIPELINE_SYNC_SUPPORT_QUERY_NAME))
       return (PFN_vkVoidFunction)radv_bc250_query_pipeline_sync_support;
    if (!_instance && pName && !strcmp(pName, BC250_MEMORY_ALLOCATION_QUERY_NAME))

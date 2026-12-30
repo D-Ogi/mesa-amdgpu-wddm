@@ -398,6 +398,9 @@ struct radv_device {
    /* Whether per-vertex VRS is forced. */
    bool force_vrs_enabled;
 
+   /* Private VK_AMDGPU_conditional_loop extension enabled on this device. */
+   bool conditional_loop_enabled;
+
    mtx_t pstate_mtx;
    cnd_t pstate_cond;
    bool pstate_pending;

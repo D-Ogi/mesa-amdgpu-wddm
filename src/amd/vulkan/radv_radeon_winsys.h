@@ -609,6 +609,12 @@ struct radeon_winsys {
 
    void (*cs_chain_dgc_ib)(struct ac_cmdbuf *cs, uint64_t va, uint32_t cdw, uint64_t trailer_va, const bool predicate);
 
+   VkResult (*cs_begin_conditional_loop)(struct ac_cmdbuf *cs, uint64_t *loop_va_out, uint32_t *loop_chunk_idx_out);
+
+   VkResult (*cs_end_conditional_loop)(struct ac_cmdbuf *cs, uint64_t trailer_va, uint32_t trailer_cdw,
+                                       uint32_t loop_chunk_idx, uint32_t *loop_cdw_out, uint64_t *exit_va_out,
+                                       uint32_t *exit_cdw_out);
+
    void (*cs_dump)(struct ac_cmdbuf *cs, FILE *file, const int *trace_ids, int trace_id_count,
                    enum radv_cs_dump_type type);
    

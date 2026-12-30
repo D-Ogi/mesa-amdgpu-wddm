@@ -4355,6 +4355,8 @@ radv_wddm2_cs_init_functions(struct radv_wddm2_winsys *ws)
    ws->base.cs_merge_buffers = radv_wddm2_cs_merge_buffers;
    ws->base.cs_execute_ib = radv_winsys_cs_execute_ib;
    ws->base.cs_chain_dgc_ib = radv_winsys_cs_chain_dgc_ib;
+   ws->base.cs_begin_conditional_loop = radv_winsys_cs_begin_conditional_loop;
+   ws->base.cs_end_conditional_loop = radv_winsys_cs_end_conditional_loop;
    ws->base.cs_dump = radv_winsys_cs_dump;
    ws->base.cs_get_cpu_addr = radv_wddm2_get_cpu_addr;
    ws->base.cs_annotate = radv_winsys_cs_annotate;

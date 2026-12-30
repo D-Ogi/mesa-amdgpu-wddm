@@ -35,6 +35,8 @@
 #include "radv_bc250_history.h"
 #include "radv_bc250_pipeline_sync.h"
 #include "radv_bc250_pipeline_plan.h"
+#include "radv_cmd_buffer.h"
+#include "radv_conditional_loop.h"
 #include "radv_cs.h"
 #include "radv_device.h"
 #ifdef RADV_SUPPORT_RDP
@@ -927,6 +929,10 @@ radv_GetDeviceProcAddr(VkDevice _device, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_query_history_buffer_support;
    if (_device && pName && !strcmp(pName, BC250_SET_QUEUE_PIPELINE_SYNC_NAME))
       return (PFN_vkVoidFunction)radv_bc250_set_queue_pipeline_sync;
+   if (_device && pName && !strcmp(pName, VK_AMDGPU_CMD_BEGIN_CONDITIONAL_LOOP_NAME))
+      return (PFN_vkVoidFunction)radv_CmdBeginConditionalLoopAMDGPU;
+   if (_device && pName && !strcmp(pName, VK_AMDGPU_CMD_END_CONDITIONAL_LOOP_NAME))
+      return (PFN_vkVoidFunction)radv_CmdEndConditionalLoopAMDGPU;
    return vk_common_GetDeviceProcAddr(_device, pName);
 }
 
@@ -2070,11 +2076,47 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
    if (!device)
       return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   result = vk_device_init(&device->vk, &pdev->vk, NULL, pCreateInfo, pAllocator);
+   VkDeviceCreateInfo filtered_create_info = *pCreateInfo;
+   const char **filtered_exts = NULL;
+   bool conditional_loop_enabled = false;
+   for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
+      if (!strcmp(pCreateInfo->ppEnabledExtensionNames[i], VK_AMDGPU_CONDITIONAL_LOOP_EXTENSION_NAME)) {
+         if (pdev->info.gfx_level < GFX10) {
+            vk_free2(&instance->vk.alloc, pAllocator, device);
+            return vk_errorf(pdev, VK_ERROR_EXTENSION_NOT_PRESENT, "%s not supported",
+                             VK_AMDGPU_CONDITIONAL_LOOP_EXTENSION_NAME);
+         }
+         conditional_loop_enabled = true;
+         break;
+      }
+   }
+   if (conditional_loop_enabled) {
+      if (pCreateInfo->enabledExtensionCount > 1) {
+         filtered_exts = malloc(sizeof(const char *) * pCreateInfo->enabledExtensionCount);
+         if (!filtered_exts) {
+            vk_free2(&instance->vk.alloc, pAllocator, device);
+            return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         uint32_t out_count = 0;
+         for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
+            if (strcmp(pCreateInfo->ppEnabledExtensionNames[i], VK_AMDGPU_CONDITIONAL_LOOP_EXTENSION_NAME) != 0)
+               filtered_exts[out_count++] = pCreateInfo->ppEnabledExtensionNames[i];
+         }
+         filtered_create_info.enabledExtensionCount = out_count;
+         filtered_create_info.ppEnabledExtensionNames = out_count ? filtered_exts : NULL;
+      } else {
+         filtered_create_info.enabledExtensionCount = 0;
+         filtered_create_info.ppEnabledExtensionNames = NULL;
+      }
+   }
+
+   result = vk_device_init(&device->vk, &pdev->vk, NULL, &filtered_create_info, pAllocator);
+   free(filtered_exts);
    if (result != VK_SUCCESS) {
       vk_free(&device->vk.alloc, device);
       return result;
    }
+   device->conditional_loop_enabled = conditional_loop_enabled;
 
    /* Before anything that records, compiles or submits (radv_bc250_chain_enabled). */
    radv_bc250_device_env_init(device, pdev);
