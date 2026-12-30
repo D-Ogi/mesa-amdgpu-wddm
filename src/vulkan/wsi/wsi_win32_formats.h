@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 the amdgpu-wddm authors
-/* Copyright (c) 2026 D-Ogi */
+ * Copyright (c) 2026 D-Ogi
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
