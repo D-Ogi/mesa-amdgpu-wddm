@@ -140,6 +140,7 @@ test_constant(const struct sample_case *c, bool sparse)
    const bool expect_lowered = is_mixed_filters(c->min_filter, c->mag_filter);
    CHECK(radv_nir_lower_point_rounding(b.shader, GFX10) == expect_lowered);
    nir_validate_shader(b.shader, "point rounding test before optimization");
+   CHECK(count_tex_in_list(&nir_shader_get_entrypoint(b.shader)->body) == 1);
    /* Constant samplers (both uniform and mixed) must emit zero CFG diamonds. */
    CHECK(count_cf_ifs_in_list(&nir_shader_get_entrypoint(b.shader)->body, true) == 0);
    optimize(b.shader);
@@ -397,6 +398,7 @@ test_gradient(float dx0, float dx1, float dy0, float dy1, int bias256,
                    nir_vec(&b, words, 8));
    CHECK(radv_nir_lower_point_rounding(b.shader, GFX10) == mixed);
    nir_validate_shader(b.shader, "gradient point rounding");
+   CHECK(count_tex_in_list(&nir_shader_get_entrypoint(b.shader)->body) == 1);
    nir_foreach_function_impl(impl, b.shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -447,6 +449,61 @@ test_gradient(float dx0, float dx1, float dy0, float dy1, int bias256,
    ralloc_free(b.shader);
 }
 
+static void
+check_explicit_samples(nir_shader *shader, nir_def *coord, bool sparse, unsigned expected)
+{
+   nir_validate_shader(shader, "explicit filter decision");
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_metadata_require(impl, nir_metadata_divergence);
+   unsigned samples = 0;
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         const int idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+         CHECK(idx >= 0 && !nir_src_is_divergent(&tex->src[idx].src));
+         CHECK(nir_get_tex_src(tex, nir_tex_src_coord) == coord);
+         CHECK(tex->is_sparse == sparse);
+         if (sparse)
+            CHECK(tex->def.num_components == 5);
+         samples++;
+      }
+   }
+   CHECK(samples == expected);
+}
+
+static void
+test_filter_sources(bool gradients, nir_tex_src_type varying)
+{
+   const struct sample_case c = {"filter sources", 1, 0, 0, 0, 0, 4095, 0, 0, 0, true};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "filter sources");
+   nir_tex_instr *tex = create_sample(&b, &c, false, true);
+   b.cursor = nir_before_instr(&tex->instr);
+   nir_def *lane = nir_u2f32(&b, nir_load_local_invocation_index(&b));
+   nir_def *uniform = nir_read_first_invocation(&b, lane);
+   nir_def *coord = nir_vec2(&b, lane, lane);
+   nir_src_rewrite(&tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src, coord);
+   tex->sampler_non_uniform = varying == nir_tex_src_sampler_handle;
+   tex->texture_non_uniform = varying == nir_tex_src_texture_handle;
+   if (gradients) {
+      tex->op = nir_texop_txd;
+      nir_tex_instr_remove_src(tex, nir_tex_instr_src_index(tex, nir_tex_src_lod));
+      nir_def *grad = nir_vec2(&b, uniform, uniform);
+      nir_tex_instr_add_src(tex, nir_tex_src_ddx, varying == nir_tex_src_ddx ? coord : grad);
+      nir_tex_instr_add_src(tex, nir_tex_src_ddy, varying == nir_tex_src_ddy ? coord : grad);
+      nir_tex_instr_add_src(tex, nir_tex_src_min_lod, varying == nir_tex_src_min_lod ? lane : uniform);
+   } else {
+      nir_src_rewrite(&tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src,
+                      varying == nir_tex_src_lod ? lane : uniform);
+   }
+
+   CHECK(radv_nir_lower_point_rounding(b.shader, GFX10_3));
+   /* Choose a sampler only when the coordinates alone vary. */
+   check_explicit_samples(b.shader, coord, true, varying == nir_tex_src_coord ? 1 : 2);
+   ralloc_free(b.shader);
+}
+
 static nir_tex_instr *
 emit_dynamic_txl(nir_builder *b, nir_def *coord, nir_def *lod, nir_def *sampler, nir_def *image)
 {
@@ -462,6 +519,42 @@ emit_dynamic_txl(nir_builder *b, nir_def *coord, nir_def *lod, nir_def *sampler,
    nir_def_init(&tex->instr, &tex->def, 4, 32);
    nir_builder_instr_insert(b, &tex->instr);
    return tex;
+}
+
+static void
+test_dependent_lod(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options, "dependent LOD");
+   nir_def *sampler = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                  .align_mul = 16, .range = 16);
+   nir_def *image = nir_load_ubo(&b, 8, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 32),
+                                .align_mul = 32, .range_base = 32, .range = 32);
+   nir_def *index = nir_load_local_invocation_index(&b);
+   nir_def *lane = nir_u2f32(&b, index);
+   nir_def *coord = nir_vec2(&b, lane, lane);
+   nir_def *zero = nir_imm_float(&b, 0.0f);
+   /* Even with both non_uniform flags clear, a varying image MinLOD must
+    * not make the sampler handle divergent.
+    */
+   nir_def *different_views = nir_vector_insert_imm(&b, image, nir_imul_imm(&b, index, S_00A004_MIN_LOD(1)), 1);
+   /* A varying shadow result feeds the next LOD directly. The first batch
+    * will replace it with a new phi before the second batch is lowered.
+    */
+   nir_tex_instr *shadow = emit_dynamic_txl(&b, coord, zero, sampler, image);
+   shadow->is_shadow = true;
+   shadow->is_new_style_shadow = true;
+   shadow->def.num_components = 1;
+   nir_tex_instr_add_src(shadow, nir_tex_src_comparator, zero);
+   nir_tex_instr *varying = emit_dynamic_txl(&b, coord, &shadow->def, sampler, image);
+   nir_tex_instr *fixed = emit_dynamic_txl(&b, coord, zero, sampler, image);
+   nir_tex_instr *views = emit_dynamic_txl(&b, coord, zero, sampler, different_views);
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, &varying->def, &fixed->def), &views->def);
+   nir_store_ssbo(&b, sum, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 4, .write_mask = 0xf);
+
+   CHECK(radv_nir_lower_point_rounding(b.shader, GFX10));
+   /* One ordinary sample per lookup, then 1 + 2 + 1 + 2 in the mixed branches. */
+   check_explicit_samples(b.shader, coord, false, 10);
+   ralloc_free(b.shader);
 }
 
 static void
@@ -510,6 +603,7 @@ test_dynamic_batching_and_hoisting(void)
    }
    CHECK(first_if != NULL);
    CHECK(count_tex_in_list(&first_if->then_list) == 4);
+   CHECK(count_tex_in_list(&first_if->else_list) == 4);
    CHECK(count_cf_ifs_in_list(&first_if->then_list, true) == 0);
    /* Single shared sampler -> no inner per-sampler ifs in the slow else_list either. */
    CHECK(count_cf_ifs_in_list(&first_if->else_list, true) == 0);
@@ -641,6 +735,15 @@ int main(void)
       test_constant(&cases[i], true);
    }
    test_varying();
+   test_filter_sources(false, nir_tex_src_coord);
+   test_filter_sources(false, nir_tex_src_lod);
+   test_filter_sources(false, nir_tex_src_sampler_handle);
+   test_filter_sources(false, nir_tex_src_texture_handle);
+   test_filter_sources(true, nir_tex_src_coord);
+   test_filter_sources(true, nir_tex_src_ddx);
+   test_filter_sources(true, nir_tex_src_ddy);
+   test_filter_sources(true, nir_tex_src_min_lod);
+   test_dependent_lod();
    for (unsigned operands = 0; operands < 8; operands++)
       test_wqm_prefix(operands);
    for (unsigned wqm = 0; wqm < 2; wqm++) {

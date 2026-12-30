@@ -3209,8 +3209,8 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
       }
    }
 
-   /* Sampler variants depend only on the descriptor, never on per-lane LOD.
-    * This pass must not introduce divergent sampler handles after waterfalls.
+   /* After waterfalls, select a sampler only for a wave-uniform filter
+    * decision. Per-lane LOD must never enter the sampler handle.
     */
    if (compiler_info->key.emulate_point_rounding)
       NIR_PASS(_, stage->nir, radv_nir_lower_point_rounding, gfx_level);
