@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for BD-506 Layer B (Mesa/RADV WDDM2 history buffers + batched markers):
  * 1. History-buffer BO creation (BC2A v4 + BC250_A_HISTORY_BUFFER + GTT + cached + CPU-visible +
  *    bo->is_history_buffer) and refusal of SHARED / SCANOUT / non-host-visible / virtual / non-BC250.

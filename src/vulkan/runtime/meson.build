@@ -3,6 +3,7 @@
 
 # Mesa-local imports in the Python files must be declared here for correct
 # dependency tracking.
+# Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE.
 
 vulkan_lite_runtime_files = files(
   'rmv/vk_rmv_common.c',

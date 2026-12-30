@@ -2,6 +2,7 @@
  * Copyright © 2024 Valve Corporation
  * SPDX-License-Identifier: MIT
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "vk_nir_lower_descriptor_heaps.h"
 

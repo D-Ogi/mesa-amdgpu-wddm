@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Host driver for u_ere (util/u_ere.h), run by u_ere_check.py. Each input line is
  * "<pattern hex> <subject hex> <cflags>" ("-" for an empty string); each output line is

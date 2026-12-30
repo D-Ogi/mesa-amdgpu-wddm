@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * BD-201: the BO lifetime contract of the WDDM2 winsys, tested on the real
  * winsys code (radv_wddm2_bo.c and radv_wddm2_cs.c, compiled as the ICD

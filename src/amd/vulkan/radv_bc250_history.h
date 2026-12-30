@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Private hosted-driver contract (BD-506): WDDM2 history buffer allocations and batched marker
  * submission annotations.
  *

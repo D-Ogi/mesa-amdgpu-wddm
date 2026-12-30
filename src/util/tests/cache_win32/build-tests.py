@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Builds and runs the Windows disk cache tests (cache_win32_test.cpp) against the util library of a Mesa
 build directory, without a meson configuration that builds tests.
 

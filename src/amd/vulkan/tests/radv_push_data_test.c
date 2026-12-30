@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host tests of the push data of descriptor heap pipelines past the push constants. A D3D12 driver must accept root
  * signatures of up to 128 DWORDs, and a D3D12 implementation on descriptor heaps keeps the root arguments in push
  * data, so shaders read push data at bytes 256 to 511:

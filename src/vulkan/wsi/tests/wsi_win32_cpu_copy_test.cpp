@@ -1,6 +1,7 @@
 /*
  * Copyright 2026 the amdgpu-wddm authors
- * SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * The host gate of the GDI route's CPU copy (wsi_win32_cpu_copy.h). It drives the production
  * functions, never a copy of them; it needs no Mesa header, no Vulkan runtime and no lab. The

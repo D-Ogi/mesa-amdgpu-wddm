@@ -1,7 +1,8 @@
 /*
  * Copyright 2026 amdgpu-wddm contributors
  *
- * SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
 #ifndef RADV_PS_FRONT_FACE_H

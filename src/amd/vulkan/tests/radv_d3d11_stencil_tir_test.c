@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Host verification for BD-451 (RADV GPL attachment info + PS-specified stencil ref)
  * and BD-452 (RADV TIR GFX10+ generalization + DB_EQAA OVERRASTERIZATION_AMOUNT).

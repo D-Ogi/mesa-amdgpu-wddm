@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for BD-492 (D3D12_CENTER_MULTISAMPLE_PATTERN):
  * 1. Private VkImageViewCenterSampleLocationsInfoMESA (0x4D455303) pNext parsing
  *    in radv_image_view_init (MSAA 2D / 2D_ARRAY SRV vs storage vs 1x non-MSAA).

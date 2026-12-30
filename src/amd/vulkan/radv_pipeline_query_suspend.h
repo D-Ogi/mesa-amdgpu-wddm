@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Private hosted-driver contract (BD-500): GPU-general external suspend/resume of
  * pipeline-statistics queries around caller-owned internal meta dispatches/draws.
  */

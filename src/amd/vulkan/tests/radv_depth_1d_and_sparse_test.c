@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for 1D depth/stencil support and 2D single-aspect sparse depth residency
  * across AMD GFX8..GFX12 hardware profiles (BD-586 / WGF11 Depth Stencil).
  *

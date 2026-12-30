@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * util_queue_finish() on a queue that runs several threads, and the util_barrier contract it relies on:
  * util_barrier_wait() returns true to one thread of each round, and that thread may destroy the barrier at once,

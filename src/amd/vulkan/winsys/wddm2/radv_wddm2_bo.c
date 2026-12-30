@@ -27,6 +27,9 @@
  */
 
 /* Windows headers conflict with Wayland and XLib headers */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
+
 #undef VK_USE_PLATFORM_WAYLAND_KHR
 #undef VK_USE_PLATFORM_XLIB_KHR
 #undef VK_USE_PLATFORM_XLIB_XRANDR_EXT

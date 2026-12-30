@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 param(
   [Parameter(Mandatory=$true)][string]$Client,
   [Parameter(Mandatory=$true)][ValidateSet('shader-object','graphics','compute','rt','d3d11','d3d11-cpu')][string]$Case,

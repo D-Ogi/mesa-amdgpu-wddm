@@ -1,7 +1,7 @@
 /*
  * Copyright 2026 D-Ogi
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Host unit tests for RADV WDDM2 VK_EXT_memory_budget arithmetic and snapshot
  * assembly (radv_wddm2_budget.h).

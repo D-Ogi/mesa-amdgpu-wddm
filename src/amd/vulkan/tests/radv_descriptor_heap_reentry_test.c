@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for BD-498:
  * 1. Re-running vk_nir_lower_descriptor_heaps() on already-lowered image_heap_*
  *    intrinsics (atomic 32-bit int, 32-bit float, 64-bit int, atomic_swap,

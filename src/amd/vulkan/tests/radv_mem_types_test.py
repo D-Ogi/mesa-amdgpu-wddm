@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Host test of the RADV memory types on a Windows APU (BC-250), with no GPU.
 
 It compiles the production radv_physical_device_init_mem_types (extracted from radv_physical_device.c with the

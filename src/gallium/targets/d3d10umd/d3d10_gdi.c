@@ -25,6 +25,8 @@
  *
  *
  **************************************************************************/
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 
 
 #include "util/u_debug.h"

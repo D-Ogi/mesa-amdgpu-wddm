@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Isolated S16F8 diagnostic. Not a capability implementation.
  * Requires an explicit build define AND process opt-in. Never use in a release build.
  */

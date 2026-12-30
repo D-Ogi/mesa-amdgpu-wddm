@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
 /* amdgpu-wddm: the streams behind amdgpu_wddm_stdio.h. This file also gets that header forced in, so it reaches the
  * C runtime's own streams through __acrt_iob_func and never names stdout or stderr. */

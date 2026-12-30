@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #ifndef WSI_WIN32_SHARED_FENCE_H
 #define WSI_WIN32_SHARED_FENCE_H
 

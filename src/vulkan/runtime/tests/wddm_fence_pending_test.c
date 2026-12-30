@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * BD-200 host check of VK_SYNC_WAIT_PENDING on the WDDM monitored fence
  * (vk_wddm2_monitored_fence.c). run_wddm_fence_pending.py builds one

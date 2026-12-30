@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 
 /* Lowers hit objects (VK_EXT_ray_tracing_invocation_reorder) to plain variables.
  *

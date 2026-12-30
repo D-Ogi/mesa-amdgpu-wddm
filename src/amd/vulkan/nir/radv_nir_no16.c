@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Fragment shader lowering of 16-sample draws without attachments (radv_no16.h).
  *
  * NATIVE16 needs no shader change: the 16-sample position table of the ring

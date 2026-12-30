@@ -26,6 +26,7 @@
  * \brief Driver-independent client-side part of the XML configuration
  * \author Felix Kuehling
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "xmlconfig.h"
 #include <ctype.h>

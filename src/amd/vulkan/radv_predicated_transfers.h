@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Private hosted-driver contract for D3D12 predicated transfer and resolve commands (BD-456).
  * This is not a Vulkan extension and is used only after the named query succeeds.
  *

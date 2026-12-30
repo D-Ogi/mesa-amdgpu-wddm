@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * BD-288. Which push words of a device-generated-commands layout the BC-250 mesh DGC route
  * (radv_bc250_dgc.c) can serve.

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for TC-compatible HTILE selection and layout compression across AMD GFX levels.
  * Verifies that mipmapped depth images disable TC-compatible HTILE when both
  * has_htile_stencil_mipmap_bug and has_htile_tc_z_clear_bug_without_stencil apply (CHIP_GFX1013),

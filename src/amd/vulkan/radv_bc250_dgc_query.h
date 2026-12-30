@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * BD-288. The pipeline-statistics query sites of a program of the BC-250 mesh DGC route
  * (radv_bc250_dgc.c), and the IB2 bodies that switch them.

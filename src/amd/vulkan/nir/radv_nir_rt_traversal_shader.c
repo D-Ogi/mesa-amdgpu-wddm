@@ -4,6 +4,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "nir/radv_nir_rt_traversal_shader.h"
 #include "bvh/bvh_defines.h"

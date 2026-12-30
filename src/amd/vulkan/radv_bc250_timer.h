@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 D-Ogi
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
 /* BC250_MESH_TIMER: not ported.

@@ -1,5 +1,6 @@
 # Copyright © Microsoft Corporation
 # SPDX-License-Identifier: MIT
+# Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE.
 
 dzn_entrypoints = custom_target(
   'dzn_entrypoints',

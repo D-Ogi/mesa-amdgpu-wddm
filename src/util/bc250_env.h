@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * amdgpu-wddm: the environment reads of the BC-250 switches (RADV_BC250_*, BC250_*), in one place.
  *

@@ -9,6 +9,7 @@
  *
  * It lowers output stores to exports and inserts the bc_optimize conditional.
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "ac_nir.h"
 #include "amdgfxregs.h"

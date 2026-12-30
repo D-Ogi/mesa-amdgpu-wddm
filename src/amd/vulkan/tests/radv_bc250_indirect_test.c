@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * radv_bc250_indirect_records (BD-256): a direct indirect draw above the limit is refused, a count variant
  * above the limit is clamped to the limit, and every draw at or below the limit keeps its draw count.

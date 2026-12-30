@@ -11,6 +11,7 @@
  *
  * It should be run after nir_lower_io, but before nir_opt_varyings.
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "ac_nir.h"
 #include "nir_builder.h"

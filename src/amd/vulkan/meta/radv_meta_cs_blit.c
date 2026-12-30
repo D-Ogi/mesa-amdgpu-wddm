@@ -148,6 +148,7 @@
  *   decompressed. Same for dst except that decompression is skipped and only DCC is cleared if the dst
  *   region is full.
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "ac_nir_meta.h"
 #include "radv_formats.h"

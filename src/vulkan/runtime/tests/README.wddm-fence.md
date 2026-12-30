@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026 D-Ogi -->
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # Win32 monitored-fence host checks
 
 Host checks of src/vulkan/runtime/vk_wddm2_monitored_fence.c. They load no

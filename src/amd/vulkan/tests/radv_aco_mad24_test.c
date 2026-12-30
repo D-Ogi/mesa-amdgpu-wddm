@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for range-proven 24-bit multiply-add lowering
  * (v_mad_i32_i24 / v_mad_u32_u24) in NIR range analysis + ACO across GFX10..GFX12.
  *

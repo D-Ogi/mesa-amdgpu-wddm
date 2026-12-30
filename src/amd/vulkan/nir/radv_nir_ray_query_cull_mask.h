@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #ifndef RADV_NIR_RAY_QUERY_CULL_MASK_H
 #define RADV_NIR_RAY_QUERY_CULL_MASK_H
 

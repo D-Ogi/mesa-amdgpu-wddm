@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """amdgpu-wddm: build and run the host test of the run-time driver configuration files (driconf_profile_test.c).
 
     python src/util/tests/driconf_profile_test.py --build <Windows meson build dir> --clang-cl <clang-cl.exe>

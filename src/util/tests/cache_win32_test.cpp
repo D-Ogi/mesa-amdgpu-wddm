@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Tests of the Windows implementation of the disk cache (disk_cache_os.c and
  * the single-file port in fossilize_db.c), for what cache_test.cpp does not

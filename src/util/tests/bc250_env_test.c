@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * amdgpu-wddm: a release read of a BC-250 switch gives the value that the lab read gives with an empty user
  * environment (util/bc250_env.h).

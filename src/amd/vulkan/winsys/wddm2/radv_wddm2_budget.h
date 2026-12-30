@@ -1,7 +1,7 @@
 /*
  * Copyright 2026 D-Ogi
  *
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Pure-C WDDM2 video memory budget and usage helpers for RADV.
  * Kept free of Windows and Mesa headers so host unit tests compile the exact

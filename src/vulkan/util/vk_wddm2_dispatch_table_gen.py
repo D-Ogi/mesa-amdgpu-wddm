@@ -1,3 +1,9 @@
+# The table of this generator comes from the dispatch generators of Mesa,
+# src/kosmickrisp/util/kk_dispatch_cmd_gen.py and kk_dispatch_trampolines_gen.py. The notice of
+# the generated files, below, is the notice that those generators write.
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0
+
 COPYRIGHT = """\
 /*
  * Copyright 2020 Intel Corporation
@@ -22,6 +28,8 @@ COPYRIGHT = """\
  * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: MIT AND PolyForm-Noncommercial-1.0.0 */
 """
 
 import argparse

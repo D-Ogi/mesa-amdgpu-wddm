@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Host test of u_ere (the driconf regex matcher of Windows builds) against Python's re as the oracle.
 
     python -I src/util/tests/u_ere_check.py <mesa tree> <u_ere_test.exe>   (build: u_ere_test.c)

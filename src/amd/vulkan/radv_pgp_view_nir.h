@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #ifndef RADV_PGP_VIEW_NIR_H
 #define RADV_PGP_VIEW_NIR_H
 #include "radv_pgp_view.h"

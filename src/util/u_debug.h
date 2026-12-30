@@ -34,6 +34,7 @@
  *
  * @author Jose Fonseca <jfonseca@vmware.com>
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #ifndef U_DEBUG_H_
 #define U_DEBUG_H_

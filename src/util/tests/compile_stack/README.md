@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026 D-Ogi -->
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # Windows compiler stack regression
 
 Windows callers can enter the driver on a 64 or 128 KiB stack. Compiler work must enter a separately

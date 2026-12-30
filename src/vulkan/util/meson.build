@@ -3,6 +3,8 @@
 
 # Mesa-local imports in the Python files must be declared here for correct
 # dependency tracking.
+# Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE.
+
 vk_extensions_depend_files = [
 ]
 vk_entrypoints_depend_files = [

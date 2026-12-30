@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Run the host test of vk_dx_adapters.c (BD-331): the adapters of a Vulkan
 instance bound to one adapter LUID are described through D3DKMT, and DXGI
 (which fails, lists nothing or lists another adapter) is not asked.

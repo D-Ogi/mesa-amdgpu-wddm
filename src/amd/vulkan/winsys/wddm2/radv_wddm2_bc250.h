@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 D-Ogi
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
 /* The private-data blobs bc250kmd reads. Layout is driver/contract/bc250_umd_submit.h and

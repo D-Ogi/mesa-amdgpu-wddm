@@ -11,6 +11,7 @@
 * @brief Contains CPU/swizzle-specific code for efficient CPU swizzling.
 ****************************************************************************************************
 */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #ifndef __ADDR_SWIZZLER_SIMD_H__
 #define __ADDR_SWIZZLER_SIMD_H__

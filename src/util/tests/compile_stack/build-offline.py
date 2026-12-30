@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Relink the actual Mesa build objects with a GPU-free compiler test main."""
 import ctypes
 import json

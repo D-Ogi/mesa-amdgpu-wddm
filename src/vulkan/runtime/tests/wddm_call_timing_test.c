@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Host test of vk_wddm2_call_timing.c (BD-226): the threshold, the line and
  * the limit of lines per second. The counter values are inputs, not

@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026 D-Ogi -->
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # D3DKMT call timing host test (BD-226)
 
 When the timing is on, every entry of the WDDM2 dispatch table is a timed

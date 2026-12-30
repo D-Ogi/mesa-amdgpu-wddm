@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /* Host unit tests for BD-495 (RADV RT DGC push-constant and upload invariants):
  * 1. radv_dgc_get_pc_layout_info rounds pc_info->size up to a 4-byte multiple across RT,
  *    IES, and compute/graphics pipelines so dgc_pc_info.size / 4 never truncates sub-dword loads.

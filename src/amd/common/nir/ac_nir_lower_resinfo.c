@@ -7,6 +7,7 @@
 /* Implement query_size, query_levels, and query_samples by extracting the information from
  * descriptors. This is expected to be faster than image_resinfo.
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "ac_nir.h"
 #include "nir_builder.h"

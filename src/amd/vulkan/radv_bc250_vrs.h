@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Private hosted-driver contract: VRS provenance query for BC-250 / GFX10.1
  * software Variable Rate Shading Tier 1 vs native hardware VRS vs no-op stub.
  */

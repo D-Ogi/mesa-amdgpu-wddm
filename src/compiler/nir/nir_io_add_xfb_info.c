@@ -2,6 +2,7 @@
  * Copyright 2025 Advanced Micro Devices, Inc.
  * SPDX-License-Identifier: MIT
  */
+/* Changes for Nagi (amdgpu-wddm): Copyright (c) 2026 D-Ogi. PolyForm Noncommercial License 1.0.0, see NOTICE. */
 
 #include "nir.h"
 #include "nir_xfb_info.h"

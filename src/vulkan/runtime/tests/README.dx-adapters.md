@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026 D-Ogi -->
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # DirectX adapter scope host checks (BD-331)
 
 Host checks of src/vulkan/runtime/vk_dx_adapters.c. They load no graphics DLL

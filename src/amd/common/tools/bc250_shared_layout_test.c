@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 D-Ogi
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
 /* Cross-API shared-surface layout host gate, driven from the real surface code.

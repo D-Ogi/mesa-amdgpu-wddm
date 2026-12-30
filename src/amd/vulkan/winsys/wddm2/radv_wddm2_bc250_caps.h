@@ -1,7 +1,6 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /*
- * Copyright 2026 D-Ogi
- *
  * Pure parser for the 1472-byte version-3 KMD caps blob (BC25) and marketing
  * name selector shared by radv_wddm2_winsys.c and host unit tests.
  */
@@ -53,8 +52,8 @@ bc250_rd64(const uint8_t *p, uint32_t off)
    return v;
 }
 
-/* Parse a 1472-byte KMD v3 or v4 caps blob into Mesa's radeon_info for any AMD family
- * served by the BC25 WDDM2 KMD contract (Cyan Skillfish, Phoenix, and newer).
+/* Parse a 1472-byte KMD v3 or v4 caps blob into Mesa's radeon_info for the AMD families
+ * served by the BC25 WDDM2 KMD contract (GFX10 and GFX11: Cyan Skillfish and Phoenix).
  * When has_os_gtt is true, mem->gtt.total_heap_size already holds the OS query
  * result and is preserved (including zero).
  */
@@ -156,6 +155,8 @@ radv_wddm2_parse_bc250_caps_blob(const uint8_t *blob, size_t capacity, bool has_
    info->mec_fw_feature = bc250_rd32(blob, BC250_OFF_FW_MEC + 4);
 
    if (!ac_identify_chip(info, dev))
+      return false;
+   if (info->gfx_level != GFX10 && info->gfx_level != GFX11)
       return false;
 
    ac_fill_memory_info(info, dev, mem);

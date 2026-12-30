@@ -1,7 +1,8 @@
 /*
  * Copyright 2026 The BC-250 Windows driver project
  *
- * SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  *
  * Offline instruction-count harness for the packed 4x8 integer dot products on
  * parts without hardware dot instructions (gfx1013 is the case this exists for:
