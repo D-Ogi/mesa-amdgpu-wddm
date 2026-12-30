@@ -89,8 +89,8 @@ static enum radv_shared_layout_verdict (*g_decide)(const struct radv_shared_layo
 
 /* The shape rule decides which descriptions the importer lays out linearly at all. Under
  * --negative-control it is the legacy r1 rule (2D and single-sampled, nothing
- * else), which admitted depth, mip chains and arrays; the sweep then asks addrlib for a linear
- * depth surface, which GFX10 does not have, and the control fails on that too.
+ * else), which admitted depth, mip chains and arrays. The sweep checks that rule against
+ * the layouts addrlib supports on GFX10.
  *
  * What the gate does NOT run is radv_choose_tiling itself: the mode of each surface below is given
  * to ac_compute_surface by this file. The chain from VkImageCreateInfo through
@@ -175,7 +175,7 @@ arm_s_surface_flags(unsigned mode, bool allow_texture, bool depth_or_stencil)
 static bool
 compute_surface_shaped(struct ac_addrlib *addrlib, const struct radeon_info *info, unsigned width,
                        unsigned height, unsigned levels, unsigned bpe, unsigned num_channels,
-                       unsigned mode, bool allow_texture, bool depth_or_stencil,
+                       unsigned mode, unsigned samples, bool allow_texture, bool depth_or_stencil,
                        struct radeon_surf *surf)
 {
    struct ac_surf_config config;
@@ -191,8 +191,8 @@ compute_surface_shaped(struct ac_addrlib *addrlib, const struct radeon_info *inf
    config.info.width = width;
    config.info.height = height;
    config.info.depth = 1;
-   config.info.samples = 1;
-   config.info.storage_samples = 1;
+   config.info.samples = samples;
+   config.info.storage_samples = samples;
    config.info.levels = levels;
    config.info.array_size = 1;
    config.info.num_channels = num_channels;
@@ -213,54 +213,38 @@ compute_surface(struct ac_addrlib *addrlib, const struct radeon_info *info, unsi
                 unsigned height, unsigned levels, unsigned bpe, unsigned num_channels, unsigned mode,
                 struct radeon_surf *surf)
 {
-   return compute_surface_shaped(addrlib, info, width, height, levels, bpe, num_channels, mode, false,
-                                 false, surf);
+   return compute_surface_shaped(addrlib, info, width, height, levels, bpe, num_channels, mode, 1,
+                                 false, false, surf);
 }
 
-/* The same, for a description that may be a depth or stencil one. */
-static bool
-compute_surface_z(struct ac_addrlib *addrlib, const struct radeon_info *info, unsigned width,
-                  unsigned height, unsigned levels, unsigned bpe, unsigned num_channels,
-                  unsigned mode, bool depth_or_stencil, struct radeon_surf *surf)
-{
-   return compute_surface_shaped(addrlib, info, width, height, levels, bpe, num_channels, mode, false,
-                                 depth_or_stencil, surf);
-}
-
-/* The same again, for a description with more than one sample or more than one layer. The helpers
- * above fix both at 1, and the late-entry step below needs exactly the shapes they cannot build:
- * what addrlib answers when the relayout asks it for a linear surface of such a description.
+/* LINEAR_ALIGNED requires a single-sample colour surface in ac_compute_surface.
+ * Query the hardware modes for BGRA8 and D32 without requesting an invalid layout.
+ * An empty set indicates a failed query and must never count as a rejection.
  */
-static bool
-compute_surface_samples(struct ac_addrlib *addrlib, const struct radeon_info *info, unsigned width,
-                        unsigned height, unsigned levels, unsigned layers, unsigned samples,
-                        unsigned bpe, unsigned num_channels, unsigned mode, struct radeon_surf *surf)
+static ADDR2_SWMODE_SET
+possible_modes_32bpp(ADDR_HANDLE hlib, unsigned width, unsigned height, unsigned levels,
+                     unsigned samples, bool depth)
 {
-   struct ac_surf_config config;
+   ADDR2_GET_PREFERRED_SURF_SETTING_INPUT in = {0};
+   ADDR2_GET_PREFERRED_SURF_SETTING_OUTPUT out = {0};
 
-   memset(surf, 0, sizeof(*surf));
-   surf->blk_w = 1;
-   surf->blk_h = 1;
-   surf->bpe = bpe;
-   surf->flags = arm_s_surface_flags(mode, false, false);
-   surf->modifier = DRM_FORMAT_MOD_INVALID;
+   in.size = sizeof(in);
+   in.flags.color = !depth;
+   in.flags.depth = depth;
+   in.resourceType = ADDR_RSRC_TEX_2D;
+   in.format = ADDR_FMT_32;
+   in.bpp = 32;
+   in.width = width;
+   in.height = height;
+   in.numSlices = 1;
+   in.numMipLevels = levels;
+   in.numSamples = samples;
+   in.numFrags = samples;
+   out.size = sizeof(out);
 
-   memset(&config, 0, sizeof(config));
-   config.info.width = width;
-   config.info.height = height;
-   config.info.depth = 1;
-   config.info.samples = samples;
-   config.info.storage_samples = samples;
-   config.info.levels = levels;
-   config.info.array_size = layers;
-   config.info.num_channels = num_channels;
-   config.blk_w = surf->blk_w;
-   config.blk_h = surf->blk_h;
-   config.bpe = surf->bpe;
-   config.surf_flags = surf->flags;
-   config.modifier = surf->modifier;
-
-   return ac_compute_surface(addrlib, info, &config, mode, surf) == 0;
+   if (Addr2GetPossibleSwizzleModes(hlib, &in, &out) != ADDR_OK)
+      out.validSwModeSet.value = 0;
+   return out.validSwModeSet;
 }
 
 /* The decision of the LATE import entry (radv_image.c, radv_image_apply_shared_layout), as the
@@ -470,6 +454,8 @@ main(int argc, char **argv)
    printf("INFO addrlib max alignment %llu\n", (unsigned long long)max_alignment);
 
    printf("STEP the arm S cell: 256x256 B8G8R8A8_UNORM, one mip\n");
+   check(possible_modes_32bpp(hlib, 256, 256, 1, 1, false).swLinear,
+         "addrlib allows a linear layout for the single-sample colour cell");
    check(compute_surface(addrlib, &info, 256, 256, 1, 4, 4, RADEON_SURF_MODE_2D, &tiled),
          "the importer's VK_IMAGE_TILING_OPTIMAL surface was computed");
    check(compute_surface(addrlib, &info, 256, 256, 1, 4, 4, RADEON_SURF_MODE_LINEAR_ALIGNED, &linear),
@@ -650,28 +636,17 @@ main(int argc, char **argv)
             "before R1 the late entry refused the depth description alone, so the other ineligible "
             "shapes reached the relayout: the early tiling predicate does not cover this entry");
 
-      /* Why the refusal is necessary and not cosmetic: the relayout those descriptions reached asks
-       * addrlib for a linear surface, and addrlib has none for a multisample description. In a
-       * release build the two asserts in ac_compute_surface's LINEAR_ALIGNED case are compiled out
-       * (NDEBUG), so what comes back is an unwritten surface.
-       */
+      /* The refused image must have a usable tiled layout and no linear alternative. */
       {
-         struct radeon_surf msaa_linear, msaa_tiled;
-         const bool linear_ok = compute_surface_samples(addrlib, &info, 256, 256, 1, 1, 4, 4, 4,
-                                                        RADEON_SURF_MODE_LINEAR_ALIGNED, &msaa_linear);
-         const bool tiled_ok = compute_surface_samples(addrlib, &info, 256, 256, 1, 1, 4, 4, 4,
-                                                       RADEON_SURF_MODE_2D, &msaa_tiled);
+         const ADDR2_SWMODE_SET modes = possible_modes_32bpp(hlib, 256, 256, 1, 4, false);
+         struct radeon_surf msaa_tiled;
+         const bool tiled_ok = compute_surface_shaped(addrlib, &info, 256, 256, 1, 4, 4,
+                                                      RADEON_SURF_MODE_2D, 4, false, false, &msaa_tiled);
 
-         printf("INFO late entry: a 4-sample 256x256 description: linear %s, tiled %s (size %" PRIu64
-                ")\n",
-                linear_ok ? "computed" : "refused by addrlib", tiled_ok ? "computed" : "refused",
-                tiled_ok ? (uint64_t)msaa_tiled.total_size : (uint64_t)0);
-         check(!linear_ok || msaa_linear.total_size == 0,
-               "addrlib has no linear surface for a multisample description, so the relayout the "
-               "late entry used to reach could only produce an unwritten surface");
-         check(tiled_ok && msaa_tiled.total_size > 0,
-               "the same multisample description does have a tiled surface, which is the layout the "
-               "refused image keeps");
+         check(modes.value && !modes.swLinear,
+               "addrlib offers only tiled modes for the 4-sample colour image");
+         check(tiled_ok && !msaa_tiled.is_linear && msaa_tiled.total_size > 0,
+               "the refused multisample image keeps a nonempty tiled layout");
       }
    }
 
@@ -706,9 +681,9 @@ main(int argc, char **argv)
                   /* The importer's own choice for this description, which is what it keeps when the
                    * shape is not one the exporter shares.
                    */
-                  if (!compute_surface_z(addrlib, &info, width, height, levels, sweep_formats[f].bpe,
-                                         sweep_formats[f].num_channels, RADEON_SURF_MODE_2D, depth,
-                                         &t)) {
+                  if (!compute_surface_shaped(addrlib, &info, width, height, levels,
+                                              sweep_formats[f].bpe, sweep_formats[f].num_channels,
+                                              RADEON_SURF_MODE_2D, 1, false, depth, &t)) {
                      printf("FAIL the tiled surface of %s %ux%u, %u mips could not be computed\n",
                             sweep_formats[f].name, width, height, levels);
                      failures++;
@@ -716,19 +691,24 @@ main(int argc, char **argv)
                      continue;
                   }
 
-                  /* Can this description be a linear surface at all? For a depth or stencil one on
-                   * GFX10 it cannot: addrlib refuses ADDR_SW_LINEAR with the Z/S flags, and that is
-                   * exactly why the shape rule must exclude depth. The r1 rule did not, which is
-                   * what the check below catches under --negative-control.
+                  /* Test depth support independently of the shape rule, even when the
+                   * negative control admits depth. Only compute linear colour surfaces.
                    */
-                  have_linear =
-                     compute_surface_z(addrlib, &info, width, height, levels, sweep_formats[f].bpe,
-                                       sweep_formats[f].num_channels, RADEON_SURF_MODE_LINEAR_ALIGNED,
-                                       depth, &l);
                   if (depth) {
+                     const ADDR2_SWMODE_SET modes =
+                        possible_modes_32bpp(hlib, width, height, levels, 1, true);
                      depth_rows++;
-                     if (!have_linear)
+                     if (modes.value && !modes.swLinear) {
                         depth_without_linear++;
+                     } else {
+                        printf("INFO %s %ux%u, %u mips: expected only tiled modes, got 0x%08x\n",
+                               sweep_formats[f].name, width, height, levels, modes.value);
+                     }
+                     have_linear = false;
+                  } else {
+                     have_linear = compute_surface(addrlib, &info, width, height, levels,
+                                                   sweep_formats[f].bpe, sweep_formats[f].num_channels,
+                                                   RADEON_SURF_MODE_LINEAR_ALIGNED, &l);
                   }
                   if (have_linear)
                      linear_rows++;
@@ -809,7 +789,7 @@ main(int argc, char **argv)
                      continue;
                   if (!compute_surface_shaped(addrlib, &info, width, height, levels,
                                               sweep_formats[f].bpe, sweep_formats[f].num_channels,
-                                              RADEON_SURF_MODE_LINEAR_ALIGNED, true, depth, &engine)) {
+                                              RADEON_SURF_MODE_LINEAR_ALIGNED, 1, true, false, &engine)) {
                      printf("FAIL the engine's linear surface of %s %ux%u, %u mips could not be "
                             "computed\n",
                             sweep_formats[f].name, width, height, levels);
@@ -861,8 +841,7 @@ main(int argc, char **argv)
             "the engine's linear image and the importer's have the same linear layout, so the "
             "exporter's recorded pitch is the one the fixed importer computes");
       check(depth_rows > 0 && depth_without_linear == depth_rows,
-            "addrlib refuses a linear surface for every depth description, which is why the shape "
-            "rule excludes depth and stencil");
+            "addrlib offers only tiled modes for every depth description");
    }
 
    ac_addrlib_destroy(addrlib);
