@@ -432,6 +432,13 @@ radv_use_shader_query_buf(const struct radv_physical_device *pdev)
 }
 
 static inline bool
+radv_physical_device_supports_conditional_loop(const struct radv_physical_device *pdev)
+{
+   return pdev->info.gfx_level >= GFX10 && pdev->ws != NULL && pdev->ws->cs_begin_conditional_loop != NULL &&
+          pdev->ws->cs_end_conditional_loop != NULL;
+}
+
+static inline bool
 radv_use_ngg_culling_for_info(bool use_ngg, const struct radeon_info *info,
                               bool perftest_nggc, bool debug_no_nggc)
 {

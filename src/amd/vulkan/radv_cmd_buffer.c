@@ -10986,7 +10986,8 @@ radv_end_command_buffer(struct radv_cmd_buffer *cmd_buffer)
 
    if (cmd_buffer->state.conditional_loop.active) {
       cmd_buffer->state.conditional_loop.active = false;
-      return vk_error(cmd_buffer, VK_ERROR_INITIALIZATION_FAILED);
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
+      return vk_command_buffer_end(&cmd_buffer->vk);
    }
 
    if (radv_draw_stats_recording(cmd_buffer)) {
@@ -13010,6 +13011,11 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const bool is_gfx_or_ace = primary->qf == RADV_QUEUE_GENERAL || primary->qf == RADV_QUEUE_COMPUTE;
 
+   if (primary->state.conditional_loop.active) {
+      vk_command_buffer_set_error(&primary->vk, VK_ERROR_INITIALIZATION_FAILED);
+      return;
+   }
+
    assert(commandBufferCount > 0);
    radv_bc250_split_batch_close(primary);
    radv_bc250_idx_batch_close(primary, false);
@@ -14188,6 +14194,11 @@ VKAPI_ATTR void VKAPI_CALL
 radv_CmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+
+   if (cmd_buffer->state.conditional_loop.active) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
+      return;
+   }
 
    radv_suspend_conditional_rendering(cmd_buffer);
 
@@ -20882,7 +20893,11 @@ radv_invalidate_conditional_loop_state(struct radv_cmd_buffer *cmd_buffer)
    ac_init_tracked_regs(&cmd_buffer->cs->tracked_regs, &pdev->info, false);
 }
 
-/* VK_AMDGPU_conditional_loop */
+/* VK_AMDGPU_conditional_loop
+ * Caller precondition: trailerVa is a raw GPU virtual address whose live writable BO
+ * residency and lifetime through command-buffer completion are owned by the caller.
+ * RADV validates extension enablement, 32-byte alignment, minimum 32-byte capacity,
+ * and 64-bit address-range wrap, not BO ownership. */
 _Static_assert(VK_AMDGPU_CONDITIONAL_LOOP_IB_HDR == PKT3(PKT3_INDIRECT_BUFFER, 2, 0),
                "VK_AMDGPU_CONDITIONAL_LOOP_IB_HDR matches PKT3_INDIRECT_BUFFER");
 _Static_assert(VK_AMDGPU_CONDITIONAL_LOOP_IB_CHAIN_VALID == (S_3F3_CHAIN(1) | S_3F3_VALID(1)),
@@ -20895,11 +20910,23 @@ radv_CmdBeginConditionalLoopAMDGPU(VkCommandBuffer commandBuffer, VkDeviceAddres
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
-   if (cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+   if (!device->conditional_loop_enabled || !radv_physical_device_supports_conditional_loop(pdev) ||
+       !device->ws || !device->ws->cs_begin_conditional_loop || !device->ws->cs_end_conditional_loop || !cs ||
+       cmd_buffer->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        (cmd_buffer->qf != RADV_QUEUE_GENERAL && cmd_buffer->qf != RADV_QUEUE_COMPUTE) ||
        cmd_buffer->state.render.active || cmd_buffer->state.conditional_loop.active ||
-       pdev->info.gfx_level < GFX10 || !device->ws->cs_begin_conditional_loop ||
-       !device->ws->cs_end_conditional_loop || trailerVa == 0 || (trailerVa & 3u) != 0 || maxTrailerBytes < 16u) {
+       pdev->info.ip[cs->hw_ip].ib_pad_dw_mask > 7u) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
+      return;
+   }
+
+   const uint64_t trailer_align = 32ull;
+   const uint32_t pad_dw = pdev->info.ip[cs->hw_ip].ib_pad_dw_mask + 1u;
+   const uint32_t trailer_cdw = MAX2(8u, pad_dw);
+   const uint32_t min_trailer_bytes = trailer_cdw * 4u;
+
+   if (trailerVa == 0 || (trailerVa & (trailer_align - 1ull)) != 0 || maxTrailerBytes < min_trailer_bytes ||
+       maxTrailerBytes > UINT64_MAX - trailerVa) {
       vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
       return;
    }
@@ -20910,25 +20937,18 @@ radv_CmdBeginConditionalLoopAMDGPU(VkCommandBuffer commandBuffer, VkDeviceAddres
    /* Flush any pending pre-loop barriers in the pre-loop chunk. */
    radv_emit_cache_flush(cmd_buffer, false);
 
-   const uint32_t pad_dw = pdev->info.ip[cs->hw_ip].ib_pad_dw_mask + 1u;
-   const uint32_t trailer_cdw = (maxTrailerBytes >= pad_dw * 4u && pad_dw == 8u) ? 8u : 4u;
-
    /* Reserve space for WRITE_DATA + visibility barrier so cs_grow cannot split them. */
    radeon_check_space(device->ws, cs->b, 4u + trailer_cdw + 32u);
 
    uint32_t init_data[8];
-   unsigned pkt_off = 0;
-   if (trailer_cdw == 8u) {
-      init_data[0] = PKT3(PKT3_NOP, 2, 0);
-      init_data[1] = 0;
-      init_data[2] = 0;
-      init_data[3] = 0;
-      pkt_off = 4u;
-   }
-   init_data[pkt_off + 0] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
-   init_data[pkt_off + 1] = 0;
-   init_data[pkt_off + 2] = 0;
-   init_data[pkt_off + 3] = S_3F3_CHAIN(1) | S_3F3_VALID(1);
+   init_data[0] = PKT3(PKT3_NOP, 2, 0);
+   init_data[1] = 0;
+   init_data[2] = 0;
+   init_data[3] = 0;
+   init_data[4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
+   init_data[5] = 0;
+   init_data[6] = 0;
+   init_data[7] = S_3F3_CHAIN(1) | S_3F3_VALID(1);
 
    /* Unpredicated WRITE_DATA seeds trailerVa to exitVa so SetPredication==0 exits cleanly. */
    ac_emit_cp_write_data(cs->b, V_371_MICRO_ENGINE, V_371_MEMORY, trailerVa, trailer_cdw, init_data, false);
@@ -20980,7 +21000,8 @@ radv_CmdEndConditionalLoopAMDGPU(VkCommandBuffer commandBuffer, VkDeviceAddress 
    if (pExitCdwOut)
       *pExitCdwOut = 0;
 
-   if (!cmd_buffer->state.conditional_loop.active) {
+   if (!device->conditional_loop_enabled || !cmd_buffer->state.conditional_loop.active ||
+       !device->ws || !device->ws->cs_end_conditional_loop) {
       vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_INITIALIZATION_FAILED);
       return;
    }

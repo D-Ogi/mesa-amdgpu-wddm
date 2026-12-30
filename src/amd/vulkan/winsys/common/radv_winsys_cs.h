@@ -977,7 +977,9 @@ radv_winsys_cs_end_conditional_loop(struct ac_cmdbuf *_cs, uint64_t trailer_va, 
    struct radv_winsys_cs *cs = radv_winsys_cs(_cs);
    struct radeon_info *info = cs->ws->query_info(cs->ws);
 
-   if (cs->status != VK_SUCCESS || !cs->in_conditional_loop)
+   const uint32_t min_trailer_cdw = MAX2(8u, info->ip[cs->hw_ip].ib_pad_dw_mask + 1u);
+   if (cs->status != VK_SUCCESS || !cs->in_conditional_loop || trailer_va == 0 || (trailer_va & 31ull) != 0 ||
+       trailer_cdw < min_trailer_cdw || trailer_cdw > ~C_3F3_IB_SIZE)
       return cs->status != VK_SUCCESS ? cs->status : VK_ERROR_INITIALIZATION_FAILED;
 
    cs->in_conditional_loop = false;

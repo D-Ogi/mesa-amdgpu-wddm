@@ -4269,7 +4269,7 @@ radv_EnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice, const c
 {
    VK_FROM_HANDLE(radv_physical_device, pdev, physicalDevice);
 
-   if (pLayerName != NULL || pdev->info.gfx_level < GFX10)
+   if (pLayerName != NULL || !radv_physical_device_supports_conditional_loop(pdev))
       return vk_common_EnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pPropertyCount, pProperties);
 
    VK_OUTARRAY_MAKE_TYPED(VkExtensionProperties, out, pProperties, pPropertyCount);

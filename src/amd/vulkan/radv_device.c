@@ -929,10 +929,16 @@ radv_GetDeviceProcAddr(VkDevice _device, const char *pName)
       return (PFN_vkVoidFunction)radv_bc250_query_history_buffer_support;
    if (_device && pName && !strcmp(pName, BC250_SET_QUEUE_PIPELINE_SYNC_NAME))
       return (PFN_vkVoidFunction)radv_bc250_set_queue_pipeline_sync;
-   if (_device && pName && !strcmp(pName, VK_AMDGPU_CMD_BEGIN_CONDITIONAL_LOOP_NAME))
-      return (PFN_vkVoidFunction)radv_CmdBeginConditionalLoopAMDGPU;
-   if (_device && pName && !strcmp(pName, VK_AMDGPU_CMD_END_CONDITIONAL_LOOP_NAME))
-      return (PFN_vkVoidFunction)radv_CmdEndConditionalLoopAMDGPU;
+   if (_device && pName &&
+       (!strcmp(pName, VK_AMDGPU_CMD_BEGIN_CONDITIONAL_LOOP_NAME) ||
+        !strcmp(pName, VK_AMDGPU_CMD_END_CONDITIONAL_LOOP_NAME))) {
+      VK_FROM_HANDLE(radv_device, device, _device);
+      if (!device->conditional_loop_enabled)
+         return NULL;
+      return !strcmp(pName, VK_AMDGPU_CMD_BEGIN_CONDITIONAL_LOOP_NAME)
+                ? (PFN_vkVoidFunction)radv_CmdBeginConditionalLoopAMDGPU
+                : (PFN_vkVoidFunction)radv_CmdEndConditionalLoopAMDGPU;
+   }
    return vk_common_GetDeviceProcAddr(_device, pName);
 }
 
@@ -2081,7 +2087,7 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
    bool conditional_loop_enabled = false;
    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
       if (!strcmp(pCreateInfo->ppEnabledExtensionNames[i], VK_AMDGPU_CONDITIONAL_LOOP_EXTENSION_NAME)) {
-         if (pdev->info.gfx_level < GFX10) {
+         if (!radv_physical_device_supports_conditional_loop(pdev)) {
             vk_free2(&instance->vk.alloc, pAllocator, device);
             return vk_errorf(pdev, VK_ERROR_EXTENSION_NOT_PRESENT, "%s not supported",
                              VK_AMDGPU_CONDITIONAL_LOOP_EXTENSION_NAME);
