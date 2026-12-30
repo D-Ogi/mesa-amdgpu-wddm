@@ -255,6 +255,7 @@ struct radv_shader_info {
       bool load_provoking_last : 1;
       bool selects_front_face_dynamically : 1;
       bool uses_bc250_sw_vrs : 1;
+      uint8_t bc250_fixed_rate : 2; /* Constant PS_STATE rate, no Tier 2 state buffer. */
       uint16_t bc250_psr_route;
 
       bool has_epilog : 1;

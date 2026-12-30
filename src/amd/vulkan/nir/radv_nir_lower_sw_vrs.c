@@ -921,10 +921,12 @@ emit_epilogue_discard_and_outputs(nir_builder *b, struct sw_vrs_state *s)
 }
 
 static void
-emit_common_prologue(nir_builder *b, struct sw_vrs_state *s, bool tier2, uint16_t rate_route)
+emit_common_prologue(nir_builder *b, struct sw_vrs_state *s, bool tier2, uint16_t rate_route, uint8_t fixed_rate)
 {
    /* Normalize both encodings to the Tier 1 layout used by the quad helpers. */
-   if (tier2) {
+   if (fixed_rate) {
+      s->rate = nir_imm_int(b, fixed_rate);
+   } else if (tier2) {
       nir_def *ctrl = nir_load_bc250_sw_vrs_control_amd(b);
       nir_def *prim_rate = nir_imm_int(b, 0);
       if (rate_route == RADV_RATE_DEDICATED) {
@@ -1408,8 +1410,8 @@ apply_fallback_mode(struct sw_vrs_state *s, nir_block *body_start)
    util_dynarray_fini(&guarded_ops);
 }
 
-bool
-radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route, bool lower_1bit_sample_mask_to_discard)
+static bool
+lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route, bool lower_1bit_sample_mask_to_discard, uint8_t fixed_rate)
 {
    assert(nir->info.stage == MESA_SHADER_FRAGMENT);
    assert(!tier2 || rate_route < RADV_RATE_LIMIT);
@@ -1477,7 +1479,7 @@ radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route, bool low
    }
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
-   emit_common_prologue(&b, &s, tier2, tier2 ? rate_route : RADV_RATE_NONE);
+   emit_common_prologue(&b, &s, tier2, tier2 ? rate_route : RADV_RATE_NONE, fixed_rate);
 
    if (s.has_discard) {
       s.discarded_var = nir_local_variable_create(impl, glsl_uint_type(), "sw_vrs_discarded");
@@ -1544,4 +1546,18 @@ radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route, bool low
    nir->info.fs.require_full_quads = true;
 
    return nir_progress(true, impl, nir_metadata_none);
+}
+
+bool
+radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route, bool lower_1bit_sample_mask_to_discard)
+{
+   return lower_sw_vrs(nir, tier2, rate_route, lower_1bit_sample_mask_to_discard, 0);
+}
+
+bool
+radv_nir_lower_sw_vrs_fixed(nir_shader *nir, uint8_t rate, bool lower_1bit_sample_mask_to_discard)
+{
+   assert(rate >= 1 && rate <= 3);
+   /* Only the rate source changes. Keep Tier 2 coverage, query and subgroup rules. */
+   return lower_sw_vrs(nir, true, RADV_RATE_NONE, lower_1bit_sample_mask_to_discard, rate);
 }

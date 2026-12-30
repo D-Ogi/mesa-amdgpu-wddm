@@ -4141,6 +4141,9 @@ radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_in
    if (input->rate_route != RADV_RATE_NONE &&
        (!compiler_info->bc250x.sw_vrs_tier2 || input->rate_route >= RADV_RATE_LIMIT))
       return NULL;
+   if (input->fixed_rate &&
+       (!compiler_info->bc250x.sw_vrs_tier2 || input->rate_route != RADV_RATE_NONE || input->fixed_rate > 3))
+      return NULL;
 
    struct blob_reader reader;
    blob_reader_init(&reader, input->serialized_nir, input->serialized_nir_size);
@@ -4168,7 +4171,11 @@ radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_in
       sw_vrs_tier2 && !gfx_state.ps.color_outputs_need_epilog && gfx_state.ps.epilog.lower_1bit_sample_mask_to_discard;
 
    bool sw_vrs_progress = false;
-   NIR_PASS(sw_vrs_progress, nir, radv_nir_lower_sw_vrs, sw_vrs_tier2, input->rate_route, lower_1bit_sm);
+   if (input->fixed_rate) {
+      NIR_PASS(sw_vrs_progress, nir, radv_nir_lower_sw_vrs_fixed, input->fixed_rate, lower_1bit_sm);
+   } else {
+      NIR_PASS(sw_vrs_progress, nir, radv_nir_lower_sw_vrs, sw_vrs_tier2, input->rate_route, lower_1bit_sm);
+   }
    if (!sw_vrs_progress) {
       if (declined_benign)
          *declined_benign = true;
@@ -4200,6 +4207,7 @@ radv_compile_bc250_sw_vrs_fs_binary(const struct radv_compiler_info *compiler_in
       return NULL;
    }
    stage.info.ps.bc250_psr_route = input->rate_route;
+   stage.info.ps.bc250_fixed_rate = input->fixed_rate;
    radv_declare_shader_args(compiler_info, &gfx_state, &stage, MESA_SHADER_NONE, debug);
    stage.info.user_sgprs_locs = stage.args.user_sgprs_locs;
    stage.info.inline_push_constant_mask = stage.args.ac.inline_push_const_mask;

@@ -57,6 +57,10 @@ radv_bc250_sw_vrs_lazy_unref(struct radv_device *device, struct radv_bc250_sw_vr
       vk_pipeline_cache_object_unref(&device->vk, lazy->fs_hash_cache_obj);
    if (lazy->fs)
       radv_shader_unref(device, lazy->fs);
+   for (unsigned i = 0; i < ARRAY_SIZE(lazy->fixed_fs); ++i) {
+      if (lazy->fixed_fs[i])
+         radv_shader_unref(device, lazy->fixed_fs[i]);
+   }
    free(lazy->serialized_nir);
    if (lazy->nir_cache_obj)
       vk_pipeline_cache_object_unref(&device->vk, lazy->nir_cache_obj);

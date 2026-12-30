@@ -443,8 +443,14 @@ radv_ps_needs_state_sgpr(const struct radv_compiler_info *compiler_info, const s
       return true;
 
    if (info->ps.selects_frag_coord_xy_dynamically || info->ps.selects_quad_pos_dynamically ||
-       info->ps.selects_sample_mask_in_dynamically || info->ps.selects_front_face_dynamically ||
-       info->ps.uses_bc250_sw_vrs)
+       info->ps.selects_sample_mask_in_dynamically || info->ps.selects_front_face_dynamically)
+      return true;
+
+   /* Fixed-rate VRS with a query buffer needs neither rate nor query bits
+    * from PS_STATE. Dynamic coverage can still need the sample count.
+    */
+   if (info->ps.uses_bc250_sw_vrs && (!info->ps.bc250_fixed_rate || !compiler_info->key.use_shader_query_buf ||
+                                     gfx_state->dynamic_rasterization_samples))
       return true;
 
    return false;
@@ -953,7 +959,7 @@ declare_shader_args(const struct radv_compiler_info *compiler_info, struct radv_
       if (info->ps.reads_msrtss_inputs)
          RADV_ADD_UD_ARG(state, 1, AC_ARG_CONST_ADDR, ps_msrtss_inputs, AC_UD_PS_MSRTSS_INPUTS);
 
-      if (info->ps.uses_bc250_sw_vrs && compiler_info->bc250x.sw_vrs_tier2)
+      if (info->ps.uses_bc250_sw_vrs && compiler_info->bc250x.sw_vrs_tier2 && !info->ps.bc250_fixed_rate)
          RADV_ADD_UD_ARG(state, 1, AC_ARG_CONST_ADDR, ps_sw_vrs_state, AC_UD_PS_SW_VRS_STATE);
 
       if (info->ps.uses_bc250_sw_vrs && use_shader_query_buf)

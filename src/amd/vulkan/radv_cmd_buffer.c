@@ -15801,7 +15801,7 @@ radv_emit_ps_state(struct radv_cmd_buffer *cmd_buffer)
       return;
    }
 
-   if (ps->info.ps.uses_bc250_sw_vrs && device->compiler_info.bc250x.sw_vrs_tier2 &&
+   if (ps->info.ps.uses_bc250_sw_vrs && device->compiler_info.bc250x.sw_vrs_tier2 && !ps->info.ps.bc250_fixed_rate &&
        !radv_bc250_emit_sw_vrs_state(cmd_buffer, ps))
       return;
 
@@ -17603,19 +17603,31 @@ radv_bc250_update_sw_vrs_fs(struct radv_cmd_buffer *cmd_buffer)
       return;
 
    bool coarse;
+   unsigned fixed_rate = 0;
    if (device->compiler_info.bc250x.sw_vrs_tier2) {
       const struct vk_fragment_shading_rate_state *fsr = &cmd_buffer->state.dynamic.vk.fsr;
       const bool has_attachment =
          cmd_buffer->state.render.vrs_att.iview != NULL || radv_bc250_sw_vrs_inherited_att_possible(cmd_buffer);
-      coarse = radv_bc250_vrs_may_be_coarse(radv_bc250_draw_rate(fsr), fsr->combiner_ops[0], fsr->combiner_ops[1],
-                                             radv_bc250_has_primitive_rate(cmd_buffer), has_attachment,
-                                             radv_bc250_sw_vrs_force_fine(cmd_buffer, fast_fs));
+      const bool has_primitive = radv_bc250_has_primitive_rate(cmd_buffer);
+      if (!has_attachment && !has_primitive &&
+          fsr->combiner_ops[0] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR &&
+          fsr->combiner_ops[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR) {
+         fixed_rate = radv_bc250_compute_sw_vrs_rate(cmd_buffer, fast_fs);
+         coarse = fixed_rate != 0;
+      } else {
+         coarse = radv_bc250_vrs_may_be_coarse(radv_bc250_draw_rate(fsr), fsr->combiner_ops[0], fsr->combiner_ops[1],
+                                              has_primitive, has_attachment,
+                                              radv_bc250_sw_vrs_force_fine(cmd_buffer, fast_fs));
+      }
    } else {
       coarse = radv_bc250_compute_sw_vrs_rate(cmd_buffer, fast_fs) != 0;
    }
    struct radv_shader *target_fs = fast_fs;
    if (coarse) {
-      struct radv_shader *sw_vrs_fs = radv_graphics_pipeline_get_sw_vrs_fs(device, graphics_pipeline);
+      struct radv_shader *sw_vrs_fs =
+         fixed_rate ? radv_bc250_get_fixed_vrs_fs(device, graphics_pipeline, fixed_rate) : NULL;
+      if (!sw_vrs_fs)
+         sw_vrs_fs = radv_graphics_pipeline_get_sw_vrs_fs(device, graphics_pipeline);
       if (sw_vrs_fs)
          target_fs = sw_vrs_fs;
    }

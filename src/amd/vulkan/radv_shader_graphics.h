@@ -168,6 +168,7 @@ struct radv_bc250_sw_vrs_compile_input {
    struct radv_shader_layout layout;
    struct radv_graphics_state_key gfx_state;
    uint16_t rate_route;
+   uint8_t fixed_rate; /* 0 = generic, 1..3 = constant PS_STATE rate (X=1, Y=2). */
    blake3_hash shader_blake3;
 };
 

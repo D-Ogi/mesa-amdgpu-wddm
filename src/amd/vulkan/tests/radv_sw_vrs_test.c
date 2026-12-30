@@ -1334,6 +1334,29 @@ test_lazy_sw_vrs_specialization(void)
       free(tier2_bin);
    }
 
+   /* Dynamic line smoothing still requires PS_STATE even when the
+    * query buffer and fixed rate would otherwise allow removing it.
+    */
+   for (unsigned rate = 1; rate <= 3; ++rate) {
+      struct radv_bc250_sw_vrs_compile_input fixed = lazy_in;
+      fixed.fixed_rate = rate;
+      struct radv_shader_debug_info fixed_debug = {0};
+      struct radv_shader_binary *bin = radv_compile_bc250_sw_vrs_fs_binary(&tier2_ci, &fixed, &fixed_debug, NULL);
+      CHECK(bin != NULL);
+      if (bin) {
+         CHECK(bin->info.ps.uses_bc250_sw_vrs && bin->info.ps.bc250_fixed_rate == rate);
+         CHECK(bin->info.user_sgprs_locs.shader_data[AC_UD_PS_SW_VRS_STATE].sgpr_idx < 0);
+         CHECK(bin->info.ps.needs_poly_line_smooth);
+         CHECK(bin->info.user_sgprs_locs.shader_data[AC_UD_PS_STATE].sgpr_idx >= 0);
+         CHECK(bin->info.user_sgprs_locs.shader_data[AC_UD_PS_QUERY_BUF_VA].sgpr_idx >= 0);
+         CHECK(binary_has_gfx10_exec_wqm(bin));
+         free(bin);
+      }
+      CHECK(!radv_compile_bc250_sw_vrs_fs_binary(&ci, &fixed, &fixed_debug, NULL));
+      fixed.rate_route = RADV_RATE_DEDICATED;
+      CHECK(!radv_compile_bc250_sw_vrs_fs_binary(&tier2_ci, &fixed, &fixed_debug, NULL));
+   }
+
    free(binaries[MESA_SHADER_FRAGMENT]);
    free(stages[MESA_SHADER_FRAGMENT].bc250_sw_vrs_nir);
    ralloc_free(stages[MESA_SHADER_FRAGMENT].nir);
@@ -5468,6 +5491,101 @@ ws_has_added_bo(const struct sw_vrs_mock_ws *ws, const struct radeon_winsys_bo *
 }
 
 static void
+test_fixed_draw_rates(void)
+{
+   for (unsigned query_buf = 0; query_buf < 2; ++query_buf) {
+      struct sw_vrs_test_dev t;
+      CHECK(sw_vrs_test_dev_init(&t, true, true));
+      VkDevice dev = radv_device_to_handle(t.device);
+      t.ws.base.supports_gds = !query_buf;
+      t.device->compiler_info.key.use_shader_query_buf = query_buf;
+
+      struct vk_command_pool pool;
+      const VkCommandPoolCreateInfo pool_ci = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+         .queueFamilyIndex = 0,
+      };
+      CHECK(vk_command_pool_init(&t.device->vk, &pool, &pool_ci, NULL) == VK_SUCCESS);
+
+      nir_shader *vs = build_simple_vs_for_lazy_cache(&t.device->compiler_info.nir_options[MESA_SHADER_VERTEX]);
+      nir_shader *fs =
+         build_sample_and_fragcoord_fs(&t.device->compiler_info.nir_options[MESA_SHADER_FRAGMENT], false, "fixed_rate_fs");
+      VkPipeline pipe = create_lazy_test_pipeline(&t, vs, fs, true, true);
+      const VkFragmentShadingRateCombinerOpKHR ops_keep[] = {
+         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+      };
+      const VkFragmentShadingRateCombinerOpKHR ops_max[] = {
+         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MAX_KHR,
+      };
+
+      /* No SRI. Switch rate on the same pipeline, exercise a generic
+       * combiner, then reuse a fixed variant and return to the original FS.
+       */
+      VkCommandBuffer cmd = alloc_sw_vrs_cmd(&t, &pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+      begin_primary_with_sri(cmd, NULL, (VkExtent2D){0, 0});
+      struct radv_cmd_buffer *rcmd = radv_cmd_buffer_from_handle(cmd);
+      radv_CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      struct radv_shader *fine = rcmd->state.shaders[MESA_SHADER_FRAGMENT];
+      const VkExtent2D sizes[] = {{2, 1}, {2, 2}, {1, 2}, {1, 1}};
+      const unsigned codes[] = {1, 3, 2, 0};
+      struct radv_shader *first = NULL;
+      for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+         radv_CmdSetFragmentShadingRateKHR(cmd, &sizes[i], ops_keep);
+         radv_CmdDraw(cmd, 3, 1, 0, 0);
+         struct radv_shader *ps = rcmd->state.shaders[MESA_SHADER_FRAGMENT];
+         if (!i)
+            first = ps;
+         CHECK(ps->info.ps.bc250_fixed_rate == codes[i]);
+         CHECK(ps->info.ps.uses_bc250_sw_vrs == (codes[i] != 0));
+         CHECK(!radv_get_user_sgpr_loc(ps, AC_UD_PS_SW_VRS_STATE));
+         if (codes[i]) {
+            CHECK(!!radv_get_user_sgpr_loc(ps, AC_UD_PS_STATE) == !query_buf);
+            CHECK(!!radv_get_user_sgpr_loc(ps, AC_UD_PS_QUERY_BUF_VA) == query_buf);
+         } else {
+            CHECK(ps == fine);
+         }
+      }
+      radv_CmdSetFragmentShadingRateKHR(cmd, &sizes[1], ops_max);
+      radv_CmdDraw(cmd, 3, 1, 0, 0);
+      struct radv_shader *generic = rcmd->state.shaders[MESA_SHADER_FRAGMENT];
+      CHECK(!generic->info.ps.bc250_fixed_rate && radv_get_user_sgpr_loc(generic, AC_UD_PS_SW_VRS_STATE));
+      /* Even a cached rate must yield to the general path when a rate
+       * attachment is present. Simulate the rendering state used below.
+       */
+      struct radv_image image = {0};
+      image.vk.array_layers = 1;
+      struct radv_image_view view = {.image = &image};
+      rcmd->state.render.vrs_att.iview = &view;
+      rcmd->state.render.vrs_texel_size = (VkExtent2D){8, 8};
+      radv_CmdSetFragmentShadingRateKHR(cmd, &sizes[0], ops_keep);
+      radv_CmdDraw(cmd, 3, 1, 0, 0);
+      CHECK(rcmd->state.shaders[MESA_SHADER_FRAGMENT] == generic);
+      const VkFragmentShadingRateCombinerOpKHR ops_rep[] = {
+         VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR,
+      };
+      radv_CmdSetFragmentShadingRateKHR(cmd, &sizes[3], ops_rep);
+      radv_CmdDraw(cmd, 3, 1, 0, 0);
+      CHECK(rcmd->state.shaders[MESA_SHADER_FRAGMENT] == generic);
+      rcmd->state.render.vrs_att.iview = NULL;
+      radv_CmdSetFragmentShadingRateKHR(cmd, &sizes[0], ops_keep);
+      radv_CmdDraw(cmd, 3, 1, 0, 0);
+      CHECK(rcmd->state.shaders[MESA_SHADER_FRAGMENT] == first);
+      radv_CmdSetFragmentShadingRateKHR(cmd, &sizes[3], ops_keep);
+      radv_CmdDraw(cmd, 3, 1, 0, 0);
+      CHECK(rcmd->state.shaders[MESA_SHADER_FRAGMENT] == fine);
+      CHECK(radv_EndCommandBuffer(cmd) == VK_SUCCESS);
+      vk_common_FreeCommandBuffers(dev, vk_command_pool_to_handle(&pool), 1, &cmd);
+
+      radv_DestroyPipeline(dev, pipe, NULL);
+      ralloc_free(fs);
+      ralloc_free(vs);
+      vk_command_pool_finish(&pool);
+      sw_vrs_test_dev_finish(&t);
+   }
+}
+
+static void
 test_secondary_cmdbuf_sw_vrs_sri_inheritance(void)
 {
    /* (a)-(e): Tier 2 ON tests */
@@ -6131,6 +6249,7 @@ main(void)
    test_non_vrs_bit_identical_binary();
    test_force_disable_vrs_frag_pos_tier2_gate();
    test_lazy_sw_vrs_weak_mem_cache_lifetime();
+   test_fixed_draw_rates();
    test_secondary_cmdbuf_sw_vrs_sri_inheritance();
    test_tier2_default_release_and_lab_env_contract();
    test_non_vrs_pipeline_byte_identical_isa();

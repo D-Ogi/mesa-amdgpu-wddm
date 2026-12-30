@@ -262,6 +262,7 @@ struct radv_shader {
    vk_pipeline_cache_object base;
    blake3_hash hash{};
    uint16_t route = 0;
+   uint8_t fixed_rate = 0;
 };
 struct radv_bc250_sw_vrs_lazy {
    int stage_key = 0, layout = 0, gfx_state = 0;
@@ -274,6 +275,8 @@ struct radv_bc250_sw_vrs_lazy {
    bool error_logged = false;
    uint32_t error_count = 0;
    std::atomic<int> ready{0};
+   std::atomic<int> fixed_ready{0};
+   radv_shader *fixed_fs[3]{};
    std::mutex mtx;
    radv_shader *fs = nullptr;
 };
@@ -296,6 +299,7 @@ struct radv_bc250_sw_vrs_compile_input {
    size_t serialized_nir_size;
    int stage_key, layout, gfx_state;
    uint16_t rate_route;
+   uint8_t fixed_rate;
    blake3_hash shader_blake3{};
 };
 int vk_raw_data_cache_object_ops, radv_shader_ops;
@@ -397,6 +401,7 @@ radv_create_bc250_sw_vrs_fs(radv_device *dev, const radv_bc250_sw_vrs_compile_in
    s->base.is_shader = true;
    s->base.heap_owned = true;
    s->route = in->rate_route;
+   s->fixed_rate = in->fixed_rate;
    std::memset(s->hash, static_cast<int>(id & 0xff), sizeof(s->hash));
    if (dev && !dev->compiler_info.cache_disabled && dev->mem_cache) {
       std::lock_guard<std::mutex> lk(dev->mem_cache->mtx);
@@ -429,6 +434,49 @@ struct two_thread_gate {
 };
 
 } // namespace vrs_link_harness
+
+TEST(radv_bc250_vrs_link_test, fixed_rates_do_not_replace_generic_shader)
+{
+   using namespace vrs_link_harness;
+   radv_device dev{};
+   radv_bc250_sw_vrs_lazy lib;
+   lib.serialized_nir = std::malloc(4);
+   std::memcpy(lib.serialized_nir, "NIR", 4);
+   lib.serialized_nir_size = 4;
+   radv_graphics_pipeline a{&lib}, b{&lib};
+   EXPECT_EQ(radv_bc250_get_fixed_vrs_fs(&dev, &a, 0), nullptr);
+   EXPECT_EQ(radv_bc250_get_fixed_vrs_fs(&dev, &a, 4), nullptr);
+   dev.compiler_info.bc250x.sw_vrs_tier2 = false;
+   EXPECT_EQ(radv_bc250_get_fixed_vrs_fs(&dev, &a, 1), nullptr);
+   dev.compiler_info.bc250x.sw_vrs_tier2 = true;
+   const auto before = builds.load();
+   two_thread_gate gate;
+   radv_shader *left = nullptr, *right = nullptr;
+   std::thread t([&] { gate.arrive_and_wait(); left = radv_bc250_get_fixed_vrs_fs(&dev, &a, 1); });
+   gate.arrive_and_wait();
+   right = radv_bc250_get_fixed_vrs_fs(&dev, &b, 1);
+   t.join();
+   ASSERT_NE(left, nullptr);
+   EXPECT_EQ(left, right);
+   EXPECT_EQ(left->fixed_rate, 1u);
+   EXPECT_EQ(builds.load(), before + 1);
+   EXPECT_FALSE(lib.ready.load());
+   EXPECT_NE(lib.serialized_nir, nullptr);
+   mock_compile_mode = 2;
+   EXPECT_EQ(radv_bc250_get_fixed_vrs_fs(&dev, &b, 2), nullptr);
+   mock_compile_mode = 0;
+   EXPECT_EQ(radv_bc250_get_fixed_vrs_fs(&dev, &b, 2), nullptr);
+   EXPECT_EQ(builds.load(), before + 2);
+   auto *generic = radv_graphics_pipeline_get_sw_vrs_fs(&dev, &a);
+   ASSERT_NE(generic, nullptr);
+   EXPECT_EQ(generic->fixed_rate, 0u);
+   EXPECT_EQ(lib.serialized_nir, nullptr);
+   EXPECT_EQ(radv_bc250_get_fixed_vrs_fs(&dev, &b, 1), left);
+   EXPECT_EQ(radv_bc250_get_fixed_vrs_fs(&dev, &b, 3), nullptr);
+   EXPECT_EQ(builds.load(), before + 3);
+   delete left;
+   delete generic;
+}
 
 TEST(radv_bc250_vrs_link_test, two_thread_gpl_and_tier1_release)
 {

@@ -63,6 +63,7 @@ bool radv_nir_lower_primitive_shading_rate(nir_shader *nir, enum amd_gfx_level g
 bool radv_nir_bc250_vrs_noop(nir_shader *nir, unsigned *stripped_outputs, unsigned *zeroed_reads);
 
 bool radv_nir_lower_sw_vrs(nir_shader *nir, bool tier2, uint16_t rate_route, bool lower_1bit_sample_mask_to_discard);
+bool radv_nir_lower_sw_vrs_fixed(nir_shader *nir, uint8_t rate, bool lower_1bit_sample_mask_to_discard);
 
 bool radv_nir_lower_fs_intrinsics(nir_shader *nir, const struct radv_shader_stage *fs_stage,
                                   const struct radv_graphics_state_key *gfx_state);

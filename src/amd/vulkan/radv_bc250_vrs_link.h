@@ -5,7 +5,7 @@
 
 static struct radv_shader *
 radv_bc250_vrs_from_library(struct radv_device *device, const struct radv_bc250_sw_vrs_lazy *lazy, uint16_t route,
-                            bool *declined_benign)
+                            uint8_t fixed_rate, bool *declined_benign)
 {
    struct vk_pipeline_cache *mem_cache = device->mem_cache;
    struct radv_shader *fs = NULL;
@@ -38,6 +38,7 @@ radv_bc250_vrs_from_library(struct radv_device *device, const struct radv_bc250_
          .layout = lazy->layout,
          .gfx_state = lazy->gfx_state,
          .rate_route = route,
+         .fixed_rate = fixed_rate,
       };
       memcpy(input.shader_blake3, lazy->shader_blake3, sizeof(input.shader_blake3));
       fs = radv_create_bc250_sw_vrs_fs(device, &input, declined_benign);
@@ -57,7 +58,8 @@ radv_bc250_link_vrs(struct radv_device *device, struct radv_graphics_pipeline *p
    if (!device->compiler_info.bc250x.sw_vrs_tier2 || !pipeline->bc250_sw_vrs_lazy || route >= RADV_RATE_LIMIT)
       return false;
    bool declined_benign = false;
-   pipeline->bc250_rate_fs = radv_bc250_vrs_from_library(device, pipeline->bc250_sw_vrs_lazy, route, &declined_benign);
+   pipeline->bc250_rate_fs =
+      radv_bc250_vrs_from_library(device, pipeline->bc250_sw_vrs_lazy, route, 0, &declined_benign);
    return pipeline->bc250_rate_fs != NULL || declined_benign;
 }
 
@@ -117,7 +119,7 @@ radv_graphics_pipeline_get_sw_vrs_fs(struct radv_device *device, struct radv_gra
    }
 
    if (!fs && !declined_benign) {
-      fs = radv_bc250_vrs_from_library(device, lazy, RADV_RATE_NONE, &declined_benign);
+      fs = radv_bc250_vrs_from_library(device, lazy, RADV_RATE_NONE, 0, &declined_benign);
 
       if ((fs || declined_benign) && !device->compiler_info.cache_disabled && mem_cache) {
          static const uint8_t declined_sentinel = 1;
@@ -160,4 +162,32 @@ radv_graphics_pipeline_get_sw_vrs_fs(struct radv_device *device, struct radv_gra
    radv_bc250_release_store(&lazy->ready, 1);
    simple_mtx_unlock(&lazy->mtx);
    return fs;
+}
+
+/* Keep these variants on the lazy object only. Never publish them under
+ * the generic FS cache key or consume the NIR needed for later SRI draws.
+ * A miss after generic compilation released the NIR uses the generic FS.
+ */
+struct radv_shader *
+radv_bc250_get_fixed_vrs_fs(struct radv_device *device, struct radv_graphics_pipeline *pipeline, unsigned rate)
+{
+   struct radv_bc250_sw_vrs_lazy *lazy = pipeline->bc250_sw_vrs_lazy;
+   if (!device->compiler_info.bc250x.sw_vrs_tier2 || !lazy || pipeline->bc250_rate_fs || rate < 1 || rate > 3)
+      return NULL;
+
+   const unsigned i = rate - 1;
+   const int bit = 1 << i;
+   if (likely(radv_bc250_acquire_load(&lazy->fixed_ready) & bit))
+      return lazy->fixed_fs[i];
+
+   simple_mtx_lock(&lazy->mtx);
+   const int ready = radv_bc250_acquire_load(&lazy->fixed_ready);
+   if (!(ready & bit)) {
+      if (lazy->serialized_nir || lazy->nir_cache_obj)
+         lazy->fixed_fs[i] = radv_bc250_vrs_from_library(device, lazy, RADV_RATE_NONE, rate, NULL);
+      /* Cache a miss too. Never retry a failed optional compile every draw. */
+      radv_bc250_release_store(&lazy->fixed_ready, ready | bit);
+   }
+   simple_mtx_unlock(&lazy->mtx);
+   return lazy->fixed_fs[i];
 }

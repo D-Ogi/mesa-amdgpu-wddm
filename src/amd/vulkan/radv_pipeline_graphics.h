@@ -41,6 +41,12 @@ struct radv_bc250_sw_vrs_lazy {
    int ready;
    struct radv_shader *fs;
 
+   /* Pipeline-local specializations. Bit i publishes fixed_fs[i] under
+    * the same mutex as the generic shader and its retained NIR.
+    */
+   int fixed_ready;
+   struct radv_shader *fixed_fs[3];
+
    void *serialized_nir;
    size_t serialized_nir_size;
    struct vk_pipeline_cache_object *nir_cache_obj;
@@ -185,6 +191,9 @@ void radv_destroy_graphics_pipeline(struct radv_device *device, struct radv_grap
 
 struct radv_shader *radv_graphics_pipeline_get_sw_vrs_fs(struct radv_device *device,
                                                          struct radv_graphics_pipeline *pipeline);
+
+struct radv_shader *radv_bc250_get_fixed_vrs_fs(struct radv_device *device,
+                                                struct radv_graphics_pipeline *pipeline, unsigned rate);
 
 VkResult radv_bc250_pipeline_link_vrs(struct radv_device *device, struct radv_graphics_pipeline *pipeline,
                                       const struct vk_graphics_pipeline_state *vk_state, bool no16_logical16,
