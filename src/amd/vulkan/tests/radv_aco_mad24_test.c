@@ -32,6 +32,7 @@
 #include "nir_builder.h"
 #include "nir_range_analysis.h"
 #include "radv_nir.h"
+#include "radv_nir_optimize.h"
 #include "radv_shader.h"
 
 static unsigned checks, failures;
@@ -567,6 +568,184 @@ test_aco_mad24_multi_gpu(void)
 }
 
 /* --------------------------------------------------------------------------
+ * 4. GFX1013 default INT8 sdot_4x8_iadd mad3 lowering tests.
+ * -------------------------------------------------------------------------- */
+static uint32_t
+ref_sdot_4x8_iadd(uint32_t a, uint32_t b, uint32_t acc)
+{
+   int64_t sum = 0;
+   for (unsigned lane = 0; lane < 4; lane++) {
+      int8_t sa = (int8_t)((a >> (lane * 8)) & 0xffu);
+      int8_t sb = (int8_t)((b >> (lane * 8)) & 0xffu);
+      sum += (int64_t)sa * (int64_t)sb;
+   }
+   return (uint32_t)((uint64_t)sum + (uint64_t)acc);
+}
+
+static uint32_t
+hw_sdot_4x8_mad3(uint32_t a, uint32_t b, uint32_t acc)
+{
+   uint32_t sa0 = (uint32_t)(int32_t)(int8_t)(a & 0xffu);
+   uint32_t sb0 = (uint32_t)(int32_t)(int8_t)(b & 0xffu);
+   uint32_t r = hw_v_mad_i32_i24(sa0, sb0, 0u);
+   for (unsigned lane = 1; lane < 4; lane++) {
+      uint32_t sal = (uint32_t)(int32_t)(int8_t)((a >> (lane * 8)) & 0xffu);
+      uint32_t sbl = (uint32_t)(int32_t)(int8_t)((b >> (lane * 8)) & 0xffu);
+      r = hw_v_mad_i32_i24(sal, sbl, r);
+   }
+   return r + acc;
+}
+
+static void
+test_gfx1013_sdot_mad3_default(void)
+{
+   /* 4a. Bit-exact INT8 dot4 mad3 semantics across extreme & random vectors. */
+   static const uint32_t vec_edges[] = {
+      0x00000000u, 0x80808080u, 0x7f7f7f7fu, 0xffffffffu,
+      0x807f807fu, 0x7f807f80u, 0x81807e7fu, 0x01ff01ffu,
+   };
+   static const uint32_t acc_edges[] = {
+      0u, 1u, 0x7fffffffu, 0x80000000u, 0xffff0000u, 0xffffffffu,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(vec_edges); i++) {
+      for (unsigned j = 0; j < ARRAY_SIZE(vec_edges); j++) {
+         for (unsigned k = 0; k < ARRAY_SIZE(acc_edges); k++) {
+            CHECK(hw_sdot_4x8_mad3(vec_edges[i], vec_edges[j], acc_edges[k]) ==
+                  ref_sdot_4x8_iadd(vec_edges[i], vec_edges[j], acc_edges[k]));
+         }
+      }
+   }
+   uint64_t rng = 0xb0c2500c0deULL;
+   for (unsigned i = 0; i < 4096; i++) {
+      rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+      uint32_t a = (uint32_t)(rng >> 32);
+      rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+      uint32_t b = (uint32_t)(rng >> 32);
+      rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+      uint32_t c = (uint32_t)(rng >> 32);
+      CHECK(hw_sdot_4x8_mad3(a, b, c) == ref_sdot_4x8_iadd(a, b, c));
+   }
+
+   /* 4b. GFX1013: dynamic sdot_4x8_iadd lowers via mad3 -> >=3 v_mad_i32_i24, 0 v_dot. */
+   struct radeon_info gfx1013;
+   init_target_info(&gfx1013, GFX10, CHIP_GFX1013);
+   CHECK(!gfx1013.compiler_info.has_accelerated_dot_product);
+
+   nir_shader_compiler_options opts1013;
+   ac_nir_set_options(&gfx1013.compiler_info, false, &opts1013);
+   CHECK(!opts1013.has_sdot_4x8 && opts1013.has_imad24_ir3);
+
+   {
+      const unsigned wave_size = 64;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts1013, "sdot_mad3_dyn");
+      b.shader->info.workgroup_size[0] = wave_size;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.api_subgroup_size = wave_size;
+      b.shader->info.min_subgroup_size = wave_size;
+      b.shader->info.max_subgroup_size = wave_size;
+
+      nir_def *a_in = nir_load_vector_arg_amd(&b, 1, .base = 0);
+      nir_def *b_in = nir_load_vector_arg_amd(&b, 1, .base = 1);
+      nir_def *acc = nir_load_vector_arg_amd(&b, 1, .base = 2);
+      nir_def *out_ptr_v = nir_load_scalar_arg_amd(&b, 2, .base = 0);
+      nir_def *out_addr = nir_pack_64_2x32_split(&b, nir_channel(&b, out_ptr_v, 0), nir_channel(&b, out_ptr_v, 1));
+
+      nir_def *res = nir_sdot_4x8_iadd(&b, a_in, b_in, acc);
+      nir_store_global(&b, res, out_addr, .write_mask = 1, .align_mul = 4);
+
+      radv_optimize_nir_defer_sdot(b.shader);
+      bool lowered = radv_nir_lower_sdot_4x8_mad3(b.shader);
+      CHECK(lowered);
+      radv_optimize_nir(b.shader, false);
+
+      ac_nir_lower_global_access(b.shader, gfx1013.gfx_level);
+      radv_optimize_nir_algebraic(b.shader, true, true, gfx1013.gfx_level);
+      nir_lower_load_const_to_scalar(b.shader);
+      nir_opt_copy_prop(b.shader);
+      nir_opt_dce(b.shader);
+
+      struct ac_shader_args args;
+      memset(&args, 0, sizeof(args));
+      struct ac_arg sptr, va, vb, vc;
+      ac_add_arg(&args, AC_ARG_SGPR, 2, AC_ARG_VALUE, &sptr);
+      ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &va);
+      ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &vb);
+      ac_add_arg(&args, AC_ARG_VGPR, 1, AC_ARG_VALUE, &vc);
+
+      struct aco_compiler_options aco_opts = {
+         .compiler_info = &gfx1013.compiler_info,
+         .family = gfx1013.family,
+         .gfx_level = gfx1013.gfx_level,
+         .record_ir = true,
+      };
+      struct aco_shader_info aco_info = {
+         .hw_stage = AC_HW_COMPUTE_SHADER,
+         .wave_size = wave_size,
+         .workgroup_size = wave_size,
+      };
+      struct aco_out out = {0};
+      void *priv = &out;
+      aco_compile_shader(&aco_opts, &aco_info, 1, &b.shader, &args, collect_aco_out, &priv);
+      CHECK(out.code_dw > 0 && out.ir != NULL);
+      if (out.ir) {
+         CHECKF(count_substring(out.ir, "v_mad_i32_i24") >= 3, "expected >=3 v_mad_i32_i24, got %u",
+                count_substring(out.ir, "v_mad_i32_i24"));
+         CHECKF(count_substring(out.ir, "v_mul_i32_i24") >= 1, "expected >=1 v_mul_i32_i24, got %u",
+                count_substring(out.ir, "v_mul_i32_i24"));
+         CHECKF(count_substring(out.ir, "v_dot") == 0, "gfx1013 emitted forbidden v_dot");
+      }
+      free(out.ir);
+      ralloc_free(b.shader);
+   }
+
+   /* 4c. Constant-weight sdot_4x8_iadd and saturating sdot_4x8_iadd_sat are left untouched. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts1013, "sdot_skip");
+      nir_def *a_in = nir_load_vector_arg_amd(&b, 1, .base = 0);
+      nir_def *b_in = nir_load_vector_arg_amd(&b, 1, .base = 1);
+      nir_def *acc = nir_load_vector_arg_amd(&b, 1, .base = 2);
+      nir_def *r1 = nir_sdot_4x8_iadd(&b, a_in, nir_imm_int(&b, 0x05030201), acc);
+      nir_def *r2 = nir_sdot_4x8_iadd_sat(&b, a_in, b_in, r1);
+      nir_def *out_ptr_v = nir_load_scalar_arg_amd(&b, 2, .base = 0);
+      nir_def *out_addr = nir_pack_64_2x32_split(&b, nir_channel(&b, out_ptr_v, 0), nir_channel(&b, out_ptr_v, 1));
+      nir_store_global(&b, r2, out_addr, .write_mask = 1, .align_mul = 4);
+      CHECK(!radv_nir_lower_sdot_4x8_mad3(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 4d. Non-gfx1013 targets with hardware dot4 (GFX10.3/GFX11/GFX12) are untouched. */
+   static const struct {
+      enum amd_gfx_level gfx_level;
+      enum radeon_family family;
+   } hw_dot_targets[] = {
+      {GFX10_3, CHIP_NAVI21},
+      {GFX11, CHIP_NAVI31},
+      {GFX12, CHIP_GFX1201},
+   };
+   for (unsigned t = 0; t < ARRAY_SIZE(hw_dot_targets); t++) {
+      struct radeon_info other;
+      init_target_info(&other, hw_dot_targets[t].gfx_level, hw_dot_targets[t].family);
+      nir_shader_compiler_options other_opts;
+      ac_nir_set_options(&other.compiler_info, false, &other_opts);
+      CHECK(other_opts.has_sdot_4x8);
+
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &other_opts, "sdot_other_gpu");
+      nir_def *a_in = nir_load_vector_arg_amd(&b, 1, .base = 0);
+      nir_def *b_in = nir_load_vector_arg_amd(&b, 1, .base = 1);
+      nir_def *acc = nir_load_vector_arg_amd(&b, 1, .base = 2);
+      nir_def *res = nir_sdot_4x8_iadd(&b, a_in, b_in, acc);
+      nir_def *out_ptr_v = nir_load_scalar_arg_amd(&b, 2, .base = 0);
+      nir_def *out_addr = nir_pack_64_2x32_split(&b, nir_channel(&b, out_ptr_v, 0), nir_channel(&b, out_ptr_v, 1));
+      nir_store_global(&b, res, out_addr, .write_mask = 1, .align_mul = 4);
+      CHECK(!radv_nir_lower_sdot_4x8_mad3(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   printf("ok  test_gfx1013_sdot_mad3_default\n");
+}
+
+/* --------------------------------------------------------------------------
  * Optional offline SPIR-V ISA inspector (--inspect [--ir] [--nir] <file.spv>...)
  * -------------------------------------------------------------------------- */
 struct spv_desc_state {
@@ -827,6 +1006,7 @@ main(int argc, char **argv)
    test_signed_range_ibfe_and_subgroups();
    test_signed_range_shared_memory();
    test_aco_mad24_multi_gpu();
+   test_gfx1013_sdot_mad3_default();
 
    glsl_type_singleton_decref();
 

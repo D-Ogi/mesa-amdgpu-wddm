@@ -826,8 +826,10 @@ struct radv_compiler_info {
       uint32_t d3d_sample_shading_semantics : 1;
       /* Default MESA_SHADER_MESH to Wave32 on GFX11+ while keeping GE stages Wave64. */
       uint32_t ms_wave32 : 1;
+      /* Default dynamic INT8 sdot_4x8_iadd mad3 lowering on GFX1013 (ACO, no hw dot4). */
+      uint32_t bc250_sdot_mad3 : 1;
       /* Fill the third word: every byte is hashed and serialized. */
-      uint32_t padding : 23;
+      uint32_t padding : 22;
 
       int32_t force_aniso;
 

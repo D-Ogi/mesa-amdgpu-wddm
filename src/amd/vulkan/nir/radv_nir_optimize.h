@@ -23,6 +23,7 @@ extern "C" {
 
 nir_function_impl *radv_get_rt_shader_entrypoint(nir_shader *shader);
 void radv_optimize_nir_defer_sdot(nir_shader *nir);
+bool radv_nir_lower_sdot_4x8_mad3(nir_shader *shader);
 void radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively);
 void radv_optimize_nir_algebraic_early(nir_shader *shader);
 void radv_optimize_nir_algebraic_late(nir_shader *shader);

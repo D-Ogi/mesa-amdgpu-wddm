@@ -53,8 +53,10 @@ radv_nir_dot4_initial(nir_shader *s, enum radv_dot4_variant variant)
    if (variant != RADV_DOT4_EARLY)
       radv_optimize_nir_defer_sdot(s);
 
-   if (variant == RADV_DOT4_MAD3 || variant == RADV_DOT4_TWOCHAIN) {
-      bool two_chain = variant == RADV_DOT4_TWOCHAIN;
+   if (variant == RADV_DOT4_MAD3) {
+      NIR_PASS(_, s, radv_nir_lower_sdot_4x8_mad3);
+   } else if (variant == RADV_DOT4_TWOCHAIN) {
+      bool two_chain = true;
       NIR_PASS(_, s, nir_shader_alu_pass, prepass_one, nir_metadata_control_flow, &two_chain);
    }
    radv_optimize_nir(s, false);

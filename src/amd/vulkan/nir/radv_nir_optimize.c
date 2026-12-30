@@ -236,3 +236,39 @@ radv_optimize_nir_defer_sdot(nir_shader *nir)
       nir->options = real_options;
    }
 }
+
+static bool
+lower_sdot_4x8_mad3_instr(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   if (alu->op != nir_op_sdot_4x8_iadd)
+      return false;
+   if (nir_src_is_const(alu->src[0].src) || nir_src_is_const(alu->src[1].src))
+      return false;
+
+   /* Each signed byte is in [-128, 127], so every byte product fits in
+    * signed 24-bit arithmetic and the four-lane sum is in [-65024, 65536].
+    * Add the 32-bit accumulator last with wrapping arithmetic.
+    */
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *a = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *bv = nir_ssa_for_alu_src(b, alu, 1);
+   nir_def *c = nir_ssa_for_alu_src(b, alu, 2);
+
+   nir_def *r = nir_build_alu2(b, nir_op_imul24_relaxed, nir_extract_i8_imm(b, a, 0),
+                               nir_extract_i8_imm(b, bv, 0));
+   for (unsigned i = 1; i < 4; i++)
+      r = nir_imad24_ir3(b, nir_extract_i8_imm(b, a, i), nir_extract_i8_imm(b, bv, i), r);
+   r = nir_iadd(b, r, c);
+   nir_def_replace(&alu->def, r);
+   return true;
+}
+
+bool
+radv_nir_lower_sdot_4x8_mad3(nir_shader *shader)
+{
+   if (shader->info.stage != MESA_SHADER_COMPUTE || shader->options->has_sdot_4x8 ||
+       !shader->options->has_imad24_ir3)
+      return false;
+
+   return nir_shader_alu_pass(shader, lower_sdot_4x8_mad3_instr, nir_metadata_control_flow, NULL);
+}

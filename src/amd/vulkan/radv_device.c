@@ -1513,6 +1513,8 @@ radv_device_init_compiler_info(struct radv_device *device)
             .no_ngg_gs = pdev->drirc.performance.disable_ngg_gs,
             .load_grid_size_from_user_sgpr = pdev->load_grid_size_from_user_sgpr,
             .bc250_native_mesh = pdev->bc250_native_mesh,
+            .bc250_sdot_mad3 = pdev->info.family == CHIP_GFX1013 && !pdev->use_llvm &&
+               !pdev->info.compiler_info.has_accelerated_dot_product,
             .bc250_compute_cu_mode = radv_bc250_family(pdev->info.family) &&
                BC250_ENV_BOOL_P(BC250_EXPERIMENTAL_COMPUTE_CU_MODE, false),
             .bc250_output_regions = radv_bc250_family(pdev->info.family) &&

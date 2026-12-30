@@ -762,6 +762,11 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
       radv_optimize_nir_defer_sdot(nir);
+      if (!is_internal && !nir->info.internal && compiler_info->key.bc250_sdot_mad3 &&
+          !compiler_info->key.use_llvm && !compiler_info->ac->has_accelerated_dot_product &&
+          stage->stage == MESA_SHADER_COMPUTE && nir->info.stage == MESA_SHADER_COMPUTE) {
+         radv_nir_lower_sdot_4x8_mad3(nir);
+      }
       radv_optimize_nir(nir, false);
 
       NIR_PASS(_, nir, nir_opt_scalar_array_vars_to_vec, nir_var_function_temp | nir_var_mem_shared);
